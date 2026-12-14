@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "description": "Ara weak-network tc/netem test matrix covering baseline, random loss, heavy jitter, rate limiting, and Gilbert-Elliott burst loss.",
+  "profiles": [
+    {
+      "id": "baseline-clean",
+      "category": "baseline",
+      "delay_ms": 5,
+      "jitter_ms": 0,
+      "loss_pct": 0.0,
+      "rate_mbit": 1000,
+      "burst_gemodel": null,
+      "notes": "10ms RTT clean reference link"
+    },
+    {
+      "id": "loss-15-80ms-100m",
+      "category": "loss",
+      "delay_ms": 40,
+      "jitter_ms": 5,
+      "loss_pct": 15.0,
+      "rate_mbit": 100,
+      "burst_gemodel": null,
+      "notes": "Gate 2.5/2.6 reference: 15% loss, 80ms RTT, 100 Mbps (Split target >= 40 Mbps)"
+    },
+    {
+      "id": "loss-25-80ms-100m",
+      "category": "loss",
+      "delay_ms": 40,
+      "jitter_ms": 10,
+      "loss_pct": 25.0,
+      "rate_mbit": 100,
+      "burst_gemodel": null,
+      "notes": "Gate 2.5/2.6 severe loss: 25% loss, 80ms RTT, 100 Mbps (Split target >= 20 Mbps)"
+    },
+    {
+      "id": "jitter-heavy-50m",
+      "category": "jitter",
+      "delay_ms": 30,
+      "jitter_ms": 25,
+      "loss_pct": 2.0,
+      "rate_mbit": 50,
+      "burst_gemodel": null,
+      "notes": "Heavy jitter mobile/Wi-Fi link (60ms RTT +/- 25ms normal distribution)"
+    },
+    {
+      "id": "rate-limit-10m",
+      "category": "rate-limit",
+      "delay_ms": 20,
+      "jitter_ms": 5,
+      "loss_pct": 1.0,
+      "rate_mbit": 10,
+      "burst_gemodel": null,
+      "notes": "Constrained uplink rate-limit (10 Mbps)"
+    },
+    {
+      "id": "burst-gemodel-20",
+      "category": "burst-loss",
+      "delay_ms": 40,
+      "jitter_ms": 10,
+      "loss_pct": 0.0,
+      "rate_mbit": 100,
+      "burst_gemodel": {
+        "p_pct": 5.0,
+        "r_pct": 20.0,
+        "one_minus_h_pct": 70.0,
+        "one_minus_k_pct": 0.1
+      },
+      "notes": "Gilbert-Elliott correlated burst loss (~20% bad-state occupancy)"
+    }
+  ]
+}

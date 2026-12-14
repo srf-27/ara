@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-shell",
+  "description": "Minimal low-privilege capability for the Ara Desktop skeleton window. No IPC commands or privileged plugins are granted.",
+  "windows": ["main"],
+  "permissions": []
+}
