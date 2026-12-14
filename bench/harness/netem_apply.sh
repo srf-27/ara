@@ -49,6 +49,23 @@ if [[ -z "$IFACE" ]]; then
   exit 2
 fi
 
+ensure_safe_root_qdisc() {
+  local iface="$1"
+  local existing_qdisc line
+  if ! existing_qdisc="$(tc qdisc show dev "$iface")"; then
+    echo "Error: failed to inspect existing qdisc on '$iface'" >&2
+    exit 1
+  fi
+
+  while IFS= read -r line; do
+    [[ -z "${line//[[:space:]]/}" ]] && continue
+    if [[ ! "$line" =~ ^qdisc[[:space:]]+(noqueue|pfifo_fast|fq_codel|mq|noop)[[:space:]]+0:[[:space:]]+(root|parent[[:space:]]+:[0-9a-fA-F]+)([[:space:]]|$) ]]; then
+      echo "Error: refusing to overwrite existing non-default qdisc on '$iface': $line" >&2
+      exit 3
+    fi
+  done <<< "$existing_qdisc"
+}
+
 run_cmd() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
     printf '[dry-run] %s\n' "$*"
@@ -57,31 +74,46 @@ run_cmd() {
   fi
 }
 
+resolve_python_and_matrix_script() {
+  local script_dir
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [[ -n "${ARA_PYTHON_BIN:-}" ]]; then
+    PYTHON_BIN="$ARA_PYTHON_BIN"
+  elif command -v python3 >/dev/null 2>&1; then
+    PYTHON_BIN="python3"
+  elif command -v python >/dev/null 2>&1; then
+    PYTHON_BIN="python"
+  else
+    echo "Error: python3/python is required to build canonical tc arguments" >&2
+    exit 2
+  fi
+
+  if command -v cygpath >/dev/null 2>&1; then
+    RUN_MATRIX_PY="$(cygpath -m "$script_dir/run_matrix.py")"
+  else
+    RUN_MATRIX_PY="$script_dir/run_matrix.py"
+  fi
+}
+
 case "$ACTION" in
   apply)
-    cmd=(tc qdisc replace dev "$IFACE" root netem)
-    if [[ "$DELAY_MS" != "0" ]]; then
-      if [[ "$JITTER_MS" != "0" ]]; then
-        cmd+=(delay "${DELAY_MS}ms" "${JITTER_MS}ms" distribution normal)
-      else
-        cmd+=(delay "${DELAY_MS}ms")
-      fi
-    fi
-
+    resolve_python_and_matrix_script
+    emit_args=(
+      --emit-tc-argv
+      --iface "$IFACE"
+      --delay-ms "$DELAY_MS"
+      --jitter-ms "$JITTER_MS"
+      --loss-pct "$LOSS_PCT"
+      --rate-mbit "$RATE_MBIT"
+    )
     if [[ -n "$BURST_GEMODEL" ]]; then
-      # shellcheck disable=SC2206
-      parts=($BURST_GEMODEL)
-      if [[ "${#parts[@]}" -ne 4 ]]; then
-        echo "Error: --burst-gemodel requires 4 percentages: '<p> <r> <1-h> <1-k>'" >&2
-        exit 2
-      fi
-      cmd+=(loss gemodel "${parts[0]}%" "${parts[1]}%" "${parts[2]}%" "${parts[3]}%")
-    elif [[ "$LOSS_PCT" != "0" && "$LOSS_PCT" != "0.0" ]]; then
-      cmd+=(loss random "${LOSS_PCT}%")
+      emit_args+=(--burst-gemodel "$BURST_GEMODEL")
     fi
+    raw_argv="$("$PYTHON_BIN" "$RUN_MATRIX_PY" "${emit_args[@]}")"
+    mapfile -t cmd <<< "$raw_argv"
 
-    if [[ "$RATE_MBIT" != "0" ]]; then
-      cmd+=(rate "${RATE_MBIT}mbit")
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+      ensure_safe_root_qdisc "$IFACE"
     fi
 
     run_cmd "${cmd[@]}"

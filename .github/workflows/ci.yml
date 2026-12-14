@@ -69,10 +69,63 @@ jobs:
       - name: Test workspace (x86_64-unknown-linux-gnu)
         run: cargo +1.95.0 test --workspace --target x86_64-unknown-linux-gnu --locked
 
-      - name: Verify weak-network harness dry-run
+      - name: Verify weak-network harness tests & dry-run
         run: |
           bash -n bench/harness/netem_apply.sh
+          python3 -m unittest discover -s bench/harness -p "test_*.py" -v
           python3 bench/harness/run_matrix.py --dry-run --out-dir "${RUNNER_TEMP}/ara-bench-dryrun"
+
+  linux-rust-1-100-compat:
+    name: Linux x86_64 Rust 1.100.0 Forward Compatibility
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux desktop & build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libssl-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            librsvg2-dev \
+            libayatana-appindicator3-dev \
+            libxdo-dev \
+            patchelf
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 8.11.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/ara-desktop/pnpm-lock.yaml
+
+      - name: Build ara-desktop frontend
+        run: |
+          pnpm --dir apps/ara-desktop install --frozen-lockfile
+          pnpm --dir apps/ara-desktop build
+
+      - name: Setup Rust 1.100.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo (Rust 1.100.0)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: rust-1.100.0
+
+      - name: Check & test workspace forward compatibility (Rust 1.100.0)
+        run: |
+          cargo +1.100.0 check --workspace --all-targets --target x86_64-unknown-linux-gnu --locked
+          cargo +1.100.0 test --workspace --target x86_64-unknown-linux-gnu --locked
 
   windows-client-desktop:
     name: Windows Client & Desktop Build
@@ -114,3 +167,9 @@ jobs:
       - name: Test ara-client & ara-desktop
         shell: pwsh
         run: cargo +1.95.0 test -p ara-client -p ara-desktop --locked
+
+      - name: Verify weak-network harness tests & dry-run (Windows)
+        shell: pwsh
+        run: |
+          python -m unittest discover -s bench/harness -p "test_*.py" -v
+          python bench/harness/run_matrix.py --dry-run --out-dir "$env:RUNNER_TEMP/ara-bench-dryrun"

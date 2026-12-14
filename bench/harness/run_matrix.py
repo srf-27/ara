@@ -8,7 +8,10 @@ import datetime as dt
 import json
 import os
 import platform
+import re
+import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -19,11 +22,31 @@ HARNESS_DIR = Path(__file__).resolve().parent
 DEFAULT_PROFILES = HARNESS_DIR / "profiles.json"
 DEFAULT_OUT_DIR = HARNESS_DIR / "results"
 NETEM_SCRIPT = HARNESS_DIR / "netem_apply.sh"
+SAFE_PROFILE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def resolve_bash() -> str:
+    if os.name == "nt":
+        git_bin = shutil.which("git")
+        if git_bin:
+            git_root = Path(git_bin).resolve().parent.parent
+            for rel in ("bin/bash.exe", "usr/bin/bash.exe"):
+                candidate = git_root / rel
+                if candidate.is_file():
+                    return str(candidate)
+    return "bash"
 
 
 def validate_profile(p: dict[str, Any], seen_ids: set[str]) -> None:
     pid = p.get("id")
-    if not isinstance(pid, str) or not pid or any(c.isspace() for c in pid):
+    if (
+        not isinstance(pid, str)
+        or not pid
+        or "/" in pid
+        or "\\" in pid
+        or ".." in pid
+        or SAFE_PROFILE_ID_RE.fullmatch(pid) is None
+    ):
         raise ValueError(f"Invalid profile id: {pid!r}")
     if pid in seen_ids:
         raise ValueError(f"Duplicate profile id: {pid}")
@@ -31,8 +54,17 @@ def validate_profile(p: dict[str, Any], seen_ids: set[str]) -> None:
 
     for field in ("delay_ms", "jitter_ms", "rate_mbit"):
         val = p.get(field)
-        if not isinstance(val, (int, float)) or val < 0:
+        if not isinstance(val, (int, float)) or isinstance(val, bool) or val < 0:
             raise ValueError(f"Profile {pid}: {field} must be >= 0, got {val!r}")
+
+    target_rtt = p.get("target_rtt_ms")
+    if target_rtt is not None:
+        if not isinstance(target_rtt, (int, float)) or isinstance(target_rtt, bool) or target_rtt < 0:
+            raise ValueError(f"Profile {pid}: target_rtt_ms must be >= 0, got {target_rtt!r}")
+        if abs(float(target_rtt) - 2.0 * float(p["delay_ms"])) > 1e-6:
+            raise ValueError(
+                f"Profile {pid}: target_rtt_ms ({target_rtt}) must equal 2 * delay_ms ({p['delay_ms']})"
+            )
 
     loss = p.get("loss_pct")
     if not isinstance(loss, (int, float)) or not (0.0 <= loss <= 100.0):
@@ -50,8 +82,50 @@ def validate_profile(p: dict[str, Any], seen_ids: set[str]) -> None:
             raise ValueError(f"Profile {pid}: specify either loss_pct > 0 or burst_gemodel, not both")
 
 
+def parse_cli_number(raw: str, name: str) -> int | float:
+    try:
+        return int(raw)
+    except ValueError:
+        try:
+            val = float(raw)
+        except ValueError as exc:
+            raise ValueError(f"Invalid numeric value for {name}: {raw!r}") from exc
+        if val != val or val in (float("inf"), float("-inf")):
+            raise ValueError(f"Non-finite numeric value for {name}: {raw!r}")
+        return val
+
+
+def profile_from_cli_flags(
+    delay_ms: str,
+    jitter_ms: str,
+    loss_pct: str,
+    rate_mbit: str,
+    burst_gemodel: str | None,
+) -> dict[str, Any]:
+    burst_obj: dict[str, int | float] | None = None
+    if burst_gemodel:
+        parts = burst_gemodel.split()
+        if len(parts) != 4:
+            raise ValueError("--burst-gemodel requires 4 percentages: '<p> <r> <1-h> <1-k>'")
+        keys = ("p_pct", "r_pct", "one_minus_h_pct", "one_minus_k_pct")
+        burst_obj = {k: parse_cli_number(v, f"burst_gemodel.{k}") for k, v in zip(keys, parts)}
+
+    prof: dict[str, Any] = {
+        "id": "cli-netem",
+        "delay_ms": parse_cli_number(delay_ms, "delay_ms"),
+        "jitter_ms": parse_cli_number(jitter_ms, "jitter_ms"),
+        "loss_pct": parse_cli_number(loss_pct, "loss_pct"),
+        "rate_mbit": parse_cli_number(rate_mbit, "rate_mbit"),
+        "burst_gemodel": burst_obj,
+    }
+    validate_profile(prof, set())
+    return prof
+
+
 def build_tc_command(iface: str, p: dict[str, Any]) -> list[str]:
-    cmd = ["tc", "qdisc", "replace", "dev", iface, "root", "netem"]
+    if not isinstance(iface, str) or not iface.strip():
+        raise ValueError("Interface name must be non-empty")
+    cmd = ["tc", "qdisc", "add", "dev", iface, "root", "netem"]
     if p["delay_ms"] > 0:
         if p["jitter_ms"] > 0:
             cmd += ["delay", f"{p['delay_ms']}ms", f"{p['jitter_ms']}ms", "distribution", "normal"]
@@ -78,8 +152,8 @@ def build_tc_command(iface: str, p: dict[str, Any]) -> list[str]:
 
 def build_netem_script_args(iface: str, p: dict[str, Any], dry_run: bool) -> list[str]:
     args = [
-        "bash",
-        str(NETEM_SCRIPT),
+        resolve_bash(),
+        NETEM_SCRIPT.as_posix(),
         "apply",
         "--iface",
         iface,
@@ -101,6 +175,12 @@ def build_netem_script_args(iface: str, p: dict[str, Any], dry_run: bool) -> lis
     return args
 
 
+def generate_run_id(now: dt.datetime, dry_run: bool) -> str:
+    mode_tag = "dryrun" if dry_run else "live"
+    stamp = now.strftime("%Y%m%dT%H%M%S_%fZ")
+    return f"{stamp}-p{os.getpid()}-{secrets.token_hex(3)}-{mode_tag}"
+
+
 def current_git_commit() -> str:
     try:
         out = subprocess.check_output(
@@ -114,7 +194,43 @@ def current_git_commit() -> str:
         return "unknown"
 
 
+def subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["ARA_PYTHON_BIN"] = Path(sys.executable).resolve().as_posix()
+    return env
+
+
+def emit_tc_argv_cli(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="run_matrix.py --emit-tc-argv")
+    parser.add_argument("--iface", required=True)
+    parser.add_argument("--delay-ms", default="0")
+    parser.add_argument("--jitter-ms", default="0")
+    parser.add_argument("--loss-pct", default="0")
+    parser.add_argument("--rate-mbit", default="0")
+    parser.add_argument("--burst-gemodel", default="")
+    ns = parser.parse_args(argv)
+    try:
+        prof = profile_from_cli_flags(
+            ns.delay_ms,
+            ns.jitter_ms,
+            ns.loss_pct,
+            ns.rate_mbit,
+            ns.burst_gemodel or None,
+        )
+        cmd = build_tc_command(ns.iface, prof)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    sys.stdout.buffer.write(("\n".join(cmd) + "\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "--emit-tc-argv":
+        return emit_tc_argv_cli(raw_argv[1:])
+
     parser = argparse.ArgumentParser(description="Ara weak-network benchmark matrix harness")
     parser.add_argument("--profiles", type=Path, default=DEFAULT_PROFILES, help="Path to profiles.json")
     parser.add_argument("--iface", default="lo", help="Linux network interface for tc/netem (default: lo)")
@@ -145,18 +261,29 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     now = dt.datetime.now(dt.timezone.utc)
-    run_id = now.strftime("%Y%m%dT%H%M%SZ") + ("-dryrun" if args.dry_run else "-live")
+    run_id = generate_run_id(now, args.dry_run)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
     run_dir = args.out_dir / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(parents=False, exist_ok=False)
+
+    profiles_root = (run_dir / "profiles").resolve()
+    profiles_root.mkdir(parents=False, exist_ok=False)
+    if not profiles_root.is_relative_to(run_dir.resolve()):
+        raise ValueError(f"Profiles directory escaped run_dir: {profiles_root}")
 
     results_summary: list[dict[str, Any]] = []
     overall_ok = True
 
     for prof in profiles:
         pid = prof["id"]
-        pdir = run_dir / "profiles" / pid
-        pdir.mkdir(parents=True, exist_ok=True)
-        log_path = pdir / "harness.log"
+        pdir = (profiles_root / pid).resolve()
+        if pdir.parent != profiles_root or not pdir.is_relative_to(profiles_root):
+            raise ValueError(f"Profile archive path escaped profiles root: {pid!r} -> {pdir}")
+        pdir.mkdir(parents=False, exist_ok=False)
+        resolved_pdir = pdir.resolve()
+        if resolved_pdir.parent != profiles_root or not resolved_pdir.is_relative_to(profiles_root):
+            raise ValueError(f"Created profile archive path escaped profiles root: {resolved_pdir}")
+        log_path = resolved_pdir / "harness.log"
         tc_cmd = build_tc_command(args.iface, prof)
         script_cmd = build_netem_script_args(args.iface, prof, args.dry_run)
 
@@ -167,12 +294,16 @@ def main(argv: list[str] | None = None) -> int:
             f"script_command={' '.join(shlex.quote(x) for x in script_cmd)}",
         ]
         exit_code = 0
+        apply_exit_code: int | None = None
         workload_exit_code: int | None = None
+        clear_exit_code: int | None = None
 
         if args.dry_run:
             log_lines.append("status=DRY_RUN_VALIDATED (tc/netem and workload not executed)")
         else:
-            apply_proc = subprocess.run(script_cmd, capture_output=True, text=True)
+            child_env = subprocess_env()
+            apply_proc = subprocess.run(script_cmd, capture_output=True, text=True, env=child_env)
+            apply_exit_code = apply_proc.returncode
             log_lines.append(f"apply_exit={apply_proc.returncode}")
             if apply_proc.stdout:
                 log_lines.append("apply_stdout:\n" + apply_proc.stdout.rstrip())
@@ -180,24 +311,33 @@ def main(argv: list[str] | None = None) -> int:
                 log_lines.append("apply_stderr:\n" + apply_proc.stderr.rstrip())
             exit_code = apply_proc.returncode
 
-            try:
-                if exit_code == 0 and args.workload:
-                    wl_proc = subprocess.run(args.workload, shell=True, capture_output=True, text=True)
-                    workload_exit_code = wl_proc.returncode
-                    log_lines.append(f"workload_exit={wl_proc.returncode}")
-                    if wl_proc.stdout:
-                        log_lines.append("workload_stdout:\n" + wl_proc.stdout.rstrip())
-                    if wl_proc.stderr:
-                        log_lines.append("workload_stderr:\n" + wl_proc.stderr.rstrip())
-                    if wl_proc.returncode != 0:
-                        exit_code = wl_proc.returncode
-            finally:
-                clear_proc = subprocess.run(
-                    ["bash", str(NETEM_SCRIPT), "clear", "--iface", args.iface],
-                    capture_output=True,
-                    text=True,
-                )
-                log_lines.append(f"clear_exit={clear_proc.returncode}")
+            if apply_proc.returncode == 0:
+                try:
+                    if args.workload:
+                        wl_proc = subprocess.run(args.workload, shell=True, capture_output=True, text=True)
+                        workload_exit_code = wl_proc.returncode
+                        log_lines.append(f"workload_exit={wl_proc.returncode}")
+                        if wl_proc.stdout:
+                            log_lines.append("workload_stdout:\n" + wl_proc.stdout.rstrip())
+                        if wl_proc.stderr:
+                            log_lines.append("workload_stderr:\n" + wl_proc.stderr.rstrip())
+                        if wl_proc.returncode != 0:
+                            exit_code = wl_proc.returncode
+                finally:
+                    clear_proc = subprocess.run(
+                        [resolve_bash(), NETEM_SCRIPT.as_posix(), "clear", "--iface", args.iface],
+                        capture_output=True,
+                        text=True,
+                        env=child_env,
+                    )
+                    clear_exit_code = clear_proc.returncode
+                    log_lines.append(f"clear_exit={clear_proc.returncode}")
+                    if clear_proc.stdout:
+                        log_lines.append("clear_stdout:\n" + clear_proc.stdout.rstrip())
+                    if clear_proc.stderr:
+                        log_lines.append("clear_stderr:\n" + clear_proc.stderr.rstrip())
+                    if clear_proc.returncode != 0 and exit_code == 0:
+                        exit_code = clear_proc.returncode
 
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
         log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
@@ -210,11 +350,13 @@ def main(argv: list[str] | None = None) -> int:
             "iface": args.iface,
             "tc_command": tc_cmd,
             "exit_code": exit_code,
+            "apply_exit_code": apply_exit_code,
             "workload_exit_code": workload_exit_code,
+            "clear_exit_code": clear_exit_code,
             "elapsed_ms": elapsed_ms,
-            "log_file": str(log_path.relative_to(run_dir).as_posix()),
+            "log_file": str(log_path.relative_to(run_dir.resolve()).as_posix()),
         }
-        (pdir / "result.json").write_text(json.dumps(result_doc, indent=2) + "\n", encoding="utf-8")
+        (resolved_pdir / "result.json").write_text(json.dumps(result_doc, indent=2) + "\n", encoding="utf-8")
 
         if exit_code != 0:
             overall_ok = False

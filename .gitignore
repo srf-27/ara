@@ -1,5 +1,6 @@
 /target/
 **/node_modules/
+**/__pycache__/
 /apps/ara-desktop/dist/
 /apps/ara-desktop/src-tauri/gen/
 /bench/harness/results/

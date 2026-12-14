@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Automated regression tests for Ara weak-network benchmark harness."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HARNESS_DIR = Path(__file__).resolve().parent
+if str(HARNESS_DIR) not in sys.path:
+    sys.path.insert(0, str(HARNESS_DIR))
+
+import run_matrix  # noqa: E402
+
+
+def write_fake_tc(
+    bin_dir: Path,
+    log_file: Path,
+    show_output: str = "qdisc fq_codel 0: root refcnt 2 limit 10240p flows 1024",
+    add_exit: int = 0,
+    del_exit: int = 0,
+    del_stdout: str = "",
+    del_stderr: str = "",
+) -> Path:
+    """Create a cross-platform fake `tc` script usable under Linux and Git Bash on Windows."""
+    tc_path = bin_dir / "tc"
+    log_posix = log_file.resolve().as_posix()
+    script = f"""#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> {json.dumps(log_posix)}
+if [[ "${{1:-}}" == "qdisc" && "${{2:-}}" == "show" ]]; then
+  cat <<'EOF_SHOW'
+{show_output}
+EOF_SHOW
+  exit 0
+fi
+if [[ "${{1:-}}" == "qdisc" && "${{2:-}}" == "add" ]]; then
+  exit {add_exit}
+fi
+if [[ "${{1:-}}" == "qdisc" && "${{2:-}}" == "del" ]]; then
+  if [[ -n {json.dumps(del_stdout)} ]]; then
+    printf '%s\\n' {json.dumps(del_stdout)}
+  fi
+  if [[ -n {json.dumps(del_stderr)} ]]; then
+    printf '%s\\n' {json.dumps(del_stderr)} >&2
+  fi
+  exit {del_exit}
+fi
+echo "unexpected tc args: $*" >&2
+exit 99
+"""
+    tc_path.write_bytes(script.encode("utf-8"))
+    os.chmod(tc_path, 0o755)
+    return tc_path
+
+
+def env_with_fake_tc(bin_dir: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    env["ARA_PYTHON_BIN"] = Path(sys.executable).resolve().as_posix()
+    return env
+
+
+class WeakNetworkHarnessTests(unittest.TestCase):
+    def test_existing_non_default_root_qdisc_is_refused(self) -> None:
+        non_default_cases = [
+            "qdisc netem 8001: root refcnt 2 limit 1000 delay 40ms",
+            "qdisc htb 1: root refcnt 2 r2q 10 default 0x10",
+            "qdisc fq_codel 8001: root refcnt 2 limit 500p",
+            "qdisc fq_codel 0: root refcnt 2\nqdisc clsact ffff: parent ffff:fff1",
+        ]
+        bash_bin = run_matrix.resolve_bash()
+        for existing in non_default_cases:
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                log_file = tmp_dir / "tc.log"
+                write_fake_tc(tmp_dir, log_file, show_output=existing)
+                proc = subprocess.run(
+                    [
+                        bash_bin,
+                        run_matrix.NETEM_SCRIPT.as_posix(),
+                        "apply",
+                        "--iface",
+                        "veth0",
+                        "--delay-ms",
+                        "40",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env_with_fake_tc(tmp_dir),
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("refusing to overwrite existing non-default qdisc", proc.stderr)
+                calls = log_file.read_text(encoding="utf-8").strip().splitlines()
+                self.assertEqual(calls, ["qdisc show dev veth0"])
+
+    def test_tc_command_single_source_matches_executed_command(self) -> None:
+        data = json.loads(run_matrix.DEFAULT_PROFILES.read_text(encoding="utf-8"))
+        profiles = list(data["profiles"]) + [
+            {
+                "id": "float-zero-edge",
+                "category": "edge",
+                "delay_ms": 0.0,
+                "jitter_ms": 0.0,
+                "loss_pct": 0.0,
+                "rate_mbit": 0.0,
+                "burst_gemodel": None,
+            }
+        ]
+        for prof in profiles:
+            with self.subTest(profile=prof["id"]), tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                log_file = tmp_dir / "tc.log"
+                write_fake_tc(
+                    tmp_dir,
+                    log_file,
+                    show_output="qdisc noqueue 0: root refcnt 2",
+                )
+                expected_tc = run_matrix.build_tc_command("veth0", prof)
+                script_cmd = run_matrix.build_netem_script_args("veth0", prof, dry_run=False)
+                proc = subprocess.run(
+                    script_cmd,
+                    capture_output=True,
+                    text=True,
+                    env=env_with_fake_tc(tmp_dir),
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                calls = log_file.read_text(encoding="utf-8").strip().splitlines()
+                self.assertEqual(
+                    calls,
+                    ["qdisc show dev veth0", " ".join(expected_tc[1:])],
+                )
+
+    def test_apply_failure_does_not_call_clear(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            log_file = tmp_dir / "tc.log"
+            out_dir = tmp_dir / "results"
+            write_fake_tc(
+                tmp_dir,
+                log_file,
+                show_output="qdisc htb 1: root refcnt 2 r2q 10 default 0x10",
+            )
+            fake_env = env_with_fake_tc(tmp_dir)
+            with (
+                mock.patch.object(run_matrix.platform, "system", return_value="Linux"),
+                mock.patch.dict(os.environ, fake_env, clear=True),
+            ):
+                rc = run_matrix.main(
+                    [
+                        "--iface",
+                        "veth0",
+                        "--profile",
+                        "baseline-clean",
+                        "--out-dir",
+                        str(out_dir),
+                    ]
+                )
+            self.assertNotEqual(rc, 0)
+            calls = log_file.read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(calls, ["qdisc show dev veth0"])
+
+            run_dirs = list(out_dir.iterdir())
+            self.assertEqual(len(run_dirs), 1)
+            manifest = json.loads((run_dirs[0] / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["status"], "FAIL")
+            res = json.loads(
+                (run_dirs[0] / "profiles" / "baseline-clean" / "result.json").read_text(encoding="utf-8")
+            )
+            self.assertNotEqual(res["exit_code"], 0)
+            self.assertIsNone(res["clear_exit_code"])
+
+    def test_clear_failure_marks_fail_and_records_stdout_stderr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            log_file = tmp_dir / "tc.log"
+            out_dir = tmp_dir / "results"
+            write_fake_tc(
+                tmp_dir,
+                log_file,
+                show_output="qdisc fq_codel 0: root refcnt 2",
+                del_exit=17,
+                del_stdout="clear-stdout-marker",
+                del_stderr="RTNETLINK answers: Operation not permitted",
+            )
+            fake_env = env_with_fake_tc(tmp_dir)
+            with (
+                mock.patch.object(run_matrix.platform, "system", return_value="Linux"),
+                mock.patch.dict(os.environ, fake_env, clear=True),
+            ):
+                rc = run_matrix.main(
+                    [
+                        "--iface",
+                        "veth0",
+                        "--profile",
+                        "baseline-clean",
+                        "--out-dir",
+                        str(out_dir),
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            run_dirs = list(out_dir.iterdir())
+            self.assertEqual(len(run_dirs), 1)
+            manifest = json.loads((run_dirs[0] / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["status"], "FAIL")
+
+            pdir = run_dirs[0] / "profiles" / "baseline-clean"
+            res = json.loads((pdir / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(res["apply_exit_code"], 0)
+            self.assertEqual(res["clear_exit_code"], 17)
+            self.assertEqual(res["exit_code"], 17)
+
+            harness_log = (pdir / "harness.log").read_text(encoding="utf-8")
+            self.assertIn("clear_exit=17", harness_log)
+            self.assertIn("clear-stdout-marker", harness_log)
+            self.assertIn("RTNETLINK answers: Operation not permitted", harness_log)
+
+    def test_malicious_profile_ids_are_rejected(self) -> None:
+        malicious_ids = [
+            "../escape",
+            "..\\escape",
+            "a/b",
+            "a\\b",
+            "..",
+            ".hidden",
+            "a..b",
+            "",
+            "bad space",
+            "x" * 65,
+        ]
+        for bad_id in malicious_ids:
+            with self.subTest(bad_id=bad_id), tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                bad_profiles = tmp_dir / "bad_profiles.json"
+                out_dir = tmp_dir / "results"
+                bad_profiles.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "profiles": [
+                                {
+                                    "id": bad_id,
+                                    "category": "test",
+                                    "delay_ms": 5,
+                                    "jitter_ms": 0,
+                                    "loss_pct": 0.0,
+                                    "rate_mbit": 100,
+                                    "burst_gemodel": None,
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError):
+                    run_matrix.main(["--profiles", str(bad_profiles), "--dry-run", "--out-dir", str(out_dir)])
+                self.assertFalse(out_dir.exists())
+
+    def test_same_second_consecutive_and_concurrent_runs_do_not_overwrite(self) -> None:
+        fixed_now = dt.datetime(2026, 12, 14, 12, 0, 0, tzinfo=dt.timezone.utc)
+
+        class FrozenDateTime(dt.datetime):
+            @classmethod
+            def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+                return fixed_now if tz is not None else fixed_now.replace(tzinfo=None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "results"
+            with mock.patch.object(run_matrix.dt, "datetime", FrozenDateTime):
+                self.assertEqual(
+                    run_matrix.main(["--dry-run", "--profile", "baseline-clean", "--out-dir", str(out_dir)]),
+                    0,
+                )
+                self.assertEqual(
+                    run_matrix.main(["--dry-run", "--profile", "baseline-clean", "--out-dir", str(out_dir)]),
+                    0,
+                )
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                    futs = [
+                        pool.submit(
+                            run_matrix.main,
+                            ["--dry-run", "--profile", "baseline-clean", "--out-dir", str(out_dir)],
+                        )
+                        for _ in range(4)
+                    ]
+                    for fut in futs:
+                        self.assertEqual(fut.result(), 0)
+
+            run_dirs = sorted(out_dir.iterdir())
+            self.assertEqual(len(run_dirs), 6)
+            for rdir in run_dirs:
+                manifest = json.loads((rdir / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(manifest["status"], "PASS")
+
+            # Verify exclusive mkdir (exist_ok=False) refuses forced collision rather than overwriting
+            existing_id = run_dirs[0].name
+            original_bytes = (run_dirs[0] / "manifest.json").read_bytes()
+            with mock.patch.object(run_matrix, "generate_run_id", return_value=existing_id):
+                with self.assertRaises(FileExistsError):
+                    run_matrix.main(["--dry-run", "--profile", "baseline-clean", "--out-dir", str(out_dir)])
+            self.assertEqual((run_dirs[0] / "manifest.json").read_bytes(), original_bytes)
+
+
+if __name__ == "__main__":
+    unittest.main()
