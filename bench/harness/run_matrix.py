@@ -25,6 +25,7 @@ DEFAULT_OUT_DIR = HARNESS_DIR / "results"
 NETEM_SCRIPT = HARNESS_DIR / "netem_apply.sh"
 SAFE_PROFILE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 ARA_NETEM_HANDLE = "a4a0:"
+DEFAULT_DRY_RUN_IFACE = "veth0"
 
 
 def resolve_bash() -> str:
@@ -76,6 +77,11 @@ def validate_profile(p: dict[str, Any], seen_ids: set[str]) -> None:
 
     for field in ("delay_ms", "jitter_ms", "rate_mbit"):
         require_finite_number(p.get(field), f"Profile {pid}: {field}", min_val=0.0)
+
+    if p["delay_ms"] == 0 and p["jitter_ms"] > 0:
+        raise ValueError(
+            f"Profile {pid}: jitter_ms ({p['jitter_ms']}) requires delay_ms > 0 (got delay_ms={p['delay_ms']})"
+        )
 
     target_rtt = p.get("target_rtt_ms")
     if target_rtt is not None:
@@ -233,6 +239,24 @@ def build_tc_clear_command(iface: str) -> list[str]:
     return ["tc", "qdisc", "del", "dev", iface, "root", "handle", ARA_NETEM_HANDLE]
 
 
+def validate_live_iface(iface: str | None, profiles: list[dict[str, Any]]) -> str:
+    if iface is None or not isinstance(iface, str) or not iface.strip():
+        raise ValueError("--iface is required for live execution (do not default to 'lo')")
+    cleaned = iface.strip()
+    if cleaned == "lo":
+        disallowed = [
+            p["id"]
+            for p in profiles
+            if p["loss_pct"] > 0 or p.get("burst_gemodel") is not None
+        ]
+        if disallowed:
+            raise ValueError(
+                "Refusing live packet-loss/burst-loss execution on loopback interface 'lo' "
+                f"for profile(s): {', '.join(disallowed)}"
+            )
+    return cleaned
+
+
 def emit_tc_argv_cli(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="run_matrix.py --emit-tc-argv", exit_on_error=False)
     parser.add_argument("--action", choices=("apply", "clear"), default="apply")
@@ -272,7 +296,14 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(description="Ara weak-network benchmark matrix harness")
     parser.add_argument("--profiles", type=Path, default=DEFAULT_PROFILES, help="Path to profiles.json")
-    parser.add_argument("--iface", default="lo", help="Linux network interface for tc/netem (default: lo)")
+    parser.add_argument(
+        "--iface",
+        default=None,
+        help=(
+            "Linux network interface for tc/netem "
+            f"(required for live runs; defaults to '{DEFAULT_DRY_RUN_IFACE}' in --dry-run)"
+        ),
+    )
     parser.add_argument("--profile", action="append", dest="selected", help="Run only specific profile ID(s)")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Root directory for run archives")
     parser.add_argument("--workload", default=None, help="Optional shell command to execute under each profile")
@@ -298,9 +329,23 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"Unknown profile id(s): {sorted(missing)}")
         profiles = [p for p in profiles if p["id"] in wanted]
 
-    if not args.dry_run and platform.system().lower() != "linux":
-        print("Error: live tc/netem execution requires Linux. Use --dry-run on non-Linux hosts.", file=sys.stderr)
-        return 2
+    if args.dry_run:
+        if args.iface is None:
+            iface = DEFAULT_DRY_RUN_IFACE
+        else:
+            iface = args.iface.strip()
+            if not iface:
+                print("Error: --iface must be non-empty.", file=sys.stderr)
+                return 2
+    else:
+        if platform.system().lower() != "linux":
+            print("Error: live tc/netem execution requires Linux. Use --dry-run on non-Linux hosts.", file=sys.stderr)
+            return 2
+        try:
+            iface = validate_live_iface(args.iface, profiles)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
 
     now = dt.datetime.now(dt.timezone.utc)
     run_id = generate_run_id(now, args.dry_run)
@@ -326,8 +371,8 @@ def main(argv: list[str] | None = None) -> int:
         if resolved_pdir.parent != profiles_root or not resolved_pdir.is_relative_to(profiles_root):
             raise ValueError(f"Created profile archive path escaped profiles root: {resolved_pdir}")
         log_path = resolved_pdir / "harness.log"
-        tc_cmd = build_tc_command(args.iface, prof)
-        script_cmd = build_netem_script_args(args.iface, prof, args.dry_run)
+        tc_cmd = build_tc_command(iface, prof)
+        script_cmd = build_netem_script_args(iface, prof, args.dry_run)
 
         t0 = time.monotonic()
         log_lines = [
@@ -344,42 +389,79 @@ def main(argv: list[str] | None = None) -> int:
             log_lines.append("status=DRY_RUN_VALIDATED (tc/netem and workload not executed)")
         else:
             child_env = subprocess_env()
-            apply_proc = subprocess.run(script_cmd, capture_output=True, text=True, env=child_env)
-            apply_exit_code = apply_proc.returncode
-            log_lines.append(f"apply_exit={apply_proc.returncode}")
-            if apply_proc.stdout:
-                log_lines.append("apply_stdout:\n" + apply_proc.stdout.rstrip())
-            if apply_proc.stderr:
-                log_lines.append("apply_stderr:\n" + apply_proc.stderr.rstrip())
-            exit_code = apply_proc.returncode
+            try:
+                apply_proc = subprocess.run(
+                    script_cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=child_env,
+                )
+                apply_exit_code = apply_proc.returncode
+                log_lines.append(f"apply_exit={apply_proc.returncode}")
+                if apply_proc.stdout:
+                    log_lines.append("apply_stdout:\n" + apply_proc.stdout.rstrip())
+                if apply_proc.stderr:
+                    log_lines.append("apply_stderr:\n" + apply_proc.stderr.rstrip())
+                exit_code = apply_proc.returncode
+            except Exception as exc:
+                exit_code = 1
+                log_lines.append(f"apply_error={type(exc).__name__}: {exc}")
 
-            if apply_proc.returncode == 0:
+            if apply_exit_code == 0:
                 try:
                     if args.workload:
-                        wl_proc = subprocess.run(args.workload, shell=True, capture_output=True, text=True)
-                        workload_exit_code = wl_proc.returncode
-                        log_lines.append(f"workload_exit={wl_proc.returncode}")
-                        if wl_proc.stdout:
-                            log_lines.append("workload_stdout:\n" + wl_proc.stdout.rstrip())
-                        if wl_proc.stderr:
-                            log_lines.append("workload_stderr:\n" + wl_proc.stderr.rstrip())
-                        if wl_proc.returncode != 0:
-                            exit_code = wl_proc.returncode
+                        wl_stdout_path = resolved_pdir / "workload.stdout.log"
+                        wl_stderr_path = resolved_pdir / "workload.stderr.log"
+                        log_lines.append(
+                            f"workload_stdout_file={wl_stdout_path.relative_to(run_dir.resolve()).as_posix()}"
+                        )
+                        log_lines.append(
+                            f"workload_stderr_file={wl_stderr_path.relative_to(run_dir.resolve()).as_posix()}"
+                        )
+                        try:
+                            with wl_stdout_path.open("wb") as wl_out, wl_stderr_path.open("wb") as wl_err:
+                                wl_proc = subprocess.run(
+                                    args.workload,
+                                    shell=True,
+                                    stdout=wl_out,
+                                    stderr=wl_err,
+                                )
+                            workload_exit_code = wl_proc.returncode
+                            log_lines.append(f"workload_exit={wl_proc.returncode}")
+                            if wl_proc.returncode != 0:
+                                exit_code = wl_proc.returncode
+                        except Exception as exc:
+                            exit_code = 1
+                            log_lines.append(f"workload_error={type(exc).__name__}: {exc}")
+                        finally:
+                            if wl_stdout_path.exists():
+                                log_lines.append(f"workload_stdout_bytes={wl_stdout_path.stat().st_size}")
+                            if wl_stderr_path.exists():
+                                log_lines.append(f"workload_stderr_bytes={wl_stderr_path.stat().st_size}")
                 finally:
-                    clear_proc = subprocess.run(
-                        [resolve_bash(), NETEM_SCRIPT.as_posix(), "clear", "--iface", args.iface],
-                        capture_output=True,
-                        text=True,
-                        env=child_env,
-                    )
-                    clear_exit_code = clear_proc.returncode
-                    log_lines.append(f"clear_exit={clear_proc.returncode}")
-                    if clear_proc.stdout:
-                        log_lines.append("clear_stdout:\n" + clear_proc.stdout.rstrip())
-                    if clear_proc.stderr:
-                        log_lines.append("clear_stderr:\n" + clear_proc.stderr.rstrip())
-                    if clear_proc.returncode != 0 and exit_code == 0:
-                        exit_code = clear_proc.returncode
+                    try:
+                        clear_proc = subprocess.run(
+                            [resolve_bash(), NETEM_SCRIPT.as_posix(), "clear", "--iface", iface],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            env=child_env,
+                        )
+                        clear_exit_code = clear_proc.returncode
+                        log_lines.append(f"clear_exit={clear_proc.returncode}")
+                        if clear_proc.stdout:
+                            log_lines.append("clear_stdout:\n" + clear_proc.stdout.rstrip())
+                        if clear_proc.stderr:
+                            log_lines.append("clear_stderr:\n" + clear_proc.stderr.rstrip())
+                        if clear_proc.returncode != 0 and exit_code == 0:
+                            exit_code = clear_proc.returncode
+                    except Exception as exc:
+                        log_lines.append(f"clear_error={type(exc).__name__}: {exc}")
+                        if exit_code == 0:
+                            exit_code = 1
 
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
         log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
@@ -389,7 +471,7 @@ def main(argv: list[str] | None = None) -> int:
             "run_id": run_id,
             "mode": "dry-run" if args.dry_run else "live",
             "profile": prof,
-            "iface": args.iface,
+            "iface": iface,
             "tc_command": tc_cmd,
             "exit_code": exit_code,
             "apply_exit_code": apply_exit_code,
@@ -412,7 +494,7 @@ def main(argv: list[str] | None = None) -> int:
         "host_os": platform.platform(),
         "python_version": platform.python_version(),
         "git_commit": current_git_commit(),
-        "iface": args.iface,
+        "iface": iface,
         "profiles_total": len(profiles),
         "status": "PASS" if overall_ok else "FAIL",
         "results": results_summary,
