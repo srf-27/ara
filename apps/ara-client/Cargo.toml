@@ -1,0 +1,25 @@
+[package]
+name = "ara-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ara-core = { workspace = true }
+ara-identity = { workspace = true }
+ara-platform = { workspace = true }
+ara-proto = { workspace = true }
+ara-proxy = { workspace = true }
+ara-transfer = { workspace = true }
+ara-transport = { workspace = true }
+bytes = { workspace = true }
+clap = { workspace = true }
+governor = { workspace = true }
+ipnet = { workspace = true }
+metrics = { workspace = true }
+prost = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
