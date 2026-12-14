@@ -5,14 +5,16 @@ Reproducible weak-network simulation harness for Gate 2+ benchmarks (`loss`, `ji
 ## Files
 - `profiles.json`: Declarative weak-network profile matrix (`delay_ms` one-way egress delay + `target_rtt_ms = 2 * delay_ms`, aligned with Workplan Gate 2 targets).
 - `netem_apply.sh`: Safe Linux `tc qdisc add ... handle a4a0: netem` wrapper supporting `apply`, `clear`, `show`, and `--dry-run` (verifies default `0:` root qdisc before `apply`, and verifies `netem` + `a4a0:` handle ownership before `clear` so foreign shaping rules are never overwritten or deleted).
-- `run_matrix.py`: Matrix validator, canonical `tc` command builder, executor, and immutable raw JSON/log archiver.
-- `test_harness.py`: Standard-library `unittest` regression suite covering root qdisc overwrite refusal, `apply`/`clear` failure guards, path traversal rejection, `tc` single-source parity, and same-second archive collision safety.
+- `run_matrix.py`: Matrix validator, canonical `tc` command builder, executor, and immutable raw JSON/log archiver (requires explicit `--iface` for live runs, blocks loopback loss/burst profiles up front, rejects `delay_ms == 0` with `jitter_ms > 0`, and streams live workload stdout/stderr directly to disk).
+- `test_harness.py`: Standard-library `unittest` regression suite covering root qdisc overwrite refusal, `apply`/`clear` failure guards, live `--iface` / loopback safety preflight, bounded binary-safe workload log streaming, zero-delay jitter rejection, path traversal rejection, `tc` single-source parity, and same-second archive collision safety.
 
 ## Dry-Run & Regression Verification (Windows & Linux)
 ```bash
 python -m unittest discover -s bench/harness -p "test_*.py" -v
 python bench/harness/run_matrix.py --dry-run
 ```
+- `--dry-run` works without specifying `--iface` (renders commands against placeholder `veth0` without invoking `tc` or any workload).
+- Live execution (without `--dry-run`) requires Linux and an explicit `--iface <dev>` (there is no implicit `lo` default). Before executing any `tc` or workload command, `run_matrix.py` validates the entire selected matrix and refuses `--iface lo` if any selected profile sets `loss_pct > 0` or `burst_gemodel`.
 
 ## Bidirectional Delay & Impairment Topology (Critical for Gate 2 RTT Accuracy)
 
@@ -53,7 +55,7 @@ sudo ip netns del ara-ns-server
 
 ### 2. Single-Egress Fallback Topology
 If an environment only allows shaping a single `veth` egress interface (return leg unshaped `0ms`), you MUST double the single-sided delay to `2 * delay_ms` (`= target_rtt_ms`, e.g., `--delay-ms 80` for `loss-15-80ms-100m`).
-- **Never** run live packet-loss benchmarks on `lo` (loopback): every request and reply traverses `lo`'s single root qdisc twice, doubling delay *and* compounding `loss_pct` across forward data and return ACKs.
+- **Never** run live packet-loss or burst-loss benchmarks on `lo` (loopback): every request and reply traverses `lo`'s single root qdisc twice, doubling delay *and* compounding `loss_pct` across forward data and return ACKs. `run_matrix.py` enforces this in live mode by requiring an explicit `--iface <dev>` and rejecting the entire selected matrix before any `tc` or workload call if `--iface lo` is combined with any `loss_pct > 0` or `burst_gemodel` profile.
 
 ### 3. Mandatory Pre-Benchmark RTT & Loss Calibration
 Before recording Gate 2 throughput/latency numbers, calibrate actual unloaded RTT and loss on the shaped link:
@@ -84,7 +86,7 @@ When testing two native Windows processes or Windows-outbound traffic with [Clum
 
 1. **WinDivert Filter (Avoid Loopback Double-Shaping)**:
    - Across two hosts (`<PEER_IP>`): `udp and (ip.DstAddr == <PEER_IP> or ip.SrcAddr == <PEER_IP>)`
-   - Local loopback (`127.0.0.1`, server on `<PORT>`): WinDivert captures loopback packets once per socket traversal; filter strictly by port (`udp and (udp.DstPort == <PORT> or udp.SrcPort == <PORT>)`) and verify with UDP echo/ping that delay is not applied 2x before benchmarking.
+   - Local loopback (`127.0.0.1`, server on `<PORT>`): WinDivert captures loopback packets once per socket traversal; filter strictly by port (`udp and (udp.DstPort == <PORT> or udp.SrcPort == <PORT>)`) and verify with a UDP Echo RTT probe that delay is not applied 2x before benchmarking.
 2. **Profile Parameter Mapping (`profiles.json` -> Clumsy)**:
    | `profiles.json` Field | Clumsy Module | Direction & Value Mapping |
    | :--- | :--- | :--- |
@@ -92,8 +94,15 @@ When testing two native Windows processes or Windows-outbound traffic with [Clum
    | `loss_pct` | **Drop** | Enable **`Outbound` only** (uncheck `Inbound`), `Chance = loss_pct` (e.g., `15.0%`, prevents `27.75%` bidirectional compounding) |
    | `rate_mbit` | **Bandwidth** | Enable `Inbound` + `Outbound`, `Limit = rate_mbit * 125 KB/s` (`100 Mbps -> 12500 KB/s`, `50 Mbps -> 6250 KB/s`, `10 Mbps -> 1250 KB/s`) |
    | `jitter_ms` / `burst_gemodel` | *(Unsupported)* | Clumsy lacks Gaussian jitter and 4-state Gilbert-Elliott `gemodel`; use **Option A (WSL2 `tc/netem`)** for `jitter-heavy-50m` and `burst-gemodel-20` |
-3. **Calibration on Windows**:
-   - With `Lag` enabled and `Drop` temporarily unchecked, run `ping -n 30 <PEER_IP>` (or local UDP RTT probe) and verify `Average` equals `target_rtt_ms ± 3ms` before enabling `Drop` and starting the workload.
+3. **Calibration on Windows (UDP Echo RTT Probe — Never Use ICMP `ping`)**:
+   - Because the WinDivert filters above match **`udp` only**, ICMP `ping` packets do not match the filter and **must not** be used as calibration evidence for Windows Clumsy runs.
+   - Use a UDP Echo RTT probe (for example, a small Python `socket.SOCK_DGRAM` echo responder + 30-sample RTT probe) whose target IP, UDP port, and both request/response directions match the active filter:
+     - **Two-host setup (`<PEER_IP>`)**: run the UDP echo responder on `<PEER_IP>:<PORT>` and probe from the Windows host so requests (`ip.DstAddr == <PEER_IP>`) and replies (`ip.SrcAddr == <PEER_IP>`) both hit `udp and (ip.DstAddr == <PEER_IP> or ip.SrcAddr == <PEER_IP>)`.
+     - **Local loopback (`127.0.0.1`, server on `<PORT>`)**: bind the UDP echo responder on `127.0.0.1:<PORT>` and probe `127.0.0.1:<PORT>` so requests (`udp.DstPort == <PORT>`) and replies (`udp.SrcPort == <PORT>`) both hit `udp and (udp.DstPort == <PORT> or udp.SrcPort == <PORT>)`; verify single-pass vs double-pass RTT behavior before running workloads.
+   - **Calibration steps & tolerance**:
+     1. With `Lag` and `Drop` disabled, run the UDP Echo RTT probe (at least 30 samples) and record the unloaded baseline mean RTT (`baseline_rtt_ms`).
+     2. Enable `Lag` on both `Inbound` and `Outbound` with `Time = delay_ms` (e.g., `40 ms` each way) while keeping `Drop` temporarily disabled, re-run the same UDP Echo RTT probe, and verify mean RTT increases by `target_rtt_ms` (`2 * delay_ms`, e.g., `~80 ms`) relative to `baseline_rtt_ms` within `±3 ms` (or `±5%` on high-jitter profiles).
+     3. Only after UDP RTT calibration passes, enable `Drop` (`Outbound` only) and start the workload.
 
 ## Archive Layout
 Each run writes an immutable, uniquely named directory under `bench/harness/results/<run_id>/` (`exist_ok=False`, gitignored):
@@ -103,5 +112,7 @@ Each run writes an immutable, uniquely named directory under `bench/harness/resu
 └── profiles/
     └── <profile-id>/
         ├── result.json
-        └── harness.log
+        ├── harness.log
+        ├── workload.stdout.log  # created on live runs when --workload is set
+        └── workload.stderr.log  # created on live runs when --workload is set
 ```
