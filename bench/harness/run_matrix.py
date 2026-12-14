@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import platform
 import re
@@ -23,6 +24,7 @@ DEFAULT_PROFILES = HARNESS_DIR / "profiles.json"
 DEFAULT_OUT_DIR = HARNESS_DIR / "results"
 NETEM_SCRIPT = HARNESS_DIR / "netem_apply.sh"
 SAFE_PROFILE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+ARA_NETEM_HANDLE = "a4a0:"
 
 
 def resolve_bash() -> str:
@@ -35,6 +37,26 @@ def resolve_bash() -> str:
                 if candidate.is_file():
                     return str(candidate)
     return "bash"
+
+
+def reject_nonstandard_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON numeric constant is not allowed: {token}")
+
+
+def require_finite_number(
+    val: Any,
+    label: str,
+    *,
+    min_val: float = 0.0,
+    max_val: float | None = None,
+) -> int | float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        raise ValueError(f"{label} must be a finite number, got {val!r}")
+    if val < min_val:
+        raise ValueError(f"{label} must be >= {min_val}, got {val!r}")
+    if max_val is not None and val > max_val:
+        raise ValueError(f"{label} must be in [{min_val}, {max_val}], got {val!r}")
+    return val
 
 
 def validate_profile(p: dict[str, Any], seen_ids: set[str]) -> None:
@@ -53,36 +75,41 @@ def validate_profile(p: dict[str, Any], seen_ids: set[str]) -> None:
     seen_ids.add(pid)
 
     for field in ("delay_ms", "jitter_ms", "rate_mbit"):
-        val = p.get(field)
-        if not isinstance(val, (int, float)) or isinstance(val, bool) or val < 0:
-            raise ValueError(f"Profile {pid}: {field} must be >= 0, got {val!r}")
+        require_finite_number(p.get(field), f"Profile {pid}: {field}", min_val=0.0)
 
     target_rtt = p.get("target_rtt_ms")
     if target_rtt is not None:
-        if not isinstance(target_rtt, (int, float)) or isinstance(target_rtt, bool) or target_rtt < 0:
-            raise ValueError(f"Profile {pid}: target_rtt_ms must be >= 0, got {target_rtt!r}")
-        if abs(float(target_rtt) - 2.0 * float(p["delay_ms"])) > 1e-6:
+        require_finite_number(target_rtt, f"Profile {pid}: target_rtt_ms", min_val=0.0)
+        if not math.isclose(float(target_rtt), 2.0 * float(p["delay_ms"]), rel_tol=0.0, abs_tol=1e-6):
             raise ValueError(
                 f"Profile {pid}: target_rtt_ms ({target_rtt}) must equal 2 * delay_ms ({p['delay_ms']})"
             )
 
-    loss = p.get("loss_pct")
-    if not isinstance(loss, (int, float)) or not (0.0 <= loss <= 100.0):
-        raise ValueError(f"Profile {pid}: loss_pct must be in [0, 100], got {loss!r}")
+    loss = require_finite_number(
+        p.get("loss_pct"),
+        f"Profile {pid}: loss_pct",
+        min_val=0.0,
+        max_val=100.0,
+    )
 
     burst = p.get("burst_gemodel")
     if burst is not None:
         if not isinstance(burst, dict):
             raise ValueError(f"Profile {pid}: burst_gemodel must be an object or null")
         for k in ("p_pct", "r_pct", "one_minus_h_pct", "one_minus_k_pct"):
-            v = burst.get(k)
-            if not isinstance(v, (int, float)) or not (0.0 <= v <= 100.0):
-                raise ValueError(f"Profile {pid}: burst_gemodel.{k} must be in [0, 100], got {v!r}")
+            require_finite_number(
+                burst.get(k),
+                f"Profile {pid}: burst_gemodel.{k}",
+                min_val=0.0,
+                max_val=100.0,
+            )
         if loss > 0.0:
             raise ValueError(f"Profile {pid}: specify either loss_pct > 0 or burst_gemodel, not both")
 
 
 def parse_cli_number(raw: str, name: str) -> int | float:
+    if not isinstance(raw, str) or not raw.strip() or raw.strip().lower() in ("true", "false"):
+        raise ValueError(f"Invalid numeric value for {name}: {raw!r}")
     try:
         return int(raw)
     except ValueError:
@@ -90,7 +117,7 @@ def parse_cli_number(raw: str, name: str) -> int | float:
             val = float(raw)
         except ValueError as exc:
             raise ValueError(f"Invalid numeric value for {name}: {raw!r}") from exc
-        if val != val or val in (float("inf"), float("-inf")):
+        if not math.isfinite(val):
             raise ValueError(f"Non-finite numeric value for {name}: {raw!r}")
         return val
 
@@ -125,7 +152,7 @@ def profile_from_cli_flags(
 def build_tc_command(iface: str, p: dict[str, Any]) -> list[str]:
     if not isinstance(iface, str) or not iface.strip():
         raise ValueError("Interface name must be non-empty")
-    cmd = ["tc", "qdisc", "add", "dev", iface, "root", "netem"]
+    cmd = ["tc", "qdisc", "add", "dev", iface, "root", "handle", ARA_NETEM_HANDLE, "netem"]
     if p["delay_ms"] > 0:
         if p["jitter_ms"] > 0:
             cmd += ["delay", f"{p['delay_ms']}ms", f"{p['jitter_ms']}ms", "distribution", "normal"]
@@ -200,27 +227,39 @@ def subprocess_env() -> dict[str, str]:
     return env
 
 
+def build_tc_clear_command(iface: str) -> list[str]:
+    if not isinstance(iface, str) or not iface.strip():
+        raise ValueError("Interface name must be non-empty")
+    return ["tc", "qdisc", "del", "dev", iface, "root", "handle", ARA_NETEM_HANDLE]
+
+
 def emit_tc_argv_cli(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="run_matrix.py --emit-tc-argv")
+    parser = argparse.ArgumentParser(prog="run_matrix.py --emit-tc-argv", exit_on_error=False)
+    parser.add_argument("--action", choices=("apply", "clear"), default="apply")
     parser.add_argument("--iface", required=True)
     parser.add_argument("--delay-ms", default="0")
     parser.add_argument("--jitter-ms", default="0")
     parser.add_argument("--loss-pct", default="0")
     parser.add_argument("--rate-mbit", default="0")
     parser.add_argument("--burst-gemodel", default="")
-    ns = parser.parse_args(argv)
     try:
-        prof = profile_from_cli_flags(
-            ns.delay_ms,
-            ns.jitter_ms,
-            ns.loss_pct,
-            ns.rate_mbit,
-            ns.burst_gemodel or None,
-        )
-        cmd = build_tc_command(ns.iface, prof)
-    except ValueError as exc:
+        ns = parser.parse_args(argv)
+        if ns.action == "clear":
+            cmd = build_tc_clear_command(ns.iface)
+        else:
+            prof = profile_from_cli_flags(
+                ns.delay_ms,
+                ns.jitter_ms,
+                ns.loss_pct,
+                ns.rate_mbit,
+                ns.burst_gemodel or None,
+            )
+            cmd = build_tc_command(ns.iface, prof)
+    except (ValueError, argparse.ArgumentError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
     sys.stdout.buffer.write(("\n".join(cmd) + "\n").encode("utf-8"))
     sys.stdout.buffer.flush()
     return 0
@@ -240,7 +279,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Validate matrix and archive commands without invoking tc")
     args = parser.parse_args(argv)
 
-    data = json.loads(args.profiles.read_text(encoding="utf-8"))
+    data = json.loads(
+        args.profiles.read_text(encoding="utf-8"),
+        parse_constant=reject_nonstandard_json_constant,
+    )
     if data.get("schema_version") != 1 or not isinstance(data.get("profiles"), list) or not data["profiles"]:
         raise ValueError("profiles.json must define schema_version=1 and a non-empty profiles list")
 

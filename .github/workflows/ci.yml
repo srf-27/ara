@@ -69,11 +69,14 @@ jobs:
       - name: Test workspace (x86_64-unknown-linux-gnu)
         run: cargo +1.95.0 test --workspace --target x86_64-unknown-linux-gnu --locked
 
-      - name: Verify weak-network harness tests & dry-run
-        run: |
-          bash -n bench/harness/netem_apply.sh
-          python3 -m unittest discover -s bench/harness -p "test_*.py" -v
-          python3 bench/harness/run_matrix.py --dry-run --out-dir "${RUNNER_TEMP}/ara-bench-dryrun"
+      - name: Check netem_apply.sh syntax
+        run: bash -n bench/harness/netem_apply.sh
+
+      - name: Run weak-network harness regression tests
+        run: python3 -m unittest discover -s bench/harness -p "test_*.py" -v
+
+      - name: Verify weak-network harness dry-run
+        run: python3 bench/harness/run_matrix.py --dry-run --out-dir "${RUNNER_TEMP}/ara-bench-dryrun"
 
   linux-rust-1-100-compat:
     name: Linux x86_64 Rust 1.100.0 Forward Compatibility
@@ -145,11 +148,13 @@ jobs:
           cache: pnpm
           cache-dependency-path: apps/ara-desktop/pnpm-lock.yaml
 
+      - name: Install ara-desktop frontend dependencies
+        shell: pwsh
+        run: pnpm --dir apps/ara-desktop install --frozen-lockfile
+
       - name: Build ara-desktop frontend
         shell: pwsh
-        run: |
-          pnpm --dir apps/ara-desktop install --frozen-lockfile
-          pnpm --dir apps/ara-desktop build
+        run: pnpm --dir apps/ara-desktop build
 
       - name: Setup Rust 1.95.0
         uses: dtolnay/rust-toolchain@master
@@ -168,8 +173,10 @@ jobs:
         shell: pwsh
         run: cargo +1.95.0 test -p ara-client -p ara-desktop --locked
 
-      - name: Verify weak-network harness tests & dry-run (Windows)
+      - name: Run weak-network harness regression tests (Windows)
         shell: pwsh
-        run: |
-          python -m unittest discover -s bench/harness -p "test_*.py" -v
-          python bench/harness/run_matrix.py --dry-run --out-dir "$env:RUNNER_TEMP/ara-bench-dryrun"
+        run: python -m unittest discover -s bench/harness -p "test_*.py" -v
+
+      - name: Verify weak-network harness dry-run (Windows)
+        shell: pwsh
+        run: python bench/harness/run_matrix.py --dry-run --out-dir "$env:RUNNER_TEMP/ara-bench-dryrun"

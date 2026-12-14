@@ -25,24 +25,36 @@ def write_fake_tc(
     bin_dir: Path,
     log_file: Path,
     show_output: str = "qdisc fq_codel 0: root refcnt 2 limit 10240p flows 1024",
+    post_add_show_output: str | None = None,
     add_exit: int = 0,
     del_exit: int = 0,
     del_stdout: str = "",
     del_stderr: str = "",
 ) -> Path:
-    """Create a cross-platform fake `tc` script usable under Linux and Git Bash on Windows."""
+    """Create a stateful cross-platform fake `tc` script usable under Linux and Git Bash on Windows."""
     tc_path = bin_dir / "tc"
+    state_file = bin_dir / "tc_state.txt"
+    state_file.write_text(show_output + "\n", encoding="utf-8")
     log_posix = log_file.resolve().as_posix()
+    state_posix = state_file.resolve().as_posix()
+    after_add = (
+        post_add_show_output
+        if post_add_show_output is not None
+        else f"qdisc netem {run_matrix.ARA_NETEM_HANDLE} root refcnt 2 limit 1000"
+    )
     script = f"""#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\\n' "$*" >> {json.dumps(log_posix)}
 if [[ "${{1:-}}" == "qdisc" && "${{2:-}}" == "show" ]]; then
-  cat <<'EOF_SHOW'
-{show_output}
-EOF_SHOW
+  cat {json.dumps(state_posix)}
   exit 0
 fi
 if [[ "${{1:-}}" == "qdisc" && "${{2:-}}" == "add" ]]; then
+  if [[ {add_exit} -eq 0 ]]; then
+    cat <<'EOF_AFTER_ADD' > {json.dumps(state_posix)}
+{after_add}
+EOF_AFTER_ADD
+  fi
   exit {add_exit}
 fi
 if [[ "${{1:-}}" == "qdisc" && "${{2:-}}" == "del" ]]; then
@@ -222,6 +234,152 @@ class WeakNetworkHarnessTests(unittest.TestCase):
             self.assertIn("clear_exit=17", harness_log)
             self.assertIn("clear-stdout-marker", harness_log)
             self.assertIn("RTNETLINK answers: Operation not permitted", harness_log)
+
+    def test_clear_verifies_handle_and_type_before_deleting(self) -> None:
+        bash_bin = run_matrix.resolve_bash()
+        foreign_cases = [
+            "qdisc htb 1: root refcnt 2 r2q 10 default 0x10",
+            "qdisc netem 8001: root refcnt 2 limit 1000 delay 40ms",
+            f"qdisc tbf {run_matrix.ARA_NETEM_HANDLE} root refcnt 2 rate 50Mbit",
+            "qdisc fq_codel 0: root refcnt 2 limit 10240p",
+            f"qdisc netem {run_matrix.ARA_NETEM_HANDLE} root refcnt 2\nqdisc clsact ffff: parent ffff:fff1",
+            "",
+        ]
+        for foreign in foreign_cases:
+            with self.subTest(foreign=foreign), tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                log_file = tmp_dir / "tc.log"
+                write_fake_tc(tmp_dir, log_file, show_output=foreign)
+                proc = subprocess.run(
+                    [
+                        bash_bin,
+                        run_matrix.NETEM_SCRIPT.as_posix(),
+                        "clear",
+                        "--iface",
+                        "veth0",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env_with_fake_tc(tmp_dir),
+                )
+                self.assertEqual(proc.returncode, 4)
+                self.assertIn("refusing to clear qdisc", proc.stderr)
+                calls = log_file.read_text(encoding="utf-8").strip().splitlines()
+                self.assertEqual(calls, ["qdisc show dev veth0"])
+
+        # Simulate mid-benchmark qdisc replacement by another process: clear must refuse deletion and fail run
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            log_file = tmp_dir / "tc.log"
+            out_dir = tmp_dir / "results"
+            write_fake_tc(
+                tmp_dir,
+                log_file,
+                show_output="qdisc fq_codel 0: root refcnt 2",
+                post_add_show_output="qdisc htb 1: root refcnt 2 r2q 10 default 0x10",
+            )
+            fake_env = env_with_fake_tc(tmp_dir)
+            with (
+                mock.patch.object(run_matrix.platform, "system", return_value="Linux"),
+                mock.patch.dict(os.environ, fake_env, clear=True),
+            ):
+                rc = run_matrix.main(
+                    [
+                        "--iface",
+                        "veth0",
+                        "--profile",
+                        "baseline-clean",
+                        "--out-dir",
+                        str(out_dir),
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            calls = log_file.read_text(encoding="utf-8").strip().splitlines()
+            self.assertFalse(any(c.startswith("qdisc del") for c in calls), msg=calls)
+            run_dirs = list(out_dir.iterdir())
+            manifest = json.loads((run_dirs[0] / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["status"], "FAIL")
+
+        # Owned qdisc with matching netem + handle a4a0: is cleared via explicit handle
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            log_file = tmp_dir / "tc.log"
+            write_fake_tc(
+                tmp_dir,
+                log_file,
+                show_output=f"qdisc netem {run_matrix.ARA_NETEM_HANDLE} root refcnt 2 limit 1000 delay 5ms",
+            )
+            proc = subprocess.run(
+                [bash_bin, run_matrix.NETEM_SCRIPT.as_posix(), "clear", "--iface", "veth0"],
+                capture_output=True,
+                text=True,
+                env=env_with_fake_tc(tmp_dir),
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            calls = log_file.read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(
+                calls,
+                [
+                    "qdisc show dev veth0",
+                    f"qdisc del dev veth0 root handle {run_matrix.ARA_NETEM_HANDLE}",
+                ],
+            )
+
+    def test_boolean_and_non_finite_numbers_are_rejected(self) -> None:
+        base_profile = {
+            "id": "num-check",
+            "category": "test",
+            "delay_ms": 10,
+            "target_rtt_ms": 20,
+            "jitter_ms": 1,
+            "loss_pct": 0.0,
+            "rate_mbit": 100,
+            "burst_gemodel": None,
+        }
+        bad_values = [True, False, float("nan"), float("inf"), float("-inf")]
+        for field in ("delay_ms", "target_rtt_ms", "jitter_ms", "loss_pct", "rate_mbit"):
+            for bad in bad_values:
+                with self.subTest(field=field, bad=repr(bad)):
+                    candidate = dict(base_profile, **{field: bad})
+                    with self.assertRaises(ValueError):
+                        run_matrix.validate_profile(candidate, set())
+
+        for gem_key in ("p_pct", "r_pct", "one_minus_h_pct", "one_minus_k_pct"):
+            for bad in bad_values:
+                with self.subTest(gemodel=gem_key, bad=repr(bad)):
+                    gem = {
+                        "p_pct": 5.0,
+                        "r_pct": 20.0,
+                        "one_minus_h_pct": 70.0,
+                        "one_minus_k_pct": 0.1,
+                        gem_key: bad,
+                    }
+                    candidate = dict(base_profile, loss_pct=0.0, burst_gemodel=gem)
+                    with self.assertRaises(ValueError):
+                        run_matrix.validate_profile(candidate, set())
+
+        # Also verify raw JSON files containing `true` or `NaN` / `Infinity` fail `--dry-run`
+        raw_bad_jsons = [
+            '{"schema_version":1,"profiles":[{"id":"p1","delay_ms":5,"jitter_ms":0,"loss_pct":true,"rate_mbit":10,"burst_gemodel":null}]}',
+            '{"schema_version":1,"profiles":[{"id":"p1","delay_ms":5,"target_rtt_ms":NaN,"jitter_ms":0,"loss_pct":0.0,"rate_mbit":10,"burst_gemodel":null}]}',
+            '{"schema_version":1,"profiles":[{"id":"p1","delay_ms":Infinity,"jitter_ms":0,"loss_pct":0.0,"rate_mbit":10,"burst_gemodel":null}]}',
+        ]
+        for idx, raw_json in enumerate(raw_bad_jsons):
+            with self.subTest(raw_json_idx=idx), tempfile.TemporaryDirectory() as tmp:
+                pfile = Path(tmp) / "bad.json"
+                out_dir = Path(tmp) / "out"
+                pfile.write_text(raw_json, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    run_matrix.main(["--profiles", str(pfile), "--dry-run", "--out-dir", str(out_dir)])
+                self.assertFalse(out_dir.exists())
+
+        # CLI parser also rejects booleans and non-finite floats
+        for bad_cli in ("true", "False", "NaN", "nan", "inf", "-Infinity"):
+            with self.subTest(bad_cli=bad_cli):
+                self.assertEqual(
+                    run_matrix.emit_tc_argv_cli(["--iface=veth0", f"--loss-pct={bad_cli}"]),
+                    2,
+                )
 
     def test_malicious_profile_ids_are_rejected(self) -> None:
         malicious_ids = [

@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# `custom-protocol` embeds `../dist` at compile time so standalone binaries run without Vite devServer.
+# Fresh clones / new worktrees MUST build the frontend first (`pnpm --dir apps/ara-desktop install --frozen-lockfile && pnpm --dir apps/ara-desktop build`),
+# or pass `--no-default-features` when developing against `devUrl` (`http://localhost:1420`).
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
