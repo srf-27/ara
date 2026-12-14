@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ara-proto",
+    "crates/ara-identity",
+    "crates/ara-transport",
+    "crates/ara-core",
+    "crates/ara-platform",
+    "crates/ara-proxy",
+    "crates/ara-transfer",
+    "crates/ara-relay",
+    "apps/ara-client",
+    "apps/ara-control",
+    "apps/ara-relayd",
+    "apps/ara-desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+ara-proto = { path = "crates/ara-proto" }
+ara-identity = { path = "crates/ara-identity" }
+ara-transport = { path = "crates/ara-transport" }
+ara-core = { path = "crates/ara-core" }
+ara-platform = { path = "crates/ara-platform" }
+ara-proxy = { path = "crates/ara-proxy" }
+ara-transfer = { path = "crates/ara-transfer" }
+ara-relay = { path = "crates/ara-relay" }
+
+axum = "=0.8.9"
+bytes = "=1.12.2"
+clap = { version = "=4.6.10", features = ["derive"] }
+ed25519-dalek = { version = "=3.0.0", features = ["alloc", "pkcs8", "rand_core"] }
+etherparse = "=0.21.1"
+governor = "=0.10.4"
+hmac = "=0.13.0"
+ipnet = "=2.12.3"
+metrics = "=0.25.1"
+metrics-exporter-prometheus = { version = "=0.19.0", default-features = false, features = ["http-listener"] }
+prost = "=0.14.6"
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "ring", "pem"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["logging", "ring", "std", "tls12"] }
+sha2 = "=0.11.3"
+smoltcp = { version = "=0.14.0", default-features = false, features = ["async", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "std"] }
+socket2 = "=0.6.7"
+sqlx = { version = "=0.9.1", default-features = false, features = ["migrate", "postgres", "runtime-tokio", "tls-rustls-ring-webpki"] }
+tauri = "=2.13.1"
+tauri-build = "=2.8.1"
+tokio = { version = "=1.54.2", default-features = false, features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["logging", "ring", "tls12"] }
+tokio-util = { version = "=0.7.20", features = ["codec", "compat", "rt", "time"] }
+tracing = "=0.1.44"
+ts-rs = "=11.1.0"
+tun-rs = { version = "=2.8.21", features = ["address-management", "interruptible"] }
+yamux = "=0.14.1"

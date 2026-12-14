@@ -1,0 +1,16 @@
+[package]
+name = "ara-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ara-proto = { workspace = true }
+bytes = { workspace = true }
+ipnet = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tun-rs = { workspace = true }
