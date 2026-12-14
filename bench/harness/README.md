@@ -4,7 +4,7 @@ Reproducible weak-network simulation harness for Gate 2+ benchmarks (`loss`, `ji
 
 ## Files
 - `profiles.json`: Declarative weak-network profile matrix (`delay_ms` one-way egress delay + `target_rtt_ms = 2 * delay_ms`, aligned with Workplan Gate 2 targets).
-- `netem_apply.sh`: Safe Linux `tc qdisc add ... netem` wrapper supporting `apply`, `clear`, `show`, and `--dry-run` (inspects existing root qdisc and refuses to overwrite any non-default shaping rule).
+- `netem_apply.sh`: Safe Linux `tc qdisc add ... handle a4a0: netem` wrapper supporting `apply`, `clear`, `show`, and `--dry-run` (verifies default `0:` root qdisc before `apply`, and verifies `netem` + `a4a0:` handle ownership before `clear` so foreign shaping rules are never overwritten or deleted).
 - `run_matrix.py`: Matrix validator, canonical `tc` command builder, executor, and immutable raw JSON/log archiver.
 - `test_harness.py`: Standard-library `unittest` regression suite covering root qdisc overwrite refusal, `apply`/`clear` failure guards, path traversal rejection, `tc` single-source parity, and same-second archive collision safety.
 

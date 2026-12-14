@@ -66,6 +66,30 @@ ensure_safe_root_qdisc() {
   done <<< "$existing_qdisc"
 }
 
+ensure_owned_root_qdisc() {
+  local iface="$1"
+  local existing_qdisc line matched=0
+  if ! existing_qdisc="$(tc qdisc show dev "$iface")"; then
+    echo "Error: failed to inspect existing qdisc on '$iface' before clear" >&2
+    exit 1
+  fi
+
+  while IFS= read -r line; do
+    [[ -z "${line//[[:space:]]/}" ]] && continue
+    if [[ "$line" =~ ^qdisc[[:space:]]+netem[[:space:]]+a4a0:(0+)?[[:space:]]+root([[:space:]]|$) ]]; then
+      matched=$((matched + 1))
+    else
+      echo "Error: refusing to clear qdisc on '$iface': active qdisc is not owned by ara-harness (expected 'qdisc netem a4a0: root', found: $line)" >&2
+      exit 4
+    fi
+  done <<< "$existing_qdisc"
+
+  if [[ "$matched" -ne 1 ]]; then
+    echo "Error: refusing to clear qdisc on '$iface': expected ara-harness 'qdisc netem a4a0: root' not present" >&2
+    exit 4
+  fi
+}
+
 run_cmd() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
     printf '[dry-run] %s\n' "$*"
@@ -100,14 +124,15 @@ case "$ACTION" in
     resolve_python_and_matrix_script
     emit_args=(
       --emit-tc-argv
-      --iface "$IFACE"
-      --delay-ms "$DELAY_MS"
-      --jitter-ms "$JITTER_MS"
-      --loss-pct "$LOSS_PCT"
-      --rate-mbit "$RATE_MBIT"
+      "--action=apply"
+      "--iface=$IFACE"
+      "--delay-ms=$DELAY_MS"
+      "--jitter-ms=$JITTER_MS"
+      "--loss-pct=$LOSS_PCT"
+      "--rate-mbit=$RATE_MBIT"
     )
     if [[ -n "$BURST_GEMODEL" ]]; then
-      emit_args+=(--burst-gemodel "$BURST_GEMODEL")
+      emit_args+=("--burst-gemodel=$BURST_GEMODEL")
     fi
     raw_argv="$("$PYTHON_BIN" "$RUN_MATRIX_PY" "${emit_args[@]}")"
     mapfile -t cmd <<< "$raw_argv"
@@ -119,7 +144,15 @@ case "$ACTION" in
     run_cmd "${cmd[@]}"
     ;;
   clear)
-    run_cmd tc qdisc del dev "$IFACE" root
+    resolve_python_and_matrix_script
+    raw_argv="$("$PYTHON_BIN" "$RUN_MATRIX_PY" --emit-tc-argv --action=clear "--iface=$IFACE")"
+    mapfile -t cmd <<< "$raw_argv"
+
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+      ensure_owned_root_qdisc "$IFACE"
+    fi
+
+    run_cmd "${cmd[@]}"
     ;;
   show)
     run_cmd tc qdisc show dev "$IFACE"
