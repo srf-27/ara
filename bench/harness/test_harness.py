@@ -829,6 +829,82 @@ class WeakNetworkHarnessTests(unittest.TestCase):
             manifest = json.loads((rdir / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["status"], "FAIL")
 
+    def test_workload_stat_oserror_with_clear_failure_preserves_all_archives(self) -> None:
+        orig_stat = Path.stat
+        cases = [
+            ("stdout", "workload.stdout.log", FileNotFoundError("simulated vanished stdout log")),
+            ("stderr", "workload.stderr.log", PermissionError("simulated stderr stat permission error")),
+        ]
+        for stream_name, target_filename, injected_exc in cases:
+            with self.subTest(stream=stream_name), tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                tc_log = tmp_dir / "tc.log"
+                out_dir = tmp_dir / "results"
+                wl_script = tmp_dir / "ok_wl.py"
+                wl_script.write_text("print('ok-out')\n", encoding="utf-8")
+                write_fake_tc(
+                    tmp_dir,
+                    tc_log,
+                    show_output="qdisc fq_codel 0: root refcnt 2",
+                    del_exit=17,
+                    del_stdout="clear-stat-stdout",
+                    del_stderr="clear-stat-stderr-fail",
+                )
+                fake_env = env_with_fake_tc(tmp_dir)
+
+                def flaky_stat(self_path: Path, *args, **kwargs):
+                    if self_path.name == target_filename:
+                        raise injected_exc
+                    return orig_stat(self_path, *args, **kwargs)
+
+                with (
+                    mock.patch.object(run_matrix.platform, "system", return_value="Linux"),
+                    mock.patch.dict(os.environ, fake_env, clear=True),
+                    mock.patch.object(Path, "stat", flaky_stat),
+                ):
+                    rc = run_matrix.main(
+                        [
+                            "--iface",
+                            "veth0",
+                            "--profile",
+                            "baseline-clean",
+                            "--workload",
+                            python_workload_cmd(wl_script),
+                            "--out-dir",
+                            str(out_dir),
+                        ]
+                    )
+
+                self.assertEqual(rc, 1)
+                calls = tc_log.read_text(encoding="utf-8").strip().splitlines()
+                self.assertTrue(any(c.startswith("qdisc del dev veth0") for c in calls), msg=calls)
+                rdir = next(out_dir.iterdir())
+                pdir = rdir / "profiles" / "baseline-clean"
+                harness_path = pdir / "harness.log"
+                result_path = pdir / "result.json"
+                manifest_path = rdir / "manifest.json"
+                self.assertTrue(harness_path.is_file())
+                self.assertTrue(result_path.is_file())
+                self.assertTrue(manifest_path.is_file())
+
+                harness_log = harness_path.read_text(encoding="utf-8")
+                self.assertIn(
+                    f"workload_{stream_name}_stat_error={type(injected_exc).__name__}: {injected_exc}",
+                    harness_log,
+                )
+                self.assertIn("clear_exit=17", harness_log)
+                self.assertIn("clear-stat-stdout", harness_log)
+                self.assertIn("clear-stat-stderr-fail", harness_log)
+
+                res = json.loads(result_path.read_text(encoding="utf-8"))
+                self.assertEqual(res["apply_exit_code"], 0)
+                self.assertEqual(res["workload_exit_code"], 0)
+                self.assertEqual(res["clear_exit_code"], 17)
+                self.assertEqual(res["exit_code"], 17)
+
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                self.assertEqual(manifest["status"], "FAIL")
+
     def test_zero_delay_with_nonzero_jitter_is_rejected_for_json_and_cli(self) -> None:
         invalid_pairs = [(0, 10), (0.0, 0.1)]
         for delay_ms, jitter_ms in invalid_pairs:

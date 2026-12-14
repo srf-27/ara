@@ -436,10 +436,18 @@ def main(argv: list[str] | None = None) -> int:
                             exit_code = 1
                             log_lines.append(f"workload_error={type(exc).__name__}: {exc}")
                         finally:
-                            if wl_stdout_path.exists():
-                                log_lines.append(f"workload_stdout_bytes={wl_stdout_path.stat().st_size}")
-                            if wl_stderr_path.exists():
-                                log_lines.append(f"workload_stderr_bytes={wl_stderr_path.stat().st_size}")
+                            for stream_name, stream_path in (
+                                ("stdout", wl_stdout_path),
+                                ("stderr", wl_stderr_path),
+                            ):
+                                try:
+                                    log_lines.append(
+                                        f"workload_{stream_name}_bytes={stream_path.stat().st_size}"
+                                    )
+                                except OSError as exc:
+                                    log_lines.append(
+                                        f"workload_{stream_name}_stat_error={type(exc).__name__}: {exc}"
+                                    )
                 finally:
                     try:
                         clear_proc = subprocess.run(
