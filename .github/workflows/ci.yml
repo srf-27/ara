@@ -50,6 +50,9 @@ jobs:
           pnpm --dir apps/ara-desktop install --frozen-lockfile
           pnpm --dir apps/ara-desktop build
 
+      - name: Test ara-desktop mock fixtures
+        run: pnpm --dir apps/ara-desktop test
+
       - name: Setup Rust 1.95.0
         uses: dtolnay/rust-toolchain@master
         with:
@@ -155,6 +158,10 @@ jobs:
       - name: Build ara-desktop frontend
         shell: pwsh
         run: pnpm --dir apps/ara-desktop build
+
+      - name: Test ara-desktop mock fixtures
+        shell: pwsh
+        run: pnpm --dir apps/ara-desktop test
 
       - name: Setup Rust 1.95.0
         uses: dtolnay/rust-toolchain@master

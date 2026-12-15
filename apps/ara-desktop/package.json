@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "test": "node --experimental-strip-types --test src/mock.test.mjs",
     "preview": "vite preview"
   },
   "dependencies": {
