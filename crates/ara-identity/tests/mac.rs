@@ -1,0 +1,97 @@
+use ara_identity::{ReplayWindow, hmac_sha256_128, sign_relay, verify_hmac_sha256_128};
+use ara_proto::ErrorCode;
+
+#[test]
+fn rfc4231_case_5_and_wrong_tag_lengths() {
+    let key = [0x0c; 20];
+    let data: &[&[u8]] = &[b"Test With Truncation"];
+    let tag = [
+        0xa3, 0xb6, 0x16, 0x74, 0x73, 0x10, 0x0e, 0xe0, 0x6e, 0x0c, 0x79, 0x6c, 0x29, 0x55, 0x55,
+        0x2b,
+    ];
+    assert_eq!(hmac_sha256_128(&key, data), tag);
+    verify_hmac_sha256_128(&key, data, &tag).unwrap();
+    for len in 0..16 {
+        assert_eq!(
+            verify_hmac_sha256_128(&key, data, &tag[..len]),
+            Err(ErrorCode::InvalidLength)
+        );
+    }
+    assert_eq!(
+        verify_hmac_sha256_128(&key, data, &[0; 17]),
+        Err(ErrorCode::InvalidLength)
+    );
+    assert_eq!(
+        verify_hmac_sha256_128(&key, data, &[0; 32]),
+        Err(ErrorCode::InvalidLength)
+    );
+    assert_eq!(
+        verify_hmac_sha256_128(&key, &[b"modified"], &tag),
+        Err(ErrorCode::Unauthenticated)
+    );
+}
+
+#[test]
+fn relay_mac_covers_prefix_and_payload_before_window_changes() {
+    let key = std::array::from_fn(|i| i as u8);
+    let payload = [0xde, 0xad, 0xbe, 0xef];
+    let route = 0x0102030405060708;
+    let header = sign_relay(&key, route, 0x090a0b0c, &payload);
+    assert_eq!(
+        header.auth_tag,
+        [
+            0xd8, 0xfa, 0xd0, 0xc3, 0xe2, 0xd9, 0x76, 0xc7, 0xa1, 0x67, 0xb8, 0x83, 0x50, 0xbd,
+            0x1e, 0x7e
+        ]
+    );
+    let mut window = ReplayWindow::new(route, key);
+    let mut tampered = header;
+    tampered.counter = u32::MAX;
+    assert_eq!(
+        window.verify(&tampered, &payload),
+        Err(ErrorCode::Unauthenticated)
+    );
+    assert_eq!(
+        window.verify(&header, b"other"),
+        Err(ErrorCode::Unauthenticated)
+    );
+    assert_eq!(
+        window.verify(&sign_relay(&key, route + 1, 0, &payload), &payload),
+        Err(ErrorCode::Forbidden)
+    );
+    window.verify(&header, &payload).unwrap();
+    assert_eq!(window.verify(&header, &payload), Err(ErrorCode::Replay));
+}
+
+#[test]
+fn one_route_reuses_only_the_keyed_state() {
+    let key = [7; 32];
+    let mut window = ReplayWindow::new(42, key);
+    for (counter, len) in [(1, 64), (2, 1200), (4, 1), (3, 137), (5, 128)] {
+        let payload = vec![counter as u8; len];
+        let header = sign_relay(&key, 42, counter, &payload);
+        assert_eq!(
+            window.verify(&header, b"wrong"),
+            Err(ErrorCode::Unauthenticated)
+        );
+        window.verify(&header, &payload).unwrap();
+        assert_eq!(window.verify(&header, &payload), Err(ErrorCode::Replay));
+    }
+}
+
+#[test]
+fn window_accepts_reordering_once_and_never_wraps() {
+    let mut window = ReplayWindow::new(7, [8; 32]);
+    let mut accept = |counter| window.verify(&sign_relay(&[8; 32], 7, counter, b"udp"), b"udp");
+    assert!(accept(0).is_ok());
+    assert_eq!(accept(0), Err(ErrorCode::Replay));
+    assert!(accept(129).is_ok());
+    assert!(accept(2).is_ok());
+    assert_eq!(accept(2), Err(ErrorCode::Replay));
+    assert_eq!(accept(1), Err(ErrorCode::Replay));
+    assert!(accept(131).is_ok());
+    assert!(accept(130).is_ok());
+    assert_eq!(accept(129), Err(ErrorCode::Replay));
+    assert!(accept(u32::MAX).is_ok());
+    assert_eq!(accept(0), Err(ErrorCode::Replay));
+}
