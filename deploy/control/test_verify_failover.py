@@ -1,6 +1,7 @@
 """No Docker, network, credentials or real cluster needed."""
 import os
 from pathlib import Path
+import re
 import subprocess
 import unittest
 from unittest.mock import call, patch
@@ -19,6 +20,47 @@ class DeploymentSafety(unittest.TestCase):
         self.assertNotIn("context: ../..", compose)
         self.assertIn("127.0.0.1::8080", compose)
         self.assertNotIn("COPY . .", (HERE / "Dockerfile").read_text())
+
+    def test_external_images_use_digest_pins(self):
+        compose = (HERE / "docker-compose.ha.yml").read_text()
+        uses = re.findall(r"^ +image:[ \t]+(\S+)(?:[ \t]+(\S+))?$", compose, re.MULTILINE)
+        images = [ref or prefix for prefix, ref in uses if not prefix.startswith(("$", "*"))]
+        args = re.findall(r"^FROM (\S+)", (HERE / "Dockerfile").read_text(), re.MULTILINE)
+        registry = {s.split("@")[0] for s in [*args, *images]}
+        self.assertEqual(registry, {
+            "docker.io/library/rust:1.95.0-bookworm",
+            "docker.io/library/debian:bookworm-slim",
+            "ghcr.io/zalando/spilo-16:3.3-p3",
+            "quay.io/coreos/etcd:v3.5.17",
+            "docker.io/library/haproxy:3.0-alpine",
+        })
+        self.assertEqual(len(images) + len(args), 5)
+        for ref in [*args, *images]:
+            self.assertRegex(ref, r"@sha256:[0-9a-f]{64}$")
+        self.assertEqual(compose.count("image: *etcd-image"), 2)
+
+    def test_engine_is_native_linux_amd64_before_any_mutation(self):
+        import verify_failover as ha
+        for platform in ("linux/amd64", "linux/x86_64", "linux/arm64", "windows/x86_64", ""):
+            with self.subTest(platform=platform):
+                stack = ha.Stack()
+                for key in ("DOCKER_HOST", "BUILDX_BUILDER", "BUILDKIT_HOST", "DOCKER_DEFAULT_PLATFORM"):
+                    stack.env.pop(key, None)
+                replies = ["local", "unix:///var/run/docker.sock", platform]
+                with patch.object(stack, "docker", side_effect=replies) as docker:
+                    if platform in {"linux/amd64", "linux/x86_64"}:
+                        stack.local_context()
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "requires a Linux/amd64"):
+                            stack.run()
+                    self.assertEqual([c.args[0] for c in docker.call_args_list],
+                                     ["context", "context", "info"])
+        stack = ha.Stack()
+        stack.env["DOCKER_DEFAULT_PLATFORM"] = "linux/arm64"
+        with patch.object(stack, "docker") as docker:
+            with self.assertRaisesRegex(RuntimeError, "platform overrides"):
+                stack.run()
+            docker.assert_not_called()
 
     def test_project_collision_never_runs_or_cleans(self):
         import verify_failover as ha
@@ -111,7 +153,8 @@ class DeploymentSafety(unittest.TestCase):
                 raise subprocess.CalledProcessError(1, "up")
             return ""
 
-        with patch.object(stack, "local_context"), patch.object(stack, "docker", side_effect=docker) as cli, \
+        with patch.object(stack, "local_context", return_value="local"), \
+             patch.object(stack, "docker", side_effect=docker) as cli, \
              patch.object(stack, "cleanup") as clean, patch.object(ha, "build_context"), \
              patch.object(ha.tempfile, "TemporaryDirectory") as temp:
             temp.return_value.__enter__.return_value = "mock"
@@ -122,6 +165,66 @@ class DeploymentSafety(unittest.TestCase):
             args = next(c.args for c in cli.call_args_list if operation in c.args)
             self.assertEqual(args[:3], ("compose", "-p", stack.project))
             self.assertNotIn("down", args)
+            if operation == "up":
+                self.assertIn("--no-build", args)
+
+    def test_build_uses_only_verified_local_context_and_private_builder_store(self):
+        import verify_failover as ha
+
+        # The inherited Buildx store could contain a remote builder named desktop-linux.
+        # Make sure the real subprocess boundary can only see our per-run store on build.
+        original = "externally-selected-builder-store"
+        with patch.dict(os.environ, BUILDX_CONFIG=original):
+            stack = ha.Stack()
+            base = ("docker", "--context", "desktop-linux")
+            context = "private-source-copy"
+            isolated = "private-empty-buildx-config"
+
+            def launch(args, *, env, **kwargs):
+                self.assertEqual(os.environ["BUILDX_CONFIG"], original)
+                cmd = tuple(args)
+                reply = ""
+                if cmd[1:] == ("context", "show"):
+                    reply = "desktop-linux"
+                elif cmd[1:3] == ("context", "inspect"):
+                    self.assertEqual(cmd[-1], "desktop-linux")
+                    reply = "npipe:////./pipe/dockerDesktopLinuxEngine"
+                else:
+                    self.assertEqual(cmd[:3], base)
+                    if cmd[3] == "info":
+                        reply = "linux/x86_64"
+                if "build" in cmd:
+                    self.assertEqual(cmd[-4:], ("build", "--builder", "desktop-linux", "ara-control-a"))
+                    self.assertEqual(env["BUILDX_CONFIG"], isolated)
+                    self.assertEqual(env["ARA_HA_BUILD_CONTEXT"], context)
+                    self.assertFalse("BUILDX_CONFIG" in stack.env, "store leaked into the stack environment")
+                    self.assertNotEqual(isolated, context)
+                    raise subprocess.CalledProcessError(1, "build")
+                self.assertFalse("BUILDX_CONFIG" in env, "builder store leaked into a non-build command")
+                return subprocess.CompletedProcess(args, 0, stdout=reply)
+
+            # Isolate only the inputs to this test, not the process' Docker config.
+            for key in ("DOCKER_HOST", "BUILDX_BUILDER", "BUILDKIT_HOST", "DOCKER_DEFAULT_PLATFORM"):
+                stack.env.pop(key, None)
+            with patch.object(ha.subprocess, "run", side_effect=launch) as cli, \
+                 patch.object(ha, "build_context") as copy, \
+                 patch.object(ha.tempfile, "TemporaryDirectory") as temp:
+                source = temp.return_value
+                local_buildx = unittest.mock.MagicMock()
+                source.__enter__.return_value = context
+                local_buildx.__enter__.return_value = isolated
+                temp.side_effect = [source, local_buildx]
+                with self.assertRaises(subprocess.CalledProcessError):
+                    stack.run()
+
+            copy.assert_called_once_with(Path(context))
+            self.assertEqual(temp.call_args_list,
+                             [call(prefix="ara-ha-"), call(prefix="ara-ha-buildx-")])
+            local_buildx.__exit__.assert_called_once()
+            source.__exit__.assert_called_once()
+            commands = [c.args[0] for c in cli.call_args_list]
+            self.assertEqual(sum("build" in c for c in commands), 1)
+            self.assertFalse(any(op in c for c in commands for op in ("up", "create", "use", "start", "push")))
 
     def test_survivor_promotion_and_prior_write_checked(self):
         import verify_failover as ha

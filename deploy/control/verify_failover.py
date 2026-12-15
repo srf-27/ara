@@ -1,6 +1,6 @@
 """Disposable single-host control + database failover check (Python 3.10+).
 
-Use --run explicitly on a local, trusted Docker daemon. This does not exercise
+Use --run explicitly on a local, trusted Linux/amd64 Docker daemon. This does not exercise
 a production TLS edge, a physical region outage, or the Ara data plane.
 Patroni roles and HTTP readiness do not independently prove DCS quorum.
 """
@@ -115,7 +115,8 @@ class Stack:
         self.project = "ara-verify-" + secrets.token_hex(16)
         self.owner = secrets.token_hex(16)
         self.image = self.project + ":test"
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "ARA_"))}
+        self.env = {k: v for k, v in os.environ.items()
+                    if k != "BUILDX_CONFIG" and not k.startswith(("COMPOSE_", "ARA_"))}
         self.env.update(
             COMPOSE_DISABLE_ENV_FILE="1", ARA_HA_RUN_ID=self.owner, ARA_HA_IMAGE=self.image,
             ARA_PG_SUPERUSER_PASSWORD=secrets.token_hex(32),
@@ -128,16 +129,18 @@ class Stack:
         )
         self.cli = ["docker"]
 
-    def docker(self, *args, timeout=20):
+    def docker(self, *args, timeout=20, buildx_config=None):
         # Never echo rendered Compose settings, secrets or full inspection output.
-        result = subprocess.run([*self.cli, *args], env=self.env, cwd=HERE,
+        env = self.env if buildx_config is None else {**self.env, "BUILDX_CONFIG": buildx_config}
+        result = subprocess.run([*self.cli, *args], env=env, cwd=HERE,
                                 stdout=subprocess.DEVNULL if args[0] == "compose" else subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, text=True, timeout=timeout, check=True)
         return (result.stdout or "").strip()
 
     def local_context(self):
-        if any(self.env.get(k) for k in ("DOCKER_HOST", "BUILDX_BUILDER", "BUILDKIT_HOST")):
-            raise RuntimeError("use a local Docker context without host or builder overrides")
+        if any(self.env.get(k) for k in ("DOCKER_HOST", "BUILDX_BUILDER", "BUILDKIT_HOST",
+                                         "DOCKER_DEFAULT_PLATFORM")):
+            raise RuntimeError("use a local Docker context without host, builder or platform overrides")
         name = self.docker("context", "show")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
             raise RuntimeError("invalid Docker context")
@@ -145,6 +148,13 @@ class Stack:
         if not endpoint.startswith(("unix:///", "npipe:////./pipe/")):
             raise RuntimeError("refusing non-local Docker daemon")
         self.cli += ["--context", name]
+        # Only amd64 child manifests were checked for this disposable fixture.
+        # Keep the index pins portable; do not enable foreign-architecture emulation.
+        if self.docker("info", "--format", "{{.OSType}}/{{.Architecture}}") not in {
+            "linux/amd64", "linux/x86_64",
+        }:
+            raise RuntimeError("the local failover fixture requires a Linux/amd64 Docker engine")
+        return name
 
     def owned(self, kind):
         # Never tear down by project name. An interrupted 'up' may own only a subset.
@@ -184,7 +194,7 @@ class Stack:
                 self.docker("image", "rm", self.image)
 
     def run(self):
-        self.local_context()
+        context = self.local_context()
         for kind in ("container", "network", "volume"):
             flags = ["--all"] if kind == "container" else []
             for selector in (f"label={PROJECT}={self.project}", f"name={self.project}"):
@@ -198,7 +208,12 @@ class Stack:
             build_context(Path(directory))
             self.env["ARA_HA_BUILD_CONTEXT"] = directory
             try:
-                self.docker(*compose, "build", "ara-control-a", timeout=1800)
+                # Compose can delegate to Buildx, whose saved builders take
+                # precedence over same-named contexts. Give it a fresh empty
+                # store outside the build context and select our verified context.
+                with tempfile.TemporaryDirectory(prefix="ara-ha-buildx-") as buildx_config:
+                    self.docker(*compose, "build", "--builder", context, "ara-control-a",
+                                timeout=1800, buildx_config=buildx_config)
                 self.docker(*compose, "up", "-d", "--no-recreate", "--no-build", timeout=300)
                 services = self.containers()
                 bound = self.docker("port", services["haproxy-ha"], "8080/tcp")
