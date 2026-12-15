@@ -7,6 +7,7 @@ use ara_proto::PacketBuffer;
 use ipnet::IpNet;
 #[cfg(not(target_os = "windows"))]
 use std::time::Duration;
+use std::time::Instant;
 use std::{
     collections::VecDeque,
     io::{self, ErrorKind},
@@ -18,6 +19,9 @@ use std::{
 };
 use tokio::sync::broadcast;
 use tun_rs::{DeviceBuilder, InterruptEvent, Layer, SyncDevice};
+
+/// Experimental, not a new frozen device contract.
+pub mod batch_bench;
 
 pub const MIN_IPV4_MTU: u16 = 576;
 pub const MIN_IPV6_MTU: u16 = 1280;
@@ -197,11 +201,11 @@ fn send_packets(
 
 impl TunDevice for OsTunDevice {
     fn recv_batch(&self, packets: &mut [PacketBuffer]) -> io::Result<usize> {
-        if self.interrupt.is_trigger() {
-            return Err(ErrorKind::Interrupted.into());
-        }
         if packets.is_empty() {
             return Ok(0);
+        }
+        if self.interrupt.is_trigger() {
+            return Err(ErrorKind::Interrupted.into());
         }
 
         let mut scratch = vec![0u8; usize::from(u16::MAX)];
@@ -209,10 +213,12 @@ impl TunDevice for OsTunDevice {
         if first_len == 0 {
             return Err(ErrorKind::UnexpectedEof.into());
         }
+        // The drain budget excludes the interruptible wait for the first packet.
+        let start = Instant::now();
         packets[0] = PacketBuffer::copy_from_slice(&scratch[..first_len]);
         let mut count = 1;
 
-        while count < packets.len() {
+        while count < packets.len() && batch_bench::may_drain(count, start.elapsed()) {
             if self.interrupt.is_trigger() {
                 break;
             }
@@ -335,12 +341,12 @@ impl MockTunDevice {
 
 impl TunDevice for MockTunDevice {
     fn recv_batch(&self, packets: &mut [PacketBuffer]) -> io::Result<usize> {
+        if packets.is_empty() {
+            return Ok(0);
+        }
         let mut guard = self.queues.lock().unwrap_or_else(|e| e.into_inner());
         if guard.interrupted {
             return Err(ErrorKind::Interrupted.into());
-        }
-        if packets.is_empty() {
-            return Ok(0);
         }
         while guard.inbound.is_empty() {
             guard = self.readable.wait(guard).unwrap_or_else(|e| e.into_inner());
