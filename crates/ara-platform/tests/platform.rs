@@ -107,6 +107,8 @@ fn interrupt_wakes_blocked_recv_batch_and_rejects_subsequent_io() {
     let err = handle.join().unwrap().unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Interrupted);
     assert!(tun.is_interrupted());
+    assert_eq!(tun.recv_batch(&mut []).unwrap(), 0);
+    assert_eq!(tun.send_batch(&[]).unwrap(), 0);
 
     let mut slots = [PacketBuffer::new(); 1];
     assert_eq!(
