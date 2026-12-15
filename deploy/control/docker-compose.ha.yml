@@ -2,11 +2,14 @@
 # Run verify-failover.{sh,ps1} --run. The driver generates all secret values,
 # creates a private build context and checks the project namespace before use.
 # The three fault domains are logical on one host, not physical regions.
+# Registry index and linux/amd64 child hashes checked against publisher registry
+# manifests (2026-12-15 UTC), without pulling layers. These are not signing claims.
 x-run-labels: &run-labels
   io.ara.ha.run: ${ARA_HA_RUN_ID:?use the verification driver}
 
 x-pg: &pg
-  image: ghcr.io/zalando/spilo-16:3.3-p3
+  # linux/amd64: sha256:d59e083a4e61ed8b0b9ea842e2fbdf036ec6647d2c6bbaa42934a6305e9b796e
+  image: ghcr.io/zalando/spilo-16:3.3-p3@sha256:0a59aa400727c0a6fac9635f17b09aece9a7ae5e58f0979b1bb0b7e30fb82665
   labels: *run-labels
   depends_on: [etcd-a, etcd-b, etcd-witness-c]
 
@@ -37,7 +40,8 @@ x-control-env: &control-env
 
 services:
   etcd-a:
-    image: quay.io/coreos/etcd:v3.5.17
+    # linux/amd64: sha256:75af419abd4e02411e0df74e3b32f131359839c0994e934c7bcc8eea40cb7298
+    image: &etcd-image quay.io/coreos/etcd:v3.5.17@sha256:a055da833a7c013b836ed0822e8ec1f99b059658be255ad8d0fcd31b635ae3d6
     labels: *run-labels
     command:
       - /usr/local/bin/etcd
@@ -54,7 +58,7 @@ services:
     networks: [fault_domain_region_a, wan_backbone]
 
   etcd-b:
-    image: quay.io/coreos/etcd:v3.5.17
+    image: *etcd-image
     labels: *run-labels
     command:
       - /usr/local/bin/etcd
@@ -71,7 +75,7 @@ services:
     networks: [fault_domain_region_b, wan_backbone]
 
   etcd-witness-c:
-    image: quay.io/coreos/etcd:v3.5.17
+    image: *etcd-image
     labels: *run-labels
     command:
       - /usr/local/bin/etcd
@@ -102,7 +106,8 @@ services:
     networks: [fault_domain_region_b, wan_backbone]
 
   haproxy-ha:
-    image: haproxy:3.0-alpine
+    # linux/amd64: sha256:b307fd1fe0d19959aba7d1e9617e55f74546fadf38d3c08bbbd227d4637a42b5
+    image: docker.io/library/haproxy:3.0-alpine@sha256:f57d0d97e37be7c1bcf031663f64afab16dbb1dcd55f76085451c3904d8e5bc4
     labels: *run-labels
     depends_on: [patroni-pg-a, patroni-pg-b]
     ports: ["127.0.0.1::8080"]
