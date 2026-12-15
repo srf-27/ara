@@ -1,0 +1,58 @@
+{
+  "ingresses": [
+    {
+      "ingress_id": "ingress-region-a",
+      "region": "region-a",
+      "endpoint_url": "http://ara-control-a:8080",
+      "priority": 10,
+      "healthy": true
+    },
+    {
+      "ingress_id": "ingress-region-b",
+      "region": "region-b",
+      "endpoint_url": "http://ara-control-b:8080",
+      "priority": 20,
+      "healthy": true
+    }
+  ],
+  "relays": [
+    {
+      "relay_id": "r1-region-a",
+      "region": "region-a",
+      "peer_id": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "udp_endpoint": "198.51.100.10:3478",
+      "tcp_endpoint": "198.51.100.10:443",
+      "capacity_mbps": 1000,
+      "healthy": true,
+      "lease_expires_at_unix_secs": 4102444800
+    },
+    {
+      "relay_id": "r2-region-b",
+      "region": "region-b",
+      "peer_id": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+      "udp_endpoint": "203.0.113.20:3478",
+      "tcp_endpoint": "203.0.113.20:443",
+      "capacity_mbps": 1000,
+      "healthy": true,
+      "lease_expires_at_unix_secs": 4102444800
+    }
+  ],
+  "interconnect_policies": [
+    {
+      "src_relay_id": "r1-region-a",
+      "dst_relay_id": "r2-region-b",
+      "interconnect_endpoint": "203.0.113.20:4478",
+      "route_cost": 15,
+      "max_bandwidth_mbps": 500,
+      "enabled": true
+    },
+    {
+      "src_relay_id": "r2-region-b",
+      "dst_relay_id": "r1-region-a",
+      "interconnect_endpoint": "198.51.100.10:4478",
+      "route_cost": 15,
+      "max_bandwidth_mbps": 500,
+      "enabled": true
+    }
+  ]
+}

@@ -1,0 +1,141 @@
+# Disposable, LOCAL-ONLY verification fixture, NOT a secure production deployment.
+# Run verify-failover.{sh,ps1} --run. The driver generates all secret values,
+# creates a private build context and checks the project namespace before use.
+# The three fault domains are logical on one host, not physical regions.
+x-run-labels: &run-labels
+  io.ara.ha.run: ${ARA_HA_RUN_ID:?use the verification driver}
+
+x-pg: &pg
+  image: ghcr.io/zalando/spilo-16:3.3-p3
+  labels: *run-labels
+  depends_on: [etcd-a, etcd-b, etcd-witness-c]
+
+x-pg-env: &pg-env
+  DEMO: "true"
+  SCOPE: ara-control-pg-ha
+  PGVERSION: "16"
+  PGUSER_STANDBY: replicator
+  PGPASSWORD_SUPERUSER: ${ARA_PG_SUPERUSER_PASSWORD:?required}
+  PGPASSWORD_STANDBY: ${ARA_PG_REPLICATION_PASSWORD:?required}
+  PGPASSWORD_ADMIN: ${ARA_PG_ADMIN_PASSWORD:?required}
+
+x-control: &control
+  image: ${ARA_HA_IMAGE:?use the verification driver}
+  pull_policy: never
+  labels: *run-labels
+  depends_on: [haproxy-ha]
+  restart: on-failure
+
+x-control-env: &control-env
+  ARA_CONTROL_MODE: isolated-development
+  ARA_CONTROL_BIND: "0.0.0.0:8080"
+  DATABASE_URL: "postgres://postgres:${ARA_PG_SUPERUSER_PASSWORD:?required}@haproxy-ha:5432/postgres"
+  ARA_CONTROL_MIGRATIONS_DIR: "/app/migrations"
+  ARA_CONTROL_BOOTSTRAP_JSON: "/app/bootstrap-directory.json"
+  ARA_CONTROL_AUTHORITY_SEED_HEX: ${ARA_CONTROL_AUTHORITY_SEED_HEX:?required}
+  ARA_CONTROL_HMAC_SECRET_HEX: ${ARA_CONTROL_HMAC_SECRET_HEX:?required}
+
+services:
+  etcd-a:
+    image: quay.io/coreos/etcd:v3.5.17
+    labels: *run-labels
+    command:
+      - /usr/local/bin/etcd
+      - --name=etcd-a
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd-a:2379
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --initial-advertise-peer-urls=http://etcd-a:2380
+      - --initial-cluster=etcd-a=http://etcd-a:2380,etcd-b=http://etcd-b:2380,etcd-witness-c=http://etcd-witness-c:2380
+      - --initial-cluster-token=ara-control-dcs
+      - --initial-cluster-state=new
+      - --enable-v2=false
+    networks: [fault_domain_region_a, wan_backbone]
+
+  etcd-b:
+    image: quay.io/coreos/etcd:v3.5.17
+    labels: *run-labels
+    command:
+      - /usr/local/bin/etcd
+      - --name=etcd-b
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd-b:2379
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --initial-advertise-peer-urls=http://etcd-b:2380
+      - --initial-cluster=etcd-a=http://etcd-a:2380,etcd-b=http://etcd-b:2380,etcd-witness-c=http://etcd-witness-c:2380
+      - --initial-cluster-token=ara-control-dcs
+      - --initial-cluster-state=new
+      - --enable-v2=false
+    networks: [fault_domain_region_b, wan_backbone]
+
+  etcd-witness-c:
+    image: quay.io/coreos/etcd:v3.5.17
+    labels: *run-labels
+    command:
+      - /usr/local/bin/etcd
+      - --name=etcd-witness-c
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd-witness-c:2379
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --initial-advertise-peer-urls=http://etcd-witness-c:2380
+      - --initial-cluster=etcd-a=http://etcd-a:2380,etcd-b=http://etcd-b:2380,etcd-witness-c=http://etcd-witness-c:2380
+      - --initial-cluster-token=ara-control-dcs
+      - --initial-cluster-state=new
+      - --enable-v2=false
+    networks: [fault_domain_witness_c, wan_backbone]
+
+  patroni-pg-a:
+    <<: *pg
+    environment:
+      <<: *pg-env
+      SPILO_CONFIGURATION: ${ARA_HA_PATRONI_A:?required}
+    networks: [fault_domain_region_a, wan_backbone]
+
+  patroni-pg-b:
+    <<: *pg
+    environment:
+      <<: *pg-env
+      SPILO_CONFIGURATION: ${ARA_HA_PATRONI_B:?required}
+    networks: [fault_domain_region_b, wan_backbone]
+
+  haproxy-ha:
+    image: haproxy:3.0-alpine
+    labels: *run-labels
+    depends_on: [patroni-pg-a, patroni-pg-b]
+    ports: ["127.0.0.1::8080"]
+    volumes:
+      - type: bind
+        source: ./haproxy.cfg
+        target: /usr/local/etc/haproxy/haproxy.cfg
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [wan_backbone, ingress]
+
+  ara-control-a:
+    <<: *control
+    build:
+      context: ${ARA_HA_BUILD_CONTEXT:?use the verification driver}
+      dockerfile: deploy/control/Dockerfile
+      labels: *run-labels
+    environment:
+      <<: *control-env
+      ARA_CONTROL_REGION: "region-a"
+    networks: [fault_domain_region_a, wan_backbone]
+
+  ara-control-b:
+    <<: *control
+    environment:
+      <<: *control-env
+      ARA_CONTROL_REGION: "region-b"
+    networks: [fault_domain_region_b, wan_backbone]
+
+networks:
+  fault_domain_region_a: {internal: true, labels: *run-labels}
+  fault_domain_region_b: {internal: true, labels: *run-labels}
+  fault_domain_witness_c: {internal: true, labels: *run-labels}
+  wan_backbone: {internal: true, labels: *run-labels}
+  ingress: {labels: *run-labels}

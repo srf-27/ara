@@ -1,0 +1,715 @@
+use std::{
+    net::SocketAddr,
+    num::NonZeroU32,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+
+use ara_identity::DeviceKey;
+use ara_proto::{ErrorCode, PeerId};
+use axum::{
+    Json, Router,
+    extract::{
+        ConnectInfo, DefaultBodyLimit, FromRequestParts, MatchedPath, Path, Request, State,
+        rejection::JsonRejection,
+    },
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post, put},
+};
+use governor::{
+    DefaultKeyedRateLimiter, Quota, RateLimiter,
+    clock::{Clock as _, DefaultClock},
+};
+use metrics::{counter, histogram};
+use metrics_exporter_prometheus::PrometheusHandle;
+use serde::Serialize;
+use tracing::{info, warn};
+
+use crate::{
+    model::{
+        AclRuleDto, CandidateLeaseDto, ControlError, CreateRoomRequest, CreateRoomResponse,
+        DirectoryResponse, FileGrantRequest, JoinRoomRequest, PublishSnapshotRequest,
+        RegisterDeviceRequest, RegisterDeviceResponse, SnapshotEnvelopeDto,
+        UpsertCandidatesRequest, parse_hex_fixed, parse_network_id, parse_peer_id,
+    },
+    store::{Clock, Store, system_clock},
+    transport::Connection,
+};
+
+pub const HEADER_PEER_ID: &str = "x-ara-peer-id";
+const MAX_CONTROL_BODY_BYTES: usize = 64 * 1024;
+const LIMITER_HOUSEKEEPING_INTERVAL: u64 = 1_024;
+
+#[derive(Debug, Clone)]
+pub struct RateLimitConfig {
+    pub api_per_second: NonZeroU32,
+    pub api_burst: NonZeroU32,
+    pub join_per_minute: NonZeroU32,
+    pub join_burst: NonZeroU32,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            api_per_second: NonZeroU32::new(60).expect("non-zero"),
+            api_burst: NonZeroU32::new(120).expect("non-zero"),
+            join_per_minute: NonZeroU32::new(10).expect("non-zero"),
+            join_burst: NonZeroU32::new(5).expect("non-zero"),
+        }
+    }
+}
+
+pub struct ControlConfig {
+    pub region: String,
+    pub authority_key: Arc<DeviceKey>,
+    pub hmac_secret: [u8; 32],
+    pub rate_limit: RateLimitConfig,
+    pub clock: Clock,
+    pub prometheus: Option<PrometheusHandle>,
+    /// Disposable fixtures only. Cannot be enabled by an HTTP client.
+    pub isolated_development: bool,
+}
+
+impl ControlConfig {
+    pub fn new(region: impl Into<String>, authority_key: DeviceKey, hmac_secret: [u8; 32]) -> Self {
+        Self {
+            region: region.into(),
+            authority_key: Arc::new(authority_key),
+            hmac_secret,
+            rate_limit: RateLimitConfig::default(),
+            clock: system_clock(),
+            prometheus: None,
+            isolated_development: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ControlState {
+    inner: Arc<ControlInner>,
+}
+
+struct ControlInner {
+    region: String,
+    authority_key: Arc<DeviceKey>,
+    hmac_secret: [u8; 32],
+    store: Store,
+    clock: Clock,
+    api_limiter: DefaultKeyedRateLimiter<String>,
+    join_limiter: DefaultKeyedRateLimiter<String>,
+    limiter_ops: AtomicU64,
+    isolated_development: bool,
+    prometheus: Option<PrometheusHandle>,
+}
+
+impl ControlState {
+    pub fn new(store: Store, cfg: ControlConfig) -> Self {
+        let api_quota =
+            Quota::per_second(cfg.rate_limit.api_per_second).allow_burst(cfg.rate_limit.api_burst);
+        let join_quota = Quota::per_minute(cfg.rate_limit.join_per_minute)
+            .allow_burst(cfg.rate_limit.join_burst);
+        Self {
+            inner: Arc::new(ControlInner {
+                region: cfg.region,
+                authority_key: cfg.authority_key,
+                hmac_secret: cfg.hmac_secret,
+                store,
+                clock: cfg.clock,
+                api_limiter: RateLimiter::keyed(api_quota),
+                join_limiter: RateLimiter::keyed(join_quota),
+                limiter_ops: AtomicU64::new(0),
+                prometheus: cfg.prometheus,
+                isolated_development: cfg.isolated_development,
+            }),
+        }
+    }
+
+    pub(crate) fn isolated_development(&self) -> bool {
+        self.inner.isolated_development
+    }
+
+    pub fn now(&self) -> u64 {
+        (self.inner.clock)()
+    }
+
+    pub fn authority_peer_id(&self) -> PeerId {
+        self.inner.authority_key.peer_id()
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.inner.store
+    }
+
+    fn check_rate_limit(&self, key: &str, is_join: bool) -> Result<(), Response> {
+        let count = self.inner.limiter_ops.fetch_add(1, Ordering::Relaxed);
+        if count > 0 && count.is_multiple_of(LIMITER_HOUSEKEEPING_INTERVAL) {
+            self.inner.api_limiter.retain_recent();
+            self.inner.join_limiter.retain_recent();
+        }
+
+        let limiter = if is_join {
+            &self.inner.join_limiter
+        } else {
+            &self.inner.api_limiter
+        };
+        let scope = if is_join { "room_join" } else { "api" };
+        if let Err(not_until) = limiter.check_key(&key.to_owned()) {
+            counter!("ara_control_rate_limited_total", "scope" => scope).increment(1);
+            let wait_secs = not_until
+                .wait_time_from(DefaultClock::default().now())
+                .as_secs()
+                .max(1);
+            let mut resp = ControlError::busy(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate limit exceeded; back off before retrying",
+            )
+            .into_response();
+            if let Ok(val) = HeaderValue::from_str(&wait_secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            return Err(resp);
+        }
+        Ok(())
+    }
+}
+
+pub fn build_router(state: ControlState) -> Router {
+    let join_routes = Router::new()
+        .route("/v1/rooms/join", post(join_room))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            join_rate_limit_middleware,
+        ));
+
+    let v1_routes = Router::new()
+        .route("/v1/devices", post(register_device))
+        .route("/v1/rooms", post(create_room))
+        .route("/v1/rooms/{network_id}/snapshots", post(publish_snapshot))
+        .route(
+            "/v1/rooms/{network_id}/snapshots/latest",
+            get(get_latest_snapshot),
+        )
+        .route(
+            "/v1/rooms/{network_id}/snapshots/latest.pb",
+            get(get_latest_snapshot_pb),
+        )
+        .route(
+            "/v1/rooms/{network_id}/acl",
+            put(set_acl_rule).get(list_acl_rules),
+        )
+        .route("/v1/rooms/{network_id}/file-grants", put(set_file_grant))
+        .route(
+            "/v1/rooms/{network_id}/members/{peer_id}",
+            delete(revoke_member),
+        )
+        .route(
+            "/v1/rooms/{network_id}/candidates",
+            put(upsert_candidates).get(list_candidates),
+        )
+        .route("/v1/directory", get(get_directory))
+        .merge(join_routes)
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            api_rate_limit_middleware,
+        ));
+
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(scrape_metrics))
+        .merge(v1_routes)
+        .layer(DefaultBodyLimit::max(MAX_CONTROL_BODY_BYTES))
+        .layer(middleware::from_fn(metrics_middleware))
+        .with_state(state)
+}
+
+fn rate_limit_socket_key(req: &Request) -> String {
+    if let Some(ConnectInfo(connection)) = req.extensions().get::<ConnectInfo<Connection>>() {
+        return format!("ip:{}", connection.address.ip());
+    }
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| format!("ip:{}", ci.0.ip()))
+        .unwrap_or_else(|| "ip:local".to_owned())
+}
+
+async fn api_rate_limit_middleware(
+    State(state): State<ControlState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    // Key strictly on socket IP prior to authentication so rotating synthetic headers
+    // cannot evade GCRA buckets or inflate DashMap state.
+    let key = rate_limit_socket_key(&req);
+    if let Err(resp) = state.check_rate_limit(&key, false) {
+        return resp;
+    }
+    if !state.inner.isolated_development
+        && (req.extensions().get::<ConnectInfo<Connection>>().is_none()
+            || req.headers().contains_key(HEADER_PEER_ID))
+    {
+        return ControlError::unauthenticated("verified device connection required")
+            .into_response();
+    }
+    next.run(req).await
+}
+
+async fn join_rate_limit_middleware(
+    State(state): State<ControlState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let key = rate_limit_socket_key(&req);
+    if let Err(resp) = state.check_rate_limit(&key, true) {
+        warn!("room join rate limit triggered");
+        return resp;
+    }
+    next.run(req).await
+}
+
+async fn metrics_middleware(req: Request, next: Next) -> Response {
+    let start = Instant::now();
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|p| p.as_str().to_owned())
+        .unwrap_or_else(|| "unmatched".to_owned());
+    let method: &'static str = match *req.method() {
+        axum::http::Method::GET => "GET",
+        axum::http::Method::POST => "POST",
+        axum::http::Method::PUT => "PUT",
+        axum::http::Method::DELETE => "DELETE",
+        _ => "OTHER",
+    };
+
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16().to_string();
+    counter!(
+        "ara_control_requests_total",
+        "method" => method,
+        "route" => route.clone(),
+        "status" => status
+    )
+    .increment(1);
+    histogram!("ara_control_request_duration_seconds", "route" => route)
+        .record(start.elapsed().as_secs_f64());
+    resp
+}
+
+fn extract_optional_bearer(headers: &HeaderMap) -> Result<Option<[u8; 16]>, ControlError> {
+    let Some(val) = headers.get(header::AUTHORIZATION) else {
+        return Ok(None);
+    };
+    let raw = val
+        .to_str()
+        .map_err(|_| ControlError::unauthenticated("malformed authorization header"))?;
+    let token_hex = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+        .ok_or_else(|| ControlError::unauthenticated("bearer scheme required"))?;
+    let bytes = parse_hex_fixed::<16>(
+        token_hex,
+        ControlError::unauthenticated("bearer token must be 16-byte hex"),
+    )?;
+    Ok(Some(bytes))
+}
+
+struct Credentials {
+    headers: HeaderMap,
+    connection: Option<Connection>,
+}
+
+impl FromRequestParts<ControlState> for Credentials {
+    type Rejection = ControlError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ControlState,
+    ) -> Result<Self, ControlError> {
+        let connection = if state.inner.isolated_development {
+            None
+        } else {
+            let ConnectInfo(connection) = parts
+                .extensions
+                .get::<ConnectInfo<Connection>>()
+                .ok_or_else(|| {
+                    ControlError::unauthenticated("verified device connection required")
+                })?;
+            Some(connection.clone())
+        };
+        Ok(Self {
+            headers: parts.headers.clone(),
+            connection,
+        })
+    }
+}
+
+async fn authenticate_caller(
+    state: &ControlState,
+    credentials: &Credentials,
+) -> Result<PeerId, ControlError> {
+    // Recheck after body extraction: a slow request may outlive its membership.
+    let peer_id = if let Some(connection) = &credentials.connection {
+        connection
+            .current()
+            .await
+            .map_err(ControlError::from_proto)?
+    } else {
+        let raw_peer = credentials
+            .headers
+            .get(HEADER_PEER_ID)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| ControlError::unauthenticated("missing x-ara-peer-id header"))?;
+        parse_peer_id(raw_peer)
+            .map_err(|_| ControlError::unauthenticated("invalid x-ara-peer-id header"))?
+    };
+    let token = extract_optional_bearer(&credentials.headers)?
+        .ok_or_else(|| ControlError::unauthenticated("missing bearer token"))?;
+    state
+        .inner
+        .store
+        .authenticate_device(peer_id, &token, &state.inner.hmac_secret)
+        .await?;
+    Ok(peer_id)
+}
+
+#[derive(Serialize)]
+struct HealthBody {
+    status: &'static str,
+    region: String,
+}
+
+async fn healthz(State(state): State<ControlState>) -> impl IntoResponse {
+    Json(HealthBody {
+        status: "ok",
+        region: state.inner.region.clone(),
+    })
+}
+
+async fn readyz(State(state): State<ControlState>) -> Result<impl IntoResponse, ControlError> {
+    if !state.inner.isolated_development {
+        return Err(ControlError::busy(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "verified transport required",
+        ));
+    }
+    state.inner.store.health_check().await.map_err(|_| {
+        ControlError::busy(StatusCode::SERVICE_UNAVAILABLE, "control store unavailable")
+    })?;
+    Ok(Json(HealthBody {
+        status: "ready",
+        region: state.inner.region.clone(),
+    }))
+}
+
+async fn scrape_metrics(State(state): State<ControlState>) -> Response {
+    match &state.inner.prometheus {
+        Some(handle) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            )],
+            handle.render(),
+        )
+            .into_response(),
+        None => (StatusCode::OK, "# prometheus recorder not installed\n").into_response(),
+    }
+}
+
+async fn register_device(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Json(req): Json<RegisterDeviceRequest>,
+) -> Result<(StatusCode, Json<RegisterDeviceResponse>), ControlError> {
+    let peer_id = parse_peer_id(&req.peer_id)?;
+    if let Some(connection) = &credentials.connection {
+        connection
+            .registration(peer_id)
+            .await
+            .map_err(ControlError::from_proto)?;
+    }
+    let presented = extract_optional_bearer(&credentials.headers)?;
+    let now = state.now();
+    let resp = state
+        .inner
+        .store
+        .register_device(
+            peer_id,
+            &req.display_name,
+            presented.as_ref().map(|t| &t[..]),
+            state.authority_peer_id(),
+            &state.inner.hmac_secret,
+            now,
+        )
+        .await?;
+    info!(peer_id = %resp.peer_id, region = %state.inner.region, "device registered");
+    Ok((StatusCode::CREATED, Json(resp)))
+}
+
+async fn create_room(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Json(req): Json<CreateRoomRequest>,
+) -> Result<(StatusCode, Json<CreateRoomResponse>), ControlError> {
+    let caller = authenticate_caller(&state, &credentials).await?;
+    let now = state.now();
+    let resp = state
+        .inner
+        .store
+        .create_room(
+            caller,
+            req,
+            &state.inner.authority_key,
+            &state.inner.hmac_secret,
+            now,
+        )
+        .await?;
+    counter!("ara_control_snapshots_published_total").increment(1);
+    // Security invariant: room_code is intentionally omitted from structured logs.
+    info!(
+        network_id = %resp.network_id,
+        owner_peer_id = %hex::encode(caller.0),
+        version = resp.snapshot.version,
+        "room created"
+    );
+    Ok((StatusCode::CREATED, Json(resp)))
+}
+
+async fn join_room(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    body: Result<Json<JoinRoomRequest>, JsonRejection>,
+) -> Result<Response, ControlError> {
+    // Axum's default rejection response logs and echoes deserializer input on TRACE.
+    let Json(req) = body.map_err(|err| {
+        ControlError::new(
+            ErrorCode::InvalidFrame,
+            err.status(),
+            "invalid room join request",
+        )
+    })?;
+    let caller = authenticate_caller(&state, &credentials).await?;
+    // Enforce per-verified-PeerId join quota in addition to pre-auth socket-IP quota.
+    let peer_key = format!("peer:{}", hex::encode(caller.0));
+    if let Err(resp) = state.check_rate_limit(&peer_key, true) {
+        warn!("authenticated peer room join rate limit triggered");
+        return Ok(resp);
+    }
+    let now = state.now();
+    // Security invariant: `req.room_code` implements redacted Debug/Display and is never logged.
+    let resp = state
+        .inner
+        .store
+        .join_room(
+            caller,
+            &req.room_code,
+            &state.inner.authority_key,
+            &state.inner.hmac_secret,
+            now,
+        )
+        .await
+        .inspect_err(|err| {
+            warn!(
+                peer_id = %hex::encode(caller.0),
+                code = %err.code,
+                "room join rejected"
+            );
+        })?;
+    counter!("ara_control_snapshots_published_total").increment(1);
+    info!(
+        network_id = %resp.network_id,
+        peer_id = %hex::encode(caller.0),
+        virtual_ip = %resp.virtual_ip,
+        version = resp.snapshot.version,
+        "member joined room"
+    );
+    Ok(Json(resp).into_response())
+}
+
+async fn publish_snapshot(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Path(network_id_hex): Path<String>,
+    body: Option<Json<PublishSnapshotRequest>>,
+) -> Result<Json<SnapshotEnvelopeDto>, ControlError> {
+    let caller = authenticate_caller(&state, &credentials).await?;
+    let network_id = parse_network_id(&network_id_hex)?;
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let now = state.now();
+    let published = state
+        .inner
+        .store
+        .publish_snapshot(caller, network_id, req, &state.inner.authority_key, now)
+        .await?;
+    counter!("ara_control_snapshots_published_total").increment(1);
+    Ok(Json(SnapshotEnvelopeDto::from_published(
+        &published,
+        state.authority_peer_id(),
+    )))
+}
+
+async fn get_latest_snapshot(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Path(network_id_hex): Path<String>,
+) -> Result<Json<SnapshotEnvelopeDto>, ControlError> {
+    let caller = authenticate_caller(&state, &credentials).await?;
+    let network_id = parse_network_id(&network_id_hex)?;
+    let now = state.now();
+    let published = state
+        .inner
+        .store
+        .get_latest_snapshot(caller, network_id, &state.inner.authority_key, now)
+        .await?;
+    Ok(Json(SnapshotEnvelopeDto::from_published(
+        &published,
+        state.authority_peer_id(),
+    )))
+}
+
+async fn get_latest_snapshot_pb(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Path(network_id_hex): Path<String>,
+) -> Result<Response, ControlError> {
+    let caller = authenticate_caller(&state, &credentials).await?;
+    let network_id = parse_network_id(&network_id_hex)?;
+    let now = state.now();
+    let published = state
+        .inner
+        .store
+        .get_latest_snapshot(caller, network_id, &state.inner.authority_key, now)
+        .await?;
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/octet-stream")],
+        published.encoded_frame,
+    )
+        .into_response())
+}
+
+async fn set_acl_rule(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Path(network_id_hex): Path<String>,
+    Json(rule): Json<AclRuleDto>,
+) -> Result<StatusCode, ControlError> {
+    let caller = authenticate_caller(&state, &credentials).await?;
+    let network_id = parse_network_id(&network_id_hex)?;
+    let now = state.now();
+    state
+        .inner
+        .store
+        .set_acl_rule(caller, network_id, rule, now)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_acl_rules(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Path(network_id_hex): Path<String>,
+) -> Result<Json<Vec<AclRuleDto>>, ControlError> {
+    let caller = authenticate_caller(&state, &credentials).await?;
+    let network_id = parse_network_id(&network_id_hex)?;
+    let rules = state.inner.store.list_acl_rules(caller, network_id).await?;
+    Ok(Json(rules))
+}
+
+async fn set_file_grant(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Path(network_id_hex): Path<String>,
+    Json(req): Json<FileGrantRequest>,
+) -> Result<Json<SnapshotEnvelopeDto>, ControlError> {
+    let caller = authenticate_caller(&state, &credentials).await?;
+    let network_id = parse_network_id(&network_id_hex)?;
+    let now = state.now();
+    let published = state
+        .inner
+        .store
+        .set_file_grant(caller, network_id, req, &state.inner.authority_key, now)
+        .await?;
+    counter!("ara_control_snapshots_published_total").increment(1);
+    Ok(Json(SnapshotEnvelopeDto::from_published(
+        &published,
+        state.authority_peer_id(),
+    )))
+}
+
+async fn revoke_member(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Path((network_id_hex, target_peer_hex)): Path<(String, String)>,
+) -> Result<Json<SnapshotEnvelopeDto>, ControlError> {
+    let caller = authenticate_caller(&state, &credentials).await?;
+    let network_id = parse_network_id(&network_id_hex)?;
+    let target = parse_peer_id(&target_peer_hex)?;
+    let now = state.now();
+    let published = state
+        .inner
+        .store
+        .revoke_member(caller, network_id, target, &state.inner.authority_key, now)
+        .await?;
+    counter!("ara_control_snapshots_published_total").increment(1);
+    Ok(Json(SnapshotEnvelopeDto::from_published(
+        &published,
+        state.authority_peer_id(),
+    )))
+}
+
+async fn upsert_candidates(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Path(network_id_hex): Path<String>,
+    Json(req): Json<UpsertCandidatesRequest>,
+) -> Result<Json<CandidateLeaseDto>, ControlError> {
+    let caller = authenticate_caller(&state, &credentials).await?;
+    let network_id = parse_network_id(&network_id_hex)?;
+    let now = state.now();
+    let lease = state
+        .inner
+        .store
+        .upsert_candidates(caller, network_id, req, now)
+        .await?;
+    Ok(Json(lease))
+}
+
+async fn list_candidates(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Path(network_id_hex): Path<String>,
+) -> Result<Json<Vec<CandidateLeaseDto>>, ControlError> {
+    let caller = authenticate_caller(&state, &credentials).await?;
+    let network_id = parse_network_id(&network_id_hex)?;
+    let now = state.now();
+    let list = state
+        .inner
+        .store
+        .list_candidates(caller, network_id, now)
+        .await?;
+    Ok(Json(list))
+}
+
+async fn get_directory(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+) -> Result<Json<DirectoryResponse>, ControlError> {
+    let _caller = authenticate_caller(&state, &credentials).await?;
+    let now = state.now();
+    let dir = state
+        .inner
+        .store
+        .get_directory(&state.inner.region, state.authority_peer_id(), now)
+        .await?;
+    if dir.ingresses.is_empty() && dir.relays.is_empty() {
+        tracing::debug!(error_code = ?ErrorCode::NotFound, "directory queried while empty");
+    }
+    Ok(Json(dir))
+}
