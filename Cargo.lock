@@ -160,6 +160,8 @@ dependencies = [
  "governor",
  "ipnet",
  "metrics",
+ "quinn",
+ "rustls",
  "tokio",
  "tokio-util",
  "tracing",
