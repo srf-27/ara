@@ -474,6 +474,48 @@ class WeakNetworkHarnessTests(unittest.TestCase):
                     run_matrix.main(["--dry-run", "--profile", "baseline-clean", "--out-dir", str(out_dir)])
             self.assertEqual((run_dirs[0] / "manifest.json").read_bytes(), original_bytes)
 
+    def test_direct_apply_checks_live_iface_before_any_tc_call(self) -> None:
+        bash = run_matrix.resolve_bash()
+        script = run_matrix.NETEM_SCRIPT.as_posix()
+
+        def run(path: Path, action: str, iface: str, *args: str):
+            # Git Bash on Windows splits CR/LF in native argv; expand the exact value in Bash.
+            invoke = 'exec "$BASH" "$0" "$1" --iface "$TEST_IFACE" "${@:2}"'
+            return subprocess.run(
+                [bash, "-c", invoke, script, action, *args],
+                capture_output=True, text=True, env={**env_with_fake_tc(path), "TEST_IFACE": iface},
+            )
+
+        cases = [
+            ("apply", "lo", ["--loss-pct", "1e-6"], "loopback"),
+            ("apply", "lo", ["--burst-gemodel", "0 0 0 0"], "loopback"),
+            ("apply", "lo\nveth0", ["--loss-pct", "15"], "--iface"),
+            ("clear", "veth0\r", [], "--iface"),
+            ("show", "veth\t0", [], "--iface"),
+        ]
+        for action, iface, args, error in cases:
+            with self.subTest(action=action, iface=iface, args=args), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)
+                log = path / "tc.log"
+                write_fake_tc(path, log)
+                proc = run(path, action, iface, *args)
+                self.assertEqual(proc.returncode, 2, msg=proc.stderr)
+                self.assertIn(error, proc.stderr)
+                self.assertFalse(log.exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            log = path / "tc.log"
+            write_fake_tc(path, log)
+            dry = run(path, "apply", "lo", "--loss-pct", "15", "--dry-run")
+            self.assertEqual(dry.returncode, 0, msg=dry.stderr)
+            self.assertIn("loss random 15%", dry.stdout)
+            self.assertFalse(log.exists())
+            self.assertEqual(run(path, "apply", "lo", "--delay-ms", "1", "--loss-pct", "0.0").returncode, 0)
+            self.assertEqual(run(path, "show", "lo").returncode, 0)
+            self.assertEqual(run(path, "clear", "lo").returncode, 0)
+            self.assertIn("qdisc del dev lo root", log.read_text(encoding="utf-8"))
+
     def test_live_run_requires_explicit_iface_and_rejects_loopback_loss_preflight(self) -> None:
         cases = [
             ("missing_iface", ["--profile", "baseline-clean"], "--iface is required"),
