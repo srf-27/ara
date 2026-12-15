@@ -44,8 +44,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$IFACE" ]]; then
-  echo "Error: --iface is required" >&2
+# The Python emitter passes one argument per line to mapfile.
+if [[ -z "$IFACE" || "$IFACE" == *[[:space:][:cntrl:]]* ]]; then
+  echo "Error: --iface is required and must not contain whitespace or control characters" >&2
   exit 2
 fi
 
@@ -133,6 +134,9 @@ case "$ACTION" in
     )
     if [[ -n "$BURST_GEMODEL" ]]; then
       emit_args+=("--burst-gemodel=$BURST_GEMODEL")
+    fi
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+      emit_args+=(--live)
     fi
     raw_argv="$("$PYTHON_BIN" "$RUN_MATRIX_PY" "${emit_args[@]}")"
     mapfile -t cmd <<< "$raw_argv"

@@ -45,7 +45,7 @@ pub enum PhysicalTransport {
 pub struct TransportIo {
     max_datagram_size: usize,
     datagrams: Option<mpsc::Sender<PacketBuffer>>,
-    events: mpsc::Receiver<TransportEvent>,
+    events: Option<mpsc::Receiver<TransportEvent>>,
 }
 
 impl PhysicalTransport {
@@ -73,11 +73,11 @@ impl PhysicalTransport {
 
     pub async fn next_event(&mut self) -> Option<TransportEvent> {
         let (Self::Quic(io) | Self::Tls(io)) = self;
-        io.datagrams.as_ref()?;
-        let event = io.events.recv().await;
+        let event = io.events.as_mut()?.recv().await;
         if matches!(event, None | Some(TransportEvent::Closed(_))) {
             io.datagrams = None;
-            io.events.close();
+            // Closing alone retains unreachable streams queued behind Closed.
+            io.events = None;
         }
         event
     }
@@ -100,7 +100,7 @@ impl MockTransport {
         let io = TransportIo {
             max_datagram_size,
             datagrams: Some(datagrams),
-            events: incoming,
+            events: Some(incoming),
         };
         let path = match kind {
             TransportKind::Quic => PhysicalTransport::Quic(io),

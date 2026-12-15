@@ -80,3 +80,37 @@ async fn dropping_reader_only_breaks_the_peer_writer() {
     writer.write_u8(2).await.unwrap();
     assert_eq!(peer.read_u8().await.unwrap(), 2);
 }
+
+#[tokio::test]
+async fn closed_releases_unreachable_streams_while_the_path_is_retained() {
+    for kind in [TransportKind::Quic, TransportKind::Tls] {
+        let (mut path, mut driver) = MockTransport::pair(kind, 1, 3);
+        let sent = PacketBuffer::from_static(b"x");
+        path.try_send_datagram(&sent).unwrap();
+        let (mut peer, first) = mock_stream_pair(1);
+        let (mut late_peer, late) = mock_stream_pair(1);
+        for event in [
+            TransportEvent::IncomingStream(first),
+            TransportEvent::Closed(ErrorCode::Forbidden),
+            TransportEvent::IncomingStream(late),
+        ] {
+            driver.events.try_send(event).unwrap();
+        }
+
+        let Some(TransportEvent::IncomingStream(mut stream)) = path.next_event().await else {
+            panic!("expected stream");
+        };
+        assert!(matches!(
+            path.next_event().await,
+            Some(TransportEvent::Closed(ErrorCode::Forbidden))
+        ));
+        assert_eq!(
+            late_peer.write_u8(1).await.unwrap_err().kind(),
+            ErrorKind::BrokenPipe
+        );
+        peer.write_u8(2).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 2);
+        assert_eq!(driver.sent.try_recv().unwrap(), sent);
+        assert!(path.next_event().await.is_none());
+    }
+}

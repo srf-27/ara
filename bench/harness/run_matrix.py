@@ -261,6 +261,7 @@ def emit_tc_argv_cli(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="run_matrix.py --emit-tc-argv", exit_on_error=False)
     parser.add_argument("--action", choices=("apply", "clear"), default="apply")
     parser.add_argument("--iface", required=True)
+    parser.add_argument("--live", action="store_true")
     parser.add_argument("--delay-ms", default="0")
     parser.add_argument("--jitter-ms", default="0")
     parser.add_argument("--loss-pct", default="0")
@@ -278,6 +279,8 @@ def emit_tc_argv_cli(argv: list[str]) -> int:
                 ns.rate_mbit,
                 ns.burst_gemodel or None,
             )
+            if ns.live:
+                validate_live_iface(ns.iface, [prof])
             cmd = build_tc_command(ns.iface, prof)
     except (ValueError, argparse.ArgumentError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
