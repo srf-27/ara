@@ -55,7 +55,7 @@ sudo ip netns del ara-ns-server
 
 ### 2. Single-Egress Fallback Topology
 If an environment only allows shaping a single `veth` egress interface (return leg unshaped `0ms`), you MUST double the single-sided delay to `2 * delay_ms` (`= target_rtt_ms`, e.g., `--delay-ms 80` for `loss-15-80ms-100m`).
-- **Never** run live packet-loss or burst-loss benchmarks on `lo` (loopback): every request and reply traverses `lo`'s single root qdisc twice, doubling delay *and* compounding `loss_pct` across forward data and return ACKs. `run_matrix.py` enforces this in live mode by requiring an explicit `--iface <dev>` and rejecting the entire selected matrix before any `tc` or workload call if `--iface lo` is combined with any `loss_pct > 0` or `burst_gemodel` profile.
+- **Never** run live packet-loss or burst-loss benchmarks on `lo` (loopback): every request and reply traverses `lo`'s single root qdisc twice, doubling delay *and* compounding `loss_pct` across forward data and return ACKs. `netem_apply.sh apply` rejects live loss or burst loss on `lo` before any `tc` call, but still supports `--dry-run`. `run_matrix.py` enforces this in live mode by requiring an explicit `--iface <dev>` and rejecting the entire selected matrix before any `tc` or workload call if `--iface lo` is combined with any `loss_pct > 0` or `burst_gemodel` profile.
 
 ### 3. Mandatory Pre-Benchmark RTT & Loss Calibration
 Before recording Gate 2 throughput/latency numbers, calibrate actual unloaded RTT and loss on the shaped link:
