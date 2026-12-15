@@ -1,0 +1,1312 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    str::FromStr,
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use ara_identity::DeviceKey;
+use ara_proto::{ErrorCode, PeerId};
+use ipnet::IpNet;
+
+use crate::{
+    model::{
+        AclRuleDto, BootstrapDirectoryConfig, CandidateEndpoint, CandidateLeaseDto, ControlError,
+        CreateRoomRequest, CreateRoomResponse, DEFAULT_OFFLINE_GRACE_SECS,
+        DEFAULT_ROOM_CODE_TTL_SECS, DEFAULT_SNAPSHOT_TTL_SECS, DirectoryResponse, FileGrantRequest,
+        IngressEndpoint, JoinRoomResponse, MAX_CANDIDATE_LEASE_SECS, MAX_CANDIDATES_PER_PEER,
+        MAX_ROOM_CODE_ATTEMPTS, MIN_CANDIDATE_LEASE_SECS, PublishSnapshotRequest,
+        PublishedSnapshot, RedactedRoomCode, RegisterDeviceResponse, RelayDirectoryEntry,
+        RelayInterconnectPolicy, SnapshotEnvelopeDto, SnapshotMemberInput, UpsertCandidatesRequest,
+        allocate_virtual_ip, compute_device_token, compute_room_code_mac, default_room_subnet,
+        format_virtual_ip, mint_and_verify_snapshot, parse_peer_id, random_bytes,
+        validate_peer_public_key, validate_snapshot_windows, validate_subnet, verify_device_token,
+    },
+    pg::PgStore,
+};
+
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+pub fn system_clock() -> Clock {
+    Arc::new(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    })
+}
+
+#[derive(Clone)]
+pub enum Store {
+    Memory(MemStore),
+    Postgres(PgStore),
+}
+
+impl Store {
+    pub async fn health_check(&self) -> Result<(), ControlError> {
+        match self {
+            Self::Memory(_) => Ok(()),
+            Self::Postgres(pg) => pg.health_check().await,
+        }
+    }
+
+    pub async fn seed_directory(
+        &self,
+        cfg: &BootstrapDirectoryConfig,
+        authority_id: PeerId,
+        now: u64,
+    ) -> Result<(), ControlError> {
+        match self {
+            Self::Memory(mem) => mem.seed_directory(cfg, authority_id, now),
+            Self::Postgres(pg) => pg.seed_directory(cfg, authority_id, now).await,
+        }
+    }
+
+    pub async fn register_device(
+        &self,
+        peer_id: PeerId,
+        display_name: &str,
+        presented_token: Option<&[u8]>,
+        authority_id: PeerId,
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<RegisterDeviceResponse, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.register_device(
+                peer_id,
+                display_name,
+                presented_token,
+                authority_id,
+                hmac_secret,
+                now,
+            ),
+            Self::Postgres(pg) => {
+                pg.register_device(
+                    peer_id,
+                    display_name,
+                    presented_token,
+                    authority_id,
+                    hmac_secret,
+                    now,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn authenticate_device(
+        &self,
+        peer_id: PeerId,
+        presented_token: &[u8],
+        hmac_secret: &[u8; 32],
+    ) -> Result<(), ControlError> {
+        match self {
+            Self::Memory(mem) => mem.authenticate_device(peer_id, presented_token, hmac_secret),
+            Self::Postgres(pg) => {
+                pg.authenticate_device(peer_id, presented_token, hmac_secret)
+                    .await
+            }
+        }
+    }
+
+    pub async fn create_room(
+        &self,
+        owner: PeerId,
+        req: CreateRoomRequest,
+        authority_key: &DeviceKey,
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<CreateRoomResponse, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.create_room(owner, req, authority_key, hmac_secret, now),
+            Self::Postgres(pg) => {
+                pg.create_room(owner, req, authority_key, hmac_secret, now)
+                    .await
+            }
+        }
+    }
+
+    pub async fn join_room(
+        &self,
+        peer: PeerId,
+        code: &RedactedRoomCode,
+        authority_key: &DeviceKey,
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<JoinRoomResponse, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.join_room(peer, code, authority_key, hmac_secret, now),
+            Self::Postgres(pg) => {
+                pg.join_room(peer, code, authority_key, hmac_secret, now)
+                    .await
+            }
+        }
+    }
+
+    pub async fn publish_snapshot(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: PublishSnapshotRequest,
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<PublishedSnapshot, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.publish_snapshot(caller, network_id, req, authority_key, now),
+            Self::Postgres(pg) => {
+                pg.publish_snapshot(caller, network_id, req, authority_key, now)
+                    .await
+            }
+        }
+    }
+
+    pub async fn get_latest_snapshot(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<PublishedSnapshot, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.get_latest_snapshot(caller, network_id, authority_key, now),
+            Self::Postgres(pg) => {
+                pg.get_latest_snapshot(caller, network_id, authority_key, now)
+                    .await
+            }
+        }
+    }
+
+    pub async fn set_acl_rule(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        rule: AclRuleDto,
+        now: u64,
+    ) -> Result<(), ControlError> {
+        match self {
+            Self::Memory(mem) => mem.set_acl_rule(caller, network_id, rule, now),
+            Self::Postgres(pg) => pg.set_acl_rule(caller, network_id, rule, now).await,
+        }
+    }
+
+    pub async fn list_acl_rules(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+    ) -> Result<Vec<AclRuleDto>, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.list_acl_rules(caller, network_id),
+            Self::Postgres(pg) => pg.list_acl_rules(caller, network_id).await,
+        }
+    }
+
+    pub async fn set_file_grant(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: FileGrantRequest,
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<PublishedSnapshot, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.set_file_grant(caller, network_id, req, authority_key, now),
+            Self::Postgres(pg) => {
+                pg.set_file_grant(caller, network_id, req, authority_key, now)
+                    .await
+            }
+        }
+    }
+
+    pub async fn revoke_member(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        target: PeerId,
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<PublishedSnapshot, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.revoke_member(caller, network_id, target, authority_key, now),
+            Self::Postgres(pg) => {
+                pg.revoke_member(caller, network_id, target, authority_key, now)
+                    .await
+            }
+        }
+    }
+
+    pub async fn upsert_candidates(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: UpsertCandidatesRequest,
+        now: u64,
+    ) -> Result<CandidateLeaseDto, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.upsert_candidates(caller, network_id, req, now),
+            Self::Postgres(pg) => pg.upsert_candidates(caller, network_id, req, now).await,
+        }
+    }
+
+    pub async fn list_candidates(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        now: u64,
+    ) -> Result<Vec<CandidateLeaseDto>, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.list_candidates(caller, network_id, now),
+            Self::Postgres(pg) => pg.list_candidates(caller, network_id, now).await,
+        }
+    }
+
+    pub async fn get_directory(
+        &self,
+        local_region: &str,
+        authority_id: PeerId,
+        now: u64,
+    ) -> Result<DirectoryResponse, ControlError> {
+        match self {
+            Self::Memory(mem) => Ok(mem.get_directory(local_region, authority_id, now)),
+            Self::Postgres(pg) => pg.get_directory(local_region, authority_id, now).await,
+        }
+    }
+}
+
+pub(crate) fn validate_display_name(name: &str) -> Result<&str, ControlError> {
+    let trimmed = name.trim();
+    if trimmed.chars().count() > 128 {
+        return Err(ControlError::bad_request(
+            ErrorCode::InvalidLength,
+            "display_name exceeds 128 characters",
+        ));
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn validate_room_name(name: &str) -> Result<&str, ControlError> {
+    let trimmed = name.trim();
+    let len = trimmed.chars().count();
+    if !(1..=128).contains(&len) {
+        return Err(ControlError::bad_request(
+            ErrorCode::InvalidLength,
+            "room_name must be 1..=128 characters",
+        ));
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn validate_candidates_req(req: &UpsertCandidatesRequest) -> Result<(), ControlError> {
+    if !(MIN_CANDIDATE_LEASE_SECS..=MAX_CANDIDATE_LEASE_SECS).contains(&req.ttl_secs) {
+        return Err(ControlError::bad_request(
+            ErrorCode::InvalidFrame,
+            "candidate lease ttl_secs must be in [5, 120]",
+        ));
+    }
+    if req.candidates.is_empty() || req.candidates.len() > MAX_CANDIDATES_PER_PEER {
+        return Err(ControlError::bad_request(
+            ErrorCode::InvalidLength,
+            "candidates count must be in [1, 16]",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+pub struct MemStore {
+    // Purely synchronous guard; NEVER held across an `.await` boundary.
+    inner: Arc<Mutex<MemInner>>,
+}
+
+#[derive(Default)]
+struct MemInner {
+    devices: HashMap<PeerId, DeviceRow>,
+    rooms: HashMap<[u8; 16], RoomRow>,
+    room_code_index: HashMap<[u8; 16], [u8; 16]>,
+    ingresses: BTreeMap<String, IngressEndpoint>,
+    relays: BTreeMap<String, RelayRecord>,
+    // Retired relay keys cannot be recycled as client identities.
+    reserved_relay_ids: HashSet<PeerId>,
+    interconnects: BTreeMap<(String, String), RelayInterconnectPolicy>,
+}
+
+struct DeviceRow {
+    credential_nonce: [u8; 16],
+    display_name: String,
+    registered_at_unix_secs: u64,
+    revoked_at_unix_secs: Option<u64>,
+}
+
+struct RoomRow {
+    room_name: String,
+    owner_peer_id: PeerId,
+    room_code_mac: [u8; 16],
+    room_code_expires_at_unix_secs: u64,
+    subnet: IpNet,
+    next_host_offset: u64,
+    snapshot_version: u64,
+    snapshot_ttl_secs: u64,
+    offline_grace_secs: u64,
+    members: HashMap<PeerId, MemberRow>,
+    acl_rules: BTreeMap<([u8; 32], [u8; 32]), bool>,
+    latest_snapshot: PublishedSnapshot,
+    candidates: HashMap<PeerId, CandidateLeaseRow>,
+}
+
+#[derive(Clone)]
+struct MemberRow {
+    role: &'static str,
+    virtual_ip: Vec<u8>,
+    allow_files: bool,
+    file_grant_expires_at_unix_secs: Option<u64>,
+    revoked_at_unix_secs: Option<u64>,
+}
+
+#[derive(Clone)]
+struct CandidateLeaseRow {
+    generation: u64,
+    candidates: Vec<CandidateEndpoint>,
+    lease_expires_at_unix_secs: u64,
+}
+
+#[derive(Clone)]
+struct RelayRecord {
+    peer_id: PeerId,
+    entry: RelayDirectoryEntry,
+}
+
+impl RoomRow {
+    fn ensure_active_member(&self, caller: PeerId) -> Result<&MemberRow, ControlError> {
+        let member = self
+            .members
+            .get(&caller)
+            .ok_or_else(|| ControlError::forbidden("caller is not a member of this room"))?;
+        if member.revoked_at_unix_secs.is_some() {
+            return Err(ControlError::forbidden("member access has been revoked"));
+        }
+        Ok(member)
+    }
+
+    fn ensure_owner(&self, caller: PeerId) -> Result<(), ControlError> {
+        let member = self.ensure_active_member(caller)?;
+        if member.role != "owner" || self.owner_peer_id != caller {
+            return Err(ControlError::forbidden("room owner privilege required"));
+        }
+        Ok(())
+    }
+
+    fn active_member_inputs(
+        &self,
+        devices: &HashMap<PeerId, DeviceRow>,
+    ) -> Vec<SnapshotMemberInput> {
+        self.members
+            .iter()
+            .filter(|(peer, member)| {
+                member.revoked_at_unix_secs.is_none()
+                    && devices
+                        .get(peer)
+                        .is_some_and(|d| d.revoked_at_unix_secs.is_none())
+            })
+            .map(|(peer_id, m)| SnapshotMemberInput {
+                peer_id: *peer_id,
+                virtual_ip: m.virtual_ip.clone(),
+                allow_files: m.allow_files,
+                file_grant_expires_at_unix_secs: m.file_grant_expires_at_unix_secs,
+            })
+            .collect()
+    }
+
+    fn refresh_if_stale(
+        &mut self,
+        devices: &HashMap<PeerId, DeviceRow>,
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<(), ControlError> {
+        if let Some(next) = self.latest_snapshot.refresh_if_stale(
+            authority_key,
+            now,
+            (self.snapshot_ttl_secs, self.offline_grace_secs),
+            self.active_member_inputs(devices),
+        )? {
+            self.snapshot_version = next.version;
+            self.latest_snapshot = next;
+        }
+        Ok(())
+    }
+}
+
+impl MemStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, MemInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn seed_directory(
+        &self,
+        cfg: &BootstrapDirectoryConfig,
+        authority_id: PeerId,
+        _now: u64,
+    ) -> Result<(), ControlError> {
+        let mut validated_relays = Vec::with_capacity(cfg.relays.len());
+        for relay in &cfg.relays {
+            let pid = parse_peer_id(&relay.peer_id)?;
+            validate_peer_public_key(pid, authority_id)?;
+            if relay.capacity_mbps <= 0 {
+                return Err(ControlError::bad_request(
+                    ErrorCode::InvalidFrame,
+                    "relay capacity_mbps must be positive",
+                ));
+            }
+            validated_relays.push((
+                relay.relay_id.clone(),
+                RelayRecord {
+                    peer_id: pid,
+                    entry: relay.clone(),
+                },
+            ));
+        }
+        for policy in &cfg.interconnect_policies {
+            if policy.src_relay_id == policy.dst_relay_id || policy.max_bandwidth_mbps <= 0 {
+                return Err(ControlError::bad_request(
+                    ErrorCode::InvalidFrame,
+                    "invalid relay interconnect policy",
+                ));
+            }
+        }
+
+        let mut guard = self.lock();
+        let mut staged = guard.relays.clone();
+        for (id, rec) in validated_relays {
+            if guard.devices.contains_key(&rec.peer_id)
+                || staged.values().any(|existing| {
+                    existing.peer_id == rec.peer_id && existing.entry.relay_id != id
+                })
+            {
+                return Err(ControlError::forbidden(
+                    "duplicate or device-claimed relay peer_id",
+                ));
+            }
+            staged.insert(id, rec);
+        }
+        for policy in &cfg.interconnect_policies {
+            if !staged.contains_key(&policy.src_relay_id)
+                || !staged.contains_key(&policy.dst_relay_id)
+            {
+                return Err(ControlError::not_found(
+                    "interconnect policy references unknown relay_id",
+                ));
+            }
+        }
+        // Commit only after all references and cross-role constraints succeeded.
+        for ingress in &cfg.ingresses {
+            guard
+                .ingresses
+                .insert(ingress.ingress_id.clone(), ingress.clone());
+        }
+        guard
+            .reserved_relay_ids
+            .extend(staged.values().map(|r| r.peer_id));
+        guard.relays = staged;
+        for policy in &cfg.interconnect_policies {
+            guard.interconnects.insert(
+                (policy.src_relay_id.clone(), policy.dst_relay_id.clone()),
+                policy.clone(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn register_device(
+        &self,
+        peer_id: PeerId,
+        display_name: &str,
+        presented_token: Option<&[u8]>,
+        authority_id: PeerId,
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<RegisterDeviceResponse, ControlError> {
+        validate_peer_public_key(peer_id, authority_id)?;
+        let display_name = validate_display_name(display_name)?.to_owned();
+
+        let mut guard = self.lock();
+        if guard.reserved_relay_ids.contains(&peer_id) {
+            return Err(ControlError::forbidden(
+                "relay node peer_id cannot be registered as a client device",
+            ));
+        }
+        if let Some(existing) = guard.devices.get_mut(&peer_id) {
+            if existing.revoked_at_unix_secs.is_some() {
+                return Err(ControlError::forbidden("device identity is revoked"));
+            }
+            let Some(tag) = presented_token else {
+                return Err(ControlError::forbidden(
+                    "peer_id already registered; valid bearer token required",
+                ));
+            };
+            verify_device_token(hmac_secret, peer_id, &existing.credential_nonce, tag)?;
+            existing.display_name = display_name;
+            let token = compute_device_token(hmac_secret, peer_id, &existing.credential_nonce);
+            return Ok(RegisterDeviceResponse {
+                peer_id: hex::encode(peer_id.0),
+                auth_token: hex::encode(token),
+                authority_peer_id: hex::encode(authority_id.0),
+                registered_at_unix_secs: existing.registered_at_unix_secs,
+            });
+        }
+
+        let nonce = random_bytes::<16>()?;
+        let token = compute_device_token(hmac_secret, peer_id, &nonce);
+        guard.devices.insert(
+            peer_id,
+            DeviceRow {
+                credential_nonce: nonce,
+                display_name,
+                registered_at_unix_secs: now,
+                revoked_at_unix_secs: None,
+            },
+        );
+        Ok(RegisterDeviceResponse {
+            peer_id: hex::encode(peer_id.0),
+            auth_token: hex::encode(token),
+            authority_peer_id: hex::encode(authority_id.0),
+            registered_at_unix_secs: now,
+        })
+    }
+
+    pub fn authenticate_device(
+        &self,
+        peer_id: PeerId,
+        presented_token: &[u8],
+        hmac_secret: &[u8; 32],
+    ) -> Result<(), ControlError> {
+        let guard = self.lock();
+        let row = guard
+            .devices
+            .get(&peer_id)
+            .ok_or_else(|| ControlError::unauthenticated("unknown device peer_id"))?;
+        if row.revoked_at_unix_secs.is_some() {
+            return Err(ControlError::forbidden("device identity is revoked"));
+        }
+        verify_device_token(hmac_secret, peer_id, &row.credential_nonce, presented_token)
+    }
+
+    pub fn create_room(
+        &self,
+        owner: PeerId,
+        req: CreateRoomRequest,
+        authority_key: &DeviceKey,
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<CreateRoomResponse, ControlError> {
+        let room_name = validate_room_name(&req.room_name)?.to_owned();
+        let ttl_secs = req.snapshot_ttl_secs.unwrap_or(DEFAULT_SNAPSHOT_TTL_SECS);
+        let grace_secs = req.offline_grace_secs.unwrap_or(DEFAULT_OFFLINE_GRACE_SECS);
+        validate_snapshot_windows(ttl_secs, grace_secs)?;
+        let code_ttl = req
+            .room_code_ttl_secs
+            .unwrap_or(DEFAULT_ROOM_CODE_TTL_SECS)
+            .clamp(30, 86_400);
+
+        let network_id = random_bytes::<16>()?;
+        let subnet = match &req.subnet_cidr {
+            Some(raw) => {
+                let parsed = IpNet::from_str(raw.trim()).map_err(|_| {
+                    ControlError::bad_request(ErrorCode::InvalidFrame, "invalid subnet_cidr")
+                })?;
+                validate_subnet(parsed)?
+            }
+            None => default_room_subnet(&network_id),
+        };
+
+        let mut guard = self.lock();
+        if guard
+            .devices
+            .get(&owner)
+            .is_none_or(|d| d.revoked_at_unix_secs.is_some())
+        {
+            return Err(ControlError::forbidden("owner device is not active"));
+        }
+
+        let mut found_code = None;
+        for _ in 0..MAX_ROOM_CODE_ATTEMPTS {
+            let candidate = RedactedRoomCode::generate()?;
+            let mac = compute_room_code_mac(hmac_secret, &candidate);
+            let expired_holder = guard
+                .room_code_index
+                .get(&mac)
+                .and_then(|nid| guard.rooms.get(nid))
+                .is_some_and(|r| r.room_code_expires_at_unix_secs <= now);
+            if expired_holder || !guard.room_code_index.contains_key(&mac) {
+                found_code = Some((candidate, mac));
+                break;
+            }
+        }
+        let (code, code_mac) = found_code.ok_or_else(|| {
+            ControlError::busy(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "room code allocation saturated",
+            )
+        })?;
+
+        let occupied = HashSet::new();
+        let (owner_ip, next_offset) = allocate_virtual_ip(subnet, 1, &occupied)?;
+        let owner_ip_str = format_virtual_ip(&owner_ip)?.to_string();
+
+        let published = mint_and_verify_snapshot(
+            authority_key,
+            network_id,
+            (0, 1),
+            now,
+            (ttl_secs, grace_secs),
+            vec![SnapshotMemberInput {
+                peer_id: owner,
+                virtual_ip: owner_ip.clone(),
+                allow_files: false,
+                file_grant_expires_at_unix_secs: None,
+            }],
+        )?;
+
+        let mut members = HashMap::new();
+        members.insert(
+            owner,
+            MemberRow {
+                role: "owner",
+                virtual_ip: owner_ip,
+                allow_files: false,
+                file_grant_expires_at_unix_secs: None,
+                revoked_at_unix_secs: None,
+            },
+        );
+        let code_expires = now.checked_add(code_ttl).ok_or_else(|| {
+            ControlError::bad_request(ErrorCode::InvalidFrame, "timestamp overflow")
+        })?;
+        guard.room_code_index.insert(code_mac, network_id);
+        guard.rooms.insert(
+            network_id,
+            RoomRow {
+                room_name: room_name.clone(),
+                owner_peer_id: owner,
+                room_code_mac: code_mac,
+                room_code_expires_at_unix_secs: code_expires,
+                subnet,
+                next_host_offset: next_offset,
+                snapshot_version: 1,
+                snapshot_ttl_secs: ttl_secs,
+                offline_grace_secs: grace_secs,
+                members,
+                acl_rules: BTreeMap::new(),
+                latest_snapshot: published.clone(),
+                candidates: HashMap::new(),
+            },
+        );
+
+        Ok(CreateRoomResponse {
+            network_id: hex::encode(network_id),
+            room_name,
+            room_code: code.expose_once().to_owned(),
+            room_code_expires_at_unix_secs: code_expires,
+            subnet_cidr: subnet.to_string(),
+            virtual_ip: owner_ip_str,
+            snapshot: SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id()),
+        })
+    }
+
+    pub fn join_room(
+        &self,
+        peer: PeerId,
+        code: &RedactedRoomCode,
+        authority_key: &DeviceKey,
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<JoinRoomResponse, ControlError> {
+        let code_mac = compute_room_code_mac(hmac_secret, code);
+        let mut guard = self.lock();
+        if guard
+            .devices
+            .get(&peer)
+            .is_none_or(|d| d.revoked_at_unix_secs.is_some())
+        {
+            return Err(ControlError::forbidden("joining device is not active"));
+        }
+
+        let network_id = *guard
+            .room_code_index
+            .get(&code_mac)
+            .ok_or_else(|| ControlError::not_found("invalid or expired room code"))?;
+        let MemInner { devices, rooms, .. } = &mut *guard;
+        let room = rooms
+            .get_mut(&network_id)
+            .ok_or_else(|| ControlError::not_found("invalid or expired room code"))?;
+
+        if room.room_code_expires_at_unix_secs <= now || room.room_code_mac != code_mac {
+            return Err(ControlError::expired("room join code expired"));
+        }
+
+        if let Some(existing) = room.members.get(&peer) {
+            if existing.revoked_at_unix_secs.is_some() {
+                return Err(ControlError::forbidden("member has been revoked from room"));
+            }
+            let ip_str = format_virtual_ip(&existing.virtual_ip)?.to_string();
+            room.refresh_if_stale(devices, authority_key, now)?;
+            return Ok(JoinRoomResponse {
+                network_id: hex::encode(network_id),
+                room_name: room.room_name.clone(),
+                virtual_ip: ip_str,
+                snapshot: SnapshotEnvelopeDto::from_published(
+                    &room.latest_snapshot,
+                    authority_key.peer_id(),
+                ),
+            });
+        }
+
+        let occupied: HashSet<Vec<u8>> = room
+            .members
+            .values()
+            .map(|m| m.virtual_ip.clone())
+            .collect();
+        let (assigned_ip, next_offset) =
+            allocate_virtual_ip(room.subnet, room.next_host_offset, &occupied)?;
+        let assigned_ip_str = format_virtual_ip(&assigned_ip)?.to_string();
+
+        let mut inputs = room.active_member_inputs(devices);
+        inputs.push(SnapshotMemberInput {
+            peer_id: peer,
+            virtual_ip: assigned_ip.clone(),
+            allow_files: false,
+            file_grant_expires_at_unix_secs: None,
+        });
+
+        let next_ver = room
+            .snapshot_version
+            .checked_add(1)
+            .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+        let published = mint_and_verify_snapshot(
+            authority_key,
+            network_id,
+            (room.snapshot_version, next_ver),
+            now,
+            (room.snapshot_ttl_secs, room.offline_grace_secs),
+            inputs,
+        )?;
+
+        room.next_host_offset = next_offset;
+        room.members.insert(
+            peer,
+            MemberRow {
+                role: "member",
+                virtual_ip: assigned_ip,
+                allow_files: false,
+                file_grant_expires_at_unix_secs: None,
+                revoked_at_unix_secs: None,
+            },
+        );
+        room.snapshot_version = next_ver;
+        room.latest_snapshot = published.clone();
+
+        Ok(JoinRoomResponse {
+            network_id: hex::encode(network_id),
+            room_name: room.room_name.clone(),
+            virtual_ip: assigned_ip_str,
+            snapshot: SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id()),
+        })
+    }
+
+    pub fn publish_snapshot(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: PublishSnapshotRequest,
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<PublishedSnapshot, ControlError> {
+        let mut guard = self.lock();
+        let MemInner { devices, rooms, .. } = &mut *guard;
+        let room = rooms
+            .get_mut(&network_id)
+            .ok_or_else(|| ControlError::not_found("room not found"))?;
+        room.ensure_active_member(caller)?;
+
+        // Explicit version jumps or TTL/grace overrides require room owner; regular members may only refresh (+1).
+        if (req.version.is_some()
+            || req.snapshot_ttl_secs.is_some()
+            || req.offline_grace_secs.is_some())
+            && room.owner_peer_id != caller
+        {
+            return Err(ControlError::forbidden(
+                "only room owner may specify explicit version or override ttl/grace",
+            ));
+        }
+
+        let ttl = req.snapshot_ttl_secs.unwrap_or(room.snapshot_ttl_secs);
+        let grace = req.offline_grace_secs.unwrap_or(room.offline_grace_secs);
+        validate_snapshot_windows(ttl, grace)?;
+
+        let prev_version = room.snapshot_version;
+        let default_next = prev_version
+            .checked_add(1)
+            .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+        let target_version = req.version.unwrap_or(default_next);
+        if target_version <= prev_version {
+            return Err(ControlError::rollback(
+                "snapshot version must strictly increase",
+            ));
+        }
+
+        let published = mint_and_verify_snapshot(
+            authority_key,
+            network_id,
+            (prev_version, target_version),
+            now,
+            (ttl, grace),
+            room.active_member_inputs(devices),
+        )?;
+
+        room.snapshot_ttl_secs = ttl;
+        room.offline_grace_secs = grace;
+        room.snapshot_version = target_version;
+        room.latest_snapshot = published.clone();
+        Ok(published)
+    }
+
+    pub fn get_latest_snapshot(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<PublishedSnapshot, ControlError> {
+        let mut guard = self.lock();
+        let MemInner { devices, rooms, .. } = &mut *guard;
+        if devices
+            .get(&caller)
+            .is_none_or(|d| d.revoked_at_unix_secs.is_some())
+        {
+            return Err(ControlError::forbidden("device is not active"));
+        }
+        let room = rooms
+            .get_mut(&network_id)
+            .ok_or_else(|| ControlError::not_found("room not found"))?;
+        room.ensure_active_member(caller)?;
+
+        if room.latest_snapshot.expires_at_unix_secs <= now {
+            return Err(ControlError::expired(
+                "offline authorization window expired; refresh snapshot required",
+            ));
+        }
+        room.refresh_if_stale(devices, authority_key, now)?;
+        Ok(room.latest_snapshot.clone())
+    }
+
+    pub fn set_acl_rule(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        rule: AclRuleDto,
+        _now: u64,
+    ) -> Result<(), ControlError> {
+        let src = parse_peer_id(&rule.src_peer_id)?;
+        let dst = parse_peer_id(&rule.dst_peer_id)?;
+        if src == dst {
+            return Err(ControlError::bad_request(
+                ErrorCode::InvalidFrame,
+                "acl src_peer_id and dst_peer_id must differ",
+            ));
+        }
+
+        let mut guard = self.lock();
+        let room = guard
+            .rooms
+            .get_mut(&network_id)
+            .ok_or_else(|| ControlError::not_found("room not found"))?;
+        room.ensure_owner(caller)?;
+        room.ensure_active_member(src)?;
+        room.ensure_active_member(dst)?;
+        room.acl_rules.insert((src.0, dst.0), rule.allow_network);
+        Ok(())
+    }
+
+    pub fn list_acl_rules(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+    ) -> Result<Vec<AclRuleDto>, ControlError> {
+        let guard = self.lock();
+        let room = guard
+            .rooms
+            .get(&network_id)
+            .ok_or_else(|| ControlError::not_found("room not found"))?;
+        room.ensure_active_member(caller)?;
+        Ok(room
+            .acl_rules
+            .iter()
+            .map(|((src, dst), allow)| AclRuleDto {
+                src_peer_id: hex::encode(src),
+                dst_peer_id: hex::encode(dst),
+                allow_network: *allow,
+            })
+            .collect())
+    }
+
+    pub fn set_file_grant(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: FileGrantRequest,
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<PublishedSnapshot, ControlError> {
+        let target = parse_peer_id(&req.target_peer_id)?;
+        if req.allow_files && req.expires_at_unix_secs.is_some_and(|exp| exp <= now) {
+            return Err(ControlError::expired(
+                "file grant expires_at_unix_secs must be in the future",
+            ));
+        }
+
+        let mut guard = self.lock();
+        let MemInner { devices, rooms, .. } = &mut *guard;
+        let room = rooms
+            .get_mut(&network_id)
+            .ok_or_else(|| ControlError::not_found("room not found"))?;
+        room.ensure_owner(caller)?;
+
+        room.ensure_active_member(target)?;
+        let mut inputs = room.active_member_inputs(devices);
+        let candidate = inputs
+            .iter_mut()
+            .find(|row| row.peer_id == target)
+            .ok_or_else(|| ControlError::not_found("target member not found"))?;
+        candidate.allow_files = req.allow_files;
+        candidate.file_grant_expires_at_unix_secs = req.expires_at_unix_secs;
+
+        let next_ver = room
+            .snapshot_version
+            .checked_add(1)
+            .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+        let published = mint_and_verify_snapshot(
+            authority_key,
+            network_id,
+            (room.snapshot_version, next_ver),
+            now,
+            (room.snapshot_ttl_secs, room.offline_grace_secs),
+            inputs,
+        )?;
+        let member = room
+            .members
+            .get_mut(&target)
+            .expect("active member under the same lock");
+        member.allow_files = req.allow_files;
+        member.file_grant_expires_at_unix_secs = req.expires_at_unix_secs;
+        room.snapshot_version = next_ver;
+        room.latest_snapshot = published.clone();
+        Ok(published)
+    }
+
+    pub fn revoke_member(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        target: PeerId,
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<PublishedSnapshot, ControlError> {
+        let mut guard = self.lock();
+        let MemInner { devices, rooms, .. } = &mut *guard;
+        let room = rooms
+            .get_mut(&network_id)
+            .ok_or_else(|| ControlError::not_found("room not found"))?;
+        room.ensure_owner(caller)?;
+        if target == room.owner_peer_id {
+            return Err(ControlError::forbidden("room owner cannot be revoked"));
+        }
+
+        room.ensure_active_member(target)?;
+        let mut inputs = room.active_member_inputs(devices);
+        inputs.retain(|row| row.peer_id != target);
+
+        let next_ver = room
+            .snapshot_version
+            .checked_add(1)
+            .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+        let published = mint_and_verify_snapshot(
+            authority_key,
+            network_id,
+            (room.snapshot_version, next_ver),
+            now,
+            (room.snapshot_ttl_secs, room.offline_grace_secs),
+            inputs,
+        )?;
+        let member = room
+            .members
+            .get_mut(&target)
+            .expect("active member under the same lock");
+        member.revoked_at_unix_secs = Some(now);
+        member.allow_files = false;
+        member.file_grant_expires_at_unix_secs = None;
+        room.candidates.remove(&target);
+        room.snapshot_version = next_ver;
+        room.latest_snapshot = published.clone();
+        Ok(published)
+    }
+
+    pub fn upsert_candidates(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: UpsertCandidatesRequest,
+        now: u64,
+    ) -> Result<CandidateLeaseDto, ControlError> {
+        validate_candidates_req(&req)?;
+        let mut guard = self.lock();
+        let room = guard
+            .rooms
+            .get_mut(&network_id)
+            .ok_or_else(|| ControlError::not_found("room not found"))?;
+        room.ensure_active_member(caller)?;
+
+        if let Some(existing) = room.candidates.get(&caller)
+            && existing.lease_expires_at_unix_secs > now
+            && req.generation < existing.generation
+        {
+            return Err(ControlError::rollback(
+                "candidate lease generation cannot move backwards while active",
+            ));
+        }
+
+        let expires = now + req.ttl_secs;
+        let row = CandidateLeaseRow {
+            generation: req.generation,
+            candidates: req.candidates.clone(),
+            lease_expires_at_unix_secs: expires,
+        };
+        room.candidates.insert(caller, row);
+        Ok(CandidateLeaseDto {
+            peer_id: hex::encode(caller.0),
+            generation: req.generation,
+            lease_expires_at_unix_secs: expires,
+            candidates: req.candidates,
+        })
+    }
+
+    pub fn list_candidates(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        now: u64,
+    ) -> Result<Vec<CandidateLeaseDto>, ControlError> {
+        let mut guard = self.lock();
+        let room = guard
+            .rooms
+            .get_mut(&network_id)
+            .ok_or_else(|| ControlError::not_found("room not found"))?;
+        room.ensure_active_member(caller)?;
+        room.candidates
+            .retain(|_, lease| lease.lease_expires_at_unix_secs > now);
+
+        let mut out: Vec<CandidateLeaseDto> = room
+            .candidates
+            .iter()
+            .filter(|(peer, _)| {
+                room.members
+                    .get(peer)
+                    .is_some_and(|m| m.revoked_at_unix_secs.is_none())
+                    && (**peer == caller
+                        || room
+                            .acl_rules
+                            .get(&(caller.0, peer.0))
+                            .copied()
+                            .unwrap_or(true)
+                            && room
+                                .acl_rules
+                                .get(&(peer.0, caller.0))
+                                .copied()
+                                .unwrap_or(true))
+            })
+            .map(|(peer, lease)| CandidateLeaseDto {
+                peer_id: hex::encode(peer.0),
+                generation: lease.generation,
+                lease_expires_at_unix_secs: lease.lease_expires_at_unix_secs,
+                candidates: lease.candidates.clone(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+        Ok(out)
+    }
+
+    pub fn get_directory(
+        &self,
+        local_region: &str,
+        authority_id: PeerId,
+        now: u64,
+    ) -> DirectoryResponse {
+        let guard = self.lock();
+        let mut ingresses: Vec<IngressEndpoint> = guard
+            .ingresses
+            .values()
+            .filter(|i| i.healthy)
+            .cloned()
+            .collect();
+        ingresses.sort_by(|a, b| {
+            let a_local = a.region == local_region;
+            let b_local = b.region == local_region;
+            b_local
+                .cmp(&a_local)
+                .then_with(|| a.priority.cmp(&b.priority))
+                .then_with(|| a.ingress_id.cmp(&b.ingress_id))
+        });
+
+        let active_relay_ids: HashSet<&str> = guard
+            .relays
+            .values()
+            .filter(|r| r.entry.healthy && r.entry.lease_expires_at_unix_secs > now)
+            .map(|r| r.entry.relay_id.as_str())
+            .collect();
+
+        let mut relays: Vec<RelayDirectoryEntry> = guard
+            .relays
+            .values()
+            .filter(|r| active_relay_ids.contains(r.entry.relay_id.as_str()))
+            .map(|r| r.entry.clone())
+            .collect();
+        relays.sort_by(|a, b| {
+            let a_local = a.region == local_region;
+            let b_local = b.region == local_region;
+            b_local
+                .cmp(&a_local)
+                .then_with(|| a.relay_id.cmp(&b.relay_id))
+        });
+
+        let interconnect_policies: Vec<RelayInterconnectPolicy> = guard
+            .interconnects
+            .values()
+            .filter(|p| {
+                p.enabled
+                    && active_relay_ids.contains(p.src_relay_id.as_str())
+                    && active_relay_ids.contains(p.dst_relay_id.as_str())
+            })
+            .cloned()
+            .collect();
+
+        DirectoryResponse {
+            region: local_region.to_owned(),
+            authority_peer_id: hex::encode(authority_id.0),
+            ingresses,
+            relays,
+            interconnect_policies,
+        }
+    }
+}
+
+#[test]
+fn revoked_device_never_reappears_on_latest_or_repeat_join() {
+    use ara_identity::SnapshotVerifier;
+    use std::{sync::Barrier, thread};
+
+    let auth = DeviceKey::from_seed(&[99; 32]);
+    let secret = &[42; 32];
+    let now = 100;
+    let store = MemStore::new();
+    let register = |seed| {
+        let id = DeviceKey::from_seed(&[seed; 32]).peer_id();
+        store
+            .register_device(id, "device", None, auth.peer_id(), secret, now)
+            .unwrap();
+        id
+    };
+    let owner = register(1);
+    let reader = register(2);
+    let room = store
+        .create_room(
+            owner,
+            CreateRoomRequest {
+                room_name: "revocation".into(),
+                subnet_cidr: Some("100.64.100.0/28".into()),
+                snapshot_ttl_secs: None,
+                offline_grace_secs: None,
+                room_code_ttl_secs: None,
+            },
+            &auth,
+            secret,
+            now,
+        )
+        .unwrap();
+    let net = crate::model::parse_network_id(&room.network_id).unwrap();
+    let code = RedactedRoomCode::parse(room.room_code).unwrap();
+    let join = || store.join_room(reader, &code, &auth, secret, now);
+    let latest = || store.get_latest_snapshot(reader, net, &auth, now);
+    let reader_ip = join().unwrap().virtual_ip;
+    for seed in 3..=5 {
+        let revoked = register(seed);
+        let old = store
+            .join_room(revoked, &code, &auth, secret, now)
+            .unwrap()
+            .snapshot;
+        store
+            .lock()
+            .devices
+            .get_mut(&revoked)
+            .unwrap()
+            .revoked_at_unix_secs = Some(now);
+        if seed == 5 {
+            // A failed C1 verification or failed re-sign must never commit or serve stale state.
+            let wrong = DeviceKey::from_seed(&[55; 32]);
+            assert!(store.join_room(reader, &code, &wrong, secret, now).is_err());
+            assert!(store.get_latest_snapshot(reader, net, &wrong, now).is_err());
+            assert_eq!(store.lock().rooms[&net].snapshot_version, old.version);
+            store.lock().rooms.get_mut(&net).unwrap().snapshot_ttl_secs = 0;
+            assert!(latest().is_err());
+            assert!(join().is_err());
+            let mut guard = store.lock();
+            let row = guard.rooms.get_mut(&net).unwrap();
+            assert_eq!(row.snapshot_version, old.version);
+            assert_eq!(
+                hex::encode(&row.latest_snapshot.encoded_frame),
+                old.signed_snapshot_hex
+            );
+            row.snapshot_ttl_secs = DEFAULT_SNAPSHOT_TTL_SECS;
+        }
+        let (snap, repeat) = match seed {
+            3 => (latest().unwrap(), join().unwrap()),
+            4 => {
+                let repeat = join().unwrap();
+                (latest().unwrap(), repeat)
+            }
+            _ => {
+                let start = Barrier::new(2);
+                thread::scope(|scope| {
+                    let pending = scope.spawn(|| {
+                        start.wait();
+                        join().unwrap()
+                    });
+                    start.wait();
+                    (latest().unwrap(), pending.join().unwrap())
+                })
+            }
+        };
+        assert_eq!(snap.version, old.version + 1);
+        assert_eq!(
+            store
+                .get_latest_snapshot(revoked, net, &auth, now)
+                .unwrap_err()
+                .code,
+            ErrorCode::Forbidden
+        );
+        assert_eq!(repeat.virtual_ip, reader_ip);
+        assert_eq!(repeat.snapshot.version, snap.version);
+        assert_eq!(
+            repeat.snapshot.signed_snapshot_hex,
+            hex::encode(&snap.encoded_frame)
+        );
+        let mut verifier = SnapshotVerifier::new(auth.peer_id(), net, old.version).unwrap();
+        let members = &verifier.apply(&snap.signed, now).unwrap().members;
+        assert_eq!(members.len(), 2);
+        assert!(
+            members
+                .iter()
+                .all(|m| m.peer_id[..] == owner.0 || m.peer_id[..] == reader.0)
+        );
+    }
+}
