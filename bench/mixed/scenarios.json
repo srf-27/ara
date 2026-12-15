@@ -1,0 +1,31 @@
+{
+  "schema": "s2-3b-offline-v1",
+  "game_hz": 60,
+  "game_body_bytes": 150,
+  "overlay_bytes": 16,
+  "deadline_ns": 20000000,
+  "profiles": {
+    "normal": {
+      "network": "pending calibrated normal profile",
+      "arms": ["game_only", "single", "dual", "file_reference", "file_only"]
+    },
+    "weak": {
+      "network": "pending calibrated weak profile",
+      "arms": ["game_only", "single", "dual", "file_reference", "file_only"]
+    },
+    "independent": {
+      "direct_rtt_ms": 30, "relay_rtt_ms": 45,
+      "forward_loss_bp": [2000, 100], "correlation": "independent",
+      "arms": ["dual", "duplicate"]
+    },
+    "shared": {
+      "direct_rtt_ms": 30, "relay_rtt_ms": 45,
+      "forward_loss_bp": [2000, 2000], "correlation": "same forward drop event",
+      "arms": ["dual", "duplicate"]
+    },
+    "step": {
+      "shared_mbps": [100, 10],
+      "arms": ["dual"]
+    }
+  }
+}
