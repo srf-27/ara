@@ -55,7 +55,7 @@ export function App() {
         </div>
       </aside>
 
-      <main>
+      <main aria-label="Ara Desktop">
         <header>
           <h1>{pages[page]}</h1>
           <label className="mock">本地模拟
