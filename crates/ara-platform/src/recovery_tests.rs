@@ -4,6 +4,8 @@ use tokio::sync::broadcast;
 
 struct TestTable {
     events: broadcast::Sender<RecoveryEvent>,
+    source: Cell<Option<RecoveryWatermark>>,
+    watermark_error: Cell<Option<ErrorKind>>,
     state: RouteSnapshot,
     writes: usize,
     on_write: fn(&mut Self),
@@ -11,7 +13,36 @@ struct TestTable {
     announce_during_read: bool,
 }
 
+impl TestTable {
+    fn advance(&self, mut mark: RecoveryWatermark) -> NonZeroU64 {
+        mark.version = id(mark.version.get().checked_add(1).unwrap());
+        self.source.set(Some(mark));
+        mark.version
+    }
+}
+
 impl RouteTable for TestTable {
+    fn recovery_watermark(&self) -> io::Result<Option<RecoveryWatermark>> {
+        self.watermark_error
+            .get()
+            .map_or_else(|| Ok(self.source.get()), |kind| Err(kind.into()))
+    }
+
+    fn compare_apply_at(
+        &mut self,
+        mark: RecoveryWatermark,
+        expected: &RouteSnapshot,
+        add: &[IpNet],
+        remove: &[IpNet],
+    ) -> io::Result<NonZeroU64> {
+        if self.source.get() != Some(mark) {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let version = self.advance(mark);
+        self.compare_apply(expected, mark.latest, add, remove)?;
+        Ok(version)
+    }
+
     fn observe_recovery(&self) -> Receiver<RecoveryEvent> {
         self.events.subscribe()
     }
@@ -91,6 +122,8 @@ fn fixture_with_event_capacity(capacity: usize) -> RouteRecovery<TestTable> {
     };
     let table = TestTable {
         events: broadcast::channel(capacity).0,
+        source: Cell::new(None),
+        watermark_error: Cell::new(None),
         state,
         writes: 0,
         on_write: |_| {},
@@ -330,6 +363,142 @@ fn replacement_cannot_drop_already_queued_loss_of_its_own_generation() {
         );
         assert_eq!(task.table.writes, 0);
     }
+}
+
+#[test]
+fn source_fence_covers_change_storms_without_hiding_a_loss_across_rebind() {
+    fn storm(table: &TestTable) {
+        for _ in 0..192 {
+            table.events.send(RecoveryEvent::Changed).unwrap();
+        }
+    }
+
+    fn lose_at_tail(table: &TestTable) {
+        storm(table);
+        let mut mark = table.source.get().unwrap();
+        mark.revoked_through = Some(mark.latest.generation);
+        table.advance(mark);
+        table
+            .events
+            .send(RecoveryEvent::DeviceLost(mark.latest.generation))
+            .unwrap();
+    }
+
+    fn enable_watermark(table: &TestTable) {
+        table.source.set(Some(RecoveryWatermark {
+            latest: table.state.live_owner.unwrap(),
+            revoked_through: Some(DeviceGeneration(2)),
+            version: id(1),
+        }));
+    }
+
+    let mut legacy = fixture_with_event_capacity(256);
+    storm(&legacy.table);
+    assert_eq!(legacy.try_repair().unwrap(), None);
+    assert_eq!(legacy.table.writes, 0);
+    while !legacy.events.is_empty() {
+        legacy.collect().unwrap();
+    }
+    legacy.table.after_snapshot.set(Some(enable_watermark));
+    assert_eq!(
+        legacy.try_repair().unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(legacy.table.writes, 0);
+
+    // Even an invalid mark or dirty first read permanently opts in.
+    for dirty in [false, true] {
+        let mut task = fixture();
+        let error = if dirty {
+            task.table.watermark_error.set(Some(ErrorKind::WouldBlock));
+            ErrorKind::WouldBlock
+        } else {
+            let mut latest = task.scope.owner;
+            latest.generation = DeviceGeneration(0);
+            task.table.source.set(Some(RecoveryWatermark {
+                latest,
+                revoked_through: None,
+                version: id(1),
+            }));
+            ErrorKind::InvalidData
+        };
+        assert_eq!(task.try_repair().unwrap_err().kind(), error);
+        task.table.source.set(None);
+        task.table.watermark_error.set(None);
+        task.due = Some(Instant::now());
+        assert_eq!(
+            task.try_repair().unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(task.table.writes, 0);
+    }
+
+    let mut task = fixture_with_event_capacity(256);
+    enable_watermark(&task.table);
+    task.table.announce_during_read = true;
+    for _ in 0..3 {
+        storm(&task.table);
+        assert_eq!(task.try_repair().unwrap(), Some(DeviceGeneration(3)));
+    }
+    assert_eq!(task.table.writes, 1);
+
+    // ABA during a no-op read and before a write must invalidate both paths.
+    fn change_version(t: &TestTable) {
+        t.advance(t.source.get().unwrap());
+    }
+    storm(&task.table);
+    task.table.after_snapshot.set(Some(change_version));
+    assert_eq!(task.try_repair().unwrap(), None);
+    task.table.state.routes.pop();
+    change_version(&task.table);
+    task.table.after_snapshot.set(Some(change_version));
+    assert_eq!(task.try_repair().unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert_eq!(task.table.writes, 1);
+
+    task.due = Some(Instant::now());
+    task.table.on_write = |t| t.after_snapshot.set(Some(lose_at_tail));
+    assert_eq!(
+        task.try_repair().unwrap_err().kind(),
+        ErrorKind::Interrupted
+    );
+    assert_eq!(task.table.writes, 2);
+    assert!(
+        task.rebind(task.scope.clone(), &task.desired.clone())
+            .is_err()
+    );
+
+    task.table.on_write = |_| {};
+    task.table.state.routes.pop();
+    for n in [4, 5] {
+        let mut next = task.scope.clone();
+        next.owner.generation = DeviceGeneration(n);
+        let mut mark = task.table.source.get().unwrap();
+        mark.latest = next.owner;
+        task.table.advance(mark);
+        task.table.state.live_owner = Some(next.owner);
+        if n == 4 {
+            lose_at_tail(&task.table);
+        } else {
+            storm(&task.table);
+        }
+        task.rebind(next, &task.desired.clone()).unwrap();
+        if n == 4 {
+            assert_eq!(
+                task.try_repair().unwrap_err().kind(),
+                ErrorKind::Interrupted
+            );
+            assert_eq!(task.table.writes, 2);
+        } else {
+            assert_eq!(task.try_repair().unwrap(), Some(DeviceGeneration(5)));
+            assert_eq!(task.table.writes, 3);
+        }
+    }
+    task.table.source.set(None);
+    storm(&task.table);
+    assert_eq!(
+        task.try_repair().unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
 }
 
 #[test]

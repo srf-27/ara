@@ -77,12 +77,44 @@ pub enum RecoveryEvent {
     DeviceLost(DeviceGeneration),
 }
 
+/// Source state for one service; the latest allocation may itself be retired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveryWatermark {
+    pub latest: RouteOwner,
+    pub revoked_through: Option<DeviceGeneration>,
+    pub version: NonZeroU64,
+}
+
 pub trait RouteTable {
     /// One bounded stream for this Ara service, including across generations.
     /// Capture loss generation at source, never from the currently bound device
     /// at delivery. Unversioned host events cannot be attributed to a device;
     /// emit Changed and require the snapshot to reflect the device state.
     fn observe_recovery(&self) -> Receiver<RecoveryEvent>;
+
+    /// The first Ok(None) selects the drain-to-empty protocol; Some or an error
+    /// selects the watermark protocol even before a valid mark. Never switch.
+    /// Opt-in sources must serialize this read, snapshot, notifications and writes. Latch revocation
+    /// before publishing loss; retire predecessors before allocating a successor.
+    /// Advance version without wrap on every relevant change, including ABA.
+    /// Only proven duplicates may leave it unchanged. Mark uncertain changes dirty
+    /// before notifying and return an error until authoritative resynchronization.
+    fn recovery_watermark(&self) -> io::Result<Option<RecoveryWatermark>> {
+        Ok(None)
+    }
+
+    /// Under the same writer serialization, require the exact clean watermark
+    /// AND snapshot, then compare_apply for watermark.latest and return the new
+    /// committed version. Never emulate this with an unlocked check then write.
+    fn compare_apply_at(
+        &mut self,
+        _watermark: RecoveryWatermark,
+        _expected: &RouteSnapshot,
+        _add: &[IpNet],
+        _remove: &[IpNet],
+    ) -> io::Result<NonZeroU64> {
+        Err(ErrorKind::Unsupported.into())
+    }
 
     /// Return all relevant rows, including conflicts. A lost/interrupted device
     /// must not appear live even if its event was dropped by a lagging receiver.
@@ -111,6 +143,8 @@ pub struct RouteRecovery<T> {
     due: Option<Instant>,
     backoff: Duration,
     last_loss: Option<DeviceGeneration>,
+    watermark_enabled: Option<bool>,
+    last_watermark: Option<RecoveryWatermark>,
 }
 
 const INITIAL: Duration = Duration::from_millis(50);
@@ -128,6 +162,8 @@ impl<T: RouteTable> RouteRecovery<T> {
             due: Some(Instant::now()),
             backoff: INITIAL,
             last_loss: None,
+            watermark_enabled: None,
+            last_watermark: None,
         })
     }
 
@@ -230,35 +266,106 @@ impl<T: RouteTable> RouteRecovery<T> {
         Ok(false)
     }
 
+    fn watermark(&mut self) -> io::Result<Option<RecoveryWatermark>> {
+        let observation = self.table.recovery_watermark();
+        let enabled = !matches!(observation, Ok(None));
+        if *self.watermark_enabled.get_or_insert(enabled) != enabled {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        let Some(mark) = observation? else {
+            return Ok(None);
+        };
+        let generation = mark.latest.generation;
+        if mark.latest.service != self.scope.owner.service
+            || generation.0 == 0
+            || mark
+                .revoked_through
+                .is_some_and(|g| g.0 == 0 || g > generation)
+            || self.last_watermark.is_some_and(|old| {
+                mark.version < old.version
+                    || (mark.version == old.version && mark != old)
+                    || mark.revoked_through < old.revoked_through
+                    || generation < old.latest.generation
+                    || (generation == old.latest.generation && mark.latest != old.latest)
+                    || (generation > old.latest.generation
+                        && mark.revoked_through < Some(old.latest.generation))
+            })
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        self.last_watermark = Some(mark);
+        if let Some(lost) = mark.revoked_through {
+            self.report_loss(lost);
+        }
+        self.check_live()?;
+        if mark.latest != self.scope.owner {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        Ok(Some(mark))
+    }
+
     /// None means idle, backing off, or invalidated by an event during repair.
     /// Only an exact readback can confirm the current generation.
     pub fn try_repair(&mut self) -> io::Result<Option<DeviceGeneration>> {
-        if !self.collect()? || self.due.is_none_or(|due| Instant::now() < due) {
+        let drained = self.collect()?;
+        if self.due.is_none_or(|due| Instant::now() < due) {
+            return Ok(None);
+        }
+        let result = self.repair(drained);
+        if result.is_err() {
+            self.due = Some(Instant::now() + self.backoff);
+            self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
+        }
+        result
+    }
+
+    fn repair(&mut self, drained: bool) -> io::Result<Option<DeviceGeneration>> {
+        let mark = self.watermark()?;
+        if !drained && mark.is_none() {
             return Ok(None);
         }
         self.due = None;
-        if let Err(err) = self.repair() {
-            self.due = Some(Instant::now() + self.backoff);
-            self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
-            return Err(err);
+        self.reconcile(mark)?;
+        let drained = self.collect()?;
+        let expected = self.last_watermark;
+        // A clean, unchanged source fence covers the unread tail and readback.
+        if self.watermark()? != expected {
+            self.schedule();
+            return Ok(None);
+        }
+        if expected.is_some() {
+            self.due = None;
+        } else if !drained || self.due.is_some() {
+            return Ok(None);
         }
         self.backoff = INITIAL;
-        Ok((self.collect()? && self.due.is_none()).then_some(self.scope.owner.generation))
+        Ok(Some(self.scope.owner.generation))
     }
 
-    fn repair(&mut self) -> io::Result<()> {
+    fn reconcile(&mut self, mark: Option<RecoveryWatermark>) -> io::Result<()> {
         let before = self.table.snapshot()?;
         let (add, remove) = self.delta(&before)?;
         if add.is_empty() && remove.is_empty() {
             return Ok(());
         }
-        if !self.collect()? {
+        if !self.collect()? && mark.is_none() {
             return Ok(());
         }
-        // Observed ordinary events cannot starve a guarded compare-and-apply.
         self.due = None;
-        self.table
-            .compare_apply(&before, self.scope.owner, &add, &remove)?;
+        if let Some(mut expected) = mark {
+            let version = self
+                .table
+                .compare_apply_at(expected, &before, &add, &remove)?;
+            if version <= expected.version {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            expected.version = version;
+            self.last_watermark = Some(expected);
+        } else {
+            self.watermark()?;
+            self.table
+                .compare_apply(&before, self.scope.owner, &add, &remove)?;
+        }
         let after = self.table.snapshot()?;
         let (missing, extra) = self.delta(&after)?;
         if before.exits != after.exits
