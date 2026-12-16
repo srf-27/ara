@@ -4,6 +4,7 @@ Use --run explicitly on a local, trusted Linux/amd64 Docker daemon. This does no
 a production TLS edge, a physical region outage, or the Ara data plane.
 Patroni roles and HTTP readiness do not independently prove DCS quorum.
 """
+from contextlib import contextmanager
 import http.client
 import json
 import os
@@ -110,8 +111,30 @@ def wait_for(description, check, timeout=90):
     raise RuntimeError(f"timed out: {description}")
 
 
+FIXTURE_ERRORS = (OSError, subprocess.SubprocessError, http.client.HTTPException,
+                  RuntimeError, KeyError, ValueError, TypeError)
+
+
+def report_failure(stage, exc):
+    rc = None
+    if isinstance(exc, subprocess.CalledProcessError):
+        reason = "child-exit"
+        rc = exc.returncode
+    elif isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
+        reason = "timeout"
+    elif isinstance(exc, (OSError, subprocess.SubprocessError, http.client.HTTPException)):
+        reason = "io"
+    else:
+        reason = "validation"
+    code = rc if type(rc) is int and -(2**31) <= rc < 2**32 else "na"
+    print(f"BLOCKED: control/PG failover not verified: stage={stage} rc={code} reason={reason}",
+          file=sys.stderr)
+
+
 class Stack:
     def __init__(self):
+        self.stage = "preflight"
+        self.cleanup_failures = []
         self.project = "ara-verify-" + secrets.token_hex(16)
         self.owner = secrets.token_hex(16)
         self.image = self.project + ":test"
@@ -193,6 +216,30 @@ class Stack:
             if labels.get(OWNER) == self.owner:
                 self.docker("image", "rm", self.image)
 
+    @contextmanager
+    def temporary_directory(self, prefix, cleanup_stage):
+        primary = None
+        entered = False
+        try:
+            with tempfile.TemporaryDirectory(prefix=prefix) as directory:
+                entered = True
+                try:
+                    yield directory
+                except FIXTURE_ERRORS as exc:
+                    primary = exc
+                    raise
+        except FIXTURE_ERRORS as exc:
+            if primary is None:
+                # Before yield, this is an allocation failure, not a cleanup failure.
+                if entered:
+                    self.stage = cleanup_stage
+                raise
+            if exc is primary:
+                raise
+            self.cleanup_failures.append((cleanup_stage, exc))
+        if primary is not None:
+            raise primary
+
     def run(self):
         context = self.local_context()
         for kind in ("container", "network", "volume"):
@@ -204,25 +251,42 @@ class Stack:
             raise RuntimeError("occupied image tag; refusing startup")
 
         compose = ("compose", "-p", self.project, "-f", str(HERE / "docker-compose.ha.yml"))
-        with tempfile.TemporaryDirectory(prefix="ara-ha-") as directory:
+        self.stage = "prepare"
+        with self.temporary_directory("ara-ha-", "cleanup-build-dir") as directory:
             build_context(Path(directory))
             self.env["ARA_HA_BUILD_CONTEXT"] = directory
+            failed = False
             try:
                 # Compose can delegate to Buildx, whose saved builders take
                 # precedence over same-named contexts. Give it a fresh empty
                 # store outside the build context and select our verified context.
-                with tempfile.TemporaryDirectory(prefix="ara-ha-buildx-") as buildx_config:
+                self.stage = "build"
+                with self.temporary_directory("ara-ha-buildx-", "cleanup-buildx-dir") as buildx_config:
                     self.docker(*compose, "build", "--builder", context, "ara-control-a",
                                 timeout=1800, buildx_config=buildx_config)
+                self.stage = "up"
                 self.docker(*compose, "up", "-d", "--no-recreate", "--no-build", timeout=300)
+                self.stage = "inspect"
                 services = self.containers()
                 bound = self.docker("port", services["haproxy-ha"], "8080/tcp")
                 if not re.fullmatch(r"127\.0\.0\.1:\d{1,5}", bound):
                     raise RuntimeError("ingress must be bound only on loopback")
                 self.port = int(bound.split(":")[1])
+                self.stage = "data-assertion"
                 return self.verify(services)
+            except FIXTURE_ERRORS:
+                failed = True
+                raise
             finally:
-                self.cleanup()
+                prior = self.stage
+                self.stage = "cleanup"
+                try:
+                    self.cleanup()
+                except FIXTURE_ERRORS as exc:
+                    if not failed:
+                        raise
+                    self.cleanup_failures.append(("cleanup", exc))
+                self.stage = prior
 
     def stop(self, container_id):
         self.docker("stop", "--time", "15", container_id, timeout=30)
@@ -317,6 +381,7 @@ class Stack:
         control = services["ara-control-a"]
         lease(1)
         confirm_ownership()
+        self.stage = "control-fault"
         self.stop(control)
         wait_for("surviving control ingress", lambda end: ready(end, "region-b"))
         read_back(before)
@@ -330,6 +395,7 @@ class Stack:
         self.docker("start", control, timeout=30)
         wait_for("control recovery", lambda end: ready(end, "region-a", "region-b"))
 
+        self.stage = "db-precheck"
         observer = services["ara-control-b"]
         active, standby = wait_for("unique primary and sync standby", lambda end: self.primary(observer, end))
         confirm_ownership()
@@ -339,10 +405,12 @@ class Stack:
             raise RuntimeError("control readiness changed")
         if self.primary(observer, deadline) != (active, standby) or time.monotonic() >= deadline:
             raise RuntimeError("database roles changed or timed out")
+        self.stage = "db-fault"
         self.stop(services[active])
         wait_for("promotion of former synchronous standby",
                  lambda end: self.patroni(observer, standby, "primary", end) == "200")
         wait_for("database ingress recovery", lambda end: ready(end, "region-a", "region-b"))
+        self.stage = "db-assertion"
         read_back(after_control)
         after_pg = publish(after_control)
         read_back(after_pg)
@@ -355,15 +423,18 @@ def main(args):
     if args != ["--run"]:
         print("BLOCKED: pass --run only for a disposable local Docker fixture.", file=sys.stderr)
         return 2
-    stack = Stack()
-    print(f"Local verification project: {stack.project}")
+    stack = None
     try:
+        stack = Stack()
+        print(f"Local verification project: {stack.project}")
         summary = stack.run()
-    except (OSError, subprocess.SubprocessError, http.client.HTTPException, RuntimeError,
-            KeyError, ValueError, TypeError) as exc:
+    except FIXTURE_ERRORS as exc:
         # Don't disclose HTTP bodies, credentials or Docker output on failures.
-        reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
-        print(f"BLOCKED: control/PG failover not verified: {reason}", file=sys.stderr)
+        stage = stack.stage if stack else "preflight"
+        report_failure(stage, exc)
+        if stack:
+            for cleanup_stage, failure in stack.cleanup_failures:
+                report_failure(cleanup_stage, failure)
         return 1
     print(f"PASS: disposable control/PG fixture only: {summary}")
     return 0
