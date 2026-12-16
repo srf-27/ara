@@ -528,6 +528,10 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
+    pub(crate) fn peer_id(&self) -> PeerId {
+        self.peer.peer_id()
+    }
+
     pub(crate) async fn current(&self) -> Result<PeerId, ErrorCode> {
         self.trust.authorize(self.peer.context()).await?;
         Ok(self.peer.peer_id())

@@ -84,6 +84,9 @@ impl SnapshotVerifier {
                     .map_err(|_| ErrorCode::InvalidLength)?,
             );
             verifying_key(id)?;
+            if id.0 == self.authority.to_bytes() {
+                return Err(ErrorCode::Forbidden);
+            }
             if !matches!(member.virtual_ip.len(), 4 | 16)
                 || !peers.insert(id)
                 || !addresses.insert(&member.virtual_ip)

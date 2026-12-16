@@ -65,6 +65,11 @@ fn snapshots_are_pinned_monotonic_and_atomic() {
         verifier.apply(&authority.sign_snapshot(&duplicate).unwrap(), 1),
         Err(ErrorCode::InvalidFrame)
     );
+    let authority_as_member = snapshot(6, &[&authority]);
+    assert_eq!(
+        verifier.apply(&authority.sign_snapshot(&authority_as_member).unwrap(), 1),
+        Err(ErrorCode::Forbidden)
+    );
     assert_eq!(verifier.apply(&signed(9), 100), Err(ErrorCode::Expired));
     assert_eq!(verifier.current(99).unwrap().version, 4);
     assert_eq!(verifier.current(100), Err(ErrorCode::Expired));

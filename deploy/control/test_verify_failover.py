@@ -577,3 +577,36 @@ class DeploymentSafety(unittest.TestCase):
             with self.assertRaises(subprocess.TimeoutExpired):
                 stack.stop("a" * 64)
             cli.assert_called_once()
+
+    def test_cleanup_continues_after_individual_removal_error(self):
+        import verify_failover as ha
+        stack = ha.Stack()
+        c1, c2, net1 = "a" * 64, "b" * 64, "c" * 64
+        removed = []
+
+        def cli(*args, **kwargs):
+            if args[:2] == ("container", "ls"):
+                return f"{c1}\n{c2}"
+            if args[:2] == ("network", "ls"):
+                return net1
+            if args[:2] == ("image", "ls"):
+                return "imgid"
+            if args[1] == "inspect":
+                return ha.json.dumps({
+                    ha.OWNER: stack.owner,
+                    ha.PROJECT: stack.project,
+                    ha.SERVICE: "ara-control-a",
+                })
+            if args[1] == "rm":
+                removed.append(args)
+                if c1 in args:
+                    raise subprocess.CalledProcessError(1, "rm")
+            return ""
+
+        with patch.object(stack, "docker", side_effect=cli):
+            with self.assertRaises(subprocess.CalledProcessError):
+                stack.cleanup()
+        self.assertEqual(len(removed), 4)
+        self.assertTrue(any(c2 in r for r in removed))
+        self.assertTrue(any(net1 in r for r in removed))
+        self.assertTrue(any(stack.image in r for r in removed))

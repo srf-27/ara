@@ -296,6 +296,12 @@ pub(crate) fn validate_room_name(name: &str) -> Result<&str, ControlError> {
 }
 
 pub(crate) fn validate_candidates_req(req: &UpsertCandidatesRequest) -> Result<(), ControlError> {
+    if i64::try_from(req.generation).is_err() {
+        return Err(ControlError::bad_request(
+            ErrorCode::InvalidFrame,
+            "generation out of i64 range",
+        ));
+    }
     if !(MIN_CANDIDATE_LEASE_SECS..=MAX_CANDIDATE_LEASE_SECS).contains(&req.ttl_secs) {
         return Err(ControlError::bad_request(
             ErrorCode::InvalidFrame,
@@ -375,7 +381,17 @@ struct RelayRecord {
 }
 
 impl RoomRow {
-    fn ensure_active_member(&self, caller: PeerId) -> Result<&MemberRow, ControlError> {
+    fn ensure_active_member(
+        &self,
+        devices: &HashMap<PeerId, DeviceRow>,
+        caller: PeerId,
+    ) -> Result<&MemberRow, ControlError> {
+        if devices
+            .get(&caller)
+            .is_none_or(|d| d.revoked_at_unix_secs.is_some())
+        {
+            return Err(ControlError::forbidden("device is not active"));
+        }
         let member = self
             .members
             .get(&caller)
@@ -386,8 +402,12 @@ impl RoomRow {
         Ok(member)
     }
 
-    fn ensure_owner(&self, caller: PeerId) -> Result<(), ControlError> {
-        let member = self.ensure_active_member(caller)?;
+    fn ensure_owner(
+        &self,
+        devices: &HashMap<PeerId, DeviceRow>,
+        caller: PeerId,
+    ) -> Result<(), ControlError> {
+        let member = self.ensure_active_member(devices, caller)?;
         if member.role != "owner" || self.owner_peer_id != caller {
             return Err(ControlError::forbidden("room owner privilege required"));
         }
@@ -828,7 +848,7 @@ impl MemStore {
         let room = rooms
             .get_mut(&network_id)
             .ok_or_else(|| ControlError::not_found("room not found"))?;
-        room.ensure_active_member(caller)?;
+        room.ensure_active_member(devices, caller)?;
 
         // Explicit version jumps or TTL/grace overrides require room owner; regular members may only refresh (+1).
         if (req.version.is_some()
@@ -881,16 +901,10 @@ impl MemStore {
     ) -> Result<PublishedSnapshot, ControlError> {
         let mut guard = self.lock();
         let MemInner { devices, rooms, .. } = &mut *guard;
-        if devices
-            .get(&caller)
-            .is_none_or(|d| d.revoked_at_unix_secs.is_some())
-        {
-            return Err(ControlError::forbidden("device is not active"));
-        }
         let room = rooms
             .get_mut(&network_id)
             .ok_or_else(|| ControlError::not_found("room not found"))?;
-        room.ensure_active_member(caller)?;
+        room.ensure_active_member(devices, caller)?;
 
         if room.latest_snapshot.expires_at_unix_secs <= now {
             return Err(ControlError::expired(
@@ -918,13 +932,13 @@ impl MemStore {
         }
 
         let mut guard = self.lock();
-        let room = guard
-            .rooms
+        let MemInner { devices, rooms, .. } = &mut *guard;
+        let room = rooms
             .get_mut(&network_id)
             .ok_or_else(|| ControlError::not_found("room not found"))?;
-        room.ensure_owner(caller)?;
-        room.ensure_active_member(src)?;
-        room.ensure_active_member(dst)?;
+        room.ensure_owner(devices, caller)?;
+        room.ensure_active_member(devices, src)?;
+        room.ensure_active_member(devices, dst)?;
         room.acl_rules.insert((src.0, dst.0), rule.allow_network);
         Ok(())
     }
@@ -939,7 +953,7 @@ impl MemStore {
             .rooms
             .get(&network_id)
             .ok_or_else(|| ControlError::not_found("room not found"))?;
-        room.ensure_active_member(caller)?;
+        room.ensure_active_member(&guard.devices, caller)?;
         Ok(room
             .acl_rules
             .iter()
@@ -960,27 +974,40 @@ impl MemStore {
         now: u64,
     ) -> Result<PublishedSnapshot, ControlError> {
         let target = parse_peer_id(&req.target_peer_id)?;
-        if req.allow_files && req.expires_at_unix_secs.is_some_and(|exp| exp <= now) {
-            return Err(ControlError::expired(
-                "file grant expires_at_unix_secs must be in the future",
-            ));
-        }
+        let expires_at = if req.allow_files {
+            if let Some(exp) = req.expires_at_unix_secs {
+                if i64::try_from(exp).is_err() {
+                    return Err(ControlError::bad_request(
+                        ErrorCode::InvalidFrame,
+                        "integer out of i64 range",
+                    ));
+                }
+                if exp <= now {
+                    return Err(ControlError::expired(
+                        "file grant expires_at_unix_secs must be in the future",
+                    ));
+                }
+            }
+            req.expires_at_unix_secs
+        } else {
+            None
+        };
 
         let mut guard = self.lock();
         let MemInner { devices, rooms, .. } = &mut *guard;
         let room = rooms
             .get_mut(&network_id)
             .ok_or_else(|| ControlError::not_found("room not found"))?;
-        room.ensure_owner(caller)?;
+        room.ensure_owner(devices, caller)?;
 
-        room.ensure_active_member(target)?;
+        room.ensure_active_member(devices, target)?;
         let mut inputs = room.active_member_inputs(devices);
         let candidate = inputs
             .iter_mut()
             .find(|row| row.peer_id == target)
             .ok_or_else(|| ControlError::not_found("target member not found"))?;
         candidate.allow_files = req.allow_files;
-        candidate.file_grant_expires_at_unix_secs = req.expires_at_unix_secs;
+        candidate.file_grant_expires_at_unix_secs = expires_at;
 
         let next_ver = room
             .snapshot_version
@@ -999,7 +1026,7 @@ impl MemStore {
             .get_mut(&target)
             .expect("active member under the same lock");
         member.allow_files = req.allow_files;
-        member.file_grant_expires_at_unix_secs = req.expires_at_unix_secs;
+        member.file_grant_expires_at_unix_secs = expires_at;
         room.snapshot_version = next_ver;
         room.latest_snapshot = published.clone();
         Ok(published)
@@ -1018,12 +1045,18 @@ impl MemStore {
         let room = rooms
             .get_mut(&network_id)
             .ok_or_else(|| ControlError::not_found("room not found"))?;
-        room.ensure_owner(caller)?;
+        room.ensure_owner(devices, caller)?;
         if target == room.owner_peer_id {
             return Err(ControlError::forbidden("room owner cannot be revoked"));
         }
 
-        room.ensure_active_member(target)?;
+        let target_member = room
+            .members
+            .get(&target)
+            .ok_or_else(|| ControlError::forbidden("target is not an active member"))?;
+        if target_member.revoked_at_unix_secs.is_some() {
+            return Err(ControlError::forbidden("target is not an active member"));
+        }
         let mut inputs = room.active_member_inputs(devices);
         inputs.retain(|row| row.peer_id != target);
 
@@ -1061,11 +1094,11 @@ impl MemStore {
     ) -> Result<CandidateLeaseDto, ControlError> {
         validate_candidates_req(&req)?;
         let mut guard = self.lock();
-        let room = guard
-            .rooms
+        let MemInner { devices, rooms, .. } = &mut *guard;
+        let room = rooms
             .get_mut(&network_id)
             .ok_or_else(|| ControlError::not_found("room not found"))?;
-        room.ensure_active_member(caller)?;
+        room.ensure_active_member(devices, caller)?;
 
         if let Some(existing) = room.candidates.get(&caller)
             && existing.lease_expires_at_unix_secs > now
@@ -1076,7 +1109,9 @@ impl MemStore {
             ));
         }
 
-        let expires = now + req.ttl_secs;
+        let expires = now.checked_add(req.ttl_secs).ok_or_else(|| {
+            ControlError::bad_request(ErrorCode::InvalidFrame, "timestamp overflow")
+        })?;
         let row = CandidateLeaseRow {
             generation: req.generation,
             candidates: req.candidates.clone(),
@@ -1098,11 +1133,11 @@ impl MemStore {
         now: u64,
     ) -> Result<Vec<CandidateLeaseDto>, ControlError> {
         let mut guard = self.lock();
-        let room = guard
-            .rooms
+        let MemInner { devices, rooms, .. } = &mut *guard;
+        let room = rooms
             .get_mut(&network_id)
             .ok_or_else(|| ControlError::not_found("room not found"))?;
-        room.ensure_active_member(caller)?;
+        room.ensure_active_member(devices, caller)?;
         room.candidates
             .retain(|_, lease| lease.lease_expires_at_unix_secs > now);
 
@@ -1110,9 +1145,13 @@ impl MemStore {
             .candidates
             .iter()
             .filter(|(peer, _)| {
-                room.members
+                devices
                     .get(peer)
-                    .is_some_and(|m| m.revoked_at_unix_secs.is_none())
+                    .is_some_and(|d| d.revoked_at_unix_secs.is_none())
+                    && room
+                        .members
+                        .get(peer)
+                        .is_some_and(|m| m.revoked_at_unix_secs.is_none())
                     && (**peer == caller
                         || room
                             .acl_rules
@@ -1309,4 +1348,154 @@ fn revoked_device_never_reappears_on_latest_or_repeat_join() {
                 .all(|m| m.peer_id[..] == owner.0 || m.peer_id[..] == reader.0)
         );
     }
+}
+
+#[test]
+fn memstore_enforces_global_revocation_and_bounds_parity() {
+    let auth = DeviceKey::from_seed(&[88; 32]);
+    let secret = &[41; 32];
+    let now = 1_000;
+    let store = MemStore::new();
+    let owner = DeviceKey::from_seed(&[11; 32]).peer_id();
+    let peer = DeviceKey::from_seed(&[12; 32]).peer_id();
+    for id in [owner, peer] {
+        store
+            .register_device(id, "dev", None, auth.peer_id(), secret, now)
+            .unwrap();
+    }
+    let room = store
+        .create_room(
+            owner,
+            CreateRoomRequest {
+                room_name: "parity".into(),
+                subnet_cidr: Some("100.64.55.0/28".into()),
+                snapshot_ttl_secs: None,
+                offline_grace_secs: None,
+                room_code_ttl_secs: None,
+            },
+            &auth,
+            secret,
+            now,
+        )
+        .unwrap();
+    let net = crate::model::parse_network_id(&room.network_id).unwrap();
+    let code = RedactedRoomCode::parse(room.room_code).unwrap();
+    store.join_room(peer, &code, &auth, secret, now).unwrap();
+
+    // Disabling file grant with expires_at=Some(0) normalizes to None instead of failing.
+    store
+        .set_file_grant(
+            owner,
+            net,
+            FileGrantRequest {
+                target_peer_id: hex::encode(peer.0),
+                allow_files: false,
+                expires_at_unix_secs: Some(0),
+            },
+            &auth,
+            now,
+        )
+        .unwrap();
+
+    // Overflowing candidate TTL and out-of-i64 generation are rejected cleanly.
+    let cand = CandidateEndpoint {
+        addr: "198.51.100.5:51820".parse().unwrap(),
+        transport: crate::model::NatTransport::Quic,
+        priority: 10,
+    };
+    assert_eq!(
+        store
+            .upsert_candidates(
+                peer,
+                net,
+                UpsertCandidatesRequest {
+                    generation: u64::MAX,
+                    ttl_secs: 30,
+                    candidates: vec![cand.clone()],
+                },
+                now,
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidFrame
+    );
+    assert_eq!(
+        store
+            .upsert_candidates(
+                peer,
+                net,
+                UpsertCandidatesRequest {
+                    generation: 1,
+                    ttl_secs: 30,
+                    candidates: vec![cand.clone()],
+                },
+                u64::MAX - 5,
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidFrame
+    );
+
+    store
+        .upsert_candidates(
+            peer,
+            net,
+            UpsertCandidatesRequest {
+                generation: 1,
+                ttl_secs: 30,
+                candidates: vec![cand],
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(store.list_candidates(owner, net, now).unwrap().len(), 1);
+
+    // Globally revoke `peer` -> candidates hidden and ACL/grant target rejected as Forbidden.
+    store
+        .lock()
+        .devices
+        .get_mut(&peer)
+        .unwrap()
+        .revoked_at_unix_secs = Some(now);
+    assert!(store.list_candidates(owner, net, now).unwrap().is_empty());
+    assert_eq!(
+        store
+            .set_acl_rule(
+                owner,
+                net,
+                AclRuleDto {
+                    src_peer_id: hex::encode(owner.0),
+                    dst_peer_id: hex::encode(peer.0),
+                    allow_network: false,
+                },
+                now,
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::Forbidden
+    );
+    assert_eq!(
+        store
+            .set_file_grant(
+                owner,
+                net,
+                FileGrantRequest {
+                    target_peer_id: hex::encode(peer.0),
+                    allow_files: true,
+                    expires_at_unix_secs: None,
+                },
+                &auth,
+                now,
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::Forbidden
+    );
+    assert_eq!(
+        store
+            .publish_snapshot(peer, net, PublishSnapshotRequest::default(), &auth, now)
+            .unwrap_err()
+            .code,
+        ErrorCode::Forbidden
+    );
 }

@@ -34,7 +34,7 @@ def build_input(name):
     # Cargo resolves all workspace manifests and their targets, even for -p.
     return re.fullmatch(
         r"Cargo\.(toml|lock)|deploy/control/(Dockerfile|bootstrap-directory\.json)"
-        r"|migrations/[0-9]+_\w+\.sql"
+        r"|migrations/[0-9]+_[A-Za-z0-9_-]+\.sql"
         r"|crates/ara-[a-z-]+/(Cargo\.toml|src/lib\.rs)"
         r"|apps/ara-(client|control|relayd|desktop/src-tauri)/(Cargo\.toml|src/main\.rs)"
         r"|(apps/ara-control|crates/ara-(identity|proto))/src/(\w+/)*\w+\.rs", name
@@ -205,16 +205,33 @@ class Stack:
         return services
 
     def cleanup(self):
+        first_error = None
         for kind in ("container", "network"):
-            for item, _ in self.owned(kind):
+            try:
+                items = list(self.owned(kind))
+            except FIXTURE_ERRORS as exc:
+                if first_error is None:
+                    first_error = exc
+                continue
+            for item, _ in items:
                 flags = ["--force", "--volumes"] if kind == "container" else []
-                self.docker(kind, "rm", *flags, item)
+                try:
+                    self.docker(kind, "rm", *flags, item)
+                except FIXTURE_ERRORS as exc:
+                    if first_error is None:
+                        first_error = exc
         # Remove only this invocation's image tag, never shared base images or caches.
-        if self.docker("image", "ls", "-q", self.image):
-            labels = json.loads(self.docker("image", "inspect", "--format",
-                                            "{{json .Config.Labels}}", self.image)) or {}
-            if labels.get(OWNER) == self.owner:
-                self.docker("image", "rm", self.image)
+        try:
+            if self.docker("image", "ls", "-q", self.image):
+                labels = json.loads(self.docker("image", "inspect", "--format",
+                                                "{{json .Config.Labels}}", self.image)) or {}
+                if labels.get(OWNER) == self.owner:
+                    self.docker("image", "rm", self.image)
+        except FIXTURE_ERRORS as exc:
+            if first_error is None:
+                first_error = exc
+        if first_error is not None:
+            raise first_error
 
     @contextmanager
     def temporary_directory(self, prefix, cleanup_stage):
