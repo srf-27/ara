@@ -15,7 +15,7 @@ use crate::{
         PublishedSnapshot, RedactedRoomCode, RegisterDeviceResponse, RelayDirectoryEntry,
         RelayInterconnectPolicy, SnapshotEnvelopeDto, SnapshotMemberInput, UpsertCandidatesRequest,
         allocate_virtual_ip, compute_device_token, compute_room_code_mac, default_room_subnet,
-        format_virtual_ip, mint_and_verify_snapshot, parse_peer_id, random_bytes,
+        format_virtual_ip, i64_from_u64, mint_and_verify_snapshot, parse_peer_id, random_bytes,
         validate_peer_public_key, validate_snapshot_windows, validate_subnet, verify_device_token,
     },
     store::{validate_candidates_req, validate_display_name, validate_room_name},
@@ -28,11 +28,6 @@ pub struct PgStore {
 
 fn db_err(_err: sqlx::Error) -> ControlError {
     ControlError::internal("database operation failed")
-}
-
-fn i64_from_u64(v: u64) -> Result<i64, ControlError> {
-    i64::try_from(v)
-        .map_err(|_| ControlError::bad_request(ErrorCode::InvalidFrame, "integer out of i64 range"))
 }
 
 fn u64_from_i64(v: i64) -> Result<u64, ControlError> {
@@ -129,18 +124,13 @@ impl PgStore {
         now: u64,
     ) -> Result<(), ControlError> {
         let now_i64 = i64_from_u64(now)?;
+        cfg.validate()?;
         let mut ingresses = cfg.ingresses.clone();
         ingresses.sort_by(|a, b| a.ingress_id.cmp(&b.ingress_id));
         let mut relays = Vec::with_capacity(cfg.relays.len());
         for relay in &cfg.relays {
             let pid = parse_peer_id(&relay.peer_id)?;
             validate_peer_public_key(pid, authority_id)?;
-            if relay.capacity_mbps <= 0 {
-                return Err(ControlError::bad_request(
-                    ErrorCode::InvalidFrame,
-                    "relay capacity_mbps must be positive",
-                ));
-            }
             let lease_exp = i64_from_u64(relay.lease_expires_at_unix_secs)?;
             relays.push((pid, lease_exp, relay));
         }
@@ -218,12 +208,6 @@ impl PgStore {
         }
 
         for policy in &policies {
-            if policy.src_relay_id == policy.dst_relay_id || policy.max_bandwidth_mbps <= 0 {
-                return Err(ControlError::bad_request(
-                    ErrorCode::InvalidFrame,
-                    "invalid relay interconnect policy",
-                ));
-            }
             sqlx::query(
                 "INSERT INTO relay_interconnect_policies
                  (src_relay_id, dst_relay_id, interconnect_endpoint, route_cost, max_bandwidth_mbps, enabled, updated_at_unix_secs)

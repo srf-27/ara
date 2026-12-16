@@ -19,7 +19,7 @@ use crate::{
         PublishedSnapshot, RedactedRoomCode, RegisterDeviceResponse, RelayDirectoryEntry,
         RelayInterconnectPolicy, SnapshotEnvelopeDto, SnapshotMemberInput, UpsertCandidatesRequest,
         allocate_virtual_ip, compute_device_token, compute_room_code_mac, default_room_subnet,
-        format_virtual_ip, mint_and_verify_snapshot, parse_peer_id, random_bytes,
+        format_virtual_ip, i64_from_u64, mint_and_verify_snapshot, parse_peer_id, random_bytes,
         validate_peer_public_key, validate_snapshot_windows, validate_subnet, verify_device_token,
     },
     pg::PgStore,
@@ -265,6 +265,7 @@ impl Store {
         authority_id: PeerId,
         now: u64,
     ) -> Result<DirectoryResponse, ControlError> {
+        i64_from_u64(now)?;
         match self {
             Self::Memory(mem) => Ok(mem.get_directory(local_region, authority_id, now)),
             Self::Postgres(pg) => pg.get_directory(local_region, authority_id, now).await,
@@ -469,18 +470,14 @@ impl MemStore {
         &self,
         cfg: &BootstrapDirectoryConfig,
         authority_id: PeerId,
-        _now: u64,
+        now: u64,
     ) -> Result<(), ControlError> {
+        i64_from_u64(now)?;
+        cfg.validate()?;
         let mut validated_relays = Vec::with_capacity(cfg.relays.len());
         for relay in &cfg.relays {
             let pid = parse_peer_id(&relay.peer_id)?;
             validate_peer_public_key(pid, authority_id)?;
-            if relay.capacity_mbps <= 0 {
-                return Err(ControlError::bad_request(
-                    ErrorCode::InvalidFrame,
-                    "relay capacity_mbps must be positive",
-                ));
-            }
             validated_relays.push((
                 relay.relay_id.clone(),
                 RelayRecord {
@@ -488,14 +485,6 @@ impl MemStore {
                     entry: relay.clone(),
                 },
             ));
-        }
-        for policy in &cfg.interconnect_policies {
-            if policy.src_relay_id == policy.dst_relay_id || policy.max_bandwidth_mbps <= 0 {
-                return Err(ControlError::bad_request(
-                    ErrorCode::InvalidFrame,
-                    "invalid relay interconnect policy",
-                ));
-            }
         }
 
         let mut guard = self.lock();
@@ -551,6 +540,7 @@ impl MemStore {
     ) -> Result<RegisterDeviceResponse, ControlError> {
         validate_peer_public_key(peer_id, authority_id)?;
         let display_name = validate_display_name(display_name)?.to_owned();
+        i64_from_u64(now)?;
 
         let mut guard = self.lock();
         if guard.reserved_relay_ids.contains(&peer_id) {
@@ -704,6 +694,7 @@ impl MemStore {
         let code_expires = now.checked_add(code_ttl).ok_or_else(|| {
             ControlError::bad_request(ErrorCode::InvalidFrame, "timestamp overflow")
         })?;
+        i64_from_u64(code_expires)?;
         guard.room_code_index.insert(code_mac, network_id);
         guard.rooms.insert(
             network_id,
@@ -920,7 +911,7 @@ impl MemStore {
         caller: PeerId,
         network_id: [u8; 16],
         rule: AclRuleDto,
-        _now: u64,
+        now: u64,
     ) -> Result<(), ControlError> {
         let src = parse_peer_id(&rule.src_peer_id)?;
         let dst = parse_peer_id(&rule.dst_peer_id)?;
@@ -939,6 +930,7 @@ impl MemStore {
         room.ensure_owner(devices, caller)?;
         room.ensure_active_member(devices, src)?;
         room.ensure_active_member(devices, dst)?;
+        i64_from_u64(now)?;
         room.acl_rules.insert((src.0, dst.0), rule.allow_network);
         Ok(())
     }
@@ -976,12 +968,7 @@ impl MemStore {
         let target = parse_peer_id(&req.target_peer_id)?;
         let expires_at = if req.allow_files {
             if let Some(exp) = req.expires_at_unix_secs {
-                if i64::try_from(exp).is_err() {
-                    return Err(ControlError::bad_request(
-                        ErrorCode::InvalidFrame,
-                        "integer out of i64 range",
-                    ));
-                }
+                i64_from_u64(exp)?;
                 if exp <= now {
                     return Err(ControlError::expired(
                         "file grant expires_at_unix_secs must be in the future",
@@ -1112,6 +1099,7 @@ impl MemStore {
         let expires = now.checked_add(req.ttl_secs).ok_or_else(|| {
             ControlError::bad_request(ErrorCode::InvalidFrame, "timestamp overflow")
         })?;
+        i64_from_u64(expires)?;
         let row = CandidateLeaseRow {
             generation: req.generation,
             candidates: req.candidates.clone(),
@@ -1138,6 +1126,7 @@ impl MemStore {
             .get_mut(&network_id)
             .ok_or_else(|| ControlError::not_found("room not found"))?;
         room.ensure_active_member(devices, caller)?;
+        i64_from_u64(now)?;
         room.candidates
             .retain(|_, lease| lease.lease_expires_at_unix_secs > now);
 
@@ -1419,22 +1408,24 @@ fn memstore_enforces_global_revocation_and_bounds_parity() {
             .code,
         ErrorCode::InvalidFrame
     );
-    assert_eq!(
-        store
-            .upsert_candidates(
-                peer,
-                net,
-                UpsertCandidatesRequest {
-                    generation: 1,
-                    ttl_secs: 30,
-                    candidates: vec![cand.clone()],
-                },
-                u64::MAX - 5,
-            )
-            .unwrap_err()
-            .code,
-        ErrorCode::InvalidFrame
-    );
+    for at in [u64::MAX - 5, i64::MAX as u64 - 5] {
+        assert_eq!(
+            store
+                .upsert_candidates(
+                    peer,
+                    net,
+                    UpsertCandidatesRequest {
+                        generation: 1,
+                        ttl_secs: 30,
+                        candidates: vec![cand.clone()],
+                    },
+                    at,
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidFrame
+        );
+    }
 
     store
         .upsert_candidates(

@@ -179,17 +179,25 @@ class Stack:
             raise RuntimeError("the local failover fixture requires a Linux/amd64 Docker engine")
         return name
 
-    def owned(self, kind):
+    def owned(self, kind, errors=None):
         # Never tear down by project name. An interrupted 'up' may own only a subset.
         selector = f"label={PROJECT}={self.project}"
         flags = ["--all"] if kind == "container" else []
         ids = self.docker(kind, "ls", *flags, "-q", "--no-trunc", "--filter", selector)
         label_path = ".Config.Labels" if kind == "container" else ".Labels"
         for item in ids.splitlines():
-            if not re.fullmatch("[0-9a-f]{64}", item):
-                raise RuntimeError("invalid resource ID")
-            labels = json.loads(self.docker(kind, "inspect", "--format",
-                                            "{{json " + label_path + "}}", item)) or {}
+            try:
+                if not re.fullmatch("[0-9a-f]{64}", item):
+                    raise RuntimeError("invalid resource ID")
+                labels = json.loads(self.docker(kind, "inspect", "--format",
+                                                "{{json " + label_path + "}}", item)) or {}
+                if not isinstance(labels, dict):
+                    raise RuntimeError("invalid resource labels")
+            except FIXTURE_ERRORS as exc:
+                if errors is None:
+                    raise
+                errors.append((f"cleanup-{kind}-inspect", exc))
+                continue
             if labels.get(OWNER) == self.owner and labels.get(PROJECT) == self.project:
                 yield item, labels.get(SERVICE)
 
@@ -205,33 +213,33 @@ class Stack:
         return services
 
     def cleanup(self):
-        first_error = None
+        errors = []
         for kind in ("container", "network"):
             try:
-                items = list(self.owned(kind))
+                items = list(self.owned(kind, errors))
             except FIXTURE_ERRORS as exc:
-                if first_error is None:
-                    first_error = exc
+                errors.append((f"cleanup-{kind}-list", exc))
                 continue
             for item, _ in items:
                 flags = ["--force", "--volumes"] if kind == "container" else []
                 try:
                     self.docker(kind, "rm", *flags, item)
                 except FIXTURE_ERRORS as exc:
-                    if first_error is None:
-                        first_error = exc
+                    errors.append((f"cleanup-{kind}-remove", exc))
         # Remove only this invocation's image tag, never shared base images or caches.
         try:
             if self.docker("image", "ls", "-q", self.image):
                 labels = json.loads(self.docker("image", "inspect", "--format",
                                                 "{{json .Config.Labels}}", self.image)) or {}
+                if not isinstance(labels, dict):
+                    raise RuntimeError("invalid image labels")
                 if labels.get(OWNER) == self.owner:
                     self.docker("image", "rm", self.image)
         except FIXTURE_ERRORS as exc:
-            if first_error is None:
-                first_error = exc
-        if first_error is not None:
-            raise first_error
+            errors.append(("cleanup-image", exc))
+        if errors:
+            self.cleanup_failures.extend(errors[1:])
+            raise errors[0][1]
 
     @contextmanager
     def temporary_directory(self, prefix, cleanup_stage):
