@@ -1,4 +1,5 @@
 """No Docker, network, credentials or real cluster needed."""
+import io
 import os
 from pathlib import Path
 import re
@@ -25,19 +26,59 @@ class DeploymentSafety(unittest.TestCase):
         compose = (HERE / "docker-compose.ha.yml").read_text()
         uses = re.findall(r"^ +image:[ \t]+(\S+)(?:[ \t]+(\S+))?$", compose, re.MULTILINE)
         images = [ref or prefix for prefix, ref in uses if not prefix.startswith(("$", "*"))]
-        args = re.findall(r"^FROM (\S+)", (HERE / "Dockerfile").read_text(), re.MULTILINE)
-        registry = {s.split("@")[0] for s in [*args, *images]}
-        self.assertEqual(registry, {
-            "docker.io/library/rust:1.95.0-bookworm",
-            "docker.io/library/debian:bookworm-slim",
+        # shortcut: this fixture uses single-line instructions; review any new syntax before extending the list.
+        dockerfile = (HERE / "Dockerfile").read_text(encoding="utf-8-sig")
+        self.assertNotRegex(dockerfile, r"(?im)^[ \t]*#[ \t]*(?:syntax|escape)[ \t]*=",
+                            "use the bundled Dockerfile frontend and default escape")
+        self.assertRegex(dockerfile, r"\A(?:[ \t]*(?:#[^\n]*)?\n)*FROM ",
+                         "only blank lines and # comments may precede the first FROM")
+        self.assertNotRegex(dockerfile, r"(?m)\\[ \t]*$", "keep fixture instructions on one line")
+        stages = re.findall(r"(?im)^[ \t]*(?:FROM|COPY|USER)[ \t]+.*$", dockerfile)
+        rust = ("docker.io/library/rust:1.95.0-bookworm@sha256:"
+                "6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1")
+        self.assertEqual(stages, [
+            f"FROM {rust} AS builder",
+            "COPY Cargo.toml Cargo.lock ./",
+            "COPY crates/ crates/",
+            "COPY apps/ apps/",
+            f"FROM {rust}",
+            "COPY --from=builder /src/target/release/ara-control /app/ara-control",
+            "COPY migrations/*.sql /app/migrations/",
+            "COPY deploy/control/bootstrap-directory.json /app/bootstrap-directory.json",
+            "USER 65532:65532",
+        ], "only copy from the local builder or context; set USER in the final stage")
+        self.assertEqual({s.split("@")[0] for s in images}, {
             "ghcr.io/zalando/spilo-16:3.3-p3",
             "quay.io/coreos/etcd:v3.5.17",
             "docker.io/library/haproxy:3.0-alpine",
         })
-        self.assertEqual(len(images) + len(args), 5)
-        for ref in [*args, *images]:
+        self.assertEqual(len(images), 3)
+        for ref in images:
             self.assertRegex(ref, r"@sha256:[0-9a-f]{64}$")
         self.assertEqual(compose.count("image: *etcd-image"), 2)
+
+    def test_only_locked_fetch_needs_build_network(self):
+        dockerfile = (HERE / "Dockerfile").read_text()
+        commands = re.findall(r"(?im)^[ \t]*(?:ENV|RUN|ADD|USER)[ \t]+.*$", dockerfile)
+        self.assertEqual(commands, [
+            "ENV RUSTUP_AUTO_INSTALL=0",
+            "RUN --network=none rustup run 1.95.0 rustc --version && rustup run 1.95.0 cargo --version",
+            "RUN cargo +1.95.0 fetch --locked --target x86_64-unknown-linux-gnu",
+            "RUN --network=none cargo +1.95.0 build --release --frozen -p ara-control",
+            "USER 65532:65532",
+            "RUN --network=none curl --version && grep -q '^-----BEGIN CERTIFICATE-----$' "
+            "/etc/ssl/certs/ca-certificates.crt",
+        ])
+
+    def test_external_crates_have_canonical_source_and_checksum(self):
+        lock = (HERE.parents[1] / "Cargo.lock").read_text(encoding="utf-8")
+        packages = lock.split("[[package]]\n")[1:]
+        self.assertTrue(packages)
+        for package in packages:
+            if package.startswith('name = "ara-') and not re.search(r"(?m)^source\s*=", package):
+                continue
+            self.assertRegex(package, r'(?m)^source = "registry\+https://github\.com/rust-lang/crates\.io-index"\n'
+                                      r'checksum = "[0-9a-f]{64}"$')
 
     def test_engine_is_native_linux_amd64_before_any_mutation(self):
         import verify_failover as ha
@@ -143,6 +184,102 @@ class DeploymentSafety(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 stack.local_context()
             self.assertFalse(any("compose" in c.args for c in docker.call_args_list))
+
+    def test_redacted_failure_stages(self):
+        import verify_failover as ha
+
+        def docker(*args, **kwargs):
+            if stack.stage == stage:
+                raise subprocess.CalledProcessError(17, ["SECRET"], "SECRET", "SECRET")
+            if args[0] == "port":
+                return "127.0.0.1:1234"
+            return ""
+
+        for stage in ("preflight", "build", "up", "data-assertion", "cleanup"):
+            stack = ha.Stack()
+            with (
+                self.subTest(stage=stage),
+                patch.object(ha, "Stack", return_value=stack),
+                patch.object(stack, "local_context", return_value="local"),
+                patch.object(stack, "docker", side_effect=docker),
+                patch.object(stack, "containers", return_value={"haproxy-ha": "mock"}),
+                patch.object(stack, "verify", side_effect=RuntimeError("SECRET")
+                             if stage == "data-assertion" else None),
+                patch.object(ha, "build_context"),
+                patch.object(ha.tempfile, "TemporaryDirectory") as temp,
+                patch("sys.stderr", new_callable=io.StringIO) as err,
+                patch("sys.stdout", new_callable=io.StringIO) as out,
+            ):
+                temp.return_value.__enter__.return_value = "mock"
+                self.assertEqual(ha.main(["--run"]), 1)
+                detail = "na reason=validation" if stage == "data-assertion" else "17 reason=child-exit"
+                self.assertEqual(err.getvalue(), f"BLOCKED: control/PG failover not verified: stage={stage} rc={detail}\n")
+                self.assertNotIn("SECRET", out.getvalue())
+
+    def test_cleanup_does_not_mask_primary_failure(self):
+        import verify_failover as ha
+
+        stack = ha.Stack()
+        def docker(*args, **kwargs):
+            if stack.stage == "build":
+                raise subprocess.CalledProcessError(17, ["SECRET"], "SECRET", "SECRET")
+            return ""
+
+        with (
+            patch.object(ha, "Stack", return_value=stack),
+            patch.object(stack, "local_context", return_value="local"),
+            patch.object(stack, "docker", side_effect=docker),
+            patch.object(stack, "cleanup", side_effect=subprocess.TimeoutExpired("SECRET", 5)),
+            patch.object(ha, "build_context"),
+            patch.object(ha.tempfile, "TemporaryDirectory") as temp,
+            patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            temp.return_value.__enter__.return_value = "mock"
+            self.assertEqual(ha.main(["--run"]), 1)
+        self.assertEqual(err.getvalue().splitlines(), [
+            "BLOCKED: control/PG failover not verified: stage=build rc=17 reason=child-exit",
+            "BLOCKED: control/PG failover not verified: stage=cleanup rc=na reason=timeout",
+        ])
+
+    def test_directory_exit_failures_preserve_primary_or_fail_alone(self):
+        import verify_failover as ha
+        from unittest.mock import MagicMock
+
+        for stage in ("cleanup-buildx-dir", "cleanup-build-dir"):
+            for primary in (True, False):
+                stack = ha.Stack()
+                outer, inner = MagicMock(), MagicMock()
+                outer.__enter__.return_value = "outer"
+                inner.__enter__.return_value = "inner"
+                target = inner if stage == "cleanup-buildx-dir" else outer
+                target.__exit__.side_effect = PermissionError("SECRET")
+
+                def docker(*args, **kwargs):
+                    if primary and stack.stage == "build":
+                        raise subprocess.CalledProcessError(42, ["SECRET"])
+                    return "127.0.0.1:1234" if args[0] == "port" else ""
+
+                with (
+                    self.subTest(stage=stage, primary=primary),
+                    patch.object(ha, "Stack", return_value=stack),
+                    patch.object(stack, "local_context", return_value="local"),
+                    patch.object(stack, "docker", side_effect=docker),
+                    patch.object(stack, "containers", return_value={"haproxy-ha": "mock"}),
+                    patch.object(stack, "verify", return_value="mock success"),
+                    patch.object(stack, "cleanup") as clean,
+                    patch.object(ha, "build_context"),
+                    patch.object(ha.tempfile, "TemporaryDirectory", side_effect=[outer, inner]),
+                    patch("sys.stderr", new_callable=io.StringIO) as err,
+                    patch("sys.stdout", new_callable=io.StringIO) as out,
+                ):
+                    self.assertEqual(ha.main(["--run"]), 1)
+                    expected = ["BLOCKED: control/PG failover not verified: stage=build rc=42 reason=child-exit"] if primary else []
+                    expected.append(f"BLOCKED: control/PG failover not verified: stage={stage} rc=na reason=io")
+                    self.assertEqual(err.getvalue().splitlines(), expected)
+                    self.assertNotIn("PASS:", out.getvalue())
+                    clean.assert_called_once()
+                    inner.__exit__.assert_called_once()
+                    outer.__exit__.assert_called_once()
 
     def test_partial_up_error_still_scopes_cleanup(self):
         import verify_failover as ha
