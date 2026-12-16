@@ -207,6 +207,7 @@ async fn migrations_and_bootstrap_directory_validate_cleanly() {
 
     let authority = DeviceKey::from_seed(&[0x99; 32]);
     let store = Store::Memory(MemStore::new());
+    reject_invalid_directory(&store, &authority, &bootstrap).await;
     store
         .seed_directory(&bootstrap, authority.peer_id(), 1_700_000_000)
         .await
@@ -234,6 +235,30 @@ async fn migrations_and_bootstrap_directory_validate_cleanly() {
         .await
         .unwrap_err();
     assert_eq!(squat_err.code, ErrorCode::Forbidden);
+}
+
+async fn reject_invalid_directory(
+    store: &Store,
+    authority: &DeviceKey,
+    cfg: &BootstrapDirectoryConfig,
+) {
+    for bad in 0..4 {
+        let mut cfg = cfg.clone();
+        match bad {
+            0 => cfg.ingresses[0].priority = -1,
+            1 => cfg.relays[0].lease_expires_at_unix_secs = u64::MAX,
+            2 => cfg.relays[0].region = " ".into(),
+            _ => cfg.interconnect_policies[0].route_cost = -1,
+        }
+        assert_eq!(
+            store
+                .seed_directory(&cfg, authority.peer_id(), 1)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidFrame
+        );
+    }
 }
 
 #[tokio::test]
@@ -1554,6 +1579,7 @@ async fn optional_live_postgres_parity_when_configured() {
         "../../../deploy/control/bootstrap-directory.json"
     ))
     .unwrap();
+    reject_invalid_directory(&Store::Postgres(pg.clone()), auth, &bootstrap).await;
     bootstrap.interconnect_policies.clear();
     bootstrap.relays.truncate(1);
     bootstrap.relays[0].peer_id = owner.peer_id.clone();
