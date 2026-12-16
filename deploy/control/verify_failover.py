@@ -254,15 +254,15 @@ class Stack:
         self.stage = "prepare"
         with self.temporary_directory("ara-ha-", "cleanup-build-dir") as directory:
             build_context(Path(directory))
-            self.env["ARA_HA_BUILD_CONTEXT"] = directory
             failed = False
             try:
-                # Compose can delegate to Buildx, whose saved builders take
-                # precedence over same-named contexts. Give it a fresh empty
-                # store outside the build context and select our verified context.
+                # Compose may lose the selected context when delegating to Buildx.
+                # An empty store prevents a saved builder shadowing the local context.
                 self.stage = "build"
                 with self.temporary_directory("ara-ha-buildx-", "cleanup-buildx-dir") as buildx_config:
-                    self.docker(*compose, "build", "--builder", context, "ara-control-a",
+                    self.docker("buildx", "build", "--builder", context, "--load",
+                                "-t", self.image, "--label", f"{OWNER}={self.owner}",
+                                "-f", str(Path(directory) / "deploy/control/Dockerfile"), directory,
                                 timeout=1800, buildx_config=buildx_config)
                 self.stage = "up"
                 self.docker(*compose, "up", "-d", "--no-recreate", "--no-build", timeout=300)
