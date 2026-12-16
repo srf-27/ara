@@ -42,6 +42,7 @@ postgresql:
   connect_address: patroni-pg-b:5432
   pg_hba:
     - local all all peer
+    - local replication replicator scram-sha-256
     - host replication replicator 0.0.0.0/0 scram-sha-256
     - host all all 0.0.0.0/0 scram-sha-256
 

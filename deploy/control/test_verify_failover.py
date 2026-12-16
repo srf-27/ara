@@ -22,6 +22,12 @@ class DeploymentSafety(unittest.TestCase):
         self.assertIn("127.0.0.1::8080", compose)
         self.assertNotIn("COPY . .", (HERE / "Dockerfile").read_text())
 
+    def test_patroni_can_read_local_replication_timeline_with_scram(self):
+        for node in ("a", "b"):
+            with self.subTest(node=node):
+                config = (HERE / f"patroni-{node}.yml").read_text()
+                self.assertIn("    - local replication replicator scram-sha-256", config.splitlines())
+
     def test_external_images_use_digest_pins(self):
         compose = (HERE / "docker-compose.ha.yml").read_text()
         uses = re.findall(r"^ +image:[ \t]+(\S+)(?:[ \t]+(\S+))?$", compose, re.MULTILINE)
@@ -298,12 +304,10 @@ class DeploymentSafety(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 stack.run()
         clean.assert_called_once()
-        for operation in ("up", "build"):
-            args = next(c.args for c in cli.call_args_list if operation in c.args)
-            self.assertEqual(args[:3], ("compose", "-p", stack.project))
-            self.assertNotIn("down", args)
-            if operation == "up":
-                self.assertIn("--no-build", args)
+        args = next(c.args for c in cli.call_args_list if "up" in c.args)
+        self.assertEqual(args[:3], ("compose", "-p", stack.project))
+        self.assertIn("--no-build", args)
+        self.assertFalse(any("down" in c.args for c in cli.call_args_list))
 
     def test_build_uses_only_verified_local_context_and_private_builder_store(self):
         import verify_failover as ha
@@ -331,9 +335,12 @@ class DeploymentSafety(unittest.TestCase):
                     if cmd[3] == "info":
                         reply = "linux/x86_64"
                 if "build" in cmd:
-                    self.assertEqual(cmd[-4:], ("build", "--builder", "desktop-linux", "ara-control-a"))
+                    self.assertEqual(cmd[3:], (
+                        "buildx", "build", "--builder", "desktop-linux", "--load",
+                        "-t", stack.image, "--label", f"{ha.OWNER}={stack.owner}",
+                        "-f", str(Path(context) / "deploy/control/Dockerfile"), context,
+                    ))
                     self.assertEqual(env["BUILDX_CONFIG"], isolated)
-                    self.assertEqual(env["ARA_HA_BUILD_CONTEXT"], context)
                     self.assertFalse("BUILDX_CONFIG" in stack.env, "store leaked into the stack environment")
                     self.assertNotEqual(isolated, context)
                     raise subprocess.CalledProcessError(1, "build")
