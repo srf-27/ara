@@ -219,7 +219,13 @@ class DeploymentSafety(unittest.TestCase):
                 temp.return_value.__enter__.return_value = "mock"
                 self.assertEqual(ha.main(["--run"]), 1)
                 detail = "na reason=validation" if stage == "data-assertion" else "17 reason=child-exit"
-                self.assertEqual(err.getvalue(), f"BLOCKED: control/PG failover not verified: stage={stage} rc={detail}\n")
+                stages = [stage]
+                if stage == "cleanup":
+                    stages.extend(["cleanup-network-list", "cleanup-image"])
+                self.assertEqual(err.getvalue().splitlines(), [
+                    f"BLOCKED: control/PG failover not verified: stage={name} rc={detail}"
+                    for name in stages
+                ])
                 self.assertNotIn("SECRET", out.getvalue())
 
     def test_cleanup_does_not_mask_primary_failure(self):
@@ -577,6 +583,26 @@ class DeploymentSafety(unittest.TestCase):
             with self.assertRaises(subprocess.TimeoutExpired):
                 stack.stop("a" * 64)
             cli.assert_called_once()
+
+    def test_cleanup_skips_unverifiable_id_but_removes_other_owned_containers(self):
+        import verify_failover as ha
+        stack = ha.Stack()
+        first, missing, last = ("a" * 64, "b" * 64, "c" * 64)
+
+        def cli(*args):
+            if args[:2] == ("container", "ls"):
+                return "\n".join((first, missing, last))
+            if args[:2] == ("container", "inspect"):
+                if args[-1] == missing:
+                    raise subprocess.CalledProcessError(1, "inspect")
+                return ha.json.dumps({ha.OWNER: stack.owner, ha.PROJECT: stack.project})
+            return ""
+
+        with patch.object(stack, "docker", side_effect=cli) as docker:
+            with self.assertRaises(subprocess.CalledProcessError):
+                stack.cleanup()
+        self.assertEqual([c.args[-1] for c in docker.call_args_list if "rm" in c.args],
+                         [first, last])
 
     def test_cleanup_continues_after_individual_removal_error(self):
         import verify_failover as ha

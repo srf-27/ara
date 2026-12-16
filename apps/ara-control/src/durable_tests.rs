@@ -67,6 +67,33 @@ async fn connection(trust: Arc<ControlTrust>) -> Connection {
 }
 
 #[tokio::test]
+async fn bound_join_bucket_follows_peer_across_connections_and_addresses() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let mut cfg = ControlConfig::new("fixture", key(AUTHORITY), [99; 32]);
+    cfg.rate_limit.join_per_minute = std::num::NonZeroU32::MIN;
+    cfg.rate_limit.join_burst = std::num::NonZeroU32::MIN;
+    let app = crate::build_router(ControlState::new(Store::Memory(MemStore::new()), cfg));
+    let trust = load(&repository(Some(0)), &members(1)).await.unwrap();
+    for (ip, expected) in [
+        ("127.0.0.1:1", StatusCode::UNPROCESSABLE_ENTITY),
+        ("127.0.0.2:2", StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        let req = Request::post("/v1/rooms/join")
+            .extension(ConnectInfo(ip.parse::<SocketAddr>().unwrap()))
+            .extension(ConnectInfo(connection(trust.clone()).await))
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), expected);
+    }
+}
+
+#[tokio::test]
 async fn pins_missing_rows_and_wrong_modes_never_fallback() {
     let first = members(1);
     let missing = repository(None);
@@ -468,4 +495,68 @@ async fn check_pg_bridge(left: PgStore, right: PgStore) {
     assert_eq!(recovered.authorize(&context()).await, Ok(()));
     assert_eq!(conn.current().await, Err(ErrorCode::Rollback));
     assert_eq!(conn.registration(id).await, Err(ErrorCode::Rollback));
+
+    let mut socket = right.pool().acquire().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *socket)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT pg_terminate_backend($1, 5000)")
+            .bind(pid)
+            .fetch_one(left.pool())
+            .await
+            .unwrap()
+    );
+    assert!(sqlx::query("SELECT 1").execute(&mut *socket).await.is_err());
+    drop(socket);
+    let next_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(right.pool())
+        .await
+        .unwrap();
+    assert_ne!(pid, next_pid);
+    assert_eq!(recovered.authorize(&context()).await, Ok(()));
+    for old in [revoke, members(3)] {
+        assert_eq!(
+            ControlTrust::load_durable(scope(), right.clone(), &old)
+                .await
+                .err(),
+            Some(ErrorCode::Rollback)
+        );
+    }
+    let trust = Arc::new(
+        ControlTrust::load_durable(scope(), right.clone(), &members(4))
+            .await
+            .unwrap(),
+    );
+    let state = ControlState::new(
+        Store::Postgres(right),
+        ControlConfig::new("fixture", key(AUTHORITY), [99; 32]),
+    );
+    let (tx, rx) = mpsc::channel(1);
+    let allow: RegistrationCheck = Arc::new(move |peer| {
+        (peer.peer_id() == id)
+            .then_some(())
+            .ok_or(ErrorCode::Forbidden)
+    });
+    let app = tokio::spawn(serve_bound(state, trust.clone(), rx, Some(allow)));
+    let mut auth = String::new();
+    for _ in 0..2 {
+        let (client, server) = pair(agreement(SERVER), agreement(CLIENT), trust.clone()).await;
+        tx.send(server.unwrap()).await.unwrap();
+        let mut io = BufStream::new(client.unwrap());
+        if auth.is_empty() {
+            let registered =
+                request(&mut io, "POST /v1/devices", "", &registration(CLIENT), 201).await;
+            auth = format!(
+                "Authorization: Bearer {}\r\n",
+                registered["auth_token"].as_str().unwrap()
+            );
+        }
+        request(&mut io, "GET /v1/directory", &auth, "", 200).await;
+        // Drop the underlying connection without a TLS close_notify.
+    }
+    drop(tx);
+    app.await.unwrap().unwrap();
+    eprintln!("Unix PG backend {pid} -> {next_pid}, v2/v3 rejected, v4 TLS/C1 HTTP sessions=2");
 }

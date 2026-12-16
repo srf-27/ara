@@ -244,6 +244,29 @@ async fn exercise(options: PgConnectOptions) {
         left.control_floor(id, NET, Inspect).await,
         Ok(Pending(HIGH - 1))
     );
+    let mut reader = left.pool().begin().await.unwrap();
+    sqlx::query("SELECT committed_be FROM control_snapshot_floors WHERE network_id=$1 FOR SHARE")
+        .bind(&NET[..])
+        .fetch_one(&mut *reader)
+        .await
+        .unwrap();
+    assert_eq!(
+        right.control_floor(id, NET, Inspect).await,
+        Ok(Pending(HIGH - 1))
+    );
+    assert!(
+        timeout(
+            Duration::from_millis(200),
+            right.control_floor(id, NET, Stage(&b))
+        )
+        .await
+        .is_err()
+    );
+    reader.rollback().await.unwrap();
+    assert_eq!(
+        right.control_floor(id, NET, Inspect).await,
+        Ok(Pending(HIGH - 1))
+    );
     for op in [Stage(&conflict), Commit(&conflict)] {
         assert_eq!(
             right.control_floor(id, NET, op).await,

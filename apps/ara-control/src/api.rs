@@ -1,10 +1,8 @@
 use std::{
+    collections::HashSet,
     net::SocketAddr,
     num::NonZeroU32,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -21,10 +19,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
-use governor::{
-    DefaultKeyedRateLimiter, Quota, RateLimiter,
-    clock::{Clock as _, DefaultClock},
-};
+use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter, clock::Clock as _};
 use metrics::{counter, histogram};
 use metrics_exporter_prometheus::PrometheusHandle;
 use serde::Serialize;
@@ -102,11 +97,48 @@ struct ControlInner {
     hmac_secret: [u8; 32],
     store: Store,
     clock: Clock,
-    api_limiter: DefaultKeyedRateLimiter<String>,
-    join_limiter: DefaultKeyedRateLimiter<String>,
-    limiter_ops: AtomicU64,
+    api_limiter: Mutex<RateBuckets>,
+    join_limiter: Mutex<RateBuckets>,
     isolated_development: bool,
     prometheus: Option<PrometheusHandle>,
+}
+
+struct RateBuckets {
+    limiter: DefaultKeyedRateLimiter<Arc<str>>,
+    keys: HashSet<Arc<str>>,
+    checks: u64,
+}
+
+impl RateBuckets {
+    fn new(quota: Quota) -> Self {
+        Self {
+            limiter: RateLimiter::keyed(quota),
+            keys: HashSet::new(),
+            checks: 0,
+        }
+    }
+
+    fn check(&mut self, key: &str) -> Result<(), Duration> {
+        self.checks = self.checks.wrapping_add(1);
+        if self.checks.is_multiple_of(LIMITER_HOUSEKEEPING_INTERVAL) {
+            self.limiter.retain_recent();
+            // Governor holds the only other reference until it evicts a bucket.
+            self.keys.retain(|k| Arc::strong_count(k) > 1);
+            self.limiter.shrink_to_fit();
+        }
+        let key = if let Some(existing) = self.keys.get(key) {
+            existing.clone()
+        } else if self.keys.len() < MAX_RATE_LIMIT_KEYS - 1 {
+            let key = Arc::<str>::from(key);
+            self.keys.insert(key.clone());
+            key
+        } else {
+            Arc::from("__overflow__")
+        };
+        self.limiter
+            .check_key(&key)
+            .map_err(|until| until.wait_time_from(self.limiter.clock().now()))
+    }
 }
 
 impl ControlState {
@@ -122,9 +154,8 @@ impl ControlState {
                 hmac_secret: cfg.hmac_secret,
                 store,
                 clock: cfg.clock,
-                api_limiter: RateLimiter::keyed(api_quota),
-                join_limiter: RateLimiter::keyed(join_quota),
-                limiter_ops: AtomicU64::new(0),
+                api_limiter: Mutex::new(RateBuckets::new(api_quota)),
+                join_limiter: Mutex::new(RateBuckets::new(join_quota)),
                 prometheus: cfg.prometheus,
                 isolated_development: cfg.isolated_development,
             }),
@@ -148,32 +179,16 @@ impl ControlState {
     }
 
     fn check_rate_limit(&self, key: &str, is_join: bool) -> Result<(), Response> {
-        let count = self.inner.limiter_ops.fetch_add(1, Ordering::Relaxed);
-        if count > 0 && count.is_multiple_of(LIMITER_HOUSEKEEPING_INTERVAL) {
-            self.inner.api_limiter.retain_recent();
-            self.inner.api_limiter.shrink_to_fit();
-            self.inner.join_limiter.retain_recent();
-            self.inner.join_limiter.shrink_to_fit();
-        }
-
         let limiter = if is_join {
             &self.inner.join_limiter
         } else {
             &self.inner.api_limiter
         };
         let scope = if is_join { "room_join" } else { "api" };
-        // Cap tracked key cardinality to prevent unbounded map growth under distinct-IP floods.
-        let effective_key = if limiter.len() >= MAX_RATE_LIMIT_KEYS {
-            "__overflow__".to_owned()
-        } else {
-            key.to_owned()
-        };
-        if let Err(not_until) = limiter.check_key(&effective_key) {
+        let result = limiter.lock().unwrap_or_else(|e| e.into_inner()).check(key);
+        if let Err(wait) = result {
             counter!("ara_control_rate_limited_total", "scope" => scope).increment(1);
-            let wait_secs = not_until
-                .wait_time_from(DefaultClock::default().now())
-                .as_secs()
-                .max(1);
+            let wait_secs = wait.as_secs().max(1);
             let mut resp = ControlError::busy(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate limit exceeded; back off before retrying",
@@ -239,6 +254,37 @@ pub fn build_router(state: ControlState) -> Router {
         .with_state(state)
 }
 
+#[test]
+fn saturated_join_limit_preserves_existing_buckets_and_bounds_overflow() {
+    let mut config = ControlConfig::new("test", DeviceKey::from_seed(&[1; 32]), [2; 32]);
+    config.rate_limit.join_per_minute = NonZeroU32::MIN;
+    config.rate_limit.join_burst = NonZeroU32::MIN;
+    let state = ControlState::new(Store::Memory(crate::MemStore::new()), config);
+    for i in 0..MAX_RATE_LIMIT_KEYS {
+        state.check_rate_limit(&format!("conn:{i}"), true).unwrap();
+    }
+    for key in ["conn:0", "conn:new", "conn:another"] {
+        assert_eq!(
+            state.check_rate_limit(key, true).unwrap_err().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+    let buckets = state.inner.join_limiter.lock().unwrap();
+    assert_eq!(buckets.limiter.len(), MAX_RATE_LIMIT_KEYS);
+    assert_eq!(buckets.keys.len(), MAX_RATE_LIMIT_KEYS - 1);
+}
+
+#[test]
+fn housekeeping_releases_idle_keys() {
+    let mut buckets = RateBuckets::new(Quota::per_second(NonZeroU32::new(1000).unwrap()));
+    buckets.check("ip:old").unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    buckets.checks = LIMITER_HOUSEKEEPING_INTERVAL - 1;
+    buckets.check("ip:new").unwrap();
+    assert_eq!(buckets.keys.len(), 1);
+    assert!(buckets.keys.contains("ip:new"));
+}
+
 fn rate_limit_socket_key(req: &Request) -> String {
     if let Some(ConnectInfo(connection)) = req.extensions().get::<ConnectInfo<Connection>>() {
         return format!("conn:{}", hex::encode(connection.peer_id().0));
@@ -263,8 +309,7 @@ async fn api_rate_limit_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    // Key strictly on socket IP prior to authentication so rotating synthetic headers
-    // cannot evade GCRA buckets or inflate DashMap state.
+    // Use the C1 identity or socket IP, never a caller-supplied header.
     let key = rate_limit_socket_key(&req);
     if let Err(resp) = state.check_rate_limit(&key, false) {
         return resp;
@@ -515,9 +560,10 @@ async fn join_room(
         )
     })?;
     let caller = authenticate_caller(&state, &credentials).await?;
-    // Enforce per-verified-PeerId join quota in addition to pre-auth socket-IP quota.
-    let peer_key = format!("peer:{}", hex::encode(caller.0));
-    if let Err(resp) = state.check_rate_limit(&peer_key, true) {
+    // Bound connections already paid the peer quota in join_rate_limit_middleware.
+    if credentials.connection.is_none()
+        && let Err(resp) = state.check_rate_limit(&format!("peer:{}", hex::encode(caller.0)), true)
+    {
         warn!("authenticated peer room join rate limit triggered");
         return Ok(resp);
     }

@@ -385,6 +385,11 @@ pub fn allocate_virtual_ip(
     }
 }
 
+pub(crate) fn i64_from_u64(v: u64) -> Result<i64, ControlError> {
+    i64::try_from(v)
+        .map_err(|_| ControlError::bad_request(ErrorCode::InvalidFrame, "integer out of i64 range"))
+}
+
 pub fn validate_snapshot_windows(
     ttl_secs: u64,
     offline_grace_secs: u64,
@@ -537,6 +542,7 @@ pub fn mint_and_verify_snapshot(
         }
     }
     refresh_after_unix_secs = refresh_after_unix_secs.min(expires_at_unix_secs);
+    i64_from_u64(expires_at_unix_secs)?;
 
     members.sort_by_key(|a| a.peer_id.0);
     let proto_members = members
@@ -794,4 +800,53 @@ pub struct BootstrapDirectoryConfig {
     pub relays: Vec<RelayDirectoryEntry>,
     #[serde(default)]
     pub interconnect_policies: Vec<RelayInterconnectPolicy>,
+}
+
+impl BootstrapDirectoryConfig {
+    pub(crate) fn validate(&self) -> Result<(), ControlError> {
+        // Match 0001's char_length(btrim(...)) and PostgreSQL text columns.
+        let valid = |s: &str, max| {
+            !s.contains('\0') && (1..=max).contains(&s.trim_matches(' ').chars().count())
+        };
+        for i in &self.ingresses {
+            if !valid(&i.ingress_id, 64)
+                || !valid(&i.region, 64)
+                || !valid(&i.endpoint_url, 256)
+                || i.priority < 0
+            {
+                return Err(ControlError::bad_request(
+                    ErrorCode::InvalidFrame,
+                    "invalid ingress",
+                ));
+            }
+        }
+        for r in &self.relays {
+            i64_from_u64(r.lease_expires_at_unix_secs)?;
+            if !valid(&r.relay_id, 64)
+                || !valid(&r.region, 64)
+                || !valid(&r.udp_endpoint, 128)
+                || r.tcp_endpoint.as_ref().is_some_and(|s| !valid(s, 128))
+                || r.capacity_mbps <= 0
+                || r.lease_expires_at_unix_secs == 0
+            {
+                return Err(ControlError::bad_request(
+                    ErrorCode::InvalidFrame,
+                    "invalid relay",
+                ));
+            }
+        }
+        for p in &self.interconnect_policies {
+            if p.src_relay_id == p.dst_relay_id
+                || p.max_bandwidth_mbps <= 0
+                || p.route_cost < 0
+                || !valid(&p.interconnect_endpoint, 128)
+            {
+                return Err(ControlError::bad_request(
+                    ErrorCode::InvalidFrame,
+                    "invalid relay interconnect policy",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
