@@ -129,9 +129,37 @@ impl PgStore {
         now: u64,
     ) -> Result<(), ControlError> {
         let now_i64 = i64_from_u64(now)?;
+        let mut ingresses = cfg.ingresses.clone();
+        ingresses.sort_by(|a, b| a.ingress_id.cmp(&b.ingress_id));
+        let mut relays = Vec::with_capacity(cfg.relays.len());
+        for relay in &cfg.relays {
+            let pid = parse_peer_id(&relay.peer_id)?;
+            validate_peer_public_key(pid, authority_id)?;
+            if relay.capacity_mbps <= 0 {
+                return Err(ControlError::bad_request(
+                    ErrorCode::InvalidFrame,
+                    "relay capacity_mbps must be positive",
+                ));
+            }
+            let lease_exp = i64_from_u64(relay.lease_expires_at_unix_secs)?;
+            relays.push((pid, lease_exp, relay));
+        }
+        // Deterministic lock acquisition order prevents concurrent seed deadlocks.
+        relays.sort_by(|a, b| {
+            a.0.0
+                .cmp(&b.0.0)
+                .then_with(|| a.2.relay_id.cmp(&b.2.relay_id))
+        });
+        let mut policies = cfg.interconnect_policies.clone();
+        policies.sort_by(|a, b| {
+            a.src_relay_id
+                .cmp(&b.src_relay_id)
+                .then_with(|| a.dst_relay_id.cmp(&b.dst_relay_id))
+        });
+
         let mut tx = self.pool.begin().await.map_err(db_err)?;
 
-        for ingress in &cfg.ingresses {
+        for ingress in &ingresses {
             sqlx::query(
                 "INSERT INTO control_ingresses (ingress_id, region, endpoint_url, priority, healthy, updated_at_unix_secs)
                  VALUES ($1, $2, $3, $4, $5, $6)
@@ -153,16 +181,7 @@ impl PgStore {
             .map_err(db_err)?;
         }
 
-        for relay in &cfg.relays {
-            let pid = parse_peer_id(&relay.peer_id)?;
-            validate_peer_public_key(pid, authority_id)?;
-            if relay.capacity_mbps <= 0 {
-                return Err(ControlError::bad_request(
-                    ErrorCode::InvalidFrame,
-                    "relay capacity_mbps must be positive",
-                ));
-            }
-            let lease_exp = i64_from_u64(relay.lease_expires_at_unix_secs)?;
+        for (pid, lease_exp, relay) in relays {
             claim_role(&mut tx, pid, "relay").await?;
             sqlx::query(
                 "INSERT INTO relay_nodes (relay_id, region, peer_id, udp_endpoint, tcp_endpoint, capacity_mbps, healthy, lease_expires_at_unix_secs, updated_at_unix_secs)
@@ -188,10 +207,17 @@ impl PgStore {
             .bind(now_i64)
             .execute(&mut *tx)
             .await
-            .map_err(db_err)?;
+            .map_err(|err| {
+                if let sqlx::Error::Database(ref db) = err
+                    && db.code().as_deref() == Some("23505")
+                {
+                    return ControlError::forbidden("duplicate or device-claimed relay peer_id");
+                }
+                db_err(err)
+            })?;
         }
 
-        for policy in &cfg.interconnect_policies {
+        for policy in &policies {
             if policy.src_relay_id == policy.dst_relay_id || policy.max_bandwidth_mbps <= 0 {
                 return Err(ControlError::bad_request(
                     ErrorCode::InvalidFrame,
@@ -218,7 +244,16 @@ impl PgStore {
             .bind(now_i64)
             .execute(&mut *tx)
             .await
-            .map_err(db_err)?;
+            .map_err(|err| {
+                if let sqlx::Error::Database(ref db) = err
+                    && db.code().as_deref() == Some("23503")
+                {
+                    return ControlError::not_found(
+                        "interconnect policy references unknown relay_id",
+                    );
+                }
+                db_err(err)
+            })?;
         }
 
         tx.commit().await.map_err(db_err)
@@ -778,11 +813,16 @@ impl PgStore {
         now: u64,
     ) -> Result<PublishedSnapshot, ControlError> {
         let target = parse_peer_id(&req.target_peer_id)?;
-        if req.allow_files && req.expires_at_unix_secs.is_some_and(|exp| exp <= now) {
-            return Err(ControlError::expired(
-                "file grant expires_at_unix_secs must be in the future",
-            ));
-        }
+        let expires_at = if req.allow_files {
+            if req.expires_at_unix_secs.is_some_and(|exp| exp <= now) {
+                return Err(ControlError::expired(
+                    "file grant expires_at_unix_secs must be in the future",
+                ));
+            }
+            req.expires_at_unix_secs
+        } else {
+            None
+        };
 
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let room_meta = lock_room_and_check_member_tx(&mut tx, network_id, caller).await?;
@@ -791,7 +831,7 @@ impl PgStore {
         }
         ensure_active_member_tx(&mut tx, network_id, target).await?;
 
-        let exp_i64 = req.expires_at_unix_secs.map(i64_from_u64).transpose()?;
+        let exp_i64 = expires_at.map(i64_from_u64).transpose()?;
         sqlx::query(
             "UPDATE room_members
              SET allow_files = $3, file_grant_expires_at_unix_secs = $4
@@ -940,7 +980,9 @@ impl PgStore {
             }
         }
 
-        let expires = now + req.ttl_secs;
+        let expires = now.checked_add(req.ttl_secs).ok_or_else(|| {
+            ControlError::bad_request(ErrorCode::InvalidFrame, "timestamp overflow")
+        })?;
         let json_str = serde_json::to_string(&req.candidates)
             .map_err(|_| ControlError::internal("failed to serialize candidates"))?;
         sqlx::query(
@@ -1046,12 +1088,17 @@ impl PgStore {
         now: u64,
     ) -> Result<DirectoryResponse, ControlError> {
         let now_i64 = i64_from_u64(now)?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::raw_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
         let ingress_rows = sqlx::query(
             "SELECT ingress_id, region, endpoint_url, priority, healthy
              FROM control_ingresses
              WHERE healthy = TRUE",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
 
@@ -1080,7 +1127,7 @@ impl PgStore {
              WHERE healthy = TRUE AND lease_expires_at_unix_secs > $1",
         )
         .bind(now_i64)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
 
@@ -1116,9 +1163,10 @@ impl PgStore {
              WHERE enabled = TRUE
              ORDER BY src_relay_id, dst_relay_id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
 
         let mut interconnect_policies = Vec::new();
         for r in policy_rows {

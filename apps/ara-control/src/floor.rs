@@ -205,17 +205,21 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(unavailable)?;
-            let row = sqlx::query(
+            let select_sql = if matches!(op, Operation::Inspect) {
                 "SELECT committed_be, pending_be, payload, signature
-                 FROM control_snapshot_floors WHERE authority=$1 AND network_id=$2 FOR UPDATE",
-            )
-            .bind(&authority.0[..])
-            .bind(&network_id[..])
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(unavailable)?
-            .map(Stored::read)
-            .transpose()?;
+                 FROM control_snapshot_floors WHERE authority=$1 AND network_id=$2 FOR SHARE"
+            } else {
+                "SELECT committed_be, pending_be, payload, signature
+                 FROM control_snapshot_floors WHERE authority=$1 AND network_id=$2 FOR UPDATE"
+            };
+            let row = sqlx::query(select_sql)
+                .bind(&authority.0[..])
+                .bind(&network_id[..])
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(unavailable)?
+                .map(Stored::read)
+                .transpose()?;
             let next = Stored::transition(row, authority, network_id, op, system_clock()())?;
             if !matches!(op, Operation::Inspect) {
                 let pending = next.pending.as_ref();
