@@ -5,7 +5,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use ara_identity::DeviceKey;
@@ -44,6 +44,8 @@ use crate::{
 pub const HEADER_PEER_ID: &str = "x-ara-peer-id";
 const MAX_CONTROL_BODY_BYTES: usize = 64 * 1024;
 const LIMITER_HOUSEKEEPING_INTERVAL: u64 = 1_024;
+const MAX_RATE_LIMIT_KEYS: usize = 65_536;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct RateLimitConfig {
@@ -149,7 +151,9 @@ impl ControlState {
         let count = self.inner.limiter_ops.fetch_add(1, Ordering::Relaxed);
         if count > 0 && count.is_multiple_of(LIMITER_HOUSEKEEPING_INTERVAL) {
             self.inner.api_limiter.retain_recent();
+            self.inner.api_limiter.shrink_to_fit();
             self.inner.join_limiter.retain_recent();
+            self.inner.join_limiter.shrink_to_fit();
         }
 
         let limiter = if is_join {
@@ -158,7 +162,13 @@ impl ControlState {
             &self.inner.api_limiter
         };
         let scope = if is_join { "room_join" } else { "api" };
-        if let Err(not_until) = limiter.check_key(&key.to_owned()) {
+        // Cap tracked key cardinality to prevent unbounded map growth under distinct-IP floods.
+        let effective_key = if limiter.len() >= MAX_RATE_LIMIT_KEYS {
+            "__overflow__".to_owned()
+        } else {
+            key.to_owned()
+        };
+        if let Err(not_until) = limiter.check_key(&effective_key) {
             counter!("ara_control_rate_limited_total", "scope" => scope).increment(1);
             let wait_secs = not_until
                 .wait_time_from(DefaultClock::default().now())
@@ -224,18 +234,28 @@ pub fn build_router(state: ControlState) -> Router {
         .route("/metrics", get(scrape_metrics))
         .merge(v1_routes)
         .layer(DefaultBodyLimit::max(MAX_CONTROL_BODY_BYTES))
+        .layer(middleware::from_fn(timeout_middleware))
         .layer(middleware::from_fn(metrics_middleware))
         .with_state(state)
 }
 
 fn rate_limit_socket_key(req: &Request) -> String {
     if let Some(ConnectInfo(connection)) = req.extensions().get::<ConnectInfo<Connection>>() {
-        return format!("ip:{}", connection.address.ip());
+        return format!("conn:{}", hex::encode(connection.peer_id().0));
     }
     req.extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| format!("ip:{}", ci.0.ip()))
         .unwrap_or_else(|| "ip:local".to_owned())
+}
+
+async fn timeout_middleware(req: Request, next: Next) -> Response {
+    match tokio::time::timeout(REQUEST_TIMEOUT, next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => {
+            ControlError::busy(StatusCode::GATEWAY_TIMEOUT, "request timed out").into_response()
+        }
+    }
 }
 
 async fn api_rate_limit_middleware(

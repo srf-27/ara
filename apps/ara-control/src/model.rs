@@ -343,7 +343,7 @@ pub fn allocate_virtual_ip(
             }
             let window = usable.min(MAX_SCAN_WINDOW as u64);
             for step in 0..window {
-                let offset = ((start - 1 + step) % usable) + 1;
+                let offset = ((((start - 1) % usable) + step) % usable) + 1;
                 let candidate = Ipv4Addr::from(net + offset as u32);
                 let bytes = candidate.octets().to_vec();
                 if !occupied.contains(&bytes) {
@@ -369,7 +369,7 @@ pub fn allocate_virtual_ip(
             }
             let usable_u64 = usable as u64;
             for step in 0..usable_u64 {
-                let offset = ((start - 1 + step) % usable_u64) + 1;
+                let offset = ((((start - 1) % usable_u64) + step) % usable_u64) + 1;
                 let candidate = Ipv6Addr::from(net + u128::from(offset));
                 let bytes = candidate.octets().to_vec();
                 if !occupied.contains(&bytes) {
@@ -432,6 +432,9 @@ impl PublishedSnapshot {
         windows: (u64, u64),
         mut active: Vec<SnapshotMemberInput>,
     ) -> Result<Option<Self>, ControlError> {
+        if now == 0 {
+            return Err(ControlError::expired("system clock unavailable"));
+        }
         if self.expires_at_unix_secs > now {
             let corrupt = |_| ControlError::internal("invalid stored snapshot");
             let mut verifier = SnapshotVerifier::new(
@@ -451,8 +454,23 @@ impl PublishedSnapshot {
             if verified
                 .members
                 .iter()
-                .map(|member| member.peer_id.as_ref())
-                .eq(active.iter().map(|member| member.peer_id.0.as_slice()))
+                .map(|member| {
+                    (
+                        member.peer_id.as_ref(),
+                        member.virtual_ip.as_ref(),
+                        member.allow_files,
+                    )
+                })
+                .eq(active.iter().map(|member| {
+                    let grant_active = member
+                        .file_grant_expires_at_unix_secs
+                        .is_none_or(|exp| exp > now);
+                    (
+                        member.peer_id.0.as_slice(),
+                        member.virtual_ip.as_slice(),
+                        member.allow_files && grant_active,
+                    )
+                }))
             {
                 return Ok(None);
             }
@@ -485,6 +503,9 @@ pub fn mint_and_verify_snapshot(
     mut members: Vec<SnapshotMemberInput>,
 ) -> Result<PublishedSnapshot, ControlError> {
     let (ttl_secs, offline_grace_secs) = validate_snapshot_windows(ttl_secs, offline_grace_secs)?;
+    if now_unix_secs == 0 {
+        return Err(ControlError::expired("system clock unavailable"));
+    }
     if target_version <= prev_highest_version {
         return Err(ControlError::rollback(
             "snapshot version must strictly exceed highest published version",
