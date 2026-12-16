@@ -1,12 +1,17 @@
-use std::{env, net::SocketAddr, path::PathBuf};
+use std::{
+    env,
+    io::{self, Write},
+    net::SocketAddr,
+    path::PathBuf,
+};
 
 use ara_control::{
     ControlConfig, ControlState, MemStore, PgStore, Store, build_router,
-    model::{BootstrapDirectoryConfig, parse_hex_fixed, random_bytes},
+    model::{BootstrapDirectoryConfig, parse_hex_fixed, parse_peer_id, random_bytes},
 };
-use ara_identity::DeviceKey;
+use ara_identity::{DeviceKey, SnapshotVerifier};
 use ara_proto::ErrorCode;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use metrics_exporter_prometheus::PrometheusBuilder;
 use tokio::net::TcpListener;
 use tracing::info;
@@ -15,7 +20,8 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser)]
 #[command(
     name = "ara-control",
-    about = "Ara S4-1 multi-region active-active control plane"
+    about = "Ara S4-1 multi-region active-active control plane",
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
     #[arg(long)]
@@ -35,6 +41,52 @@ struct Cli {
 
     #[arg(long)]
     bootstrap_json: Option<PathBuf>,
+
+    #[command(subcommand)]
+    operator: Option<Operator>,
+}
+
+#[derive(Subcommand)]
+enum Operator {
+    /// Allocate a new C1 control domain; never restore a lost authorization floor.
+    ProvisionFreshFloor {
+        /// Pinned 32-byte Ed25519 authority public key in hex (never a seed).
+        #[arg(long)]
+        authority_public_key: String,
+    },
+}
+
+async fn provision_fresh_floor(
+    authority_public_key: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let authority = parse_peer_id(authority_public_key)
+        .map_err(|_| "authority public key must be 32-byte hex")?;
+    SnapshotVerifier::new(authority, [0; 16], 0)
+        .map_err(|_| "authority public key is not a valid Ed25519 authority")?;
+
+    let url = opt_or_env(None, "ARA_CONTROL_PROVISION_DATABASE_URL")
+        .ok_or("ARA_CONTROL_PROVISION_DATABASE_URL is required")?;
+    let pg = PgStore::connect(&url, 2)
+        .await
+        .map_err(|_| "could not connect to the operator database")?;
+    let network_id = pg
+        .provision_fresh_control_floor(authority)
+        .await
+        .map_err(|code| {
+            if code == ErrorCode::Rollback {
+                "new control domain collided with an existing row; existing row unchanged"
+            } else {
+                "no provisioning success reported; verify the database before trying again"
+            }
+        })?;
+
+    writeln!(
+        io::stdout().lock(),
+        "authority_peer_id={} network_id={}",
+        hex::encode(authority.0),
+        hex::encode(network_id),
+    )?;
+    Ok(())
 }
 
 fn opt_or_env(flag: Option<String>, key: &str) -> Option<String> {
@@ -69,13 +121,20 @@ async fn connect_ready(url: &str, max: u32) -> Result<PgStore, ara_control::Cont
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    if let Some(Operator::ProvisionFreshFloor {
+        authority_public_key,
+    }) = cli.operator
+    {
+        return provision_fresh_floor(&authority_public_key).await;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
 
-    let cli = Cli::parse();
     let bind: SocketAddr = match cli.bind {
         Some(addr) => addr,
         None => opt_or_env(None, "ARA_CONTROL_BIND")
@@ -192,6 +251,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
 
     Ok(())
+}
+
+#[test]
+fn provisioning_is_a_separate_command_without_a_network_id_arg() {
+    assert!(matches!(
+        Cli::try_parse_from([
+            "ara-control",
+            "provision-fresh-floor",
+            "--authority-public-key",
+            "public",
+        ])
+        .unwrap()
+        .operator,
+        Some(Operator::ProvisionFreshFloor { .. })
+    ));
+    assert!(Cli::try_parse_from(["ara-control", "provision-fresh-floor"]).is_err());
+    for extra in ["--network-id", "--database-url"] {
+        assert!(
+            Cli::try_parse_from([
+                "ara-control",
+                "provision-fresh-floor",
+                "--authority-public-key",
+                "public",
+                extra,
+                "placeholder",
+            ])
+            .is_err()
+        );
+    }
+    assert!(
+        Cli::try_parse_from([
+            "ara-control",
+            "--migrate-only",
+            "provision-fresh-floor",
+            "--authority-public-key",
+            "public",
+        ])
+        .is_err()
+    );
+    assert!(
+        Cli::try_parse_from(["ara-control"])
+            .unwrap()
+            .operator
+            .is_none()
+    );
 }
 
 #[test]

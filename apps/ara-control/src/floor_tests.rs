@@ -153,6 +153,14 @@ async fn closed_pool_is_not_an_unprovisioned_or_zero_floor() {
     pool.close().await;
     let pg = PgStore::new(pool);
     assert_eq!(
+        pg.provision_fresh_control_floor(authority()).await,
+        Err(ErrorCode::Busy)
+    );
+    assert_eq!(
+        pg.provision_fresh_control_floor(PeerId([0; 32])).await,
+        Err(ErrorCode::Unauthenticated)
+    );
+    assert_eq!(
         pg.control_floor(authority(), NET, Inspect).await,
         Err(ErrorCode::Busy)
     );
@@ -169,23 +177,24 @@ async fn open(options: &PgConnectOptions) -> PgStore {
 }
 
 async fn provision(pg: &PgStore, key: PeerId, net: [u8; 16]) {
-    sqlx::query(
-        "INSERT INTO control_snapshot_floors(authority, network_id, committed_be)
-         VALUES ($1,$2,$3)",
-    )
-    .bind(&key.0[..])
-    .bind(&net[..])
-    .bind(&[0u8; 8][..])
-    .execute(pg.pool())
-    .await
-    .unwrap();
+    pg.insert_fresh_control_floor(key, net).await.unwrap();
 }
 
 async fn exercise(options: PgConnectOptions) {
     let first = open(&options).await;
+    let id = authority();
+    assert_eq!(
+        first.provision_fresh_control_floor(id).await,
+        Err(ErrorCode::Busy)
+    );
     first.migrate(Path::new(MIGRATIONS)).await.unwrap();
     let second = open(&options).await;
-    let id = authority();
+    let generated = first.provision_fresh_control_floor(id).await.unwrap();
+    assert_ne!(generated, [0; 16]);
+    assert_eq!(
+        second.control_floor(id, generated, Inspect).await,
+        Ok(Committed(0))
+    );
     let other = DeviceKey::from_seed(&[2; 32]).peer_id();
     let a = snapshot(HIGH - 1, u64::MAX);
     let conflict = snapshot(HIGH - 1, u64::MAX - 1);
@@ -195,7 +204,15 @@ async fn exercise(options: PgConnectOptions) {
         first.control_floor(id, NET, Stage(&a)).await,
         Err(ErrorCode::NotFound)
     );
-    for (key, net) in [(id, NET), (id, [8; 16]), (other, NET)] {
+    let raced = tokio::join!(
+        first.insert_fresh_control_floor(id, NET),
+        second.insert_fresh_control_floor(id, NET)
+    );
+    assert!(matches!(
+        raced,
+        (Ok(()), Err(ErrorCode::Rollback)) | (Err(ErrorCode::Rollback), Ok(()))
+    ));
+    for (key, net) in [(id, [8; 16]), (other, NET)] {
         provision(&first, key, net).await;
     }
     assert_eq!(
@@ -205,6 +222,10 @@ async fn exercise(options: PgConnectOptions) {
     assert_eq!(
         first.control_floor(id, NET, Stage(&a)).await,
         Ok(Pending(HIGH - 1))
+    );
+    assert_eq!(
+        second.insert_fresh_control_floor(id, NET).await,
+        Err(ErrorCode::Rollback)
     );
     first.pool().close().await;
     assert_eq!(
@@ -262,6 +283,10 @@ async fn exercise(options: PgConnectOptions) {
 
     let restarted = open(&options).await;
     assert_eq!(
+        restarted.insert_fresh_control_floor(id, NET).await,
+        Err(ErrorCode::Rollback)
+    );
+    assert_eq!(
         restarted.control_floor(id, NET, Inspect).await,
         Ok(Committed(u64::MAX))
     );
@@ -271,6 +296,14 @@ async fn exercise(options: PgConnectOptions) {
             Err(ErrorCode::Rollback)
         );
     }
+    sqlx::raw_sql("SET default_transaction_read_only = on")
+        .execute(restarted.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        restarted.provision_fresh_control_floor(id).await,
+        Err(ErrorCode::Busy)
+    );
     restarted.pool().close().await;
 }
 
