@@ -12,6 +12,7 @@
 //! For disposable, network-isolated fixtures only, set `ARA_CONTROL_MODE=isolated-development`.
 //! Bind published ports to host loopback. Never supply real credentials to that mode.
 //! Database, signing seed and MAC secrets come from the environment, not CLI flags.
+//! See `deploy/control/fresh-control-floor.md` for allocating a new control domain.
 //!
 //! Directional ACLs currently filter candidate discovery in both directions. C1 signed
 //! snapshots carry membership and file permissions, not directional packet policy.

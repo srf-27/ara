@@ -9,7 +9,7 @@ use ara_proto::{ErrorCode, PeerId, control::SignedSnapshot};
 use sqlx::{Row, postgres::PgRow};
 use tokio::time::timeout;
 
-use crate::{PgStore, system_clock};
+use crate::{PgStore, model::random_bytes, system_clock};
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Floor {
@@ -135,6 +135,58 @@ impl Stored {
 }
 
 impl PgStore {
+    /// For an operator with an already migrated writable database. Allocate a fresh
+    /// scope, never recreate a missing floor for a previously issued network ID.
+    /// The returned public ID must be pinned out of band before the first snapshot.
+    pub async fn provision_fresh_control_floor(
+        &self,
+        authority: PeerId,
+    ) -> Result<[u8; 16], ErrorCode> {
+        let network_id = random_bytes::<16>().map_err(|e| e.code)?;
+        SnapshotVerifier::new(authority, network_id, 0)?;
+        if network_id == [0; 16] {
+            return Err(ErrorCode::Crypto);
+        }
+        self.insert_fresh_control_floor(authority, network_id)
+            .await?;
+        Ok(network_id)
+    }
+
+    async fn insert_fresh_control_floor(
+        &self,
+        authority: PeerId,
+        network_id: [u8; 16],
+    ) -> Result<(), ErrorCode> {
+        timeout(Duration::from_secs(5), async {
+            let mut tx = self.pool().begin().await.map_err(unavailable)?;
+            sqlx::raw_sql(
+                "SET LOCAL synchronous_commit = on;
+                 SET LOCAL lock_timeout = '3s';
+                 SET LOCAL statement_timeout = '4s';",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+            let written = sqlx::query(
+                "INSERT INTO control_snapshot_floors(authority, network_id, committed_be)
+                 VALUES ($1,$2,$3) ON CONFLICT (authority, network_id) DO NOTHING",
+            )
+            .bind(&authority.0[..])
+            .bind(&network_id[..])
+            .bind(&[0u8; 8][..])
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+            if written.rows_affected() != 1 {
+                return Err(ErrorCode::Rollback);
+            }
+            tx.commit().await.map_err(unavailable)?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| ErrorCode::Busy)?
+    }
+
     /// Supply independently pinned scope, not values from the request. Each step
     /// commits separately. On any error deny use; a timeout may have committed.
     pub(crate) async fn control_floor(
