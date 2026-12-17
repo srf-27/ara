@@ -622,7 +622,8 @@ pub async fn serve_prearranged(
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let (tx, rx) = mpsc::channel(PENDING);
-    let intake = async {
+    let server = serve_bound(state, trust.clone(), rx, registration);
+    let intake = async move {
         let mut handshakes = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -647,10 +648,9 @@ pub async fn serve_prearranged(
             }
         }
     };
-    tokio::try_join!(intake, serve_bound(state, trust.clone(), rx, registration))?;
+    tokio::try_join!(intake, server)?;
     Ok(())
 }
-
 
 /// Consume a bounded queue of authenticated sockets, never a listening port. Dropping the
 /// last sender starts graceful shutdown. Absence of an enrollment policy denies registration.

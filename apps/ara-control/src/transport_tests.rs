@@ -165,6 +165,28 @@ async fn pair(
 }
 
 #[tokio::test]
+async fn cancelled_prearranged_listener_releases_its_queue() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let stop = CancellationToken::new();
+    stop.cancel();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        serve_prearranged(
+            listener,
+            state(),
+            Arc::new(key(SERVER)),
+            trust(),
+            agreement(CLIENT),
+            None,
+            stop,
+        ),
+    )
+    .await
+    .expect("cancelled listener must release its queue")
+    .unwrap();
+}
+
+#[tokio::test]
 async fn exact_signed_input_scope_and_persistent_high_water() {
     let journal = Arc::new(Journal::default());
     let first = snapshot(1, &[CLIENT, SERVER]);
@@ -474,6 +496,41 @@ async fn axum_authenticated_http_and_revoke_on_same_keepalive() {
     request(&mut io, "POST /v1/devices", "", &registration(CLIENT), 403).await;
     drop((io, tx));
     timeout(Duration::from_secs(3), app)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn prearranged_listener_serves_a_real_bound_session_and_stops() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let app = tokio::spawn(serve_prearranged(
+        listener,
+        state(),
+        Arc::new(key(SERVER)),
+        trust(),
+        agreement(CLIENT),
+        None,
+        stop.clone(),
+    ));
+    let (client_key, client_trust) = (key(CLIENT), trust());
+    let tls = connect(
+        TcpStream::connect(addr).await.unwrap(),
+        &client_key,
+        &client_trust,
+        agreement(SERVER),
+    )
+    .await
+    .unwrap();
+    let mut io = BufStream::new(tls);
+    request(&mut io, "GET /healthz", "", "", 200).await;
+    request(&mut io, "POST /v1/devices", "", &registration(CLIENT), 403).await;
+    drop(io);
+    stop.cancel();
+    timeout(Duration::from_secs(2), app)
         .await
         .unwrap()
         .unwrap()
