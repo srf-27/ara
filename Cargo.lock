@@ -211,6 +211,7 @@ dependencies = [
  "ara-proto",
  "bytes",
  "ipnet",
+ "libc",
  "tokio",
  "tokio-util",
  "tracing",
