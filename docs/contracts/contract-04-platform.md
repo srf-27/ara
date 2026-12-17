@@ -16,7 +16,7 @@
 | `Ok(n)` | 已读取或已投递前 `n` 个原始 IP 包 | 仅推进 `&packets[n..]`，不重发已完成部分 |
 | `InvalidInput` | 空包、超过当前 `mtu()`，或配置低于协议最小 MTU | 修正分片/MTU 配置，同参数重试无效 |
 | `WouldBlock` | 首包即遇设备发送缓冲满 | 退避或按流量类别丢弃，禁止忙等 |
-| `UnexpectedEof` | 原生系统接口已结束读取，旧代际被中断 | 若本批已收到数据，先处理已返回的包；后续收发返回 `Interrupted`，切换代际 |
+| `UnexpectedEof` | 原生系统接口已结束读取，或 Linux 已确认当前 TUN 句柄脱离设备；旧代际被中断 | 若本批已收到数据，先处理已返回的包；后续收发返回 `Interrupted`，切换代际 |
 | `Interrupted` | 设备已被 `interrupt()` 终止或正被新代际替换 | 退出旧代际收发循环，切换至最新 `DeviceGeneration` |
 
 ## 期望状态协调与代际
