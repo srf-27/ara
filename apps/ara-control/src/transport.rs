@@ -336,6 +336,7 @@ impl ControlTrust {
 }
 
 /// Supplied by an already trusted session coordinator, never decoded from the remote Bind.
+#[derive(Clone)]
 pub struct Agreement {
     pub context: BindContext,
     pub remote_cert: CertificateDer<'static>,
@@ -602,6 +603,54 @@ async fn require_live_connection(
         .map_err(ControlError::from_proto)?;
     Ok(next.run(req).await)
 }
+
+/// Serve an IPv4 loopback listener for one independently prearranged peer.
+/// This does not negotiate agreements, issue certificates, or enroll by default.
+pub async fn serve_prearranged(
+    listener: tokio::net::TcpListener,
+    state: ControlState,
+    key: Arc<DeviceKey>,
+    trust: Arc<ControlTrust>,
+    agreement: Agreement,
+    registration: Option<RegistrationCheck>,
+    stop: CancellationToken,
+) -> io::Result<()> {
+    const PENDING: usize = 8;
+    if listener.local_addr()?.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST)
+        || key.peer_id() != agreement.context.server
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let (tx, rx) = mpsc::channel(PENDING);
+    let intake = async {
+        let mut handshakes = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => return Ok(()),
+                result = listener.accept(), if handshakes.len() < PENDING => {
+                    let (tcp, _) = result?;
+                    let (key, trust, agreement) = (key.clone(), trust.clone(), agreement.clone());
+                    handshakes.spawn(async move { accept(tcp, &key, trust, agreement).await });
+                }
+                Some(result) = handshakes.join_next(), if !handshakes.is_empty() => {
+                    if let Ok(bound) = result.map_err(io::Error::other)? {
+                        tokio::select! {
+                            _ = stop.cancelled() => return Ok(()),
+                            result = tx.send(bound) => {
+                                if result.is_err() {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    tokio::try_join!(intake, serve_bound(state, trust.clone(), rx, registration))?;
+    Ok(())
+}
+
 
 /// Consume a bounded queue of authenticated sockets, never a listening port. Dropping the
 /// last sender starts graceful shutdown. Absence of an enrollment policy denies registration.
