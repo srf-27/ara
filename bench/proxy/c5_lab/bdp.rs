@@ -1,0 +1,1079 @@
+//! C5 lab: zero-injection calibration and separately gated weak-link screen only.
+#[path = "stream.rs"]
+mod stream;
+#[path = "udp.rs"]
+mod udp;
+#[path = "weak.rs"]
+mod weak;
+
+use super::{CHUNK, Mail, REPLY, gone, mailbox, offset, send, side, verify, wire::RawCounts};
+use crate::{link, quic};
+use ara_proto::PeerId;
+use bytes::Bytes;
+use quinn::{
+    Connection,
+    congestion::{Bbr, BbrConfig, Cubic},
+};
+use std::{
+    cell::Cell,
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    net::UdpSocket,
+    sync::watch,
+    time::{sleep_until, timeout},
+};
+
+const MODEL_BPS: u64 = 100_000_000;
+const BDP: usize = (MODEL_BPS * 80 / 8_000) as usize;
+const HOST: usize = (2 * BDP).next_power_of_two();
+const PROXY: usize = 16 * 1024;
+const STEP_MS: u64 = 100;
+const COLD: usize = 100;
+const WARM: usize = 150;
+const FLOOR_BPS: u64 = 85_000_000;
+const ARM_LIMIT: Duration = Duration::from_secs(45);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trial {
+    Plain,
+    Observed,
+    Polls,
+    Offsets,
+    Stream,
+    StreamCredit,
+    Screen {
+        seed: u64,
+        pct: u64,
+        mode: weak::Mode,
+    },
+}
+
+impl Trial {
+    fn network(self) -> (u64, u64) {
+        match self {
+            Self::Screen { seed, pct, .. } => (seed, pct),
+            Self::Offsets | Self::Stream | Self::StreamCredit => (36053030, 15),
+            Self::Plain | Self::Observed | Self::Polls => (link::SEED, 0),
+        }
+    }
+
+    fn buffered(self) -> bool {
+        matches!(
+            self,
+            Self::Offsets
+                | Self::Stream
+                | Self::StreamCredit
+                | Self::Screen {
+                    mode: weak::Mode::Buffered,
+                    ..
+                }
+        )
+    }
+
+    fn traces_stream(self) -> bool {
+        matches!(self, Self::Stream | Self::StreamCredit)
+    }
+
+    fn configure_credit(self, endpoint: usize, cfg: &mut quinn::TransportConfig) {
+        if self == Self::StreamCredit && endpoint == 1 {
+            cfg.stream_receive_window(2_500_000u32.into());
+        }
+    }
+
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Screen { mode, .. } => mode.tag(),
+            Self::Polls => "C5_POLL_DIAG_04",
+            Self::Offsets => "C5_OFFSET_DIAG_09",
+            Self::Stream => "C5_STREAM_DIAG_10",
+            Self::StreamCredit => "C5_STREAM_CREDIT_DIAG_11",
+            Self::Observed => "C5_UDP_DIAG_02",
+            Self::Plain => "C5_BDP_DIAG_01",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Arm {
+    split: bool,
+    bbr: bool,
+}
+
+const ARMS: [Arm; 4] = [
+    Arm {
+        split: false,
+        bbr: false,
+    },
+    Arm {
+        split: true,
+        bbr: false,
+    },
+    Arm {
+        split: false,
+        bbr: true,
+    },
+    Arm {
+        split: true,
+        bbr: true,
+    },
+];
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Counts {
+    pub ip_tx: u64,
+    pub ip_rx: u64,
+    pub rx_high: usize,
+    pub tx_high: usize,
+    // Completed driver turns with no socket TX credit / full local reader / full IP mailbox.
+    pub wait_ns: [u64; 3],
+}
+
+pub(super) struct Meter {
+    pub ring: usize,
+    pub counts: Cell<Counts>,
+    pub offset: Option<offset::Probe>,
+    pub expected_stream: Option<quinn::StreamId>,
+}
+pub(super) struct Side {
+    pub host: Meter,
+    pub proxy: Meter,
+    pub raw: Cell<RawCounts>,
+}
+
+impl Side {
+    fn new() -> Self {
+        let meter = |ring| Meter {
+            ring,
+            counts: Cell::default(),
+            offset: None,
+            expected_stream: None,
+        };
+        Self {
+            host: meter(HOST),
+            proxy: meter(PROXY),
+            raw: Cell::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Work {
+    submitted: Cell<u64>,
+    verified: Cell<u64>,
+    stop: Cell<bool>,
+}
+
+// Keep both source halves in the same three-way poll rotation as the sink.
+fn bulk_source(
+    app: &mut Mail<Bytes>,
+    submitted: &Cell<u64>,
+    stop: &Cell<bool>,
+) -> (
+    impl Future<Output = io::Result<()>>,
+    impl Future<Output = io::Result<()>>,
+) {
+    let tx = &app.tx;
+    let write = async move {
+        while !stop.get() {
+            let permit = tx.reserve().await.map_err(gone)?;
+            if stop.get() {
+                break;
+            }
+            let offset = submitted.get();
+            let mut block = vec![0; CHUNK];
+            for (i, word) in block.chunks_exact_mut(8).enumerate() {
+                word.copy_from_slice(&(offset / 8 + i as u64).to_be_bytes());
+            }
+            permit.send(block.into());
+            submitted.set(offset + CHUNK as u64);
+        }
+        tx.send(Bytes::new()).await.map_err(gone)
+    };
+    (write, verify(&mut app.rx, REPLY, 1 << 63, None))
+}
+
+async fn bulk_sink(
+    app: &mut Mail<Bytes>,
+    verified: &Cell<u64>,
+    final_count: impl FnOnce() -> Option<u64>,
+) -> io::Result<()> {
+    loop {
+        let data = app
+            .rx
+            .recv()
+            .await
+            .ok_or_else(|| gone("sink lost before FIN"))?;
+        let mut n = verified.get();
+        if data.is_empty() {
+            let submitted = final_count().expect("early FIN");
+            assert!(n > 0, "empty bulk");
+            assert_eq!(n, submitted, "inconsistent FIN");
+            return send(&app.tx, REPLY, 1 << 63).await;
+        }
+        for byte in data {
+            assert_eq!(byte, (n / 8).to_be_bytes()[n as usize % 8], "offset {n}");
+            n += 1;
+        }
+        verified.set(n);
+    }
+}
+
+async fn bulk(mut a: Mail<Bytes>, mut b: Mail<Bytes>, work: &Work) -> io::Result<()> {
+    let (write, reply) = bulk_source(&mut a, &work.submitted, &work.stop);
+    let sink = bulk_sink(&mut b, &work.verified, || {
+        work.stop.get().then(|| work.submitted.get())
+    });
+    tokio::try_join!(write, sink, reply)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct Sample {
+    at: Instant,
+    offered: u64,
+    delivered: u64,
+    legs: [[Counts; 2]; 2],
+    raw: [RawCounts; 2],
+    // UDP TX/RX bytes, lost packets, effective cwnd, SRTT us, MTU, black holes,
+    // STREAM_DATA_BLOCKED tx, MAX_STREAM_DATA rx, DATA_BLOCKED tx, DATAGRAM tx, STREAM tx.
+    paths: [[u64; 12]; 2],
+    offsets: [Option<offset::Cut>; 2],
+}
+
+impl Sample {
+    fn report_offsets(&self, tick: usize) {
+        for (side, cut) in self.offsets.iter().enumerate() {
+            if let Some(cut) = cut {
+                println!(
+                    "offset_cut tick={tick} side={side} at_ns={} submitted={} verified={} bridge={:?}",
+                    cut.ns, self.offered, self.delivered, cut.stats
+                );
+            }
+        }
+    }
+}
+
+fn sample(
+    c: [&Connection; 2],
+    sides: &[Side; 2],
+    work: &Work,
+    ledger: Option<&udp::Ledger>,
+) -> Sample {
+    let at = Instant::now();
+    let stats = c.map(Connection::stats);
+    if let Some(l) = ledger {
+        l.sample(&stats, at);
+    }
+    let row = Sample {
+        at,
+        offered: work.submitted.get(),
+        delivered: work.verified.get(),
+        raw: sides.each_ref().map(|s| s.raw.get()),
+        legs: sides
+            .each_ref()
+            .map(|s| [s.host.counts.get(), s.proxy.counts.get()]),
+        offsets: sides
+            .each_ref()
+            .map(|s| s.proxy.offset.as_ref().map(|p| p.cut(at))),
+        paths: stats.map(|s| {
+            let p = s.path;
+            [
+                s.udp_tx.bytes,
+                s.udp_rx.bytes,
+                p.lost_packets,
+                p.cwnd,
+                p.rtt.as_micros() as u64,
+                p.current_mtu.into(),
+                p.black_holes_detected,
+                s.frame_tx.stream_data_blocked,
+                s.frame_rx.max_stream_data,
+                s.frame_tx.data_blocked,
+                s.frame_tx.datagram,
+                s.frame_tx.stream,
+            ]
+        }),
+    };
+    if let Some(tape) = ledger.and_then(|l| l.tape.as_ref()) {
+        tape.cut(&row, stats.map(|s| [s.frame_tx.stream, s.frame_rx.stream]));
+    }
+    row
+}
+
+fn route(split: bool, before: &Sample, after: &Sample) -> bool {
+    route_with_loss(split, false, before, after)
+}
+
+fn route_with_loss(split: bool, loss: bool, before: &Sample, after: &Sample) -> bool {
+    // The local meters are fresh at t=0. Only compare totals after both hosts and wires drain.
+    let fresh = if loss && !split {
+        RawCounts::for_loss()
+    } else {
+        RawCounts::default()
+    };
+    if before.legs != [[Counts::default(); 2]; 2] || before.raw != [fresh; 2] {
+        return false;
+    }
+    (0..2).all(|i| {
+        let [host, proxy] = after.legs[i];
+        let a = before.paths[i];
+        let b = after.paths[i];
+        host.ip_rx > 0
+            && host.ip_tx > 0
+            && if split {
+                after.raw[i] == RawCounts::default()
+                    && proxy.ip_rx == host.ip_tx
+                    && proxy.ip_tx == host.ip_rx
+                    && b[10] == a[10]
+                    && b[11] > a[11]
+            } else {
+                let remote = after.legs[1 - i][0];
+                let tx = after.raw[i];
+                let rx = after.raw[1 - i];
+                proxy == Counts::default()
+                    && host.ip_tx == tx.ip_submitted
+                    && remote.ip_rx == rx.ip_delivered
+                    && tx.frames_accepted >= tx.ip_submitted
+                    && b[10].checked_sub(a[10]) == Some(tx.frames_accepted)
+                    && if loss {
+                        // Each TCP retry has a new IP sequence; holes are expected here.
+                        rx.unique_subset(tx.ip_submitted)
+                            && remote.ip_rx <= host.ip_tx
+                            && rx.ip_delivered <= rx.frames_read
+                            && rx.frames_read <= tx.frames_accepted
+                    } else {
+                        host.ip_tx == remote.ip_rx
+                            && rx.complete()
+                            && tx.frames_accepted == rx.frames_read
+                    }
+            }
+    })
+}
+
+fn validity(rtt: Duration, routed: bool, on_time: bool, elapsed: Duration) -> &'static str {
+    if !(Duration::from_millis(75)..=Duration::from_millis(90)).contains(&rtt) {
+        "INVALID_RTT"
+    } else if !routed {
+        "INVALID_ROUTE"
+    } else if !on_time || elapsed < Duration::from_secs(15) {
+        "INVALID_WINDOW"
+    } else {
+        "VALID"
+    }
+}
+
+fn verdict(
+    rtt: Duration,
+    routed: bool,
+    on_time: bool,
+    elapsed: Duration,
+    bytes: u64,
+) -> &'static str {
+    let status = validity(rtt, routed, on_time, elapsed);
+    if status == "VALID"
+        && u128::from(bytes) * 8_000_000_000 < u128::from(FLOOR_BPS) * elapsed.as_nanos()
+    {
+        "BELOW_85"
+    } else {
+        status
+    }
+}
+
+async fn measure(
+    arm: Arm,
+    peers: [PeerId; 2],
+    c: [&Connection; 2],
+    rtt: Duration,
+    trace: &mut Vec<Sample>,
+    ledger: Option<&udp::Ledger>,
+    trial: Trial,
+) -> io::Result<&'static str> {
+    let loss = trial.network().1 > 0;
+    let mut sides = [Side::new(), Side::new()];
+    let offsets = trial == Trial::Offsets || trial.traces_stream();
+    if offsets {
+        let zero = Instant::now();
+        for side in &mut sides {
+            side.proxy.offset = Some(offset::Probe::new(zero));
+            if trial.traces_stream() {
+                side.proxy.expected_stream = Some(stream::business());
+            }
+        }
+    }
+    if loss && !arm.split {
+        for side in &sides {
+            side.raw.set(RawCounts::for_loss());
+        }
+    }
+    let (src, client) = mailbox(1);
+    let (dst, server) = mailbox(1);
+    let work = Work::default();
+    let traffic = async {
+        tokio::try_join!(
+            side(0, arm.split, peers[0], c[0], client, Some(&sides[0])),
+            side(1, arm.split, peers[1], c[1], server, Some(&sides[1])),
+            bulk(src, dst, &work)
+        )
+    };
+    tokio::pin!(traffic);
+    let mut on_time = true;
+    let step = Duration::from_millis(STEP_MS);
+    trace.push(sample(c, &sides, &work, ledger));
+    for ticks in [COLD, WARM] {
+        let start = trace.last().unwrap().at;
+        for i in 1..=ticks {
+            let due = start + step * i as u32;
+            tokio::select! {
+                biased;
+                _ = sleep_until(due.into()) => {}
+                done = &mut traffic => { done?; return Err(gone("premature completion")); }
+            }
+            let row = sample(c, &sides, &work, ledger);
+            on_time &= row.at >= due && row.at < due + step;
+            trace.push(row);
+        }
+    }
+    work.stop.set(true);
+    traffic.await?;
+    let end = sample(c, &sides, &work, ledger);
+    if offsets {
+        end.report_offsets(COLD + WARM + 1);
+    }
+    let routed = if loss {
+        route_with_loss(arm.split, true, &trace[0], &end)
+    } else {
+        route(arm.split, &trace[0], &end)
+    };
+    let ledger_ok = !(offsets || matches!(trial, Trial::Screen { .. } | Trial::Polls))
+        || ledger.is_some_and(|l| l.screen_ready(loss, &end.raw));
+    println!(
+        "drain submitted={} verified={} paths={:?} legs={:?} raw={:?}",
+        end.offered, end.delivered, end.paths, end.legs, end.raw
+    );
+    let warm = &trace[COLD];
+    let last = trace.last().unwrap();
+    let elapsed = last.at.duration_since(warm.at);
+    let bytes = last.delivered - warm.delivered;
+    let status = if !arm.split && !routed {
+        "UNACCOUNTED"
+    } else if !ledger_ok {
+        "INVALID_LEDGER"
+    } else if trial == Trial::Polls && !ledger.is_some_and(udp::Ledger::polls_usable) {
+        "INVALID_POLLS"
+    } else if loss {
+        validity(rtt, routed, on_time, elapsed)
+    } else {
+        verdict(rtt, routed, on_time, elapsed, bytes)
+    };
+    let tag = trial.tag();
+    println!(
+        "{tag} {arm:?} echo_ns={} route={routed} windows={on_time} warm_ns={} warm_bytes={bytes} warm_mbps={:.6} final_verified={} screen={status} native=BLOCKED ledger_ok={ledger_ok}",
+        rtt.as_nanos(),
+        elapsed.as_nanos(),
+        bytes as f64 * 8e-6 / elapsed.as_secs_f64(),
+        end.delivered
+    );
+    Ok(status)
+}
+
+// Each probe and each bulk arm owns a fresh hop, endpoint pair, certificate pair and binding.
+async fn link_run<T>(
+    arm: Arm,
+    ledger: Option<&udp::Ledger>,
+    trial: Trial,
+    run: impl AsyncFnOnce([PeerId; 2], [&Connection; 2]) -> io::Result<T>,
+) -> io::Result<T> {
+    let pair = quic::Pair::new();
+    let eps = [0, 1].map(|i| {
+        let configure = |cfg: &mut quinn::TransportConfig| {
+            trial.configure_credit(i, cfg);
+            if arm.bbr {
+                cfg.congestion_controller_factory(Arc::new(BbrConfig::default()));
+            }
+        };
+        match ledger {
+            Some(l) => pair.endpoint_with(i, link::MTU, configure, |sc, addr| {
+                l.listen(i, sc, addr, trial.buffered())
+            }),
+            None => pair.configured_endpoint(i, link::MTU, configure),
+        }
+    });
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let handle = socket2::SockRef::from(&socket);
+    handle.set_recv_buffer_size(4 << 20)?;
+    println!("hop_receive_capacity={}", handle.recv_buffer_size()?);
+    let dst = socket.local_addr()?;
+    let ends = eps.each_ref().map(|ep| ep.local_addr().unwrap());
+    let (active, state) = watch::channel(false);
+    if let Some(l) = ledger {
+        l.set_hop(dst);
+    }
+    let (seed, pct) = trial.network();
+    let hop = link::forward_observed(socket, ends, pct, 1, seed, state, |i, stage, len| {
+        if let Some(l) = ledger {
+            l.observe(i, stage, len);
+        }
+    });
+    tokio::pin!(hop);
+    let session = async {
+        let bound = pair.bind(&eps, dst, 0, 1, [1, 1]).await;
+        assert_eq!(bound.client, 0);
+        let c = bound.sessions.each_ref().map(|s| s.connection());
+        for conn in c {
+            let actual = conn.congestion_state().into_any();
+            assert!(if arm.bbr {
+                actual.is::<Bbr>()
+            } else {
+                actual.is::<Cubic>()
+            });
+        }
+        active.send(true).unwrap();
+        let result = run([bound.context.server, bound.context.client], c).await;
+        bound.close();
+        result
+    };
+    let result = tokio::select! {
+        _ = &mut hop => panic!("hop stopped early"),
+        out = session => out,
+    };
+    drop(active);
+    println!("link_counts={:?}", hop.await);
+    result
+}
+
+async fn echo(_: [PeerId; 2], [a, b]: [&Connection; 2]) -> io::Result<Duration> {
+    let (mut tx, mut reply) = a.open_bi().await.map_err(gone)?;
+    let t = Instant::now();
+    tx.write_all(b"x").await?;
+    tx.finish().map_err(gone)?;
+    let (mut tx, mut rx) = b.accept_bi().await.map_err(gone)?;
+    let request = rx.read_to_end(1).await.map_err(gone)?;
+    assert_eq!(request, b"x");
+    tx.write_all(&request).await?;
+    tx.finish().map_err(gone)?;
+    assert_eq!(reply.read_to_end(1).await.map_err(gone)?, b"x");
+    Ok(t.elapsed())
+}
+
+async fn calibrate(
+    arm: Arm,
+    trace: &mut Vec<Sample>,
+    ledger: Option<&udp::Ledger>,
+    trial: Trial,
+) -> io::Result<&'static str> {
+    let rtt = link_run(arm, None, Trial::Plain, echo).await?;
+    println!("probe_us={}", rtt.as_micros());
+    // This runtime polls the entire arm on one thread; never observe the separate echo.
+    let _scope = ledger
+        .and_then(|l| l.tape.clone())
+        .map(tracing::subscriber::set_default);
+    link_run(arm, ledger, trial, async |peers, c| {
+        measure(arm, peers, c, rtt, trace, ledger, trial).await
+    })
+    .await
+}
+
+#[test]
+#[ignore = "release calibration, 0% C5_BDP_DIAG_01 only"]
+fn zero_loss() {
+    run(Trial::Plain);
+}
+
+#[test]
+#[ignore = "release calibration, 0% C5_UDP_DIAG_02 only"]
+fn zero_injection_udp_ledger() {
+    run(Trial::Observed);
+}
+
+#[test]
+#[ignore = "release calibration with UDP receive polling"]
+fn zero_injection_receive_polls() {
+    run(Trial::Polls);
+}
+
+#[test]
+#[ignore = "release Split BBR diagnostic with offset accounting"]
+fn bbr_offsets() {
+    single(Trial::Offsets);
+}
+
+#[test]
+#[ignore = "release Split BBR stream trace"]
+fn bbr_stream() {
+    single(Trial::Stream);
+}
+
+#[test]
+#[ignore = "release Split BBR stream credit trace"]
+fn bbr_stream_credit() {
+    single(Trial::StreamCredit);
+}
+
+fn single(trial: Trial) {
+    if cfg!(debug_assertions) {
+        panic!("release only");
+    }
+    assert_eq!(trial.network(), (36053030, 15));
+    assert!(trial.buffered());
+    attempt(
+        Arm {
+            split: true,
+            bbr: true,
+        },
+        trial,
+    )
+    .expect("invalid Split BBR diagnostic");
+}
+
+fn run(trial: Trial) {
+    if cfg!(debug_assertions) {
+        panic!("calibrate in release only");
+    }
+    let tag = trial.tag();
+    let valid = ARMS
+        .map(|arm| attempt(arm, trial))
+        .iter()
+        .filter(|r| r.is_ok())
+        .count();
+    println!("{tag} valid={valid}/4 native=BLOCKED");
+    assert_eq!(
+        valid,
+        ARMS.len(),
+        "calibration incomplete; do not progress to loss testing"
+    );
+}
+
+fn within_arm_budget(elapsed: Duration, row: weak::Row) -> weak::Row {
+    if elapsed > ARM_LIMIT {
+        Err("TIMEOUT")
+    } else {
+        row
+    }
+}
+
+fn attempt(arm: Arm, trial: Trial) -> weak::Row {
+    let tag = trial.tag();
+    let (seed, pct) = trial.network();
+    let floor = if pct == 0 {
+        FLOOR_BPS
+    } else {
+        weak::floor(pct)
+    };
+    println!(
+        "{tag} start {arm:?} loss_pct={pct} model_bps={MODEL_BPS} bdp={BDP} host_ring={HOST} proxy_ring={PROXY} floor_bps={floor} seed={seed} group=1"
+    );
+    // Only completed snapshots survive an aborted arm. Never reuse its runtime or sockets.
+    let mut trace = Vec::with_capacity(1 + COLD + WARM);
+    let ledger = match trial {
+        Trial::Plain => None,
+        Trial::Polls => Some(udp::Ledger::with_polls()),
+        Trial::Stream | Trial::StreamCredit => {
+            let mut l = udp::Ledger::new();
+            l.tape = Some(stream::Tape::new());
+            Some(l)
+        }
+        Trial::Screen { .. } | Trial::Observed | Trial::Offsets => Some(udp::Ledger::new()),
+    };
+    // A cooperative timer can lose a race with a long, successful last poll.
+    let started = Instant::now();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                timeout(
+                    ARM_LIMIT,
+                    calibrate(arm, &mut trace, ledger.as_ref(), trial),
+                )
+                .await
+            })
+    }));
+    let elapsed = started.elapsed();
+    for (i, row) in trace.iter().enumerate() {
+        row.report_offsets(i);
+        println!(
+            "tick={i} t_ns={} submitted={} verified={} paths={:?} legs={:?} raw={:?}",
+            row.at.duration_since(trace[0].at).as_nanos(),
+            row.offered,
+            row.delivered,
+            row.paths,
+            row.legs,
+            row.raw
+        );
+    }
+    if let Some(ledger) = &ledger {
+        ledger.report();
+    }
+    let result = match outcome {
+        Ok(Ok(Ok("VALID"))) if trace.len() == 1 + COLD + WARM => {
+            let warm = &trace[COLD];
+            let last = &trace[COLD + WARM];
+            Ok(weak::Warm {
+                bytes: last.delivered - warm.delivered,
+                ns: last.at.duration_since(warm.at).as_nanos(),
+            })
+        }
+        Ok(Ok(Ok("VALID"))) => Err("INVALID_SAMPLES"),
+        Ok(Ok(Ok(reason))) => Err(reason),
+        Ok(Err(_)) => Err("TIMEOUT"),
+        Ok(Ok(Err(err))) => {
+            println!("execution_error={err:?}");
+            Err("INVALID_IO")
+        }
+        Err(_) => Err("PANIC"),
+    };
+    let result = within_arm_budget(elapsed, result).and_then(|warm| {
+        if trial.traces_stream() {
+            ledger
+                .as_ref()
+                .and_then(|l| l.tape.as_ref())
+                .ok_or("MISSING_TRACE")?
+                .report(tag)?;
+        }
+        Ok(warm)
+    });
+    let status = match result {
+        Ok(_) => "VALID",
+        Err("TIMEOUT" | "INVALID_IO" | "PANIC" | "INVALID_SAMPLES") => "INVALID_EXECUTION",
+        Err(_) => "INVALID_SCREEN",
+    };
+    println!(
+        "{tag} {arm:?} status={status} samples={} native=BLOCKED result={result:?} arm_elapsed_ns={}",
+        trace.len(),
+        elapsed.as_nanos()
+    );
+    result
+}
+
+mod bulk_tests {
+    use super::*;
+    use std::{
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    #[test]
+    fn stop_during_reservation_drains_one_block_and_validates_reply() {
+        let (a, b) = mailbox(1);
+        let work = Work::default();
+        let mut run = pin!(bulk(a, b, &work));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(work.submitted.get(), CHUNK as u64);
+        work.stop.set(true);
+        for _ in 0..2 * (REPLY.div_ceil(CHUNK) + 2) {
+            if let Poll::Ready(result) = run.as_mut().poll(&mut cx) {
+                result.unwrap();
+                assert_eq!(work.submitted.get(), CHUNK as u64);
+                assert_eq!(work.verified.get(), work.submitted.get());
+                return;
+            }
+        }
+        panic!("half-close stalled");
+    }
+
+    #[test]
+    fn losing_either_writer_is_not_fin() {
+        for reply in [false, true] {
+            let (a, client) = mailbox(1);
+            let (b, server) = mailbox(1);
+            if reply {
+                drop(client.tx);
+            } else {
+                drop(server.tx);
+            }
+            let work = Work::default();
+            let mut run = pin!(bulk(a, b, &work));
+            let Poll::Ready(Err(e)) = run.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("lost writer not detected");
+            };
+            assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
+        }
+    }
+
+    fn inject(stop: bool, submitted: u64, data: Bytes) {
+        let (a, _client) = mailbox(1);
+        let (b, server) = mailbox(2);
+        let work = Work::default();
+        work.stop.set(stop);
+        work.submitted.set(submitted);
+        if !data.is_empty() {
+            server.tx.try_send(data).unwrap();
+        }
+        server.tx.try_send(Bytes::new()).unwrap();
+        let mut run = pin!(bulk(a, b, &work));
+        let _ = run.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    }
+
+    #[test]
+    #[should_panic(expected = "offset 15")]
+    fn repeated_word() {
+        inject(true, 16, Bytes::from_static(&[0; 16]));
+    }
+
+    #[test]
+    #[should_panic(expected = "early FIN")]
+    fn before_stop() {
+        inject(false, 0, Bytes::from_static(&[0; 8]));
+    }
+
+    #[test]
+    #[should_panic(expected = "empty bulk")]
+    fn empty() {
+        inject(true, 0, Bytes::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "inconsistent FIN")]
+    fn short() {
+        inject(true, CHUNK as u64, Bytes::from_static(&[0; 8]));
+    }
+}
+
+#[test]
+fn only_credit_diagnostic_changes_the_receiving_endpoint_stream_window() {
+    // Pinned Quinn exposes the private window fields via Debug, not getters.
+    let config = |trial: Trial, i| {
+        let mut cfg = quinn::TransportConfig::default();
+        trial.configure_credit(i, &mut cfg);
+        format!("{cfg:?}")
+    };
+    let mut expected = quinn::TransportConfig::default();
+    let default = format!("{expected:?}");
+    expected.stream_receive_window(1_250_000u32.into());
+    assert_eq!(default, format!("{expected:?}"));
+    expected.stream_receive_window(2_500_000u32.into());
+    let doubled = format!("{expected:?}");
+    assert_ne!(default, doubled);
+    for i in [0, 1] {
+        for trial in [
+            Trial::Plain,
+            Trial::Observed,
+            Trial::Polls,
+            Trial::Offsets,
+            Trial::Stream,
+        ] {
+            assert_eq!(config(trial, i), default);
+        }
+        for mode in [weak::Mode::Original, weak::Mode::Buffered] {
+            let trial = Trial::Screen {
+                seed: 36053030,
+                pct: 15,
+                mode,
+            };
+            assert_eq!(config(trial, i), default);
+        }
+    }
+    let trial = Trial::StreamCredit;
+    assert_eq!(config(trial, 0), default);
+    assert_eq!(config(trial, 1), doubled);
+    assert!(trial.traces_stream() && trial.buffered());
+    assert_eq!(trial.network(), Trial::Stream.network());
+    assert_eq!(trial.tag(), "C5_STREAM_CREDIT_DIAG_11");
+    assert_eq!(Trial::Stream.tag(), "C5_STREAM_DIAG_10");
+}
+
+#[test]
+fn monotonic_budget_rejects_a_successful_late_poll() {
+    let successful = Ok(weak::Warm {
+        bytes: 180_000_000,
+        ns: 15_000_000_000,
+    });
+    let limit = Duration::from_secs(45);
+    let ns = Duration::from_nanos(1);
+    assert!(within_arm_budget(limit - ns, successful).is_ok());
+    assert!(within_arm_budget(limit, successful).is_ok());
+    assert_eq!(
+        within_arm_budget(limit + ns, successful).unwrap_err(),
+        "TIMEOUT"
+    );
+    assert_eq!(
+        within_arm_budget(limit, Err("TIMEOUT")).unwrap_err(),
+        "TIMEOUT"
+    );
+    assert_eq!(
+        within_arm_budget(limit + ns, Err("INVALID_IO")).unwrap_err(),
+        "TIMEOUT"
+    );
+}
+
+#[test]
+fn calibration_floor_is_applied_to_unrounded_sink_bytes() {
+    let rtt = Duration::from_millis(80);
+    let warm = Duration::from_secs(15);
+    let check = |n, t| verdict(rtt, true, true, t, n);
+    assert_eq!(check(159_375_000, warm), "VALID");
+    assert_eq!(check(159_374_999, warm), "BELOW_85");
+    assert_eq!(
+        check(159_375_000, warm + Duration::from_nanos(1)),
+        "BELOW_85"
+    );
+    assert_eq!(check(0, warm), "BELOW_85");
+    assert_eq!(
+        check(159_375_000, warm - Duration::from_nanos(1)),
+        "INVALID_WINDOW"
+    );
+    assert_eq!(
+        verdict(rtt, true, false, warm, 160_000_000),
+        "INVALID_WINDOW"
+    );
+    assert_eq!(
+        verdict(rtt, false, true, warm, 160_000_000),
+        "INVALID_ROUTE"
+    );
+    for ms in [74, 91] {
+        assert_eq!(
+            verdict(Duration::from_millis(ms), true, true, warm, 160_000_000),
+            "INVALID_RTT"
+        );
+    }
+}
+
+#[test]
+fn roles_do_not_share_a_window_budget_or_route() {
+    let side = Side::new();
+    assert_eq!(
+        (BDP, side.host.ring, side.proxy.ring),
+        (1_000_000, 2 << 20, 16 << 10)
+    );
+    let sample = || Sample {
+        offsets: [None; 2],
+        at: Instant::now(),
+        offered: 0,
+        delivered: 0,
+        legs: Default::default(),
+        raw: Default::default(),
+        paths: [[0; 12]; 2],
+    };
+    let before = sample();
+    let mut after = sample();
+    let host = Counts {
+        ip_tx: 3,
+        ip_rx: 2,
+        ..Counts::default()
+    };
+    let peer = Counts {
+        ip_tx: 2,
+        ip_rx: 3,
+        ..Counts::default()
+    };
+    after.legs = [[host, Counts::default()], [peer, Counts::default()]];
+    // The two directions can have different IP and frame counts due to C1 fragmentation.
+    for (i, frames) in [4, 3].into_iter().enumerate() {
+        after.paths[i][10] = frames;
+        after.raw[i].frames_accepted = frames;
+        after.raw[i].ip_submitted = after.legs[i][0].ip_tx;
+        after.raw[1 - i].frames_read = frames;
+        for seq in 1..=after.legs[i][0].ip_tx {
+            after.raw[1 - i].delivered(seq);
+        }
+    }
+    assert!(route(false, &before, &after));
+    assert!(!route(true, &before, &after));
+    let with_completions = |i: usize, seqs: &[u64]| {
+        let mut raw = RawCounts::default();
+        raw.ip_submitted = after.raw[i].ip_submitted;
+        raw.frames_accepted = after.raw[i].frames_accepted;
+        raw.frames_read = after.raw[i].frames_read;
+        for &seq in seqs {
+            raw.delivered(seq);
+        }
+        raw
+    };
+    for i in 0..2 {
+        let mut missing = after.clone();
+        missing.legs[i][0].ip_rx -= 1;
+        assert!(!route(false, &before, &missing));
+        let mut missing = after.clone();
+        missing.raw[i].frames_read -= 1;
+        assert!(!route(false, &before, &missing));
+        let mut zero = after.clone();
+        zero.legs[i][0].ip_tx = 0;
+        zero.legs[1 - i][0].ip_rx = 0;
+        assert!(!route(false, &before, &zero));
+    }
+    // One omitted sequence, no fake completions. The UDP-level ledger is tested separately.
+    let mut initial = before.clone();
+    initial.raw = [RawCounts::for_loss(); 2];
+    let observed = |i: usize, seqs: [u64; 2]| {
+        let mut raw = RawCounts::for_loss();
+        raw.ip_submitted = after.raw[i].ip_submitted;
+        raw.frames_accepted = after.raw[i].frames_accepted;
+        raw.frames_read = 2;
+        for seq in seqs {
+            raw.delivered(seq);
+        }
+        raw
+    };
+    let mut gap = after.clone();
+    gap.legs[1][0].ip_rx = 2;
+    gap.raw = [observed(0, [2, 1]), observed(1, [1, 3])];
+    assert!(!route(false, &before, &gap));
+    assert!(route_with_loss(false, true, &initial, &gap));
+    assert!(!route_with_loss(true, true, &initial, &gap));
+    for i in 0..2 {
+        let bound = gap.raw[1 - i].ip_submitted;
+        for seqs in [[1, 1], [0, 1], [1, bound + 1]] {
+            let mut bad = gap.clone();
+            bad.raw[i] = observed(i, seqs);
+            assert!(!route_with_loss(false, true, &initial, &bad));
+        }
+        let mut bad = gap.clone();
+        bad.paths[i][10] -= 1;
+        assert!(!route_with_loss(false, true, &initial, &bad));
+        let mut bad = gap.clone();
+        bad.raw[i].frames_read = 0;
+        assert!(!route_with_loss(false, true, &initial, &bad));
+        let mut bad = gap.clone();
+        bad.raw[i].ip_submitted += 1;
+        assert!(!route_with_loss(false, true, &initial, &bad));
+        let mut bad = gap.clone();
+        bad.legs[i][0].ip_rx -= 1;
+        assert!(!route_with_loss(false, true, &initial, &bad));
+    }
+    let mut balanced = after.clone();
+    balanced.legs[0][0].ip_rx += 1;
+    balanced.legs[1][0].ip_rx -= 1;
+    // Local counters still match and totals balance; only cross-direction IP checks catch it.
+    balanced.raw = [
+        with_completions(0, &[1, 2, 3]),
+        with_completions(1, &[1, 2]),
+    ];
+    assert!(!route(false, &before, &balanced));
+    let mut duplicate = after.clone();
+    duplicate.raw[1] = with_completions(1, &[1, 3, 3]);
+    assert!(!route(false, &before, &duplicate));
+    let mut reused = before.clone();
+    reused.legs[0][0].ip_tx = 1;
+    assert!(!route(false, &reused, &after));
+    after.raw = Default::default();
+    for i in 0..2 {
+        after.paths[i][10] = 0;
+        after.paths[i][11] = 1;
+        after.legs[i][1] = after.legs[1 - i][0];
+    }
+    assert!(!route(false, &before, &after));
+    assert!(route(true, &before, &after));
+    assert!(route_with_loss(true, true, &before, &after));
+    after.legs[0][1].ip_tx -= 1;
+    assert!(!route_with_loss(true, true, &before, &after));
+    assert!(!route(true, &before, &after));
+}
+
+#[test]
+fn completed_ip_sequences_allow_bounded_reordering_not_gaps_or_replays() {
+    let mut raw = RawCounts::default();
+    raw.delivered(2);
+    assert!(!raw.complete());
+    raw.delivered(1);
+    assert!(raw.complete());
+    raw.delivered(1);
+    assert!(!raw.complete());
+    let mut gap = RawCounts::default();
+    gap.delivered(129);
+    assert!(!gap.complete());
+}

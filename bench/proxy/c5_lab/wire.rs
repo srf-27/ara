@@ -1,0 +1,526 @@
+use super::{CHUNK, Mail, gone, mailbox, offset, tcp};
+use crate::fragments;
+use ara_proto::{FlowId, IpPacket, OverlayHeader, PeerId, TrafficClass};
+use ara_transport::ReliableStream;
+use bytes::Bytes;
+use quinn::Connection;
+use std::{
+    cell::Cell,
+    io,
+    time::{Duration, Instant},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RawCounts {
+    pub frames_accepted: u64,
+    pub frames_read: u64,
+    frames_delivered: u64,
+    expired_at_close: u64,
+    pending_at_close: u64,
+    unaccounted: bool,
+    pub ip_submitted: u64,
+    pub ip_delivered: u64,
+    prefix: u64,
+    pending: u128,
+    duplicates: u64,
+    outside: u64,
+    loss: Option<LossWindow>,
+}
+
+// Only complete IP sequences are observations. Bit d marks (high - d), 0 <= d < 256.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct LossWindow {
+    high: u64,
+    recent: u128,
+    older: u128,
+    invalid: bool,
+}
+
+impl LossWindow {
+    fn observe(&mut self, sequence: u64) {
+        if sequence == 0 {
+            self.invalid = true;
+            return;
+        }
+        if sequence > self.high {
+            let shift = sequence - self.high;
+            (self.recent, self.older) = match shift {
+                1..=127 => (
+                    self.recent << shift,
+                    (self.older << shift) | (self.recent >> (128 - shift)),
+                ),
+                128..=255 => (0, self.recent << (shift - 128)),
+                _ => (0, 0),
+            };
+            self.high = sequence;
+        }
+        let age = self.high - sequence;
+        let word = match age {
+            0..=127 => &mut self.recent,
+            128..=255 => &mut self.older,
+            _ => {
+                // We no longer know whether this is a duplicate. Never accept it.
+                self.invalid = true;
+                return;
+            }
+        };
+        let bit = 1u128 << (age % 128);
+        self.invalid |= *word & bit != 0;
+        *word |= bit;
+    }
+}
+
+impl RawCounts {
+    pub(super) fn for_loss() -> Self {
+        Self {
+            loss: Some(LossWindow::default()),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn unique_subset(&self, submitted: u64) -> bool {
+        self.loss.is_some_and(|w| {
+            !self.unaccounted
+                && !w.invalid
+                && self.ip_delivered > 0
+                && self.ip_delivered <= w.high
+                && w.high <= submitted
+        })
+    }
+
+    // Reordering inside a bounded window is fine. Never forget an unresolved gap.
+    pub(super) fn delivered(&mut self, sequence: u64) {
+        self.ip_delivered += 1;
+        if let Some(w) = &mut self.loss {
+            w.observe(sequence);
+            return;
+        }
+        if sequence <= self.prefix {
+            self.duplicates += 1;
+            return;
+        }
+        let offset = sequence - self.prefix - 1;
+        if offset >= u64::from(u128::BITS) {
+            self.outside += 1;
+            return;
+        }
+        let bit = 1u128 << offset;
+        if self.pending & bit != 0 {
+            self.duplicates += 1;
+        }
+        self.pending |= bit;
+        while self.pending & 1 != 0 {
+            self.pending >>= 1;
+            self.prefix += 1;
+        }
+    }
+
+    pub(super) fn complete(&self) -> bool {
+        self.loss.is_none()
+            && !self.unaccounted
+            && self.ip_delivered == self.prefix
+            && self.pending == 0
+            && self.duplicates == 0
+            && self.outside == 0
+    }
+}
+
+async fn raw_frame(
+    table: &mut fragments::Table,
+    peer: PeerId,
+    data: Bytes,
+    now: Instant,
+    tx: &tokio::sync::mpsc::Sender<IpPacket>,
+    meter: &Cell<RawCounts>,
+) -> io::Result<()> {
+    let (h, frag, _) = OverlayHeader::decode_packet(&data).map_err(io::Error::other)?;
+    if h.class != TrafficClass::Bulk || h.flow_id != FlowId(1) {
+        return Err(io::Error::other("unexpected Raw flow"));
+    }
+    let mut counts = meter.get();
+    counts.frames_read += 1;
+    counts.unaccounted = true;
+    meter.set(counts);
+    if let Some((sequence, payload)) = table.receive(peer, data, now).map_err(io::Error::other)? {
+        // Keep the same payload and queue position across all expiry wakes.
+        let send = tx.send(tcp::packet(payload));
+        tokio::pin!(send);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut send => { result.map_err(gone)?; break; }
+                _ = table.expire_when_idle(), if !table.empty() => {}
+            }
+        }
+        let mut counts = meter.get();
+        // Reassembly validated every slot before returning a complete packet.
+        counts.frames_delivered += frag.map_or(1, |f| u64::from(f.count));
+        counts.delivered(sequence);
+        meter.set(counts);
+    }
+    Ok(())
+}
+
+fn close_raw(
+    table: &mut fragments::Table,
+    now: Instant,
+    mut counts: RawCounts,
+    meter: Option<&Cell<RawCounts>>,
+) -> io::Result<()> {
+    table.expire(now);
+    counts.expired_at_close = table.expired_frames;
+    counts.pending_at_close = table.pending_frames();
+    counts.unaccounted = !table.empty()
+        || ((meter.is_none() || counts.loss.is_none()) && counts.expired_at_close != 0)
+        || counts.frames_delivered.checked_add(counts.expired_at_close) != Some(counts.frames_read);
+    if let Some(m) = meter {
+        m.set(counts);
+    } else if counts.unaccounted {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Raw drain: {counts:?}"),
+        ));
+    }
+    Ok(())
+}
+
+// Quinn can reduce the path MTU while a datagram is waiting for credit.
+fn raw_cap(mtu: u16, reported: Option<usize>) -> io::Result<usize> {
+    let cap = reported.ok_or_else(|| gone("no DATAGRAM"))?;
+    cap.checked_sub(usize::from(mtu.saturating_sub(1200)))
+        .filter(|&n| n > OverlayHeader::LEN + ara_proto::FragmentHeader::LEN)
+        .ok_or_else(|| gone("insufficient DATAGRAM budget"))
+}
+
+async fn submit(
+    ip: &IpPacket,
+    sequence: u64,
+    cap: usize,
+    meter: Option<&Cell<RawCounts>>,
+    mut send: impl AsyncFnMut(Bytes) -> io::Result<()>,
+) -> io::Result<()> {
+    for wire in fragments::encode(ip, sequence, cap) {
+        send(wire).await?;
+        if let Some(m) = meter {
+            let mut counts = m.get();
+            counts.frames_accepted += 1;
+            m.set(counts);
+        }
+    }
+    if let Some(m) = meter {
+        let mut counts = m.get();
+        counts.ip_submitted += 1;
+        m.set(counts);
+    }
+    Ok(())
+}
+
+pub(super) async fn raw(
+    host: usize,
+    c: &Connection,
+    peer: PeerId,
+    mut packets: Mail<IpPacket>,
+    meter: Option<&Cell<RawCounts>>,
+) -> io::Result<()> {
+    let send = async {
+        let mut sequence = 0u64;
+        while let Some(packet) = packets.rx.recv().await {
+            let p = tcp::bypass(host, packet)?;
+            sequence += 1;
+            let cap = raw_cap(c.stats().path.current_mtu, c.max_datagram_size())?;
+            submit(&p, sequence, cap, meter, async |wire| {
+                let len = wire.len();
+                c.send_datagram_wait(wire).await.map_err(|e| {
+                    let path = c.stats().path;
+                    io::Error::other(format!(
+                        "invalid Raw host={host} length={len} cap={cap} now={:?} mtu={} black_holes={} {e}",
+                        c.max_datagram_size(), path.current_mtu, path.black_holes_detected
+                    ))
+                })
+            }).await?;
+        }
+        assert!(sequence > 0);
+        Ok(())
+    };
+    let receive = async {
+        let mut table = fragments::Table::default();
+        let local = Cell::new(RawCounts::default());
+        let rx = meter.unwrap_or(&local);
+        loop {
+            tokio::select! {
+                _ = packets.tx.closed() => {
+                    return close_raw(&mut table, Instant::now(), rx.get(), meter);
+                }
+                _ = table.expire_when_idle(), if !table.empty() => {}
+                frame = c.read_datagram() => {
+                    raw_frame(&mut table, peer, frame.map_err(gone)?, Instant::now(), &packets.tx, rx).await?;
+                }
+            }
+        }
+    };
+    tokio::try_join!(send, receive)?;
+    Ok(())
+}
+
+async fn bridge(
+    mut mail: Mail<Bytes>,
+    stream: ReliableStream,
+    trace: Option<&offset::Probe>,
+) -> io::Result<()> {
+    let (rx, tx) = stream.into_inner();
+    let mut rx = offset::Io { inner: rx, trace };
+    let mut tx = offset::Io { inner: tx, trace };
+    let send = async {
+        while let Some(data) = mail.rx.recv().await {
+            if data.is_empty() {
+                return tx.shutdown().await;
+            }
+            tx.write_all(&data).await?;
+        }
+        Err(gone("local proxy ended without FIN"))
+    };
+    let receive = async {
+        let mut buf = vec![0; CHUNK];
+        loop {
+            let n = rx.read(&mut buf).await?;
+            mail.tx
+                .send(Bytes::copy_from_slice(&buf[..n]))
+                .await
+                .map_err(gone)?;
+            if let Some(p) = trace {
+                p.dispatched(n);
+            }
+            if n == 0 {
+                return Ok(());
+            }
+        }
+    };
+    tokio::try_join!(send, receive)?;
+    Ok(())
+}
+
+pub(super) async fn split(
+    host: usize,
+    c: &Connection,
+    packets: Mail<IpPacket>,
+    meter: Option<&super::bdp::Meter>,
+) -> io::Result<()> {
+    // shortcut: a single, prearranged request-first flow; multiplexing needs a real stream classifier.
+    let (tx, rx) = if host == 0 {
+        c.open_bi().await
+    } else {
+        c.accept_bi().await
+    }
+    .map_err(gone)?;
+    if let Some(id) = meter.and_then(|m| m.expected_stream) {
+        assert_eq!((tx.id(), rx.id()), (id, id));
+    }
+    let stream: ReliableStream = tokio::io::join(Box::new(rx), Box::new(tx));
+    let (local, wire) = mailbox(2);
+    tokio::try_join!(
+        tcp::drive(1 - host, true, packets, local, meter),
+        bridge(wire, stream, meter.and_then(|m| m.offset.as_ref()))
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn raw_drain_distinguishes_pending_expired_and_unaccounted_frames() {
+    let peer = PeerId([7; 32]);
+    let packet = tcp::packet(Bytes::from(vec![1; 40]));
+    let tail_missing = fragments::encode(&packet, 3, 40);
+    assert_eq!(tail_missing.len(), 3);
+    for (loss, ms, duplicate, valid) in [
+        (true, 499, false, false),
+        (true, 500, false, true),
+        (true, 500, true, false),
+        (false, 499, false, false),
+        (false, 500, false, false),
+    ] {
+        let t = Instant::now();
+        let mut table = fragments::Table::default();
+        let meter = Cell::new(if loss {
+            RawCounts::for_loss()
+        } else {
+            RawCounts::default()
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let ack = tcp::packet(Bytes::from_static(b"ack"));
+        let mut frames = fragments::encode(&packet, 1, 40);
+        frames.extend_from_slice(&tail_missing[..2]);
+        if duplicate {
+            frames.push(tail_missing[0].clone());
+        }
+        frames.extend(fragments::encode(&ack, 2, 40));
+        for frame in frames {
+            raw_frame(&mut table, peer, frame, t, &tx, &meter)
+                .await
+                .unwrap();
+        }
+        assert_eq!(rx.try_recv().unwrap(), packet);
+        assert_eq!(rx.try_recv().unwrap(), ack);
+        assert!(meter.get().unaccounted);
+        let end = t + Duration::from_millis(ms);
+        close_raw(&mut table, end, meter.get(), Some(&meter)).unwrap();
+        let counts = meter.get();
+        let err = close_raw(&mut table, end, counts, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(counts.frames_read, 6 + u64::from(duplicate));
+        assert_eq!((counts.frames_delivered, counts.ip_delivered), (4, 2));
+        assert_eq!(
+            (counts.pending_at_close, counts.expired_at_close),
+            if ms == 499 { (2, 0) } else { (0, 2) }
+        );
+        assert_eq!(!counts.unaccounted, valid);
+        assert_eq!(counts.unique_subset(3), valid);
+        assert!(!counts.complete());
+    }
+}
+
+#[tokio::test]
+async fn expiry_during_backpressure_preserves_one_handoff() {
+    use tokio::time::{sleep, timeout};
+
+    let mut table = fragments::Table::default();
+    let peer = PeerId([4; 32]);
+    let meter = Cell::new(RawCounts::for_loss());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let marker = tcp::packet(Bytes::from_static(b"busy"));
+    tx.try_send(marker.clone()).unwrap();
+    let t = Instant::now() - Duration::from_millis(490);
+    for seq in 1..=2 {
+        let head = fragments::encode(&tcp::packet(Bytes::from(vec![1; 40])), seq, 40).remove(0);
+        let at = t + Duration::from_millis(20 * (seq - 1));
+        raw_frame(&mut table, peer, head, at, &tx, &meter)
+            .await
+            .unwrap();
+    }
+    let packet = tcp::packet(Bytes::from_static(b"deliver"));
+    let frame = fragments::encode(&packet, 3, 40).pop().unwrap();
+    {
+        let at = t + Duration::from_millis(30);
+        let send = raw_frame(&mut table, peer, frame.clone(), at, &tx, &meter);
+        // A cancelled and requeued send would fall behind this waiter.
+        let waiter = tx.reserve();
+        tokio::pin!(send, waiter);
+        tokio::select! {
+            biased;
+            _ = &mut send => panic!("full mailbox"),
+            _ = &mut waiter => panic!("unexpected credit"),
+            _ = sleep(Duration::from_millis(100)) => {}
+        }
+        assert_eq!(meter.get().ip_delivered, 0);
+        assert_eq!(rx.try_recv().unwrap(), marker);
+        timeout(Duration::from_secs(1), send)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(table.empty());
+    assert_eq!(table.expired_frames, 2);
+    assert_eq!(rx.try_recv().unwrap(), packet);
+    assert!(rx.try_recv().is_err());
+    drop(rx);
+    assert!(
+        raw_frame(&mut table, peer, frame, Instant::now(), &tx, &meter)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        (meter.get().ip_delivered, meter.get().frames_delivered),
+        (1, 1)
+    );
+}
+
+#[test]
+fn positive_loss_allows_gaps_and_only_provably_unique_completions() {
+    let check = |seqs: &[u64], submitted| {
+        let mut raw = RawCounts::for_loss();
+        for &n in seqs {
+            raw.delivered(n);
+        }
+        assert!(!raw.complete());
+        raw.unique_subset(submitted)
+    };
+    assert!(check(&[1, 300, 45, 172, 173, 500, 499, 900], 901));
+    assert!(!check(&[1, 300, 44], 300)); // age 256, not a known duplicate
+    assert!(!check(&[1, 300, 0, 1000], 1000));
+    assert!(!check(&[1, 300, 172, 172, 900], 900));
+    assert!(!check(&[1, 300, 301], 300));
+    for delta in [0, 1, 127, 128, 129, 255, 256, 257] {
+        assert!(!check(&[300, 300 + delta, 300], 600));
+    }
+    assert!(!check(&[300, 420, 500, 300], 500)); // move a set bit across words
+    assert!(check(&[1, u64::MAX, u64::MAX - 255], u64::MAX));
+}
+
+#[tokio::test]
+async fn floor_fit_preserves_sequence_and_accounts_only_accepted_frames() {
+    let cap = raw_cap(1280, Some(1242)).unwrap();
+    let meter = Cell::new(RawCounts::default());
+    let mut receiver = RawCounts::default();
+    let mut table = fragments::Table::default();
+    let peer = PeerId([9; 32]);
+    let now = Instant::now();
+    let mut total = 0;
+    for (seq, size, lengths) in [
+        (1, 1146, vec![1162]),
+        (2, 1147, vec![1162, 33]),
+        (3, 1200, vec![1162, 86]),
+    ] {
+        let ip = tcp::packet((0..size).map(|n| n as u8).collect::<Vec<_>>().into());
+        let mut sent = Vec::new();
+        submit(&ip, seq, cap, Some(&meter), async |frame| {
+            // Simulate a fall to 1200 between pre-encoding and first acceptance.
+            assert!(frame.len() <= raw_cap(1200, Some(1162))?);
+            sent.push(frame);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(sent.iter().map(Bytes::len).collect::<Vec<_>>(), lengths);
+        total += sent.len() as u64;
+        assert_eq!(
+            (meter.get().frames_accepted, meter.get().ip_submitted),
+            (total, seq)
+        );
+        for frame in sent.into_iter().rev() {
+            let (header, _, _) = OverlayHeader::decode_packet(&frame).unwrap();
+            assert_eq!(header.sequence, seq);
+            receiver.frames_read += 1;
+            if let Some((n, payload)) = table.receive(peer, frame, now).unwrap() {
+                assert_eq!((n, &payload), (seq, &ip.payload));
+                receiver.delivered(n);
+            }
+        }
+        assert!(table.empty() && receiver.complete());
+        assert_eq!((receiver.frames_read, receiver.ip_delivered), (total, seq));
+    }
+
+    let ip = tcp::packet(vec![7; 1200].into());
+    let old = fragments::encode(&ip, 1, 1242);
+    assert_eq!(old.len(), 1);
+    assert_eq!(old[0].len(), 1216);
+    for fail_at in [1, 2] {
+        let meter = Cell::new(RawCounts::default());
+        let mut calls = 0;
+        let result = submit(&ip, 1, cap, Some(&meter), async |_| {
+            calls += 1;
+            if calls == fail_at {
+                return Err(io::Error::other("rejected"));
+            }
+            Ok(())
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls, fail_at);
+        assert_eq!(
+            (meter.get().frames_accepted, meter.get().ip_submitted),
+            (fail_at - 1, 0)
+        );
+    }
+}
+
+#[path = "raw_floor.rs"]
+mod raw_floor;
