@@ -170,6 +170,7 @@ struct ActiveTransfer {
     credit: u64,
     accepted: bool,
     sent: u64,
+    send_finished: bool,
     peer_credit: u64,
     pending_block: Option<(Bytes, Bytes)>,
     state: TransferState,
@@ -306,6 +307,7 @@ impl TransferEngine {
                 credit: 0,
                 accepted: false,
                 sent: 0,
+                send_finished: false,
                 peer_credit: 0,
                 pending_block: None,
                 state: TransferState::Offered,
@@ -327,6 +329,9 @@ impl TransferEngine {
             .get_mut(&transfer_id)
             .ok_or(ErrorCode::NotFound)?;
         if !matches!(entry.state, TransferState::Offered | TransferState::Active) {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        if entry.send_finished {
             return Err(ErrorCode::InvalidFrame);
         }
         if entry.pending_block.is_some() {
@@ -456,7 +461,13 @@ impl TransferEngine {
             .transfers
             .get_mut(&transfer_id)
             .ok_or(ErrorCode::NotFound)?;
-        if !entry.accepted || entry.sent != entry.request.size || entry.pending_credit.is_some() {
+        if entry.send_finished {
+            return Ok(());
+        }
+        if entry.state != TransferState::Active
+            || entry.sent != entry.request.size
+            || entry.pending_credit.is_some()
+        {
             return Err(ErrorCode::InvalidFrame);
         }
         if entry.stream.shutdown().await.is_err() {
@@ -468,6 +479,7 @@ impl TransferEngine {
             });
             return Err(reason);
         }
+        entry.send_finished = true;
         Ok(())
     }
 
@@ -515,11 +527,12 @@ impl TransferEngine {
                 }
                 TransferEvent::Accepted { transfer_id }
             }
-            Some(File::FileCredit(limit)) if entry.accepted && limit <= entry.request.size => {
+            Some(File::FileCredit(limit)) if entry.accepted => {
+                let limit = limit.min(entry.request.size);
                 entry.peer_credit = limit;
                 TransferEvent::CreditUpdated { transfer_id, limit }
             }
-            Some(File::Complete(())) if entry.accepted && entry.sent == entry.request.size => {
+            Some(File::Complete(())) if entry.send_finished => {
                 self.transfers.remove(&transfer_id);
                 TransferEvent::Completed { transfer_id }
             }

@@ -64,7 +64,12 @@ async fn sender_respects_receiver_credit_and_finishes_after_final_partial_block(
             &mut remote,
             &FileMessage {
                 transfer_id: id,
-                body: Some(File::FileCredit(credit)),
+                // A receiver's window may extend past the short final block.
+                body: Some(File::FileCredit(if offset == 0 {
+                    credit
+                } else {
+                    u64::MAX
+                })),
             },
         )
         .await
@@ -131,4 +136,69 @@ async fn sender_respects_receiver_credit_and_finishes_after_final_partial_block(
         Ok(TransferEvent::Completed { transfer_id: id })
     );
     assert_eq!(engine.active_count(), 0);
+}
+
+#[tokio::test]
+async fn premature_complete_is_rejected_for_empty_and_fully_written_files() {
+    for size in [0, 1] {
+        let (handle, mut driver) = MockSession::pair(PeerId([1; 32]), SessionId([2; 16]), 2);
+        let mut engine = TransferEngine::new(1);
+        let (id, mut peer) = tokio::join!(
+            engine.offer(
+                &handle,
+                TransferRequest {
+                    display_name: "a".into(),
+                    size,
+                    sha256: [0; 32],
+                }
+            ),
+            async {
+                let req = driver.streams.recv().await.unwrap();
+                let (local, peer) = mock_stream_pair(256);
+                assert!(req.reply.send(Ok(local)).is_ok());
+                peer
+            }
+        );
+        let id = id.unwrap();
+        assert!(matches!(
+            read_file_frame(&mut peer).await.unwrap().unwrap().body,
+            Some(File::Offer(_))
+        ));
+        for body in [File::Accept(()), File::FileCredit(size)] {
+            write_file_frame(
+                &mut peer,
+                &FileMessage {
+                    transfer_id: id,
+                    body: Some(body),
+                },
+            )
+            .await
+            .unwrap();
+            engine.recv_peer_event(id).await.unwrap();
+        }
+        if size != 0 {
+            engine
+                .send_block(id, Bytes::from_static(b"x"))
+                .await
+                .unwrap();
+            assert!(matches!(
+                read_file_frame(&mut peer).await.unwrap().unwrap().body,
+                Some(File::Block(_))
+            ));
+        }
+        write_file_frame(
+            &mut peer,
+            &FileMessage {
+                transfer_id: id,
+                body: Some(File::Complete(())),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            engine.recv_peer_event(id).await,
+            Err(ErrorCode::InvalidFrame)
+        );
+        assert_eq!(engine.active_count(), 0);
+    }
 }
