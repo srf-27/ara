@@ -68,17 +68,26 @@ fn run_generation() -> io::Result<()> {
     })
 }
 
-fn native_datagram_round_trip() -> io::Result<()> {
+fn native_datagram_round_trip(generation: DeviceGeneration, remove_link: bool) -> io::Result<()> {
     require_lab_binding()?;
+    const NAME: &str = "ara-c4-loss0";
+    // Refuse to touch anything but a newly opened link in the empty lab.
+    let links = std::process::Command::new("ip")
+        .args(["-o", "link", "show"])
+        .output()?;
+    let links_text = String::from_utf8_lossy(&links.stdout);
+    if !links.status.success() || links_text.lines().count() != 1 || !links_text.contains(": lo:") {
+        return Err(io::Error::other("expected only loopback in the TUN lab"));
+    }
     let device = OsTunDevice::open(
-        None,
+        Some(NAME),
         &DesiredNetwork {
             addresses: vec!["198.18.0.1/24".parse().unwrap()],
             routes: vec![],
             mtu: 1500,
             disable_offload: true,
         },
-        DeviceGeneration::INITIAL,
+        generation,
     )?;
     let socket = std::net::UdpSocket::bind(("198.18.0.1", 0))?;
     socket.set_read_timeout(Some(Duration::from_secs(1)))?;
@@ -117,6 +126,26 @@ fn native_datagram_round_trip() -> io::Result<()> {
     let (len, from) = socket.recv_from(&mut received)?;
     assert_eq!(from, ([198, 18, 0, 2], peer_port).into());
     assert_eq!(&received[..len], payload);
+    if remove_link {
+        assert!(
+            std::process::Command::new("ip")
+                .args(["link", "del", "dev", NAME])
+                .status()?
+                .success()
+        );
+        assert_eq!(
+            device.recv_batch(&mut packets).unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            device.recv_batch(&mut packets).unwrap_err().kind(),
+            ErrorKind::Interrupted
+        );
+        assert_eq!(
+            device.send_batch(&packets).unwrap_err().kind(),
+            ErrorKind::Interrupted
+        );
+    }
     Ok(())
 }
 
@@ -126,10 +155,12 @@ fn native_linux_tun_lifecycle() -> io::Result<()> {
     // Both owned handles are released before starting the second generation.
     run_generation()?;
     run_generation()?;
-    native_datagram_round_trip()?;
+    let old = DeviceGeneration::INITIAL;
+    native_datagram_round_trip(old, true)?;
+    native_datagram_round_trip(old.next().unwrap(), false)?;
     println!(
         "native_tun_lifecycle=PASS queues_per_generation=2 generations=2 \
-         single_queue_udp_round_trip=PASS native_eof_recovery=NOT_RUN physical_gate=NOT_RUN"
+         single_queue_udp_round_trip=PASS linux_link_removal_recovery=PASS literal_device_eof=NOT_RUN physical_gate=NOT_RUN"
     );
     Ok(())
 }

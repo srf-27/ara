@@ -161,6 +161,27 @@ impl OsTunDevice {
         self.generation
     }
 
+    fn finish_read(&self, result: io::Result<usize>) -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        let result = result.map_err(|err| {
+            // tun-rs' interruptible poll reports a bare Other on POLLERR.
+            // TUNGETIFF on this very fd distinguishes a detached queue.
+            let detached = err.raw_os_error() == Some(libc::EBADFD)
+                || (err.kind() == ErrorKind::Other
+                    && err.raw_os_error().is_none()
+                    && self
+                        .inner
+                        .name()
+                        .is_err_and(|e| e.raw_os_error() == Some(libc::EBADFD)));
+            if detached {
+                io::Error::new(ErrorKind::UnexpectedEof, err)
+            } else {
+                err
+            }
+        });
+        received_packet(result, || self.interrupt())
+    }
+
     fn try_recv_nonblocking(&self, scratch: &mut [u8]) -> io::Result<usize> {
         #[cfg(target_os = "windows")]
         {
@@ -229,10 +250,7 @@ impl TunDevice for OsTunDevice {
         }
 
         let mut scratch = vec![0u8; usize::from(u16::MAX)];
-        let first_len =
-            received_packet(self.inner.recv_intr(&mut scratch, &self.interrupt), || {
-                self.interrupt()
-            })?;
+        let first_len = self.finish_read(self.inner.recv_intr(&mut scratch, &self.interrupt))?;
         // The drain budget excludes the interruptible wait for the first packet.
         let start = Instant::now();
         packets[0] = PacketBuffer::copy_from_slice(&scratch[..first_len]);
@@ -242,7 +260,7 @@ impl TunDevice for OsTunDevice {
             if self.interrupt.is_trigger() {
                 break;
             }
-            match received_packet(self.try_recv_nonblocking(&mut scratch), || self.interrupt()) {
+            match self.finish_read(self.try_recv_nonblocking(&mut scratch)) {
                 Err(_) => break,
                 Ok(len) => {
                     packets[count] = PacketBuffer::copy_from_slice(&scratch[..len]);
