@@ -2,6 +2,8 @@
 
 mod receiver;
 pub use receiver::receive_to_staging;
+mod resumable;
+pub use resumable::{ResumeStats, receive_resumable, send_resumable};
 
 use ara_core::{PeerSessionHandle, StreamPurpose};
 use ara_proto::{

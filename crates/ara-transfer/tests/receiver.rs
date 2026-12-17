@@ -204,3 +204,156 @@ async fn interruption_after_a_full_block_never_reports_complete() {
         assert_eq!(frames, 2);
     }
 }
+
+// Each call owns a different transport stream; only the two private files survive.
+async fn resume_exchange(
+    peer: ara_proto::PeerId,
+    pinned: &Offer,
+    source: &mut fs::File,
+    stage: &mut fs::File,
+    binding: &mut fs::File,
+) -> (
+    Result<ara_transfer::ResumeStats, ErrorCode>,
+    Result<ara_transfer::ResumeStats, ErrorCode>,
+) {
+    let (client, server) = tokio::io::duplex(BLOCK_SIZE as usize);
+    let (mut cr, mut cw) = tokio::io::split(client);
+    let (mut sr, mut sw) = tokio::io::split(server);
+    tokio::join!(
+        ara_transfer::send_resumable(&mut cr, &mut cw, 10, pinned, source),
+        async {
+            let received = read_file_frame(&mut sr).await.unwrap().unwrap();
+            let Some(File::Offer(ref actual)) = received.body else {
+                panic!("missing offer")
+            };
+            let outcome = ara_transfer::receive_resumable(
+                &mut sr,
+                &mut sw,
+                received.transfer_id,
+                peer,
+                actual,
+                stage,
+                binding,
+            )
+            .await;
+            let body = match &outcome {
+                Ok(_) => File::Complete(()),
+                Err(e) => File::Cancel(*e as i32),
+            };
+            // Completion here is a test peer. Actual no-replace publication is tested over QUIC.
+            let _ = write_file_frame(
+                &mut sw,
+                &FileMessage {
+                    transfer_id: received.transfer_id,
+                    body: Some(body),
+                },
+            )
+            .await;
+            outcome
+        }
+    )
+}
+
+#[tokio::test]
+async fn resume_validates_source_and_peer_and_repairs_only_corrupt_suffix() {
+    use ara_proto::PeerId;
+    use ara_transfer::ResumeStats;
+    use std::io::SeekFrom;
+    use tokio::io::AsyncSeekExt;
+    let peer = PeerId([7; 32]);
+    let data: Vec<_> = (0..CHUNK_SIZE as usize + 7)
+        .map(|i| (i >> 4) as u8)
+        .collect();
+    let pinned = offer(&data);
+    let (_src_path, mut source) = stage().await;
+    source.write_all(&data).await.unwrap();
+    source.flush().await.unwrap();
+    let (part_path, mut part) = stage().await;
+    let (binding_path, mut binding) = stage().await;
+    let first = ResumeStats {
+        reused: 0,
+        transferred: data.len() as u64,
+    };
+    assert_eq!(
+        resume_exchange(peer, &pinned, &mut source, &mut part, &mut binding).await,
+        (Ok(first), Ok(first))
+    );
+    drop(part);
+    drop(binding);
+    let mut part = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&part_path.0)
+        .await
+        .unwrap();
+    let mut binding = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&binding_path.0)
+        .await
+        .unwrap();
+    let saved = fs::read(&binding_path.0).await.unwrap();
+    let all = ResumeStats {
+        reused: data.len() as u64,
+        transferred: 0,
+    };
+    assert_eq!(
+        resume_exchange(peer, &pinned, &mut source, &mut part, &mut binding).await,
+        (Ok(all), Ok(all))
+    );
+    let changed = Offer {
+        sha256: Bytes::from(vec![3; 32]),
+        ..pinned.clone()
+    };
+    for (claimed, requested) in [(PeerId([8; 32]), &pinned), (peer, &changed)] {
+        assert_eq!(
+            resume_exchange(claimed, requested, &mut source, &mut part, &mut binding).await,
+            (Err(ErrorCode::Forbidden), Err(ErrorCode::Forbidden))
+        );
+        assert_eq!(fs::read(&part_path.0).await.unwrap(), data);
+        assert_eq!(fs::read(&binding_path.0).await.unwrap(), saved);
+    }
+    part.seek(SeekFrom::Start(u64::from(CHUNK_SIZE)))
+        .await
+        .unwrap();
+    part.write_all(b"wrong!").await.unwrap();
+    part.flush().await.unwrap();
+    let tail = ResumeStats {
+        reused: u64::from(CHUNK_SIZE),
+        transferred: 7,
+    };
+    assert_eq!(
+        resume_exchange(peer, &pinned, &mut source, &mut part, &mut binding).await,
+        (Ok(tail), Ok(tail))
+    );
+    assert_eq!(fs::read(&part_path.0).await.unwrap(), data);
+    source
+        .seek(SeekFrom::Start(u64::from(CHUNK_SIZE)))
+        .await
+        .unwrap();
+    source.write_all(b"wrong!").await.unwrap();
+    source.flush().await.unwrap();
+    assert_eq!(
+        resume_exchange(peer, &pinned, &mut source, &mut part, &mut binding).await,
+        (Err(ErrorCode::InvalidFrame), Err(ErrorCode::InvalidFrame))
+    );
+    binding.set_len(7).await.unwrap();
+    assert_eq!(
+        resume_exchange(peer, &pinned, &mut source, &mut part, &mut binding).await,
+        (Err(ErrorCode::InvalidFrame), Err(ErrorCode::InvalidFrame))
+    );
+}
+
+#[tokio::test]
+async fn empty_resume_has_zero_payload_and_requires_matching_full_hash() {
+    use ara_proto::PeerId;
+    let (_a, mut source) = stage().await;
+    let (_b, mut part) = stage().await;
+    let (_c, mut key) = stage().await;
+    let p = offer(b"");
+    let zero = ara_transfer::ResumeStats::default();
+    assert_eq!(
+        resume_exchange(PeerId([1; 32]), &p, &mut source, &mut part, &mut key).await,
+        (Ok(zero), Ok(zero))
+    );
+}

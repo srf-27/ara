@@ -23,13 +23,7 @@ pub async fn receive_to_staging<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     offer: &Offer,
     stage: &mut fs::File,
 ) -> Result<(), ErrorCode> {
-    if id == 0
-        || offer.display_name.is_empty()
-        || offer.display_name.contains('\0')
-        || offer.sha256.len() != 32
-    {
-        return Err(ErrorCode::InvalidFrame);
-    }
+    validate_offer(id, offer)?;
     let local_io = |_| ErrorCode::Unspecified;
     let metadata = stage.metadata().await.map_err(local_io)?;
     if !metadata.is_file()
@@ -82,9 +76,25 @@ pub async fn receive_to_staging<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     if written != offer.size {
         return Err(ErrorCode::InvalidLength);
     }
+    verify_staging(stage, offer).await
+}
+
+pub(super) fn validate_offer(id: u64, offer: &Offer) -> Result<(), ErrorCode> {
+    if id == 0
+        || offer.display_name.is_empty()
+        || offer.display_name.contains('\0')
+        || offer.sha256.len() != 32
+    {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    Ok(())
+}
+
+pub(super) async fn verify_staging(stage: &mut fs::File, offer: &Offer) -> Result<(), ErrorCode> {
+    let local_io = |_| ErrorCode::Unspecified;
     stage.flush().await.map_err(local_io)?;
     stage.sync_all().await.map_err(local_io)?;
-    if stage.metadata().await.map_err(local_io)?.len() != written {
+    if stage.metadata().await.map_err(local_io)?.len() != offer.size {
         return Err(ErrorCode::InvalidLength);
     }
     stage.seek(SeekFrom::Start(0)).await.map_err(local_io)?;
