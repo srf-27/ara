@@ -7,7 +7,8 @@ standard input. Each line is:
 source_addr destination_addr inbound_handle inbound_key outbound_handle outbound_key
 ```
 
-Use numeric loopback socket addresses, decimal handles, and 64 hex characters
+Use numeric loopback socket addresses of the same IP family as the listener,
+decimal handles, and 64 hex characters
 per key. Supply a fresh unique key for every direction and every launch: replay
 state is not persistent. Pass keys through a private input stream, not command
 arguments or logs. The process prints the bound address after config validation
