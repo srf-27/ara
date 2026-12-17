@@ -3,7 +3,7 @@
 use ara_core::{PeerSessionHandle, StreamPurpose};
 use ara_proto::{
     ErrorCode, Message, PeerId,
-    file::{CHUNK_SIZE, File, FileMessage, Offer},
+    file::{BLOCK_SIZE, Block, CHUNK_SIZE, File, FileMessage, Offer},
     ipc::TransferState,
 };
 use ara_transport::ReliableStream;
@@ -46,6 +46,10 @@ pub enum TransferEvent {
     },
     Accepted {
         transfer_id: u64,
+    },
+    CreditUpdated {
+        transfer_id: u64,
+        limit: u64,
     },
     Paused {
         transfer_id: u64,
@@ -165,6 +169,9 @@ struct ActiveTransfer {
     persisted: u64,
     credit: u64,
     accepted: bool,
+    sent: u64,
+    peer_credit: u64,
+    pending_block: Option<(Bytes, Bytes)>,
     state: TransferState,
     stream: ReliableStream,
     incoming: BytesMut,
@@ -192,6 +199,7 @@ impl ActiveTransfer {
         let mut cx = Context::from_waker(Waker::noop());
         let mut stream = Pin::new(&mut self.stream);
         if self.pending_credit.is_none()
+            && self.pending_block.is_none()
             && let Ok(mut frame) = encode_frame(&FileMessage {
                 transfer_id,
                 body: Some(File::Cancel(ErrorCode::Unspecified as i32)),
@@ -297,6 +305,9 @@ impl TransferEngine {
                 persisted: 0,
                 credit: 0,
                 accepted: false,
+                sent: 0,
+                peer_credit: 0,
+                pending_block: None,
                 state: TransferState::Offered,
                 stream,
                 incoming: BytesMut::new(),
@@ -317,6 +328,9 @@ impl TransferEngine {
             .ok_or(ErrorCode::NotFound)?;
         if !matches!(entry.state, TransferState::Offered | TransferState::Active) {
             return Err(ErrorCode::InvalidFrame);
+        }
+        if entry.pending_block.is_some() {
+            return Err(ErrorCode::Busy);
         }
         if let Err(reason) = entry.send_credit(transfer_id, 0).await {
             self.transfers.remove(&transfer_id);
@@ -378,6 +392,85 @@ impl TransferEngine {
         Ok(())
     }
 
+    /// Sends the next sequential block, limited by the receiver's absolute credit.
+    /// If interrupted, retry with identical bytes or cancel the transfer.
+    pub async fn send_block(&mut self, transfer_id: u64, data: Bytes) -> Result<(), ErrorCode> {
+        if transfer_id == 0 {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let entry = self
+            .transfers
+            .get_mut(&transfer_id)
+            .ok_or(ErrorCode::NotFound)?;
+        if entry.state != TransferState::Active || entry.pending_credit.is_some() {
+            return Err(ErrorCode::Busy);
+        }
+        let expected = (entry.request.size - entry.sent).min(u64::from(BLOCK_SIZE));
+        if expected == 0 || data.len() as u64 != expected {
+            return Err(ErrorCode::InvalidLength);
+        }
+        let end = entry.sent + expected;
+        if let Some((previous, _)) = &entry.pending_block {
+            if data != *previous {
+                return Err(ErrorCode::InvalidFrame);
+            }
+        } else {
+            if end > entry.peer_credit {
+                return Err(ErrorCode::Busy);
+            }
+            let chunk = entry.sent / u64::from(CHUNK_SIZE);
+            let frame = encode_frame(&FileMessage {
+                transfer_id,
+                body: Some(File::Block(Block {
+                    chunk,
+                    offset: (entry.sent % u64::from(CHUNK_SIZE)) as u32,
+                    data: data.clone(),
+                })),
+            })?;
+            entry.pending_block = Some((data, frame));
+        }
+        let (_, frame) = entry
+            .pending_block
+            .as_mut()
+            .expect("block frame initialized");
+        if let Err(reason) = send_frame(&mut entry.stream, frame).await {
+            self.transfers.remove(&transfer_id);
+            let _ = self.events.send(TransferEvent::Failed {
+                transfer_id,
+                reason,
+            });
+            return Err(reason);
+        }
+        entry.pending_block = None;
+        entry.sent = end;
+        Ok(())
+    }
+
+    /// Half-closes the send side after all bytes so the receiver can verify EOF.
+    /// Call recv_peer_event afterwards to obtain the receiver's result.
+    pub async fn finish_sending(&mut self, transfer_id: u64) -> Result<(), ErrorCode> {
+        if transfer_id == 0 {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let entry = self
+            .transfers
+            .get_mut(&transfer_id)
+            .ok_or(ErrorCode::NotFound)?;
+        if !entry.accepted || entry.sent != entry.request.size || entry.pending_credit.is_some() {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        if entry.stream.shutdown().await.is_err() {
+            let reason = ErrorCode::NotFound;
+            self.transfers.remove(&transfer_id);
+            let _ = self.events.send(TransferEvent::Failed {
+                transfer_id,
+                reason,
+            });
+            return Err(reason);
+        }
+        Ok(())
+    }
+
     pub async fn recv_peer_event(&mut self, transfer_id: u64) -> Result<TransferEvent, ErrorCode> {
         if transfer_id == 0 {
             return Err(ErrorCode::InvalidFrame);
@@ -422,7 +515,11 @@ impl TransferEngine {
                 }
                 TransferEvent::Accepted { transfer_id }
             }
-            Some(File::Complete(())) if entry.accepted && entry.persisted == entry.request.size => {
+            Some(File::FileCredit(limit)) if entry.accepted && limit <= entry.request.size => {
+                entry.peer_credit = limit;
+                TransferEvent::CreditUpdated { transfer_id, limit }
+            }
+            Some(File::Complete(())) if entry.accepted && entry.sent == entry.request.size => {
                 self.transfers.remove(&transfer_id);
                 TransferEvent::Completed { transfer_id }
             }

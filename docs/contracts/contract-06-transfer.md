@@ -25,3 +25,7 @@
 ## 离线验证
 
 `subscribe(&self)` 返回有界 `broadcast::Receiver<TransferEvent>`；慢订阅者滞后时可通过 `summary(transfer_id)` 读取在途状态快照。[传输测试](../../crates/ara-transfer/tests/transfer.rs) 与 [客户端 Mock E2E](../../apps/ara-client/tests/mock_e2e.rs) 基于 `MockSession` 与 `mock_stream_pair` 验证 `StreamPurpose::File` 接线、零 TUN/IP 泄漏、权限拒绝透传、容量背压、超长帧前缀拦截及完整 `offer -> pause -> resume -> cancel` 生命周期。
+
+## Sender data path
+
+After Accept, a peer FileCredit is an absolute byte limit (zero stops new blocks); it does not acknowledge persisted ranges. The sender applies it through recv_peer_event, sends the next sequential Block through send_block, and returns Busy before writing when credit is insufficient. Blocks are 64 KiB except the final file remainder, with the chunk number and aligned offset derived from the bytes successfully sent. An interrupted write must retry the same block or cancel its stream. finish_sending sends EOF after all bytes so the receiver can finish verification and return Complete. This path does not implement durable resume, receiving or daemon integration.
