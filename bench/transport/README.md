@@ -4,10 +4,9 @@ Run from the repository root, without elevated network permissions. All sockets 
 `127.0.0.1:0`; nothing changes a host route, interface, firewall, or VPN.
 
 ```powershell
-$env:CARGO_TARGET_DIR = 'target/codex-s2-1'
-$env:CARGO_BUILD_JOBS = '3'
+$env:CARGO_TARGET_DIR = 'target/codex'
 cargo +1.95.0 test --locked -p ara-transport -p ara-core
-cargo +1.95.0 test --locked -p ara-core --test s2_1 gate2_1000 -- --ignored --exact --nocapture
+cargo +1.95.0 test --locked --release -p ara-core --test s2_1 gate2_1000 -- --ignored --exact --nocapture
 ```
 
 The first command runs the short six-switch guard, certificate and exporter

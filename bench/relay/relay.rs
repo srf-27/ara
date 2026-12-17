@@ -10,6 +10,8 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
+#[path = "lab.rs"]
+mod lab;
 #[path = "measure.rs"]
 mod measure;
 

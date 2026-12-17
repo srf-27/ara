@@ -1,0 +1,29 @@
+# S2-2 本机实验
+
+`s2_2` 用 smoltcp 回环验证 TCP 分片和并发。每个分片最多容纳 64 个连接，常规矩阵覆盖 1、16、128、512、1,024 流。`single_set_128` 另测单个 SocketSet 的上限。`s2_2_yamux` 验证流上限、双向半关闭和阻塞读者的隔离。
+
+`s2_2_c5` 在本机 UDP 上用真实 Quinn、双向证书和 SESSION_BIND 连接两端。Raw 将 IP 包分片后发 DATAGRAM，Split 用两段 smoltcp TCP 和一条 QUIC 流。测试覆盖背压、正常 FIN、意外断路和逐字节核验。每组使用合成链路，未接入产品 TUN 和守护进程。
+
+[本轮结果](../../WORKPLAN-CHECKLIST.md)保留无效组合和未达标样本。
+
+## 运行
+
+从工作区根目录运行，使用 Rust 1.95.0。长测使用 release，计时期间单独运行一组实验。保留整个输出以便复核。
+
+```powershell
+$env:CARGO_TARGET_DIR='target/codex'
+New-Item -ItemType Directory -Force docs/benchmarks/raw | Out-Null
+cargo +1.95.0 test --locked -p ara-proxy -p ara-transport
+./bench/proxy/measure.ps1 -Seconds 1800
+cargo +1.95.0 test --locked --release -p ara-proxy --test s2_2_c5 c5_lab::bdp::weak::buffered_screen -- --ignored --exact --nocapture *> docs/benchmarks/raw/c5-screen.log
+```
+
+`measure.ps1` 用 PowerShell 7.4+ 并行采样五档进程的 CPU、内存、句柄和核验量。吞吐和调度节拍分开判断。旧 1,800 秒记录中 1,024 流实际完成 17,999 轮，低于每秒 10 轮的目标。
+
+## 如何读四组对照
+
+100 Mbps、单程 40 ms。先用 Raw / Split 分别搭配 CUBIC / BBR 做 0% 校准，四组均达 85 Mbps 并通过时窗、路由与账目检查后，才进入两个种子的 15% 和 25% 丢包对照。两个方向分别注入丢包。每组预热 10 秒，采样 15 秒，核对最终排空。45 秒总时限涵盖探测、握手和排空。
+
+每个 Split 样本在 15% 时须达到 40 Mbps，在 25% 时须达到 20 Mbps，且高于对应 Raw。缺少有效对照、超时、计数不符或任一门槛失败都会使整组失败。不能将无效 Raw 当作 0 Mbps。该实验不含 5%、突发、抖动和物理链路验收。
+
+[另一套三组对照](../transport/loss_results.md)的 Split 使用系统 TCP。两套数据不可混算。
