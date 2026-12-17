@@ -1,6 +1,8 @@
-//! Two test processes, not an ara-client daemon or a resumable C6 transfer.
+//! Two test processes with an authenticated resume after a complete QUIC disconnect; not a daemon.
 //! Only public trust/endpoint metadata crosses the fixture directory. File
 //! messages and exporter confirmations travel over distinct real QUIC streams.
+#[path = "quinn_file_smoke/resume.rs"]
+mod resume;
 use ara_core::{MockSession, StreamPurpose};
 use ara_identity::{BindContext, DeviceKey, SnapshotVerifier};
 use ara_proto::{
@@ -548,8 +550,23 @@ async fn receive(dir: PathBuf, link: Link) {
         }
     }
     receive_retry(&session, &trust, sender, &output).await;
+    assert!(allowed(&trust, sender));
+    resume::receive(&session, &inbox, sender, true).await;
+    let incoming = endpoint.accept().await.unwrap();
+    assert_eq!(incoming.remote_address(), expected);
+    let rebound = QuinnSession::establish(incoming.accept().unwrap())
+        .await
+        .unwrap();
+    assert_ne!(
+        session.connection().stable_id(),
+        rebound.connection().stable_id()
+    );
+    let peer = bind(&dir, &key, &rebound, &trust, true).await;
+    assert_eq!(peer, sender);
+    assert!(allowed(&trust, peer));
+    resume::receive(&rebound, &inbox, peer, false).await;
     assert!(matches!(
-        session.connection().closed().await,
+        rebound.connection().closed().await,
         quinn::ConnectionError::ApplicationClosed(_)
     ));
     endpoint.wait_idle().await;
@@ -626,10 +643,13 @@ async fn sender(run: &mut Run, nonce: u128, authority: DeviceKey, link: Link) {
         "sender local={} expected={remote}",
         endpoint.local_addr().unwrap()
     );
-    let session =
-        QuinnSession::establish(endpoint.connect_with(config, remote, "peer.ara").unwrap())
-            .await
-            .unwrap();
+    let session = QuinnSession::establish(
+        endpoint
+            .connect_with(config.clone(), remote, "peer.ara")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     assert_eq!(session.connection().remote_address(), remote);
     let recipient = bind(dir, &key, &session, &trust, false).await;
     let source = dir.join("outbox");
@@ -710,7 +730,18 @@ async fn sender(run: &mut Run, nonce: u128, authority: DeviceKey, link: Link) {
         );
     }
     send_retry(&session, &trust, recipient, &source).await;
-    session.connection().close(0u32.into(), b"done");
+    resume::interrupt(&session, &source).await;
+    let next = QuinnSession::establish(endpoint.connect_with(config, remote, "peer.ara").unwrap())
+        .await
+        .unwrap();
+    assert_ne!(
+        session.connection().stable_id(),
+        next.connection().stable_id()
+    );
+    assert_eq!(bind(dir, &key, &next, &trust, false).await, recipient);
+    assert!(allowed(&trust, recipient));
+    resume::finish_source(&next, &source).await;
+    next.connection().close(0u32.into(), b"done");
     endpoint.wait_idle().await;
     while let Some(child) = run.receiver.as_mut() {
         if let Some(status) = child.try_wait().unwrap() {
