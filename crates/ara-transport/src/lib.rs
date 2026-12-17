@@ -2,7 +2,7 @@
 
 mod quinn_session;
 
-pub use quinn_session::QuinnSession;
+pub use quinn_session::{BoundQuinnSession, QuinnSession};
 
 use ara_proto::{ErrorCode, PacketBuffer};
 use std::io::{self, ErrorKind};
