@@ -1,10 +1,9 @@
 # S2-3A · 本机协议和混跑夹具
 
-只有 `ara-relay`、`ara-core` 集成测试引用本目录。真实 UDP 和 Quinn 只绑定本机回环临时端口，密钥和身份是测试输入。无外部目标参数，不启用生产服务，不改 C1 算法、系统路由或设备。运行程序时使用独立目标目录，输出重定向到本地忽略日志：
+只有 `ara-relay`、`ara-core` 集成测试引用本目录。真实 UDP 和 Quinn 只绑定本机回环临时端口，密钥和身份是测试输入。无外部目标参数，不启用生产服务，不改 C1 算法、系统路由或设备。常规测试包含 16 帧 UDP 转发回环、篡改及重放拒绝。实测命令如下。
 
 ```powershell
-$env:CARGO_TARGET_DIR = "target/codex-s2-3a"
-$env:CARGO_BUILD_JOBS = 3
+$env:CARGO_TARGET_DIR = "target/codex"
 $log = "docs/benchmarks/raw/s2-3a.log"
 New-Item -ItemType Directory -Force docs/benchmarks/raw | Out-Null
 cargo +1.95.0 test --locked -p ara-relay -p ara-core *>> $log

@@ -30,3 +30,12 @@ Take the first option that fully works:
 Never cut: validation at trust boundaries, error handling that prevents data loss, security, accessibility, the calibration real hardware needs, anything the user asked for.
 
 (Yes, this file also applies to agents working on the ponytail repo itself. Especially to them.)
+
+## Ara
+
+- 按本次任务工作。进度见 [WORKPLAN-CHECKLIST.md](WORKPLAN-CHECKLIST.md)，接口见 `docs/contracts/`。只读相关源码、调用方、测试和必要的一手资料。未经明确指定，跳过人类调度资料。
+- 默认在现有工作树完成一项改动，复用构建缓存和仍有效的证据。只有并行改动会冲突时才另开工作树。保留他人修改，按路径提交，不改写历史。
+- 使用 Rust 1.95.0，Cargo 构建和测试加 `--locked`，格式化限相关包。共享工作树中 Codex 用 `target/codex`，Antigravity 用 `target/antigravity`。新增依赖先检查工作区和锁文件。
+- 修复要覆盖原故障和调用方。改契约同步改测试和文档。按影响范围跑测试，共享行为变更做跨包回归。失败后定向复测，保留失败结果。长输出保存在本地 `docs/benchmarks/raw/`，交接只记仍有用的决定、验证范围和阻塞。
+- 验收要区分 Mock、回环、虚拟机、跨机与指定硬件。写清实测条件和未达门槛。允许重跑，禁止只报最优样本。操作设备、路由、数据库或故障注入时隔离测试资源，核实归属并清理。
+- 复用成熟库实现 QUIC、TLS、密码学、TCP、多路复用、IP 解析、定时和限流。禁用 `quinn-udp 0.6`、`aws-lc-rs`、`iroh`。`netstack-smoltcp` 仅用于基准对照。通道和队列有界，禁止跨 `.await` 持锁或逐包派生任务。帧长以实际编码长度为准。

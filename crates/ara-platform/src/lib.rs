@@ -23,6 +23,8 @@ use tun_rs::{DeviceBuilder, InterruptEvent, Layer, SyncDevice};
 /// Experimental, not a new frozen device contract.
 pub mod batch_bench;
 pub mod recovery;
+#[cfg(windows)]
+pub mod windows_observation;
 
 pub const MIN_IPV4_MTU: u16 = 576;
 pub const MIN_IPV6_MTU: u16 = 1280;

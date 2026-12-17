@@ -59,6 +59,11 @@ impl Partial {
     fn charge(len: usize) -> usize {
         len.max(256)
     }
+
+    fn filled_slots(&self) -> u64 {
+        self.ranges.iter().flatten().count() as u64
+    }
+
     fn insert(
         &mut self,
         h: OverlayHeader,
@@ -103,22 +108,35 @@ impl Partial {
 pub struct Table {
     partial: HashMap<(PeerId, FlowId, u64), Partial>,
     reserved: usize,
+    pub(crate) expired_frames: u64,
+    // Completing the oldest entry can leave an early hint, never a late one.
+    oldest_hint: Option<Instant>,
 }
 
 impl Table {
     pub fn expire(&mut self, now: Instant) {
+        if self.oldest_hint.is_none_or(|t| now.duration_since(t) < TTL) {
+            return;
+        }
+        self.oldest_hint = None;
         self.partial.retain(|_, p| {
             if now.duration_since(p.start) < TTL {
+                self.oldest_hint = Some(self.oldest_hint.unwrap_or(p.start).min(p.start));
                 return true;
             }
+            self.expired_frames += p.filled_slots();
             self.reserved -= Partial::charge(p.data.len());
             false
         });
     }
 
-    async fn expire_when_idle(&mut self) {
-        if let Some(deadline) = self.partial.values().map(|p| p.start + TTL).min() {
-            tokio::time::sleep_until(deadline.into()).await;
+    pub(crate) fn pending_frames(&self) -> u64 {
+        self.partial.values().map(Partial::filled_slots).sum()
+    }
+
+    pub(crate) async fn expire_when_idle(&mut self) {
+        while let Some(start) = self.oldest_hint {
+            tokio::time::sleep_until((start + TTL).into()).await;
             self.expire(Instant::now());
         }
     }
@@ -129,11 +147,11 @@ impl Table {
         wire: Bytes,
         now: Instant,
     ) -> Result<Option<(u64, Bytes)>, ErrorCode> {
+        self.expire(now);
         let (h, frag, bytes) = OverlayHeader::decode_packet(&wire)?;
         let Some(f) = frag else {
             return Ok(Some((h.sequence, wire.slice(OverlayHeader::LEN..))));
         };
-        self.expire(now);
         let key = (peer, h.flow_id, h.sequence);
         if !self.partial.contains_key(&key) {
             let len = usize::from(f.total_len);
@@ -160,16 +178,20 @@ impl Table {
                 },
             );
             self.reserved += charge;
+            self.oldest_hint = Some(self.oldest_hint.unwrap_or(now).min(now));
         }
         if !self.partial.get_mut(&key).unwrap().insert(h, f, bytes)? {
             return Ok(None);
         }
         let data = self.partial.remove(&key).unwrap().data;
         self.reserved -= Partial::charge(data.len());
+        if self.partial.is_empty() {
+            self.oldest_hint = None;
+        }
         Ok(Some((h.sequence, data.into())))
     }
     pub fn empty(&self) -> bool {
-        self.reserved == 0 && self.partial.is_empty()
+        self.reserved == 0 && self.partial.is_empty() && self.oldest_hint.is_none()
     }
 }
 
@@ -232,6 +254,102 @@ fn out_of_order_duplicates_overlap_holes_and_timeout() {
 }
 
 #[test]
+fn ordinary_frames_do_not_postpone_scoped_fragment_expiry() {
+    let t = Instant::now();
+    let mut table = Table::default();
+    let [a, b] = [1, 2].map(|n| PeerId([n; 32]));
+    let first = fragment(1, 10, 0, 0, 6);
+    let ack = IpPacket {
+        class: TrafficClass::Bulk,
+        flow_id: FlowId(3),
+        payload: Bytes::from_static(b"ack"),
+    };
+    assert_eq!(table.receive(a, first.clone(), t), Ok(None));
+    for ms in 1..=600 {
+        let now = t + Duration::from_millis(ms);
+        if ms == 100 {
+            assert_eq!(table.receive(b, first.clone(), now), Ok(None));
+        }
+        if ms == 499 {
+            assert_eq!(table.receive(a, first.clone(), now), Ok(None));
+        }
+        let wire = encode(&ack, ms + 1, 1200).pop().unwrap();
+        assert_eq!(
+            table.receive(a, wire, now),
+            Ok(Some((ms + 1, ack.payload.clone())))
+        );
+        let expected = usize::from(ms < 500) + usize::from((100..600).contains(&ms));
+        assert_eq!(table.partial.len(), expected, "t={ms}ms");
+        if ms == 500 {
+            assert!(table.partial.contains_key(&(b, FlowId(3), 1)));
+        }
+        assert_eq!(table.reserved, expected * Partial::charge(10));
+        assert_eq!(table.pending_frames(), expected as u64);
+        assert_eq!(
+            table.expired_frames,
+            u64::from(ms >= 500) + u64::from(ms >= 600)
+        );
+    }
+    assert!(table.empty());
+}
+
+#[test]
+fn tail_at_deadline_cannot_complete_an_expired_prefix() {
+    let t = Instant::now();
+    let mut table = Table::default();
+    let id = PeerId([1; 32]);
+    assert_eq!(table.receive(id, fragment(1, 10, 0, 0, 6), t), Ok(None));
+    // A late tail starts a separate partial; the table has no replay policy.
+    assert_eq!(
+        table.receive(id, fragment(1, 10, 1, 6, 4), t + TTL),
+        Ok(None)
+    );
+    assert_eq!((table.expired_frames, table.pending_frames()), (1, 1));
+    table.expire(t + TTL + TTL);
+    assert!(table.empty());
+    assert_eq!(table.expired_frames, 2);
+}
+
+#[test]
+fn whole_packets_expire_only_due_fragments_across_flows() {
+    let t = Instant::now();
+    let mut table = Table::default();
+    let a = PeerId([1; 32]);
+    let b = PeerId([2; 32]);
+    let ip = IpPacket {
+        class: TrafficClass::Realtime,
+        flow_id: FlowId(17),
+        payload: Bytes::from_static(b"whole"),
+    };
+    let whole = encode(&ip, 9, 1200).pop().unwrap();
+    let later = t + Duration::from_millis(100);
+    let early = t - Duration::from_millis(200);
+    table.receive(a, fragment(2, 10, 0, 0, 6), early).unwrap();
+    table.receive(a, fragment(1, 1280, 0, 0, 1), t).unwrap();
+    table.receive(b, fragment(1, 10, 0, 0, 6), later).unwrap();
+    // Completing the oldest entry leaves an early hint, avoiding a rescan until due.
+    assert!(
+        table
+            .receive(a, fragment(2, 10, 1, 6, 4), later)
+            .unwrap()
+            .is_some()
+    );
+    table
+        .receive(a, whole.clone(), t + Duration::from_millis(299))
+        .unwrap();
+    assert_eq!(table.oldest_hint, Some(early));
+
+    for (age_ms, reserved) in [(499, 1280 + 256), (500, 256), (600, 0)] {
+        assert_eq!(
+            table.receive(a, whole.clone(), t + Duration::from_millis(age_ms)),
+            Ok(Some((9, ip.payload.clone())))
+        );
+        assert_eq!(table.reserved, reserved);
+    }
+    assert!(table.empty());
+}
+
+#[test]
 fn reservation_limits_precede_allocation() {
     let t = Instant::now();
     let id = PeerId([0; 32]);
@@ -272,6 +390,9 @@ fn reservation_limits_precede_allocation() {
 async fn idle_fragment_reclaimed_without_follow_up_traffic() {
     let mut table = Table::default();
     let t = Instant::now();
+    table
+        .receive(PeerId([2; 32]), fragment(1, 1280, 0, 0, 1), t - TTL / 2)
+        .unwrap();
     table
         .receive(PeerId([1; 32]), fragment(1, 1280, 0, 0, 1), t)
         .unwrap();

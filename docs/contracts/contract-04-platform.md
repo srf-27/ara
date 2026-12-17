@@ -28,6 +28,13 @@
   - 当前设备健康且 `disable_offload` 未变化时，原地幂等收敛地址、路由与 MTU，保持 `DeviceGeneration` 不变，不中断在途收发。
   - 首次建卡、收到 `DeviceLost`、旧卡已 `interrupt()` 或 `disable_offload` 翻转时，先中断旧设备，再创建新设备实例并返回递增后的 `DeviceGeneration`。
 
+## Windows 只读观测
+
+Windows 上，`OsTunDevice::observe_windows_link(&self) -> std::io::Result<WindowsLinkObservation>` 读取已打开设备的地址和 MTU。地址排序去重，仅查询存在的地址族。结果类型位于 `ara_platform::windows_observation`。
+
+- `AddressMtu` 携带设备对象的代际、地址和各地址族的可选 MTU。分次读数不构成原子快照，不能据此认领网卡或修改路由。
+- 采样前后若发现该设备已中断，返回 `Interrupted(generation)`。`loss_event()` 只将这一项转换为对应代际的 `RecoveryEvent::DeviceLost`。其他读取错误原样返回。
+
 ## 离线验证
 
 `OsTunDevice` 在内部封装 `tun_rs::SyncDevice` 与 `InterruptEvent`（Unix 打开时启用 `set_nonblocking(true)` 以确保并发 `poll` 响应中断管道）。`MockTunDevice` 与 `MockNetworkReconciler` 以有界双队列加条件变量在无特权用户态完整复现批量读写、MTU 拒绝、背压、跨线程 `interrupt()` 唤醒及代际切换，详见 [平台测试](../../crates/ara-platform/tests/platform.rs)。

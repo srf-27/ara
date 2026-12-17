@@ -19,3 +19,9 @@ smoltcp = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+governor = { workspace = true }
+quinn = { workspace = true }
+rustls = { workspace = true }
+socket2 = { workspace = true }
