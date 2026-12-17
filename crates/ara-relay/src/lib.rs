@@ -1,7 +1,6 @@
 //! Bounded single-hop forwarding of authenticated UDP datagrams.
 use ara_identity::{ReplayWindow, sign_relay};
 use ara_proto::{ErrorCode, RelayHeader};
-use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -30,9 +29,45 @@ struct Route {
     expires: Instant,
 }
 
+struct ByteBudget {
+    rate: u64,
+    credit: u64,
+    at: Instant,
+}
+
+impl ByteBudget {
+    // A byte costs 1e9 units; every elapsed nanosecond adds rate units.
+    // Rate fits u32 and refill is capped at one burst, so even two full bursts fit u64.
+    const SCALE: u64 = 1_000_000_000;
+
+    fn new(rate: NonZeroU32, at: Instant) -> Self {
+        let rate = u64::from(rate.get());
+        Self {
+            rate,
+            credit: rate * Self::SCALE,
+            at,
+        }
+    }
+
+    fn take(&mut self, bytes: u32, now: Instant) -> bool {
+        let elapsed = now
+            .saturating_duration_since(self.at)
+            .min(Duration::from_secs(1));
+        self.at = self.at.max(now);
+        self.credit =
+            (self.credit + self.rate * elapsed.as_nanos() as u64).min(self.rate * Self::SCALE);
+        if let Some(remaining) = self.credit.checked_sub(u64::from(bytes) * Self::SCALE) {
+            self.credit = remaining;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub struct Relay {
     routes: HashMap<u64, Route>,
-    budget: DefaultDirectRateLimiter,
+    budget: ByteBudget,
 }
 
 impl Relay {
@@ -75,7 +110,7 @@ impl Relay {
         }
         Ok(Self {
             routes,
-            budget: RateLimiter::direct(Quota::per_second(bytes_per_second)),
+            budget: ByteBudget::new(bytes_per_second, now),
         })
     }
 
@@ -88,7 +123,7 @@ impl Relay {
         if !(RelayHeader::LEN + 1..=MAX_FRAME).contains(&frame.len()) {
             return Err(ErrorCode::InvalidLength);
         }
-        let len = NonZeroU32::new(frame.len() as u32).expect("validated bounded length");
+        let len = frame.len() as u32;
         let (head, payload) = frame.split_at_mut(RelayHeader::LEN);
         let incoming = RelayHeader::decode(head)?;
         let route = self
@@ -102,7 +137,7 @@ impl Relay {
             return Err(ErrorCode::Expired);
         }
         route.incoming.verify(&incoming, payload)?;
-        if !matches!(self.budget.check_n(len), Ok(Ok(()))) {
+        if !self.budget.take(len, now) {
             return Err(ErrorCode::Busy);
         }
         let outgoing = sign_relay(
@@ -114,5 +149,36 @@ impl Relay {
         route.outgoing_counter += 1;
         head.copy_from_slice(&outgoing.encode());
         Ok(route.destination)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_quota_is_exact_across_rounding_boundaries_and_full_u32_range() {
+        let start = Instant::now();
+        let half = start + Duration::from_millis(500);
+        let whole = start + Duration::from_secs(1);
+        let idle = start + Duration::from_secs(86_400);
+        for rate in [
+            MAX_FRAME as u32,
+            750_000_000,
+            1_000_000_000,
+            1_250_000_000,
+            u32::MAX,
+        ] {
+            let mut budget = ByteBudget::new(NonZeroU32::new(rate).unwrap(), start);
+            assert!(budget.take(rate, start));
+            assert!(!budget.take(rate / 2 + 1, half));
+            assert!(budget.take(rate / 2, half));
+            assert!(!budget.take(1, start));
+            assert!(!budget.take(1, half));
+            assert!(budget.take(rate - rate / 2, whole));
+            assert!(!budget.take(1, whole));
+            assert!(budget.take(rate, idle));
+            assert!(!budget.take(1, idle));
+        }
     }
 }
