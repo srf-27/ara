@@ -29,7 +29,7 @@ fn key(input: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     Ok(key)
 }
 
-fn read_routes() -> Result<Vec<VerifiedRoute>, Box<dyn std::error::Error>> {
+fn read_routes(bind: SocketAddr) -> Result<Vec<VerifiedRoute>, Box<dyn std::error::Error>> {
     const MAX_CONFIG: usize = 256 * 1024;
     let mut config = String::new();
     io::stdin()
@@ -59,6 +59,9 @@ fn read_routes() -> Result<Vec<VerifiedRoute>, Box<dyn std::error::Error>> {
         if !source.ip().is_loopback() || !destination.ip().is_loopback() {
             return Err("static relay routes require loopback endpoints".into());
         }
+        if source.is_ipv4() != bind.is_ipv4() || destination.is_ipv4() != bind.is_ipv4() {
+            return Err("route endpoints must use the listener address family".into());
+        }
         routes.push(VerifiedRoute {
             source,
             destination,
@@ -84,7 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !args.bind.ip().is_loopback() {
         return Err("non-loopback listener requires a verified allocation provider".into());
     }
-    let routes = read_routes()?;
+    let routes = read_routes(args.bind)?;
     let socket = UdpSocket::bind(args.bind).await?;
     let start = Instant::now();
     let mut relay = Relay::new(routes, args.bytes_per_second, start)?;

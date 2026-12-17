@@ -86,3 +86,34 @@ fn forwards_authenticated_payload_and_drops_replay() {
         .verify(&header, payload)
         .unwrap();
 }
+
+#[test]
+fn rejects_route_family_mismatch_before_readiness() {
+    for (source, destination) in [
+        ("[::1]:31021", "127.0.0.1:31022"),
+        ("127.0.0.1:31021", "[::1]:31022"),
+    ] {
+        let mut process = Process(
+            Command::new(env!("CARGO_BIN_EXE_ara-relayd"))
+                .args(["--bind", "127.0.0.1:0"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        writeln!(
+            process.0.stdin.take().unwrap(),
+            "{source} {destination} 1 {} 2 {}",
+            "01".repeat(32),
+            "02".repeat(32),
+        )
+        .unwrap();
+        let mut ready = String::new();
+        let n = BufReader::new(process.0.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(n, 0, "invalid route advertised readiness: {ready}");
+        assert!(!process.0.wait().unwrap().success());
+    }
+}
