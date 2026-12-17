@@ -5,9 +5,7 @@
 
 use ara_proto::PacketBuffer;
 use ipnet::IpNet;
-#[cfg(not(target_os = "windows"))]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{
     collections::VecDeque,
     io::{self, ErrorKind},
@@ -157,6 +155,24 @@ impl OsTunDevice {
         })
     }
 
+    /// Open a fresh unnamed device only in the pre-provisioned private Linux TUN lab.
+    #[cfg(target_os = "linux")]
+    pub fn open_isolated_linux(
+        desired: &DesiredNetwork,
+        generation: DeviceGeneration,
+    ) -> io::Result<Self> {
+        if !desired.routes.is_empty()
+            || desired
+                .addresses
+                .iter()
+                .any(|address| address.prefix_len() == 0)
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        batch_bench::require_linux_lab()?;
+        Self::open(None, desired, generation)
+    }
+
     pub fn generation(&self) -> DeviceGeneration {
         self.generation
     }
@@ -240,8 +256,21 @@ fn send_packets(
     Ok(packets.len())
 }
 
-impl TunDevice for OsTunDevice {
-    fn recv_batch(&self, packets: &mut [PacketBuffer]) -> io::Result<usize> {
+impl OsTunDevice {
+    /// Limit the wait for the first packet; the normal bounded drain follows.
+    pub fn recv_batch_timeout(
+        &self,
+        packets: &mut [PacketBuffer],
+        timeout: Duration,
+    ) -> io::Result<usize> {
+        self.recv_batch_wait(packets, Some(timeout))
+    }
+
+    fn recv_batch_wait(
+        &self,
+        packets: &mut [PacketBuffer],
+        timeout: Option<Duration>,
+    ) -> io::Result<usize> {
         if packets.is_empty() {
             return Ok(0);
         }
@@ -250,7 +279,11 @@ impl TunDevice for OsTunDevice {
         }
 
         let mut scratch = vec![0u8; usize::from(u16::MAX)];
-        let first_len = self.finish_read(self.inner.recv_intr(&mut scratch, &self.interrupt))?;
+        let first_len = self.finish_read(self.inner.recv_intr_timeout(
+            &mut scratch,
+            &self.interrupt,
+            timeout,
+        ))?;
         // The drain budget excludes the interruptible wait for the first packet.
         let start = Instant::now();
         packets[0] = PacketBuffer::copy_from_slice(&scratch[..first_len]);
@@ -269,6 +302,12 @@ impl TunDevice for OsTunDevice {
             }
         }
         Ok(count)
+    }
+}
+
+impl TunDevice for OsTunDevice {
+    fn recv_batch(&self, packets: &mut [PacketBuffer]) -> io::Result<usize> {
+        self.recv_batch_wait(packets, None)
     }
 
     fn send_batch(&self, packets: &[PacketBuffer]) -> io::Result<usize> {

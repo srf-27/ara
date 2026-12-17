@@ -1,6 +1,6 @@
 # Ara 实施进度
 
-截至 2026-12-17，Gate 1 的契约和 Mock 集成已落地。**Gate 2 未通过**。客户端入口仍为空；中继已有[固定对端回环 UDP 入口](apps/ara-relayd/README.md)，尚未开放公网监听。勾选只覆盖该行所列范围。
+截至 2026-12-17，Gate 1 的契约和 Mock 集成已落地。**Gate 2 未通过**。Linux 客户端已有只采集计数和代际的[隔离 TUN 诊断命令](docs/benchmarks/reports/p2-tun.md)，尚非完整 Daemon；中继已有[固定对端回环 UDP 入口](apps/ara-relayd/README.md)，尚未开放公网监听。勾选只覆盖该行所列范围。
 
 此前领先远端的四个提交已快进推送。提交 `13eea32` 的 [GitHub Actions](https://github.com/srf-27/ara/actions/runs/50032015547) 三项通过；后续提交须按各自 SHA 查看 CI。
 

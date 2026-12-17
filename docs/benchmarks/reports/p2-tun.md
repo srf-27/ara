@@ -6,6 +6,8 @@
 
 在同一隔离夹具中，UDP socket 发送 IPv4 数据报，经生产 `OsTunDevice::recv_batch` 读取并由 `send_batch` 回送，校验源地址、端口和完整负载。移除这次新建的 TUN 后，旧实现首次读取错误为 `Other`；修复后返回 `UnexpectedEof`，后续收发均为 `Interrupted`。夹具显式按下一代以同名重开，再次完成 UDP 往返。只有私有命名空间受影响；这不证明守护进程能自动重建接口，也不等于原生读取实际返回零字节。未测 IPv6 业务、GRO/GSO、Wintun 和物理吞吐/CPU。
 
+正式 Linux 客户端现有 `tun observe` 诊断命令，可在下述隔离环境中输出就绪代际、收到的包数和字节数，不记录负载。实测：无流量按总时限退出（`TimedOut`）；移除第一代后自动重开，第二代收到两条 IPv4/UDP 报文共 64 字节；再移除则返回 `UnexpectedEof`，不创建第三代。每例结束只剩回环。即使设置实验标志，默认 WSL 网络命名空间也返回 `PermissionDenied`，没有就绪标记，前后链路不变。此项不验证 VPN/Daemon 自动切换或五秒恢复指标。
+
 Windows Mock 复测核验 320,000 包，每包 1,400 字节，共 448,000,000 字节。共享内存不计作网卡吞吐。
 
 ## 复现
@@ -23,6 +25,13 @@ Linux 上把最后一条输出的测试可执行文件路径传给 [tun_lifecycl
 
 ```sh
 sh bench/harness/tun_lifecycle.sh "$test_binary"
+```
+
+可选的第二个参数是用**同一份 Linux 源码**编译的 `ara-client`；需要 Python 3 执行真实命令行用例。例：
+
+```sh
+cargo +1.95.0 build --locked -p ara-client
+sh bench/harness/tun_lifecycle.sh "$test_binary" "$CARGO_TARGET_DIR/debug/ara-client"
 ```
 
 ## 原生对照接入点
