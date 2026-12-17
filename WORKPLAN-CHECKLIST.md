@@ -1,8 +1,8 @@
 # Ara 实施进度
 
-截至 2026-12-17，Gate 1 的契约和 Mock 集成已落地。**Gate 2 未通过**。客户端和中继守护进程入口仍为空，当前可运行的是控制面、桌面演示和实验夹具。勾选只覆盖该行所列范围。
+截至 2026-12-17，Gate 1 的契约和 Mock 集成已落地。**Gate 2 未通过**。客户端入口仍为空；中继已有[固定对端回环 UDP 入口](apps/ara-relayd/README.md)，尚未开放公网监听。勾选只覆盖该行所列范围。
 
-核对时本地基线为 `f4af132`，领先 GitHub 的 `db4bfba` 三个控制面提交。[最近一次远端 CI](https://github.com/srf-27/ara/actions/runs/49812236560) 三项通过，只覆盖远端基线。
+此前领先远端的四个提交已快进推送。提交 `13eea32` 的 [GitHub Actions](https://github.com/srf-27/ara/actions/runs/50032015547) 三项通过；后续提交须按各自 SHA 查看 CI。
 
 ## 已交付
 
@@ -16,9 +16,9 @@
 | 项目 | 已有实现与实测 | 剩余验收 |
 | --- | --- | --- |
 | S2-2 | [TCP 分片、yamux、Raw / Split](bench/proxy/README.md)。原 1,800 秒回环最高 1,024 流，17,999 轮，核验 18,874,368,000 字节。有调度欠发。[历史弱网短筛](bench/transport/loss_results.md)未达标。 | 100 Mbps、80 ms 下按相同条件配对 Raw 与 Split、CUBIC 与 BBR，覆盖 0/5/15/25% 和突发。15% 须 ≥40 Mbps、25% 须 ≥20 Mbps，并优于对应 Raw。 |
-| S2-3A | Relay HMAC、防重放、篡改检查及三套接字回环。 | 8 核、10 GbE 上 ≥7 Gbps 和 ≥100 万 PPS。 |
+| S2-3A | 固定绑定的单跳 Relay 已由真实进程完成三套接字回环；源与目的地址族不匹配时在报告就绪前拒绝启动。 | 8 核、10 GbE 上 ≥7 Gbps 和 ≥100 万 PPS。 |
 | S2-3B | [混合流量夹具和统计](docs/benchmarks/reports/s2-3b.md)。 | 实机游戏、文件与切换并发，核对 P99 和双路丢包。 |
-| S2-4 | [批量队列与 TUN](docs/benchmarks/reports/p2-tun.md)。WSL2 独立网络命名空间内，两代 Linux 原生双队列打开、空闲、停止、释放、重开通过。 | 原生数据收发、EOF 恢复、Wintun、1 GbE 往返 ≥850 Mbps 和同吞吐 CPU 对照。 |
+| S2-4 | [批量队列与 TUN](docs/benchmarks/reports/p2-tun.md)。WSL2 独立网络命名空间内，两代 Linux 原生双队列生命周期和单队列 UDP 实包往返通过；内核真实删除设备后，旧代际终止，新代际重开后再次收发。 | 字面零字节 EOF、Wintun、1 GbE 往返 ≥850 Mbps 和同吞吐 CPU 对照。 |
 
 ### 2026-12-17 弱网复测
 
@@ -33,9 +33,9 @@ Windows release，回环模拟，四组 0% 校准全部通过。以下为 15 秒
 
 ## 并行工作
 
-- [ ] S4-1　控制面服务、迁移、签名快照、ACL、目录与防回滚已实现。已有 PostgreSQL、Unix 套接字、单机 Docker 故障切换和跨两主机同步复制及升主记录。仍缺三个独立物理故障域、生产 TLS 与首次入网签发、真实数据面连续性。
+- [ ] S4-1　控制面服务、迁移、签名快照、ACL、目录与防回滚已实现。已有 PostgreSQL、Unix 套接字、单机 Docker 故障切换和跨两主机同步复制及升主记录。预先约定单一对端的本地 TLS listener 已验证健康请求、默认拒绝注册与正常取消；仍缺三个独立物理故障域、生产端点和首次入网签发、真实数据面连续性。
 - [ ] S5-1　恢复协调器和事件水位已合入。Windows IP Helper 两轮实读各 68 条路由，涉及 10 个接口。读表没有证明 Wintun 归属，睡眠、换网、删除托管路由后 ≤5 秒恢复尚未测。
-- [ ] S5-2　[QUIC 文件夹具](crates/ara-transfer/tests/quinn_file_smoke.rs)在 Windows 与同机 WSL2 间验证双向身份、拒绝、损坏、禁止覆盖、64 KiB 落盘和取消后从头重传 128 KiB。跨 VPS 文件测试、本地持久化断点、产品分块与背压、文件权限和 CLI 仍缺。
+- [ ] S5-2　[QUIC 文件夹具](crates/ara-transfer/tests/quinn_file_smoke.rs)在 Windows 与同机 WSL2 间验证双向身份、拒绝、损坏、禁止覆盖、64 KiB 落盘和取消后从头重传 128 KiB。收发端已有 64 KiB 顺序分块与按窗口背压，接收后先同步并回读校验，再由调用方发布。Windows 双进程断开首次 QUIC、重新打开专用暂存文件并用第二条 QUIC 续传：1,048,595 B 中复用 1,048,576 B，仅重传 19 B。未验证进程崩溃、跨物理机、4–8 流并发、端到端文件授权和无 GUI 传输 CLI。
 
 ### 复测 Windows 与 WSL2 文件传输
 
