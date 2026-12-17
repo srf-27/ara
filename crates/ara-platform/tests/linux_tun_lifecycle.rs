@@ -1,6 +1,9 @@
 #![cfg(all(target_os = "linux", not(target_env = "ohos")))]
 
-use ara_platform::batch_bench::LinuxQueue;
+use ara_platform::{
+    DesiredNetwork, DeviceGeneration, OsTunDevice, TunDevice, batch_bench::LinuxQueue,
+};
+use ara_proto::PacketBuffer;
 use std::{
     env, fs,
     io::{self, ErrorKind},
@@ -65,15 +68,68 @@ fn run_generation() -> io::Result<()> {
     })
 }
 
+fn native_datagram_round_trip() -> io::Result<()> {
+    require_lab_binding()?;
+    let device = OsTunDevice::open(
+        None,
+        &DesiredNetwork {
+            addresses: vec!["198.18.0.1/24".parse().unwrap()],
+            routes: vec![],
+            mtu: 1500,
+            disable_offload: true,
+        },
+        DeviceGeneration::INITIAL,
+    )?;
+    let socket = std::net::UdpSocket::bind(("198.18.0.1", 0))?;
+    socket.set_read_timeout(Some(Duration::from_secs(1)))?;
+    let local_port = socket.local_addr()?.port();
+    let peer_port = 9000u16;
+    let payload = b"ara native tun";
+    assert_eq!(
+        socket.send_to(payload, ("198.18.0.2", peer_port))?,
+        payload.len()
+    );
+
+    let mut packets = [PacketBuffer::copy_from_slice(&[])];
+    assert_eq!(device.recv_batch(&mut packets)?, 1);
+    let mut reply = packets[0].to_vec();
+    assert_eq!(reply.len(), 28 + payload.len());
+    assert_eq!(reply[0], 0x45); // IPv4 with no options
+    assert_eq!(reply[9], 17);
+    assert_eq!(&reply[12..20], &[198, 18, 0, 1, 198, 18, 0, 2]);
+    assert_eq!(&reply[20..22], &local_port.to_be_bytes());
+    assert_eq!(&reply[22..24], &peer_port.to_be_bytes());
+    assert_eq!(&reply[28..], payload);
+
+    // Swapping the IP endpoints preserves the IPv4 checksum; IPv4 permits
+    // a zero UDP checksum, so no checksum state from kernel egress is reused.
+    for i in 12..16 {
+        reply.swap(i, i + 4);
+    }
+    reply[20..22].copy_from_slice(&peer_port.to_be_bytes());
+    reply[22..24].copy_from_slice(&local_port.to_be_bytes());
+    reply[26..28].fill(0);
+    assert_eq!(
+        device.send_batch(&[PacketBuffer::copy_from_slice(&reply)])?,
+        1
+    );
+    let mut received = [0; 64];
+    let (len, from) = socket.recv_from(&mut received)?;
+    assert_eq!(from, ([198, 18, 0, 2], peer_port).into());
+    assert_eq!(&received[..len], payload);
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires an explicitly authorized, pre-provisioned Linux TUN lab"]
 fn native_linux_tun_lifecycle() -> io::Result<()> {
     // Both owned handles are released before starting the second generation.
     run_generation()?;
     run_generation()?;
+    native_datagram_round_trip()?;
     println!(
         "native_tun_lifecycle=PASS queues_per_generation=2 generations=2 \
-         traffic=NOT_RUN native_eof_recovery=NOT_RUN physical_gate=NOT_RUN"
+         single_queue_udp_round_trip=PASS native_eof_recovery=NOT_RUN physical_gate=NOT_RUN"
     );
     Ok(())
 }

@@ -179,6 +179,23 @@ impl OsTunDevice {
     }
 }
 
+fn received_packet(
+    result: io::Result<usize>,
+    retire: impl FnOnce() -> io::Result<()>,
+) -> io::Result<usize> {
+    match result {
+        Ok(0) => {
+            retire()?;
+            Err(ErrorKind::UnexpectedEof.into())
+        }
+        Err(err) if err.kind() == ErrorKind::UnexpectedEof => {
+            retire()?;
+            Err(err)
+        }
+        other => other,
+    }
+}
+
 fn send_packets(
     packets: &[PacketBuffer],
     mtu: u16,
@@ -212,10 +229,10 @@ impl TunDevice for OsTunDevice {
         }
 
         let mut scratch = vec![0u8; usize::from(u16::MAX)];
-        let first_len = self.inner.recv_intr(&mut scratch, &self.interrupt)?;
-        if first_len == 0 {
-            return Err(ErrorKind::UnexpectedEof.into());
-        }
+        let first_len =
+            received_packet(self.inner.recv_intr(&mut scratch, &self.interrupt), || {
+                self.interrupt()
+            })?;
         // The drain budget excludes the interruptible wait for the first packet.
         let start = Instant::now();
         packets[0] = PacketBuffer::copy_from_slice(&scratch[..first_len]);
@@ -225,8 +242,8 @@ impl TunDevice for OsTunDevice {
             if self.interrupt.is_trigger() {
                 break;
             }
-            match self.try_recv_nonblocking(&mut scratch) {
-                Ok(0) | Err(_) => break,
+            match received_packet(self.try_recv_nonblocking(&mut scratch), || self.interrupt()) {
+                Err(_) => break,
                 Ok(len) => {
                     packets[count] = PacketBuffer::copy_from_slice(&scratch[..len]);
                     count += 1;
@@ -487,6 +504,21 @@ impl NetworkReconciler for MockNetworkReconciler {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn native_eof_retires_the_generation_but_batch_exhaustion_does_not() {
+        for eof in [Ok(0), Err(ErrorKind::UnexpectedEof.into())] {
+            let interrupt = InterruptEvent::new().unwrap();
+            let drained =
+                received_packet(Err(ErrorKind::WouldBlock.into()), || interrupt.trigger());
+            assert_eq!(drained.unwrap_err().kind(), ErrorKind::WouldBlock);
+            assert!(!interrupt.is_trigger());
+
+            let read = received_packet(eof, || interrupt.trigger());
+            assert_eq!(read.unwrap_err().kind(), ErrorKind::UnexpectedEof);
+            assert!(interrupt.is_trigger());
+        }
+    }
 
     #[test]
     fn os_batch_does_not_retry_or_count_partial_packets() {
