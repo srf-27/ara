@@ -235,8 +235,13 @@ pub fn run<T>(
     )
 }
 
-#[cfg(any(test, all(target_os = "linux", not(target_env = "ohos"))))]
+#[cfg(any(test, target_os = "linux"))]
 mod lab;
+
+#[cfg(target_os = "linux")]
+pub(super) fn require_linux_lab() -> io::Result<()> {
+    lab::preflight()
+}
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 mod linux;
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]

@@ -1,5 +1,8 @@
 //! Ara client dataplane pump connecting TUN (C4), TCP split ingress (C5), and peer sessions (C3).
 
+#[cfg(target_os = "linux")]
+pub mod native_tun;
+
 use ara_core::PeerSessionHandle;
 use ara_platform::TunDevice;
 use ara_proto::{ErrorCode, IpPacket, PacketBuffer};

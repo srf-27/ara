@@ -1,7 +1,9 @@
 #!/bin/sh
 # Run the already-built integration test in private network and mount namespaces.
 set -eu
-test "$#" -eq 1 && test -x "$1" || { echo "usage: $0 <linux_tun_lifecycle test binary>" >&2; exit 2; }
+{ test "$#" -eq 1 || test "$#" -eq 2; } && test -x "$1" && { test "$#" -eq 1 || test -x "$2"; } || {
+    echo "usage: $0 <linux_tun_lifecycle test binary> [ara-client binary]" >&2; exit 2;
+}
 exec timeout -k 2s 20s unshare --net --mount --propagation private -- sh -ec '
     test "$(readlink /proc/thread-self/ns/net)" != "$(readlink /proc/1/ns/net)"
     test "$(readlink /proc/thread-self/ns/mnt)" != "$(readlink /proc/1/ns/mnt)"
@@ -19,4 +21,7 @@ exec timeout -k 2s 20s unshare --net --mount --propagation private -- sh -ec '
     echo "$output"
     echo "$output" | grep -q "^native_tun_lifecycle=PASS "
     test "$(ip -o link show | wc -l)" -eq 1
-' sh "$1"
+    if test -n "$2"; then
+        python3 "$3" "$2"
+    fi
+' sh "$1" "${2:-}" "$(dirname "$0")/tun_observe.py"
