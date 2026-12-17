@@ -1,13 +1,16 @@
 //! Two test processes, not an ara-client daemon or a resumable C6 transfer.
 //! Only public trust/endpoint metadata crosses the fixture directory. File
 //! messages and exporter confirmations travel over distinct real QUIC streams.
+use ara_core::{MockSession, StreamPurpose};
 use ara_identity::{BindContext, DeviceKey, SnapshotVerifier};
 use ara_proto::{
     ErrorCode, Message, PathId, PeerId, SessionId,
     control::{Control, ControlMessage, Member, NetworkSnapshot, SignedSnapshot},
     file::{BLOCK_SIZE, Block, File, FileMessage, Offer},
 };
-use ara_transfer::{read_file_frame, write_file_frame};
+use ara_transfer::{
+    TransferEngine, TransferEvent, TransferRequest, read_file_frame, write_file_frame,
+};
 use ara_transport::QuinnSession;
 use quinn::{
     Endpoint, RecvStream, SendStream,
@@ -611,6 +614,14 @@ async fn sender(run: &mut Run, nonce: u128, authority: DeviceKey, link: Link) {
     let recipient = bind(dir, &key, &session, &trust, false).await;
     let source = dir.join("outbox");
     fs::create_dir(&source).unwrap();
+    // Only request dispatch is a fixture. Every transfer frame uses the
+    // authenticated QUIC connection to the separate receiver process.
+    let (handle, mut driver) = MockSession::pair(
+        recipient,
+        SessionId(peer(dir, "authority.id").0[..16].try_into().unwrap()),
+        1,
+    );
+    let mut engine = TransferEngine::new(1);
     for (id, expected) in [
         (DENY, File::Cancel(ErrorCode::Forbidden as i32)),
         (CORRUPT, File::Cancel(ErrorCode::InvalidFrame as i32)),
@@ -630,42 +641,49 @@ async fn sender(run: &mut Run, nonce: u128, authority: DeviceKey, link: Link) {
         assert_eq!(data, generated);
         let hash = Sha256::digest(&data);
         let size = data.len() as u64;
-        let (mut tx, mut rx) = session.connection().open_bi().await.unwrap();
-        send(
-            &mut tx,
-            id,
-            File::Offer(Offer {
-                display_name: "display-only.bin".into(),
-                size,
-                sha256: hash.to_vec().into(),
-            }),
-        )
-        .await;
-        let first = read(&mut rx, id).await;
-        let response = if id == DENY {
-            tx.finish().unwrap();
-            first
-        } else {
-            assert_eq!(first, File::Accept(()));
-            assert_eq!(read(&mut rx, id).await, File::FileCredit(size));
+        let request = TransferRequest {
+            display_name: "display-only.bin".into(),
+            size,
+            sha256: hash.into(),
+        };
+        let (offered, ()) = tokio::join!(engine.offer(&handle, request), async {
+            let request = driver.streams.recv().await.unwrap();
+            assert_eq!(request.purpose, StreamPurpose::File);
+            let (tx, rx) = session.connection().open_bi().await.unwrap();
+            request
+                .reply
+                .send(Ok(tokio::io::join(Box::new(rx), Box::new(tx))))
+                .ok()
+                .unwrap();
+        });
+        assert_eq!(offered.unwrap(), id);
+        let mut event = engine.recv_peer_event(id).await.unwrap();
+        if id != DENY {
+            assert_eq!(event, TransferEvent::Accepted { transfer_id: id });
+            assert_eq!(
+                engine.recv_peer_event(id).await.unwrap(),
+                TransferEvent::CreditUpdated {
+                    transfer_id: id,
+                    limit: size
+                }
+            );
             if id == CORRUPT {
                 data[0] ^= 1;
             }
-            send(
-                &mut tx,
-                id,
-                File::Block(Block {
-                    chunk: 0,
-                    offset: 0,
-                    data: data.into(),
-                }),
-            )
-            .await;
-            tx.finish().unwrap();
-            read(&mut rx, id).await
+            engine.send_block(id, data.into()).await.unwrap();
+            engine.finish_sending(id).await.unwrap();
+            event = engine.recv_peer_event(id).await.unwrap();
+        }
+        let response = match event {
+            TransferEvent::Completed { transfer_id } if transfer_id == id => File::Complete(()),
+            TransferEvent::Cancelled {
+                transfer_id,
+                reason,
+            } if transfer_id == id => File::Cancel(reason as i32),
+            other => panic!("unexpected transfer event: {other:?}"),
         };
         assert_eq!(response, expected);
-        assert!(read_file_frame(&mut rx).await.unwrap().is_none());
+        assert_eq!(engine.active_count(), 0);
         println!(
             "case={id} source_bytes={size} sha256={} response={response:?}",
             hex(&hash)
