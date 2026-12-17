@@ -1,5 +1,8 @@
 //! Contract 6. TUN-bypassing 1 MiB chunked P2P file transfer engine.
 
+mod receiver;
+pub use receiver::receive_to_staging;
+
 use ara_core::{PeerSessionHandle, StreamPurpose};
 use ara_proto::{
     ErrorCode, Message, PeerId,
