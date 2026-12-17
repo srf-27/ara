@@ -4,6 +4,7 @@ use ara_proto::{
     control::{Member, NetworkSnapshot},
 };
 use ara_transport::QuinnSession;
+use bytes::Bytes;
 use quinn::{
     Endpoint,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
@@ -11,7 +12,11 @@ use quinn::{
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig, server::WebPkiClientVerifier, version::TLS13,
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
 async fn loopback_quinn_binds_both_roles_to_the_same_exporter() {
@@ -80,10 +85,14 @@ async fn loopback_quinn_binds_both_roles_to_the_same_exporter() {
     };
     let authority = DeviceKey::generate().unwrap();
     let mut trust = SnapshotVerifier::new(authority.peer_id(), context.network_id, 0).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let snapshot = NetworkSnapshot {
         network_id: context.network_id.to_vec().into(),
         version: 1,
-        expires_at_unix_secs: 100,
+        expires_at_unix_secs: now + 60,
         members: [context.client, context.server]
             .iter()
             .enumerate()
@@ -95,7 +104,7 @@ async fn loopback_quinn_binds_both_roles_to_the_same_exporter() {
             .collect(),
     };
     trust
-        .apply(&authority.sign_snapshot(&snapshot).unwrap(), 1)
+        .apply(&authority.sign_snapshot(&snapshot).unwrap(), now)
         .unwrap();
     let wrong_peer = BindContext {
         server: authority.peer_id(),
@@ -110,13 +119,48 @@ async fn loopback_quinn_binds_both_roles_to_the_same_exporter() {
     let message = request.message();
     assert_eq!(
         request
-            .verify(&reply.message(), &trust, 1)
+            .verify(&reply.message(), &trust, now)
             .unwrap()
             .peer_id(),
         context.server
     );
     assert_eq!(
-        reply.verify(&message, &trust, 1).unwrap().peer_id(),
+        reply.verify(&message, &trust, now).unwrap().peer_id(),
         context.client
     );
+
+    let (c, s) = tokio::try_join!(
+        c.authorize(&client, context, &trust, Duration::from_secs(5)),
+        s.authorize(&server, context, &trust, Duration::from_secs(5)),
+    )
+    .unwrap();
+    assert_eq!(c.peer().peer_id(), context.server);
+    assert_eq!(s.peer().peer_id(), context.client);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        c.send_datagram(Bytes::from_static(b"overlay"))
+            .await
+            .unwrap();
+        assert_eq!(s.read_datagram().await.unwrap(), b"overlay".as_slice());
+
+        let initiated = async {
+            let mut stream = c.open_stream().await.unwrap();
+            stream.write_all(b"request").await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"reply");
+        };
+        let accepted = async {
+            let mut stream = s.accept_stream().await.unwrap();
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).await.unwrap();
+            assert_eq!(request, b"request");
+            stream.write_all(b"reply").await.unwrap();
+            stream.shutdown().await.unwrap();
+        };
+        tokio::join!(initiated, accepted);
+    })
+    .await
+    .unwrap();
 }
