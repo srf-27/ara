@@ -437,6 +437,12 @@ async fn measure(
     }
     work.stop.set(true);
     traffic.await?;
+    let strict_ledger = offsets || matches!(trial, Trial::Screen { .. } | Trial::Polls);
+    let socket_cut = if let Some(l) = ledger.filter(|_| strict_ledger) {
+        l.settle_socket_cut(rtt).await
+    } else {
+        true
+    };
     let end = sample(c, &sides, &work, ledger);
     if offsets {
         end.report_offsets(COLD + WARM + 1);
@@ -446,8 +452,8 @@ async fn measure(
     } else {
         route(arm.split, &trace[0], &end)
     };
-    let ledger_ok = !(offsets || matches!(trial, Trial::Screen { .. } | Trial::Polls))
-        || ledger.is_some_and(|l| l.screen_ready(loss, &end.raw));
+    let ledger_ok =
+        !strict_ledger || socket_cut && ledger.is_some_and(|l| l.screen_ready(loss, &end.raw));
     println!(
         "drain submitted={} verified={} paths={:?} legs={:?} raw={:?}",
         end.offered, end.delivered, end.paths, end.legs, end.raw

@@ -281,6 +281,24 @@ impl Ledger {
         self.rows.borrow_mut().push(rows);
     }
 
+    // After FIN, a successful loopback send may still be waiting in the receiving socket.
+    // This wait is outside the throughput window and inside the existing per-arm timeout.
+    pub(super) async fn settle_socket_cut(&self, budget: std::time::Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + budget;
+        while self
+            .directions
+            .iter()
+            .any(|d| d.hop_out.get() != d.rx.count())
+        {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            tokio::time::sleep_until(deadline.min(now + std::time::Duration::from_millis(1))).await;
+        }
+        true
+    }
+
     // The screen uses a common cutoff, not the later watch-channel shutdown.
     pub(super) fn screen_ready(&self, loss: bool, raw: &[super::RawCounts; 2]) -> bool {
         let rows = self.rows.borrow();
@@ -528,8 +546,8 @@ fn directional_cut_preserves_queue_and_connection_boundaries() {
     );
 }
 
-#[test]
-fn screen_cut_keeps_udp_drops_distinct_from_c1_frames() {
+#[tokio::test]
+async fn screen_cut_keeps_udp_drops_distinct_from_c1_frames() {
     let ledger = Ledger::new();
     let hop = SocketAddr::from(([127, 0, 0, 1], 8888));
     ledger.set_hop(hop);
@@ -560,6 +578,30 @@ fn screen_cut_keeps_udp_drops_distinct_from_c1_frames() {
         ledger.sample(&stats, Instant::now());
     }
     assert!(!ledger.screen_ready(true, &raw)); // complete window, missing drain
+    ledger.observe(0, Stage::In, 35);
+    ledger.observe(0, Stage::Out, 35);
+    stats[0].udp_tx.datagrams += 1;
+    stats[0].udp_tx.bytes += 35;
+    // Failure to actually receive the datagram cannot be fixed by reaching the deadline.
+    assert!(!ledger.settle_socket_cut(std::time::Duration::ZERO).await);
+    ledger.sample(&stats, Instant::now());
+    assert!(!ledger.screen_ready(true, &raw));
+    ledger.rows.borrow_mut().pop();
+    let (settled, ()) = tokio::join!(
+        ledger.settle_socket_cut(std::time::Duration::from_secs(1)),
+        async {
+            tokio::task::yield_now().await;
+            ledger.directions[0].rx.record(&[RecvMeta {
+                addr: hop,
+                len: 35,
+                stride: 35,
+                ..Default::default()
+            }]);
+        }
+    );
+    assert!(settled);
+    stats[1].udp_rx.datagrams += 1;
+    stats[1].udp_rx.bytes += 35;
     ledger.sample(&stats, Instant::now());
     assert!(ledger.screen_ready(true, &raw));
     assert!(!ledger.screen_ready(false, &raw));
