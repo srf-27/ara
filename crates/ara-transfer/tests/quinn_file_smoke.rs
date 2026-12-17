@@ -9,7 +9,8 @@ use ara_proto::{
     file::{BLOCK_SIZE, Block, File, FileMessage, Offer},
 };
 use ara_transfer::{
-    TransferEngine, TransferEvent, TransferRequest, read_file_frame, write_file_frame,
+    TransferEngine, TransferEvent, TransferRequest, read_file_frame, receive_to_staging,
+    write_file_frame,
 };
 use ara_transport::QuinnSession;
 use quinn::{
@@ -504,11 +505,30 @@ async fn receive(dir: PathBuf, link: Link) {
         };
         assert_eq!(offer.size, u64::from(BLOCK_SIZE));
         let response = if allowed(&trust, sender) {
-            send(&mut tx, id, File::Accept(())).await;
-            send(&mut tx, id, File::FileCredit(offer.size)).await;
-            let data = read_block(&mut rx, id, 0).await;
-            assert!(read_file_frame(&mut rx).await.unwrap().is_none());
-            persist(&output, &offer, &data)
+            // This fixture owns the fresh private directory and local name. Never use the offer name.
+            let temporary = inbox.join(format!("incoming-{id}.part"));
+            let mut stage = tokio::fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&temporary)
+                .await
+                .unwrap();
+            let result = receive_to_staging(&mut rx, &mut tx, id, &offer, &mut stage).await;
+            drop(stage);
+            let response = match result {
+                // Linking a verified local file makes it visible without replacing a destination.
+                Ok(()) => match fs::hard_link(&temporary, &output) {
+                    Ok(()) => File::Complete(()),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                        File::Cancel(ErrorCode::Unspecified as i32)
+                    }
+                    Err(e) => panic!("publish verified file: {e}"),
+                },
+                Err(e) => File::Cancel(e as i32),
+            };
+            fs::remove_file(temporary).unwrap();
+            response
         } else {
             File::Cancel(ErrorCode::Forbidden as i32)
         };
