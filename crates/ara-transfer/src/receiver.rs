@@ -1,5 +1,5 @@
 //! Sequential receiver for an already-authorized private staging file.
-use crate::{read_file_frame, write_file_frame};
+use crate::{FILE_RECEIVING, read_file_frame, write_file_frame};
 use ara_proto::{
     ErrorCode,
     file::{BLOCK_SIZE, CHUNK_SIZE, File, FileMessage, Offer},
@@ -16,6 +16,7 @@ use tokio::{
 /// never a path. On interruption or error, discard the stream and the unpublished staging file.
 /// On success the staged file has been synced and read back for verification; only the caller
 /// may publish it without replacing an existing destination, then send Complete.
+/// Returns Busy before Accept when all local receive slots are occupied.
 pub async fn receive_to_staging<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R,
     replies: &mut W,
@@ -24,6 +25,7 @@ pub async fn receive_to_staging<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     stage: &mut fs::File,
 ) -> Result<(), ErrorCode> {
     validate_offer(id, offer)?;
+    let _slot = FILE_RECEIVING.try_acquire().map_err(|_| ErrorCode::Busy)?;
     let local_io = |_| ErrorCode::Unspecified;
     let metadata = stage.metadata().await.map_err(local_io)?;
     if !metadata.is_file()

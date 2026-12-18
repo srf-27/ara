@@ -1,6 +1,6 @@
 //! Single-stream recovery of a contiguous prefix. Each page carries one chunk digest.
 use crate::{
-    read_file_frame,
+    FILE_RECEIVING, RESUME_SENDING, read_file_frame,
     receiver::{validate_offer, verify_staging},
     write_file_frame,
 };
@@ -98,6 +98,7 @@ async fn bind_stage(
 /// Resume-capable mode, selected by both callers before opening this stream. The source is a
 /// local authorized handle; its entire contents must still match the pinned Offer, even when
 /// the peer can reuse every block. On cancellation, discard this transport stream.
+/// Returns Busy before Offer when all local resumable sender slots are occupied.
 pub async fn send_resumable<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     rx: &mut R,
     tx: &mut W,
@@ -106,6 +107,7 @@ pub async fn send_resumable<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     source: &mut fs::File,
 ) -> Result<ResumeStats, ErrorCode> {
     validate_offer(id, offer)?;
+    let _slot = RESUME_SENDING.try_acquire().map_err(|_| ErrorCode::Busy)?;
     let m = source.metadata().await.map_err(io_error)?;
     if !m.is_file() || m.len() != offer.size {
         return Err(ErrorCode::InvalidLength);
@@ -116,7 +118,7 @@ pub async fn send_resumable<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         return Err(ErrorCode::InvalidFrame);
     }
     let mut stats = ResumeStats::default();
-    let mut buf = vec![0; CHUNK_SIZE as usize];
+    let mut buf = vec![0; offer.size.min(u64::from(CHUNK_SIZE)) as usize];
     let mut full = Sha256::new();
     let mut pos = 0;
     while pos < offer.size {
@@ -181,6 +183,7 @@ pub async fn send_resumable<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 /// No persisted claim is sent until the corresponding bytes match the current manifest and
 /// sync succeeds. On success publish the verified staging file without overwrite, then reply
 /// Complete. On interruption retain the private files; on permanent rejection never publish.
+/// Returns Busy before touching the staging files when all local receive slots are occupied.
 pub async fn receive_resumable<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     rx: &mut R,
     tx: &mut W,
@@ -191,6 +194,7 @@ pub async fn receive_resumable<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     meta: &mut fs::File,
 ) -> Result<ResumeStats, ErrorCode> {
     validate_offer(id, offer)?;
+    let _slot = FILE_RECEIVING.try_acquire().map_err(|_| ErrorCode::Busy)?;
     let m = stage.metadata().await.map_err(io_error)?;
     if !m.is_file() || m.len() > offer.size {
         return Err(ErrorCode::InvalidLength);
@@ -203,7 +207,7 @@ pub async fn receive_resumable<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     stage.seek(SeekFrom::Start(0)).await.map_err(io_error)?;
     put(tx, id, File::Accept(())).await?;
     let mut stats = ResumeStats::default();
-    let mut buf = vec![0; CHUNK_SIZE as usize];
+    let mut buf = vec![0; offer.size.min(u64::from(CHUNK_SIZE)) as usize];
     let mut pos = 0;
     while pos < offer.size {
         let chunk = pos / u64::from(CHUNK_SIZE);
