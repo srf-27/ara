@@ -1,5 +1,8 @@
 //! Capture metadata from an ephemeral Ara TUN in an explicitly isolated Linux lab.
-use ara_platform::{DesiredNetwork, DeviceGeneration, OsTunDevice, linux_route::LAB_ADDRESS};
+use ara_platform::{
+    DesiredNetwork, DeviceGeneration, OsTunDevice,
+    linux_route::{LAB_ADDRESS, LabRouteWake},
+};
 use ara_proto::PacketBuffer;
 use ipnet::Ipv4Net;
 use std::{
@@ -19,8 +22,6 @@ pub enum Event {
     Ready(DeviceGeneration),
     LabRouteRestored(DeviceGeneration),
 }
-
-const ROUTE_POLL: Duration = Duration::from_millis(100);
 
 /// Open a fresh, unnamed link. A confirmed loss allows one replacement across
 /// the entire observation; an explicit interrupt or expired deadline does not.
@@ -62,30 +63,35 @@ pub fn observe(
             return Err(ErrorKind::TimedOut.into());
         }
         let device = OsTunDevice::open_isolated_linux(&desired, total.generation)?;
-        if repair_lab_route {
+        let mut monitor = if repair_lab_route {
+            let monitor = device.observe_isolated_lab_route()?;
             device.install_isolated_lab_route()?;
-        }
+            Some(monitor)
+        } else {
+            None
+        };
         on_event(Event::Ready(total.generation))?;
-        let mut next_probe = Instant::now() + ROUTE_POLL;
         loop {
             let read = (|| {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(ErrorKind::TimedOut.into());
-                }
-                if repair_lab_route && now >= next_probe {
-                    if device.ensure_isolated_lab_route()? {
-                        on_event(Event::LabRouteRestored(total.generation))?;
-                    }
-                    next_probe = Instant::now() + ROUTE_POLL;
-                }
-                let now = Instant::now();
-                let until = if repair_lab_route {
-                    deadline.min(next_probe)
-                } else {
-                    deadline
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                    .ok_or(ErrorKind::TimedOut)?;
+                let Some(monitor) = &mut monitor else {
+                    return device.recv_batch_timeout(&mut slot, remaining);
                 };
-                device.recv_batch_timeout(&mut slot, until.saturating_duration_since(now))
+                loop {
+                    match monitor.wait(deadline)? {
+                        LabRouteWake::Tun => {
+                            return device.recv_batch_timeout(&mut slot, Duration::ZERO);
+                        }
+                        LabRouteWake::Audit => {
+                            if device.ensure_isolated_lab_route()? {
+                                on_event(Event::LabRouteRestored(total.generation))?;
+                            }
+                        }
+                    }
+                }
             })();
             match read {
                 Ok(1) => {
