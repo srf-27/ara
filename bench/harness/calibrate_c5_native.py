@@ -109,11 +109,138 @@ def apply_qdiscs(legs, stack, forward, reverse):
         stack.callback(command, *prefix, "bash", str(run_matrix.NETEM_SCRIPT), "clear", "--iface", dev)
 
 
-def loss_profiles():
+ZERO_MATCH = "loss-0-80ms-100m"
+COUNTERS = ("packets", "bytes", "drops", "overlimits", "requeues")
+QUEUE = ("qlen", "backlog")
+
+
+def loss_profiles(profile_id=PROFILE):
+    # Validate the canonical direction contract, including the rest of the manifest.
+    check_c5_profile.reference(PROFILE)
     matrix = json.loads(run_matrix.DEFAULT_PROFILES.read_text(encoding="utf-8"))
-    (forward,) = [p for p in matrix["profiles"] if p["id"] == PROFILE]
-    run_matrix.validate_profile(forward, set())
-    return forward, {**forward, "jitter_ms": 0, "loss_pct": 0, "burst_gemodel": None}
+    selected = PROFILE if profile_id == ZERO_MATCH else profile_id
+    matches = [p for p in matrix["profiles"] if p["id"] == selected]
+    require(len(matches) == 1, "unknown native qdisc profile")
+    (forward,) = matches
+    reverse = {**forward, "jitter_ms": 0, "loss_pct": 0, "burst_gemodel": None}
+    if profile_id == ZERO_MATCH:
+        reverse = {**reverse, "id": ZERO_MATCH}
+        return reverse.copy(), reverse
+    return forward, reverse
+
+
+class _OwnedLegs(tuple):
+    def __new__(cls, legs):
+        result = super().__new__(cls, ((tuple(prefix), endpoint) for prefix, endpoint in legs))
+        result.nets = tuple(namespace(prefix[2], "net") for prefix, _ in result)
+        result.controller = tuple(namespace("self", k) for k in ("net", "mnt"))
+        result.active = True
+        return result
+
+
+def _require_owned(legs):
+    require(isinstance(legs, _OwnedLegs) and legs.active and os.geteuid() == 0,
+            "seeded qdisc requires a live private_veth context")
+    require(legs.controller == tuple(namespace("self", k) for k in ("net", "mnt"))
+            and legs.nets == tuple(namespace(prefix[2], "net") for prefix, _ in legs)
+            and all(namespace(prefix[2], "mnt") == legs.controller[1] for prefix, _ in legs),
+            "seeded qdisc namespace ownership changed")
+
+
+def _values(row, keys=COUNTERS + QUEUE):
+    vals = tuple(row.get(k) for k in keys)
+    require(all(type(v) is int and v >= 0 for v in vals), "invalid tc counter")
+    return vals
+
+
+def _require_clean(legs):
+    for prefix, (dev, _) in legs:
+        q = json.loads(command(*prefix, "tc", "-j", "-s", "qdisc", "show", "dev", dev))
+        require(len(q) == 1 and q[0]["root"] is True and q[0]["kind"] == "noqueue"
+                and q[0]["handle"] == "0:" and not any(_values(q[0])),
+                f"refusing residual qdisc or counters on {dev}")
+
+
+def _verify_options(opts, profile, seed):
+    expect = {"seed": seed}
+    if profile["delay_ms"]:
+        expect["delay"] = dict(delay=profile["delay_ms"] / 1000,
+                               jitter=profile["jitter_ms"] / 1000, correlation=0)
+    if profile["rate_mbit"]:
+        expect["rate"] = dict(rate=profile["rate_mbit"] * 125_000,
+                              packetoverhead=0, cellsize=0, celloverhead=0)
+    if burst := profile["burst_gemodel"]:
+        expect["loss-gemodel"] = {k: burst[field] / 100 for k, field in
+                                  (("p", "p_pct"), ("r", "r_pct"), ("1-h", "one_minus_h_pct"),
+                                   ("1-k", "one_minus_k_pct"))}
+    elif profile["loss_pct"]:
+        expect["loss-random"] = dict(loss=profile["loss_pct"] / 100, correlation=0)
+    limit = opts.get("limit")
+    extras = {"limit", "ecn", "gap"}
+    require(type(limit) is int and limit > 0 and opts.get("ecn", False) is False
+            and opts.get("gap", 0) == 0 and {k: v for k, v in opts.items() if k not in extras} == expect,
+            "kernel qdisc seed/options readback differs from the selected profile")
+
+
+class _SeededArm:
+    def __init__(self, legs, profiles, seeds):
+        self.legs = legs
+        self.seeds = seeds
+        self.phase = "installed"
+        installed = snapshot(legs, "seeded installed")
+        for row, p, seed in zip(installed, profiles, seeds, strict=True):
+            _verify_options(row["options"], p, seed)
+            require(not any(_values(row)), "seeded qdisc already has traffic")
+        self.options = self._options(installed)
+
+    @staticmethod
+    def _options(rows):
+        return tuple(json.dumps(row["options"], sort_keys=True) for row in rows)
+
+    def _read(self, label):
+        _require_owned(self.legs)
+        rows = snapshot(self.legs, label)
+        require(self._options(rows) == self.options, "qdisc options changed during arm")
+        return rows
+
+    def before(self):
+        """Both sockets are ready; no packet may have been sent from either endpoint."""
+        require(self.phase == "installed", "before() requires a new seeded arm")
+        self.phase = "invalid"
+        rows = self._read("seeded before workload")
+        require(all(not any(_values(row)) for row in rows), "traffic before the arm start")
+        self.phase = "ready"
+        return rows
+
+    def after(self):
+        """Call after the workload ends and both qdiscs are drained."""
+        require(self.phase == "ready", "after() requires a clean before()")
+        self.phase = "invalid"
+        rows = self._read("seeded after workload")
+        require(all(not any(_values(row, QUEUE)) for row in rows), "arm qdisc not drained")
+        for row in rows:
+            _values(row)
+        self.phase = "complete"
+        return rows
+
+
+@contextmanager
+def seeded_arm(legs, profile_id, seed):
+    """Install independently seeded qdiscs for one arm; never start a workload."""
+    _require_owned(legs)
+    require(type(seed) is int and 0 < seed < (1 << 64) - 1, "invalid two-direction netem seed")
+    profiles, seeds = loss_profiles(profile_id), (seed, seed + 1)
+    _require_clean(legs)
+    with ExitStack() as cleanup:
+        for (prefix, (dev, _)), p, per_leg_seed in zip(legs, profiles, seeds, strict=True):
+            cmd = [*run_matrix.build_tc_command(dev, p), "seed", str(per_leg_seed)]
+            print(f"qdisc seeded profile={profile_id} argv={json.dumps(cmd)}", flush=True)
+            command(*prefix, *cmd)
+            cleanup.callback(command, *prefix, "bash", str(run_matrix.NETEM_SCRIPT), "clear", "--iface", dev)
+        arm = _SeededArm(legs, profiles, seeds)
+        yield arm
+        require(arm.phase == "complete", "seeded arm missing clean before/after snapshots")
+    _require_clean(legs)
 
 
 def calibrate(legs, stack):
@@ -177,7 +304,9 @@ def private_veth():
             print(f"{endpoint[0]} pid={child.pid} net={net} private_mnt={namespace('self', 'mnt')}", flush=True)
         configure(legs, stack)
         fresh([])
-        yield legs, stack
+        owned = _OwnedLegs(legs)
+        stack.callback(setattr, owned, "active", False)
+        yield owned, stack
     fresh([])
     print("owned qdiscs/links removed; endpoint processes reaped", flush=True)
 
