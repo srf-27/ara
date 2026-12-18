@@ -15,7 +15,7 @@
 
 | 项目 | 已有实现与实测 | 剩余验收 |
 | --- | --- | --- |
-| S2-2 | [TCP 台架](bench/proxy/README.md)与[最新 Raw / Split 矩阵](docs/benchmarks/reports/gate-2.md)。0% 校准 4/4；弱网 48 个测量臂中 22 个有效，15% 和 25% 全部 24 项比较均因至少一臂无效而无法判定。 | 同条件下 15% ≥40 Mbps、25% ≥20 Mbps 且优于 Raw。尚无合格高丢包配对和原生 TCP/TUN/netem 门禁。 |
+| S2-2 | [TCP 台架](bench/proxy/README.md)与[最新 Raw / Split 矩阵](docs/benchmarks/reports/gate-2.md)。0% 校准 4/4；弱网 48 个测量臂中 22 个有效，15% 和 25% 全部 24 项比较均因至少一臂无效而无法判定。 | 同条件下 15% ≥40 Mbps、25% ≥20 Mbps 且优于 Raw。另有[真实 Linux TCP/TUN 的首组诊断配对](docs/benchmarks/reports/gate-2-linux-admission.md)：私有预配套接字、双向软件随机丢包 15%，Raw 0.044924 / Split 58.235333 Mbps。该组不是规范的非对称 netem，未通过正式门禁。 |
 | S2-3A | 固定绑定的单跳 Relay 已由真实进程完成三套接字回环；源与目的地址族不匹配时在报告就绪前拒绝启动。 | 8 核、10 GbE 上 ≥7 Gbps 和 ≥100 万 PPS。 |
 | S2-3B | [两台 Linux VM 的原始记录复算](docs/benchmarks/reports/p2-mixed.md)：独立丢包副本臂最终各丢 1/360；20 ms 截止未达改善仅 17.86% / −33.80%，未达 70%。 | 混合流量验收仍未通过；隔离 veth 与物理 WAN 分开。 |
 | S2-4 | [Linux TUN 原生隔离实测](docs/benchmarks/reports/p2-tun.md)：两代设备重开成功；WSL2 和两台 Linux VM 各自的内核往返校验每样本 32,768 包。对照要求实际 offload 与请求一致且每队列均处理过包。 | Wintun、跨物理 1 GbE ≥850 Mbps、等吞吐 CPU 及字面零字节 EOF 未验。 |
