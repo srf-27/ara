@@ -40,12 +40,20 @@ async fn start(
 ) -> (u64, ReliableStream) {
     let (session, mut driver) = session();
     let (local, mut remote) = mock_stream_pair(capacity);
-    let (id, offer) = tokio::join!(engine.offer(&session, req), async {
+    let (id, offer) = tokio::join!(engine.offer(&session, req.clone()), async {
         let open = driver.streams.recv().await.unwrap();
         assert!(open.reply.send(Ok(local)).is_ok());
         read_file_frame(&mut remote).await.unwrap().unwrap()
     });
     assert_eq!(id, Ok(offer.transfer_id));
+    assert_eq!(
+        offer.body,
+        Some(File::Offer(Offer {
+            display_name: req.display_name,
+            size: req.size,
+            sha256: Bytes::copy_from_slice(&req.sha256),
+        }))
+    );
     (offer.transfer_id, remote)
 }
 
@@ -76,13 +84,22 @@ async fn dropped_reads_and_credits_keep_frame_boundaries() {
     assert!(once(engine.pause(id)).is_pending());
     let (result, frame) = tokio::join!(engine.pause(id), read_file_frame(&mut peer));
     result.unwrap();
-    assert_eq!(frame.unwrap().unwrap().body, Some(File::FileCredit(0)));
+    assert_eq!(
+        frame.unwrap().unwrap(),
+        FileMessage {
+            transfer_id: id,
+            body: Some(File::FileCredit(0)),
+        }
+    );
     assert!(once(engine.resume(id)).is_pending());
     let (result, frame) = tokio::join!(engine.resume(id), read_file_frame(&mut peer));
     result.unwrap();
     assert_eq!(
-        frame.unwrap().unwrap().body,
-        Some(File::FileCredit(CHUNK_SIZE.into()))
+        frame.unwrap().unwrap(),
+        FileMessage {
+            transfer_id: id,
+            body: Some(File::FileCredit(CHUNK_SIZE.into())),
+        }
     );
     for event in [
         TransferEvent::Accepted { transfer_id: id },
@@ -121,29 +138,45 @@ async fn cancel_never_waits_or_appends_to_a_partial_frame() {
     assert_eq!(peer.read_to_end(&mut Vec::new()).await.unwrap(), 0);
     engine.pause(c).await.unwrap();
     assert_eq!(
-        read_file_frame(&mut healthy).await.unwrap().unwrap().body,
-        Some(File::FileCredit(0))
+        read_file_frame(&mut healthy).await.unwrap().unwrap(),
+        FileMessage {
+            transfer_id: c,
+            body: Some(File::FileCredit(0)),
+        }
     );
+    assert_eq!(
+        events.try_recv(),
+        Ok(TransferEvent::Paused { transfer_id: c })
+    );
+    assert!(events.try_recv().is_err());
 }
 
 #[tokio::test]
 async fn oversize_never_opens_a_stream_even_when_id_or_size_grows() {
     let mut engine = TransferEngine::new(1);
     let (session, mut driver) = session();
-    let baseline = FileMessage {
+    let offer_with_name = |display_name| FileMessage {
         transfer_id: 127,
         body: Some(File::Offer(Offer {
-            display_name: "a".repeat(65_500),
+            display_name,
             size: 1,
             sha256: Bytes::from_static(&[0; 32]),
         })),
     };
-    let limit = 65_500 + FileMessage::MAX_LEN - baseline.encoded_len();
+    let limit = 65_500 + FileMessage::MAX_LEN - offer_with_name("a".repeat(65_500)).encoded_len();
     let max = TransferRequest {
         display_name: "a".repeat(limit),
         ..request()
     };
+    assert_eq!(
+        offer_with_name(max.display_name.clone()).encoded_len(),
+        FileMessage::MAX_LEN
+    );
     for invalid in [
+        TransferRequest {
+            display_name: "a".repeat(limit + 1),
+            ..request()
+        },
         TransferRequest {
             display_name: "中".repeat(limit / 3 + 1),
             ..request()
