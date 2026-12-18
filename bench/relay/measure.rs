@@ -174,3 +174,110 @@ fn hot_path() {
         run::<BlakeWindow>("blake3-keyed-128", len);
     }
 }
+
+// Total relay frame length, including its 28-byte RelayHeader (not UDP/IP).
+const PUBLISHED_FRAME_BYTES: [usize; 6] = [64, 128, 256, 512, 1200, 1400];
+
+fn published_sample(len: usize, per_direction: usize) -> (u128, Option<u64>) {
+    use ara_relay::{MAX_FRAME, Relay as PublishedRelay, VerifiedRoute};
+
+    let head_len = RelayHeader::LEN;
+    assert!((head_len + 8..=MAX_FRAME).contains(&len) && per_direction > 0);
+    let ends = [endpoint(0), endpoint(1)];
+    let handles = [[1, 2], [3, 4]];
+    let count = per_direction * 2;
+    let batch_bytes = u32::try_from(count.checked_mul(len).unwrap()).unwrap();
+    let budget = NonZeroU32::new(batch_bytes.max(MAX_FRAME as u32)).unwrap();
+    let bindings = (0..2)
+        .map(|i| {
+            let [incoming_handle, outgoing_handle] = handles[i];
+            VerifiedRoute {
+                source: ends[i],
+                destination: ends[1 - i],
+                incoming_handle,
+                incoming_key: key(incoming_handle),
+                outgoing_handle,
+                outgoing_key: key(outgoing_handle),
+            }
+        })
+        .collect();
+
+    let mut frames: Vec<_> = (0..count)
+        .map(|i| {
+            let lane = i % 2;
+            let mut frame = vec![0x5a ^ lane as u8; len];
+            let (head, payload) = frame.split_at_mut(head_len);
+            payload[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            let incoming = handles[lane][0];
+            head.copy_from_slice(
+                &sign_relay(&key(incoming), incoming, (i / 2) as u32, payload).encode(),
+            );
+            frame
+        })
+        .collect();
+    let mut destinations = vec![ends[0]; count];
+    let mut relay = PublishedRelay::new(bindings, budget, Instant::now()).unwrap();
+
+    let first = cycles();
+    let start = Instant::now();
+    for (i, (frame, to)) in frames.iter_mut().zip(&mut destinations).enumerate() {
+        *to = relay
+            .forward(ends[i % 2], black_box(frame), Instant::now())
+            .unwrap_or_else(|err| {
+                panic!("published relay unexpectedly dropped frame {i}: {err:?}")
+            });
+    }
+    let elapsed = start.elapsed().as_nanos();
+    let cycle_count = first.zip(cycles()).and_then(|(a, b)| b.checked_sub(a));
+
+    // Verify the actual library's rewritten packet independently at each receiver.
+    let mut receive = handles.map(|[_, h]| ReplayWindow::new(h, key(h)));
+    let mut verified = [0; 2];
+    for (i, (frame, to)) in frames.iter().zip(destinations).enumerate() {
+        let lane = i % 2;
+        assert_eq!(to, ends[1 - lane]);
+        let (head, body) = frame.split_at(head_len);
+        let actual = RelayHeader::decode(head).unwrap();
+        assert_eq!(actual.route_handle, handles[lane][1]);
+        assert_eq!(actual.counter, verified[lane]);
+        receive[lane].verify(&actual, body).unwrap();
+        assert_eq!(body[..8], (i as u64).to_be_bytes());
+        assert!(body[8..].iter().all(|&byte| byte == (0x5a ^ lane as u8)));
+        verified[lane] += 1;
+    }
+    assert_eq!(verified, [per_direction as u32; 2]);
+    (elapsed, cycle_count)
+}
+
+#[test]
+fn published_forward_checks() {
+    for len in PUBLISHED_FRAME_BYTES {
+        published_sample(len, 16);
+    }
+}
+
+#[test]
+#[ignore = "short release single-worker CPU diagnostic of the published relay; no NIC gate"]
+fn published_forward() {
+    assert!(!cfg!(debug_assertions), "use --release");
+    const PER_DIRECTION: usize = 2048;
+    let packets = (2 * PER_DIRECTION) as f64;
+    let header = RelayHeader::LEN;
+    for len in PUBLISHED_FRAME_BYTES {
+        let body = len - header;
+        let mut samples = [(); 3].map(|_| published_sample(len, PER_DIRECTION));
+        println!(
+            "PUBLISHED_FORWARD samples frame_B={len} relay_header_B={header} body_B={body} verified_each_direction={PER_DIRECTION} elapsed_ns_thread_cycles={samples:?}"
+        );
+        samples.sort_unstable_by_key(|sample| sample.0);
+        let (ns, cycles) = samples[1];
+        let cycles = cycles.map_or_else(
+            || "NOT_MEASURED".into(),
+            |c| format!("{:.2}", c as f64 / packets),
+        );
+        println!(
+            "PUBLISHED_FORWARD frame_B={len} relay_header_B={header} body_B={body} routes=2 verified_each_direction={PER_DIRECTION} rounds=3 ns_pkt={:.2} cycles_pkt={cycles} in_memory=true sockets=NOT_RUN nic_gate=NOT_EVALUATED",
+            ns as f64 / packets
+        );
+    }
+}
