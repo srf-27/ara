@@ -263,6 +263,19 @@ fn traffic() -> io::Result<(Duration, u64)> {
     Ok((start.elapsed(), cpu_ticks()? - cpu))
 }
 
+fn comparison_valid(offload: bool, actual: (bool, bool), counts: &[usize]) -> bool {
+    actual == (offload, offload) && !counts.is_empty() && counts.iter().all(|&n| n != 0)
+}
+
+#[test]
+fn batch_comparison_requires_observed_mode_and_participating_queues() {
+    assert!(comparison_valid(true, (true, true), &[1, 31]));
+    assert!(comparison_valid(false, (false, false), &[32]));
+    assert!(!comparison_valid(false, (false, false), &[32, 0]));
+    assert!(!comparison_valid(true, (true, false), &[1, 31]));
+    assert!(!comparison_valid(false, (false, false), &[]));
+}
+
 #[test]
 #[ignore = "requires the private Linux TUN lifecycle lab"]
 fn native_linux_tun_batch() -> io::Result<()> {
@@ -307,8 +320,13 @@ fn native_linux_tun_batch() -> io::Result<()> {
         assert_eq!(counts.iter().sum::<usize>(), frames);
         let bytes = frames * PAYLOAD;
         let secs = time.as_secs_f64();
+        let comparison = if comparison_valid(offload, actual, &counts) {
+            "VALID"
+        } else {
+            "INVALID"
+        };
         println!(
-            "native_tun_batch queues={count} requested={offload} actual={actual:?} per_queue={counts:?} verified={bytes} seconds={secs:.6} Mbps={:.3} process_cores={:.3} physical_gate=NOT_RUN",
+            "native_tun_batch queues={count} requested={offload} actual={actual:?} per_queue={counts:?} verified={bytes} seconds={secs:.6} Mbps={:.3} process_cores={:.3} comparison={comparison} physical_gate=NOT_RUN",
             bytes as f64 * 8e-6 / secs,
             cpu as f64 / hz / secs
         );
