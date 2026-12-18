@@ -23,8 +23,13 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::broadcast,
+    sync::{Semaphore, broadcast},
 };
+
+// Keep inbound and outbound admission independent: a local pair needs one of each.
+const ACTIVE_FILES_PER_DIRECTION: usize = 32;
+static RESUME_SENDING: Semaphore = Semaphore::const_new(ACTIVE_FILES_PER_DIRECTION);
+static FILE_RECEIVING: Semaphore = Semaphore::const_new(ACTIVE_FILES_PER_DIRECTION);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferRequest {

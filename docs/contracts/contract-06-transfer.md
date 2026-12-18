@@ -42,6 +42,10 @@ After Offer/Accept the sender supplies a C1 ManifestPage for each sequential 1 M
 
 This is contiguous-prefix recovery over one stream, not out-of-order four-stream scheduling. The loopback test drops a QUIC connection after its first 1,048,576 bytes, reopens the staging files and authenticates an independent QUIC connection. Only the 19 missing payload bytes are resent. This is not a physical host-loss, power-cut, IPC-grant or WAN acceptance test.
 
+### Local file admission
+
+In one Ara process, at most 32 live calls of `send_resumable` and 32 live receiver calls (shared by `receive_to_staging` and `receive_resumable`) can hold their C6 working buffers. Each resumable call reserves at most one 1 MiB chunk, and frames and full-file verification use separate bounded scratch space. Sender and receiver slots are independent, so a local pair does not compete for the last slot. Admission does not wait. A full direction returns `Busy` before writing an Offer, an Accept, or staging bytes; the caller must close the stream, optionally replying with Cancel(Busy) first. Returning or dropping a future releases its slot. Caller allocations and tasks, file handles and buffers in Tokio and the OS, transport queues, and independently constructed `TransferEngine` instances are not included. This is not a process-wide 128 MiB RSS guarantee.
+
 ## Bounded single-file chunk dispatch
 
 `ChunkDispatch` assigns each chunk once across 4 (default) to 8 persistent lanes, keeps at most one assignment per lane, and rejects a duplicate or wrong-lane acknowledgement. Its in-memory assignments are not a persistence bitmap. Losing a stream requires abandoning the dispatch instance rather than falsely acknowledging its work.
