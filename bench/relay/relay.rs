@@ -1,5 +1,5 @@
-//! Test-only, fixed loopback topology. No externally supplied addresses or keys.
-use ara_identity::{ReplayWindow, sign_relay};
+//! Local reference measurements plus a separately invoked, authenticated Linux test hop.
+use ara_identity::{RelaySigner, ReplayWindow, sign_relay};
 use ara_proto::{ErrorCode, RelayHeader};
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 use std::{
@@ -10,18 +10,27 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
+#[cfg(target_os = "linux")]
+#[path = "hop.rs"]
+mod hop;
 #[path = "lab.rs"]
 mod lab;
 #[path = "measure.rs"]
 mod measure;
 
 trait HopMac: Sized {
+    type Outgoing;
+    fn outgoing(handle: u64) -> Self::Outgoing;
     fn new(handle: u64, key: [u8; 32]) -> Self;
     fn verify(&mut self, header: &RelayHeader, body: &[u8]) -> Result<(), ErrorCode>;
-    fn sign(key: &[u8; 32], handle: u64, counter: u32, body: &[u8]) -> RelayHeader;
+    fn sign(state: &Self::Outgoing, counter: u32, body: &[u8]) -> RelayHeader;
 }
 
 impl HopMac for ReplayWindow {
+    type Outgoing = RelaySigner;
+    fn outgoing(handle: u64) -> RelaySigner {
+        RelaySigner::new(handle, key(handle))
+    }
     fn new(handle: u64, key: [u8; 32]) -> Self {
         Self::new(handle, key)
     }
@@ -30,8 +39,8 @@ impl HopMac for ReplayWindow {
         self.verify(header, body)
     }
 
-    fn sign(key: &[u8; 32], handle: u64, counter: u32, body: &[u8]) -> RelayHeader {
-        sign_relay(key, handle, counter, body)
+    fn sign(state: &RelaySigner, counter: u32, body: &[u8]) -> RelayHeader {
+        state.sign(counter, body)
     }
 }
 
@@ -44,6 +53,10 @@ struct BlakeWindow {
 }
 
 impl HopMac for BlakeWindow {
+    type Outgoing = (u64, [u8; 32]);
+    fn outgoing(handle: u64) -> Self::Outgoing {
+        (handle, key(handle))
+    }
     fn new(handle: u64, key: [u8; 32]) -> Self {
         Self {
             handle,
@@ -54,7 +67,7 @@ impl HopMac for BlakeWindow {
     }
 
     fn verify(&mut self, header: &RelayHeader, body: &[u8]) -> Result<(), ErrorCode> {
-        let expected = Self::sign(&self.key, self.handle, header.counter, body);
+        let expected = Self::sign(&(self.handle, self.key), header.counter, body);
         if header.route_handle != self.handle
             || !bool::from(expected.auth_tag.ct_eq(&header.auth_tag))
         {
@@ -75,7 +88,7 @@ impl HopMac for BlakeWindow {
         Ok(())
     }
 
-    fn sign(key: &[u8; 32], handle: u64, counter: u32, body: &[u8]) -> RelayHeader {
+    fn sign(&(handle, ref key): &Self::Outgoing, counter: u32, body: &[u8]) -> RelayHeader {
         let mut header = RelayHeader {
             route_handle: handle,
             counter,
@@ -96,16 +109,15 @@ struct Allocation {
     quota: DefaultDirectRateLimiter,
 }
 
-struct Route<M> {
+struct Route<M: HopMac> {
     source: u32,
     destination: u32,
     inbound: M,
-    next_handle: u64,
-    next_key: [u8; 32],
+    outbound: M::Outgoing,
     counter: u32,
 }
 
-struct Relay<M> {
+struct Relay<M: HopMac> {
     allocations: Vec<Allocation>,
     routes: HashMap<u64, Route<M>>,
 }
@@ -146,8 +158,7 @@ impl<M: HopMac> Relay<M> {
                     source,
                     destination: (source + 1) % count,
                     inbound: M::new(handle, key(handle)),
-                    next_handle,
-                    next_key: key(next_handle),
+                    outbound: M::outgoing(next_handle),
                     counter: 0,
                 },
             );
@@ -183,9 +194,7 @@ impl<M: HopMac> Relay<M> {
         if !matches!(src.quota.check_n(NonZeroU32::new(len).unwrap()), Ok(Ok(()))) {
             return Err(ErrorCode::Busy);
         }
-        head.copy_from_slice(
-            &M::sign(&route.next_key, route.next_handle, route.counter, body).encode(),
-        );
+        head.copy_from_slice(&M::sign(&route.outbound, route.counter, body).encode());
         route.counter = next;
         Ok(dst.endpoint)
     }
@@ -194,7 +203,7 @@ impl<M: HopMac> Relay<M> {
 fn frame<M: HopMac>(handle: u64, counter: u32, len: usize) -> Vec<u8> {
     let mut buf = vec![0x5a; len];
     let (head, body) = buf.split_at_mut(RelayHeader::LEN);
-    head.copy_from_slice(&M::sign(&key(handle), handle, counter, body).encode());
+    head.copy_from_slice(&M::sign(&M::outgoing(handle), counter, body).encode());
     buf
 }
 
@@ -277,7 +286,7 @@ fn alternative_matches_c1_window() {
         u32::MAX,
     ] {
         let h = sign_relay(&key(5), 5, i, b"data");
-        let b = BlakeWindow::sign(&key(5), 5, i, b"data");
+        let b = BlakeWindow::sign(&BlakeWindow::outgoing(5), i, b"data");
         assert_eq!(c1.verify(&h, b"data"), alt.verify(&b, b"data"));
     }
 }
