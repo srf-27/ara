@@ -1,9 +1,9 @@
 # Gate 2 阶段交付文档（交接基线）
 
-**交接时间**：2026-12-18 23:03 (UTC+8)  
+**交接时间**：2026-12-18 23:15 (UTC+8)  
 **仓库路径**：Windows `D:\repo-REPO\ara` / WSL2 `/mnt/d/repo-REPO/ara`  
-**当前基线提交**：`1e51672` 远端 CI Run `50320162188` **PASS**（本地新增 `b0c2d28` 与本次 S2-3B 选项 A 复测提交，待 `git push origin main`）  
-**当前总状态**：**Gate 2 整体未通过（软件/隔离层全部 PASS，剩余受控 Wintun 与物理硬件门禁）**——S2-2 原生 veth 0%/15%/25%/burst 全绿；S2-3B WSL2 隔离 `normal`/`weak`/`independent`/`shared`（选项 A 零放宽门槛）与 KVM `step` 全绿；S2-4 Windows 本机 `ara-platform` 单测 36+3 PASS 与 `tun_fixture` 320,000 包已实测归档；剩余 S2-4 受控 Wintun 回环实测（缺 `wintun.dll`），以及全部物理硬件门禁 S2-2/S2-3A/S2-3B/S2-4。
+**当前基线提交**：`7dc3c59` 远端 CI Run `50322234107` **PASS**（本地新增受控 Wintun 生命周期集成测试与实测归档提交，待 `git push origin main`）  
+**当前总状态**：**Gate 2 整体未通过（本机软件、WSL2 隔离与 Windows Wintun 生命周期全部 PASS；仅剩跨机与物理硬件门禁）**——S2-2 原生 veth 0%/15%/25%/burst 全绿；S2-3B WSL2 隔离 `normal`/`weak`/`independent`/`shared`（选项 A 零放宽门槛）与 KVM `step` 全绿；S2-4 Windows 本机 `ara-platform` 单测、`tun_fixture` 与受控 Wintun 2 代生命周期/实包回环/主动中断全部 PASS；剩余跨机与物理硬件门禁 S2-2/S2-3A/S2-3B/S2-4。
 
 ---
 
@@ -38,11 +38,9 @@
     - `Windows Client & Desktop Build`（`2026-12-18T14:23:07Z -> 14:25:24Z`）
     - `Linux x86_64 Rust 1.100.0 Forward Compatibility`（`2026-12-18T14:23:11Z -> 14:25:58Z`）
   - 本地 Python 单测（上一会话已核验）：`python -B -m unittest discover -s bench/mixed -p test_*.py -v` **15/15 OK**；`python -B -m unittest discover -s bench/harness -p test_c5_*.py -v` **26/26 OK**。
-- **S2-4 Windows 本机实测归档与 Wintun 边界核验（零 `crates/` 改动）**：
-  - Windows 本机实测已由用户在管理员 PowerShell 5.1 完成并归档至 `docs/benchmarks/raw/g2-s24-win-unit-20261218-225311.log`（忽略此前探针生成的 273 B 空壳日志 `g2-s24-win-unit-20261218-224802.log`）：
-    - `cargo +1.95.0 test --locked --target-dir target/gemini -p ara-platform -- --nocapture`：`EXIT_CODE_TEST=0`，`src/lib.rs` **36 passed / 0 failed / 1 ignored**（`native_eof_retires_the_generation_but_batch_exhaustion_does_not`、`eof_does_not_turn_into_a_successful_empty_batch`、`r3_external_read_interrupt_fails_the_trial` 等全绿），`tests/platform.rs` **3 passed / 0 failed**。
-    - `cargo +1.95.0 run --locked --target-dir target/gemini -p ara-platform --example tun_fixture`：`EXIT_CODE_FIXTURE=0`，`source=synthetic_mock physical_gate=NOT_RUN payload_bytes=1400 packets=320000 verified_bytes=448000000 wall_s=0.352444 mock_mbps=10168.980`。
-  - Wintun 回环前置条件：递归检索确认仓库内仍**无 `wintun.dll`**（0 匹配），当前仅存在离线 `MockTunDevice` 夹具（`examples/tun_fixture.rs`）与 Linux 隔离生命周期测试（`tests/linux_tun_lifecycle.rs`），未编写 Windows 原生 Wintun 回环集成测试。
+- **S2-4 Windows 本机实测与受控 Wintun 生命周期归档（零 `crates/*/src/` 生产代码改动）**：
+  - Windows 本机单测与 Mock 夹具（`docs/benchmarks/raw/g2-s24-win-unit-20261218-225311.log`）：`ara-platform` `src/lib.rs` **36 passed / 0 failed / 1 ignored**、`tests/platform.rs` **3 passed / 0 failed**；`tun_fixture` 320,000 包 / 448,000,000 B（0.352 s，`physical_gate=NOT_RUN`）。
+  - 受控 Windows Wintun 生命周期集成测试（`crates/ara-platform/tests/windows_wintun_lifecycle.rs`，`docs/benchmarks/raw/g2-s24-wintun-20261218-231353.log`）：`cargo +1.95.0 fmt -p ara-platform -- --check` 通过；未授权 fail-closed 测试 PASS；管理员 PowerShell 5.1 下 `ARA_WINTUN_LAB=1` 实测 `EXIT_CODE_WINTUN=0`（4.28 s），输出 `native_wintun_lifecycle=PASS generations=2 udp_round_trip=PASS active_interrupt=PASS reopen_after_drop=PASS physical_gate=NOT_RUN`（严格不计入 1 GbE 物理吞吐或等吞吐 CPU 门禁）。
 
 ---
 
