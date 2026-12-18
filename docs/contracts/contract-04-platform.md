@@ -29,6 +29,10 @@
   - 当前设备健康且 `disable_offload` 未变化时，原地幂等收敛地址、路由与 MTU，保持 `DeviceGeneration` 不变，不中断在途收发。
   - 首次建卡、收到 `DeviceLost`、旧卡已 `interrupt()` 或 `disable_offload` 翻转时，先中断旧设备，再创建新设备实例并返回递增后的 `DeviceGeneration`。
 
+## Linux 隔离实验路由
+
+`OsTunDevice::observe_isolated_lab_route` 在安装固定实验路由前订阅当前设备所在私有网络命名空间的链路和 IPv4 路由通知。CLI 在同一线程等待 TUN 或通知，每批最多读取 64 条提示，两次通知审计至少间隔 50 ms。通知溢出也触发核查。只有重新读取内核状态、确认设备归属且固定前缀缺失后，才允许独占添加并回读。既存冲突行不覆盖。设备重开时重新订阅。
+
 ## Windows 只读观测
 
 Windows 上，`OsTunDevice::observe_windows_link(&self) -> std::io::Result<WindowsLinkObservation>` 读取已打开设备的地址和 MTU。地址排序去重，仅查询存在的地址族。结果类型位于 `ara_platform::windows_observation`。
