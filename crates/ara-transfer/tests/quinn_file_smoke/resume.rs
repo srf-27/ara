@@ -29,11 +29,19 @@ async fn open(path: PathBuf, fresh: bool) -> tokio::fs::File {
         .unwrap()
 }
 
-pub(super) async fn interrupt(session: &QuinnSession, source: &Path) {
+pub(super) async fn interrupt(
+    handle: &PeerSessionHandle,
+    connection: &quinn::Connection,
+    source: &Path,
+) {
     let data = payload();
     publish(source.join("resume-source.bin"), &data);
     let first = &data[..CHUNK_SIZE as usize];
-    let (mut tx, mut rx) = session.connection().open_bi().await.unwrap();
+    let (mut rx, mut tx) = handle
+        .open_stream(StreamPurpose::File)
+        .await
+        .unwrap()
+        .into_inner();
     send(&mut tx, INTERRUPTED, File::Offer(offer_data(&data))).await;
     assert_eq!(read(&mut rx, INTERRUPTED).await, File::Accept(()));
     send(
@@ -70,17 +78,22 @@ pub(super) async fn interrupt(session: &QuinnSession, source: &Path) {
             }]
         })
     );
-    session
-        .connection()
-        .close(0u32.into(), b"drop after durable prefix");
+    connection.close(0u32.into(), b"drop after durable prefix");
 }
 
-pub(super) async fn receive(session: &QuinnSession, inbox: &Path, peer_id: PeerId, fresh: bool) {
-    let (mut tx, mut rx) = session.connection().accept_bi().await.unwrap();
+pub(super) async fn receive(
+    bound: &BoundQuinnSession,
+    inbox: &Path,
+    trust: &SnapshotVerifier,
+    fresh: bool,
+) {
+    let (mut rx, mut tx) = bound.accept_stream().await.unwrap().into_inner();
     let id = if fresh { INTERRUPTED } else { RECONNECTED };
     let File::Offer(offer) = read(&mut rx, id).await else {
         panic!("no resume offer")
     };
+    let peer_id = bound.peer().peer_id();
+    assert!(allowed(trust, peer_id));
     let part = inbox.join("resume.part");
     let binding = inbox.join("resume.key");
     let dest = inbox.join("resumed.bin");
@@ -111,11 +124,15 @@ pub(super) async fn receive(session: &QuinnSession, inbox: &Path, peer_id: PeerI
     fs::remove_file(part).unwrap();
     fs::remove_file(binding).unwrap();
     send(&mut tx, id, File::Complete(())).await;
-    tx.finish().unwrap();
+    tx.shutdown().await.unwrap();
 }
 
-pub(super) async fn finish_source(session: &QuinnSession, source: &Path) {
-    let (mut tx, mut rx) = session.connection().open_bi().await.unwrap();
+pub(super) async fn finish_source(handle: &PeerSessionHandle, source: &Path) {
+    let (mut rx, mut tx) = handle
+        .open_stream(StreamPurpose::File)
+        .await
+        .unwrap()
+        .into_inner();
     let mut source = tokio::fs::File::open(source.join("resume-source.bin"))
         .await
         .unwrap();
