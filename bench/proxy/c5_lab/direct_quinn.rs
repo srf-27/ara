@@ -1,5 +1,5 @@
 //! Private control: same UDP endpoints and CUBIC, but applications use the Quinn stream directly.
-use super::{COLD, STEP_MS, WARM, Work, apply_screen_send_window};
+use super::{COLD, PacingTrace, STEP_MS, WARM, Work, apply_screen_send_window, udp::NativeWire};
 use crate::c5_lab::{CHUNK, REPLY, gone};
 use quinn::{Connection, RecvStream, SendStream};
 use std::{
@@ -122,7 +122,11 @@ impl Drop for Trace {
     }
 }
 
-pub(in super::super) async fn measure(c: [&Connection; 2], rtt: Duration) -> io::Result<()> {
+pub(in super::super) async fn measure(
+    c: [&Connection; 2],
+    rtt: Duration,
+    pacing: Option<&NativeWire>,
+) -> io::Result<()> {
     let pre = c.map(|conn| conn.stats().frame_tx);
     let work = Work::default();
     let run = transfer(c, &work);
@@ -141,7 +145,11 @@ pub(in super::super) async fn measure(c: [&Connection; 2], rtt: Duration) -> io:
         }
     };
     let mut trace = Trace(Vec::with_capacity(1 + COLD + WARM));
+    let mut pacing = pacing.map(PacingTrace::new);
     trace.0.push(snapshot());
+    if let Some(t) = &mut pacing {
+        t.sample(c[0], 0);
+    }
     let step = Duration::from_millis(STEP_MS);
     let mut on_time = true;
     for ticks in [COLD, WARM] {
@@ -156,6 +164,9 @@ pub(in super::super) async fn measure(c: [&Connection; 2], rtt: Duration) -> io:
             let row = snapshot();
             on_time &= row.at >= due && row.at < due + step;
             trace.0.push(row);
+            if let Some(t) = &mut pacing {
+                t.sample(c[0], trace.0.len() - 1);
+            }
         }
     }
     work.stop.set(true);

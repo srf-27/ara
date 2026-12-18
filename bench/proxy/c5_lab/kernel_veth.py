@@ -7,6 +7,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 
 TAG = b"C5_NATIVE_V1"
 IPS = ("198.18.42.1", "198.18.42.2")
@@ -100,10 +101,49 @@ def reconcile_zero(mode, output, rows0, rows1):
               f"zero_loss_compatible={str(not any(observed_drops)).lower()}", flush=True)
 
 
+def check_executed_test(test, output):
+    require(re.search(rf"^test c5_lab::veth::{re.escape(test)} \.\.\. ok$", output, re.M)
+            and re.search(r"^test result: ok\. 1 passed; 0 failed;", output, re.M),
+            f"expected_test_not_executed: {test}")
+
+
+def verify_pacing_trace(mode, tx_output, qdisc_output):
+    harness_dir = str(HERE.parents[2] / "harness")
+    if harness_dir not in sys.path:
+        sys.path.insert(0, harness_dir)
+    import analyze_c5_pacing as pacing
+
+    combined = tx_output.splitlines(keepends=True) + qdisc_output.splitlines(keepends=True)
+    try:
+        tx, queue = pacing.parse(combined, drop_only=True)
+        windows = list(pacing.correlate(combined, drop_only=True))
+    except ValueError as exc:
+        raise RuntimeError(f"invalid_pacing_trace: {exc}") from exc
+    require(len(tx) == 251 and tx[0][1] == 0 and tx[-1][1] == 250 and len(windows) == 250,
+            "incomplete_pacing_tx_ticks")
+    require(queue[0][1] <= tx[0][0] and queue[-1][0] >= tx[-1][0],
+            "qdisc_samples_did_not_bracket_tx_window")
+    direct = mode == "zero_direct_cubic"
+    if direct:
+        rows = re.findall(r"^C5_DIRECT_WINDOW tick=(\d+) t_ns=(\d+) submitted=\d+ verified=\d+ "
+                          r"cwnd=\d+ srtt_us=\d+ lost=(\d+)$", tx_output, re.M)
+        require(len(rows) == len(tx) and all(int(row[0]) == i for i, row in enumerate(rows))
+                and all(int(a[1]) < int(b[1]) and int(a[2]) <= int(b[2]) for a, b in zip(rows, rows[1:])),
+                "invalid_direct_windows")
+    # Direct CUBIC needs slow-start coverage too. A warm-only trace cannot locate the first drop.
+    require(all(w["qlen_samples"] for w in (windows if direct else windows[100:])),
+            "missing_qdisc_samples")
+    warm_samples = sum(w["qlen_samples"] for w in windows[100:])
+    print(f"C5_NATIVE_PACING_VERIFIED mode={mode} tx_ticks={len(tx)} windows={len(windows)} "
+          f"qdisc_samples={len(queue)} warm_qdisc_samples={warm_samples} "
+          "diagnostic_only=true gate=NOT_EVALUATED", flush=True)
+
+
 def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing=False):
     import fcntl
 
     prepared = mode.startswith("zero_")
+    qdisc_output = ""
     with setup.seeded_arm(legs, "loss-0-80ms-100m", 36053030) as qdisc, ExitStack() as descriptors, ExitStack() as diagnostic:
         bundles = [receive_udp(i, prefix, descriptors, prepared)
                    for i, (prefix, _) in enumerate(legs)]
@@ -134,13 +174,25 @@ def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing
                 for flag in ("tcp-segmentation-offload", "generic-segmentation-offload", "generic-receive-offload"):
                     require(re.search(rf"^{flag}: off(?: |$)", features, re.M),
                             f"offload unexpectedly active: {dev} {flag}")
+            sampler_log = tempfile.TemporaryFile(mode="w+t", encoding="utf-8") if trace_pacing else None
+            if sampler_log is not None:
+                diagnostic.callback(sampler_log.close)
             sampler = subprocess.Popen([*legs[0][0], "/usr/bin/python3", "-I",
                                         str(HERE.with_name("queue_c5_native.py")), str(net()),
-                                        *(["--pacing"] if trace_pacing else [])], env=ENV)
+                                        *(["--pacing"] if trace_pacing else [])],
+                                       env=ENV, stdout=sampler_log)
             def stop_sampler():
+                nonlocal qdisc_output
                 if sampler.poll() is None:
                     sampler.terminate()
                 status = sampler.wait(timeout=3)
+                if sampler_log is not None:
+                    sampler_log.flush()
+                    sampler_log.seek(0)
+                    qdisc_output = sampler_log.read()
+                    if qdisc_output:
+                        sys.stdout.write(qdisc_output)
+                        sys.stdout.flush()
                 require(status == -15, f"unexpected queue sampler exit {status}")
             diagnostic.callback(stop_sampler)
         issuer, receipt = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -157,9 +209,13 @@ def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing
                 setup.snapshot(legs, "watchdog-timeout")
                 raise
         print(result.stdout, end="", flush=True)
+        diagnostic.close()
         rows1 = qdisc.after()
         reconcile_zero(mode, result.stdout, rows0, rows1)
         require(result.returncode == 0, "workload_body_invalid")
+        check_executed_test(test, result.stdout)
+        if trace_pacing:
+            verify_pacing_trace(mode, result.stdout, qdisc_output)
         elapsed = re.search(r"^C5_NATIVE_END elapsed_ns=(\d+)", result.stdout, re.M)
         require(elapsed, "missing native arm elapsed")
         return result.stdout, int(elapsed[1])
@@ -213,7 +269,9 @@ if __name__ == "__main__":
     elif (len(sys.argv) == 3 and sys.argv[2] in {
         "raw", "split", "zero_raw_cubic", "zero_split_cubic", "zero_raw_bbr", "zero_split_bbr", "zero_direct_cubic",
     }) or (len(sys.argv) == 4 and tuple(sys.argv[2:]) in {
-        ("zero_raw_cubic", "--trace-queue"), ("zero_split_bbr", "--trace-pacing"),
+        ("zero_raw_cubic", "--trace-queue"),
+        ("zero_split_bbr", "--trace-pacing"),
+        ("zero_direct_cubic", "--trace-pacing"),
     }):
         mode = sys.argv[2]
         try:

@@ -425,7 +425,14 @@ struct PacingTick {
 }
 
 #[cfg(target_os = "linux")]
-impl PacingTrace<'_> {
+impl<'a> PacingTrace<'a> {
+    fn new(wire: &'a udp::NativeWire) -> Self {
+        Self {
+            wire,
+            ticks: Vec::with_capacity(1 + COLD + WARM),
+        }
+    }
+
     fn sample(&mut self, c: &Connection, tick: usize) {
         assert_eq!(self.ticks.len(), tick);
         let mut t = std::mem::MaybeUninit::<nix::libc::timespec>::uninit();
@@ -488,10 +495,7 @@ async fn measure(
 ) -> io::Result<&'static str> {
     #[cfg(target_os = "linux")]
     let mut pacing = match &evidence {
-        LedgerSource::VethPending(Some(wire)) => Some(PacingTrace {
-            wire,
-            ticks: Vec::with_capacity(1 + COLD + WARM),
-        }),
+        LedgerSource::VethPending(Some(wire)) => Some(PacingTrace::new(wire)),
         _ => None,
     };
     let (ledger, external_ledger) = match evidence {

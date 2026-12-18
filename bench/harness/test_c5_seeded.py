@@ -132,6 +132,74 @@ class SeededQdiscTests(unittest.TestCase):
                             self.fail("invalid seed accepted")
             tc.assert_not_called()
 
+    def test_executed_test_check_rejects_filtered_zero_run(self):
+        script = Path(__file__).resolve().parents[1] / "proxy/c5_lab/kernel_veth.py"
+        check = runpy.run_path(str(script))["check_executed_test"]
+        ok = ("test c5_lab::veth::zero_direct_cubic_pacing ... ok\n"
+              "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 93 filtered out\n")
+        check("zero_direct_cubic_pacing", ok)
+        for bad in (
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 94 filtered out\n",
+            "test c5_lab::veth::zero_direct_cubic ... ok\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 93 filtered out\n",
+        ):
+            with self.assertRaisesRegex(RuntimeError, "expected_test_not_executed"):
+                check("zero_direct_cubic_pacing", bad)
+
+    def test_verify_pacing_trace_checks_completeness_and_qdisc_brackets(self):
+        script = Path(__file__).resolve().parents[1] / "proxy/c5_lab/kernel_veth.py"
+        verify = runpy.run_path(str(script))["verify_pacing_trace"]
+        tx_rows = [
+            f"C5_NATIVE_TX mono_ns={(1000 + tick * 100) * 1_000_000} tick={tick} side=0 "
+            f"udp_packets={tick * 10} udp_bytes={tick * 12_000} pacing_bps=none "
+            "cwnd_bytes=1200000 srtt_us=85000\n"
+            for tick in range(251)
+        ]
+        # Bracket before tick=0, one sample inside every 100 ms window, and one after tick=250.
+        qdisc_rows = [
+            "C5_NATIVE_QDISC query_start_ns=990000000 query_end_ns=992000000 qlen=0 drops=0 dequeued=0\n"
+        ]
+        for tick in range(250):
+            s = (1000 + tick * 100 + 50) * 1_000_000
+            qdisc_rows.append(
+                f"C5_NATIVE_QDISC query_start_ns={s} query_end_ns={s + 1_000_000} "
+                f"qlen=10 drops={1 if tick >= 8 else 0} dequeued={(tick + 1) * 10}\n"
+            )
+        qdisc_rows.append(
+            "C5_NATIVE_QDISC query_start_ns=26010000000 query_end_ns=26012000000 "
+            "qlen=0 drops=1 dequeued=2510\n"
+        )
+        direct_rows = [
+            f"C5_DIRECT_WINDOW tick={tick} t_ns={tick * 100_000_000} submitted={tick * 10000} "
+            f"verified={tick * 9000} cwnd=1200000 srtt_us=85000 lost={int(tick >= 9)}\n"
+            for tick in range(251)
+        ]
+        tx_text = "".join(tx_rows + direct_rows)
+        qdisc_text = "".join(qdisc_rows)
+        with redirect_stdout(io.StringIO()) as out:
+            verify("zero_direct_cubic", tx_text, qdisc_text)
+        self.assertIn("C5_NATIVE_PACING_VERIFIED mode=zero_direct_cubic tx_ticks=251 windows=250",
+                      out.getvalue())
+        self.assertIn("diagnostic_only=true gate=NOT_EVALUATED", out.getvalue())
+
+        with self.assertRaisesRegex(RuntimeError, "incomplete_pacing_tx_ticks"):
+            verify("zero_direct_cubic", "".join(tx_rows[:-1] + direct_rows), qdisc_text)
+        with self.assertRaisesRegex(RuntimeError, "qdisc_samples_did_not_bracket_tx_window"):
+            verify("zero_direct_cubic", tx_text, "".join(qdisc_rows[1:]))
+        with self.assertRaisesRegex(RuntimeError, "qdisc_samples_did_not_bracket_tx_window"):
+            verify("zero_direct_cubic", tx_text, "".join(qdisc_rows[:-1]))
+        for tick in (8, 150):
+            with self.subTest(missing_qdisc=tick), self.assertRaisesRegex(RuntimeError, "missing_qdisc_samples"):
+                verify("zero_direct_cubic", tx_text, qdisc_text.replace(qdisc_rows[tick + 1], ""))
+        for bad in (tx_text.replace(direct_rows[9], ""), tx_text.replace(direct_rows[8], direct_rows[9]),
+                    tx_text.replace(direct_rows[10], direct_rows[10].replace("lost=1", "lost=0"))):
+            with self.assertRaisesRegex(RuntimeError, "invalid_direct_windows"):
+                verify("zero_direct_cubic", bad, qdisc_text)
+        # Non-monotonic drop counter must still fail via analyze_c5_pacing.
+        reset_drop = qdisc_text.replace("drops=1 dequeued=2510", "drops=0 dequeued=2510")
+        with self.assertRaisesRegex(RuntimeError, "invalid_pacing_trace"):
+            verify("zero_direct_cubic", tx_text, reset_drop)
+
 
 if __name__ == "__main__":
     unittest.main()
