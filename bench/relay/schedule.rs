@@ -45,6 +45,10 @@ impl DeviceBudget {
             .until_n_ready(bytes)
             .await
             .expect("chunk > bulk burst");
+        self.admit_file_only(bytes).await;
+    }
+
+    pub(super) async fn admit_file_only(&self, bytes: NonZeroU32) {
         self.shared
             .until_n_ready(bytes)
             .await

@@ -1,4 +1,7 @@
-//! Owned, loopback-only mixed load. Both layouts use C1-bound Quinn connections.
+//! Bound Quinn mixed load. The separate Linux live test requires a trusted coordinator.
+#[cfg(target_os = "linux")]
+#[path = "live.rs"]
+mod live;
 #[path = "../transport/quic.rs"]
 mod quic;
 #[path = "schedule.rs"]

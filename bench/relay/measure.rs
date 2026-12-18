@@ -70,6 +70,29 @@ const N: usize = 32_768;
 const ROUTES: usize = 1024;
 const ALLOCS: usize = 128;
 
+// Same inbound window as C1, but initialize the outbound key for every packet.
+struct Uncached(ReplayWindow);
+
+impl HopMac for Uncached {
+    type Outgoing = (u64, [u8; 32]);
+
+    fn outgoing(handle: u64) -> Self::Outgoing {
+        (handle, key(handle))
+    }
+
+    fn new(handle: u64, key: [u8; 32]) -> Self {
+        Self(ReplayWindow::new(handle, key))
+    }
+
+    fn verify(&mut self, header: &RelayHeader, body: &[u8]) -> Result<(), ErrorCode> {
+        self.0.verify(header, body)
+    }
+
+    fn sign(state: &Self::Outgoing, counter: u32, body: &[u8]) -> RelayHeader {
+        sign_relay(&state.1, state.0, counter, body)
+    }
+}
+
 fn sample<M: HopMac>(len: usize, auth_only: bool) -> (f64, Option<f64>) {
     let mut relay = Relay::<M>::new(ALLOCS as u32, ROUTES as u64);
     let mut frames: Vec<_> = (0..N)
@@ -90,12 +113,7 @@ fn sample<M: HopMac>(len: usize, auth_only: bool) -> (f64, Option<f64>) {
             let body = black_box(&bytes[RelayHeader::LEN..]);
             let route = &mut ordered[i % ROUTES].1;
             route.inbound.verify(black_box(&headers[i]), body).unwrap();
-            black_box(M::sign(
-                &route.next_key,
-                route.next_handle,
-                route.counter,
-                body,
-            ));
+            black_box(M::sign(&route.outbound, route.counter, body));
             route.counter += 1;
         }
     } else {
@@ -126,6 +144,7 @@ fn sample<M: HopMac>(len: usize, auth_only: bool) -> (f64, Option<f64>) {
 fn run<M: HopMac>(algorithm: &str, len: usize) {
     fn median<M: HopMac>(len: usize, auth_only: bool) -> (f64, Option<f64>) {
         let mut samples = [(); 5].map(|_| sample::<M>(len, auth_only));
+        println!("samples frame_B={len} auth_only={auth_only} ns_cycles={samples:?}");
         samples.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         samples[2]
     }
@@ -150,6 +169,7 @@ fn hot_path() {
         "HOT rounds=5 x {N} routes={ROUTES} allocations={ALLOCS} median_by_ns no_socket no_affinity"
     );
     for len in [64, 128, 256, 512, 1200, 1400] {
+        run::<Uncached>("hmac-uncached", len);
         run::<ReplayWindow>("hmac-sha256-128", len);
         run::<BlakeWindow>("blake3-keyed-128", len);
     }
