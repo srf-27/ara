@@ -72,29 +72,36 @@ impl QuinnSession {
                 body: Some(Control::SessionBind(binding.message())),
             }
             .encode_to_vec();
-            send.write_u32(outgoing.len() as u32)
-                .await
-                .map_err(|_| ErrorCode::NotFound)?;
-            send.write_all(&outgoing)
-                .await
-                .map_err(|_| ErrorCode::NotFound)?;
-            send.finish().map_err(|_| ErrorCode::NotFound)?;
-
-            let len = recv
-                .read_u32()
-                .await
-                .map_err(|_| ErrorCode::InvalidLength)? as usize;
-            if !(1..=ControlMessage::MAX_LEN).contains(&len) {
-                return Err(ErrorCode::InvalidLength);
-            }
-            // This stream is exclusively the bind exchange: EOF must follow the declared body.
-            let frame = recv
-                .read_to_end(len)
-                .await
-                .map_err(|_| ErrorCode::InvalidLength)?;
-            if frame.len() != len {
-                return Err(ErrorCode::InvalidLength);
-            }
+            // Reading concurrently returns stream credit while both peers send their binding.
+            let write = async {
+                send.write_u32(outgoing.len() as u32)
+                    .await
+                    .map_err(|_| ErrorCode::NotFound)?;
+                send.write_all(&outgoing)
+                    .await
+                    .map_err(|_| ErrorCode::NotFound)?;
+                send.finish().map_err(|_| ErrorCode::NotFound)?;
+                Ok(())
+            };
+            let read = async {
+                let len = recv
+                    .read_u32()
+                    .await
+                    .map_err(|_| ErrorCode::InvalidLength)? as usize;
+                if !(1..=ControlMessage::MAX_LEN).contains(&len) {
+                    return Err(ErrorCode::InvalidLength);
+                }
+                // This stream is exclusively the bind exchange: EOF must follow the declared body.
+                let frame = recv
+                    .read_to_end(len)
+                    .await
+                    .map_err(|_| ErrorCode::InvalidLength)?;
+                if frame.len() != len {
+                    return Err(ErrorCode::InvalidLength);
+                }
+                Ok(frame)
+            };
+            let ((), frame) = tokio::try_join!(write, read)?;
             let Control::SessionBind(message) = ControlMessage::decode_frame(frame.into())? else {
                 return Err(ErrorCode::InvalidFrame);
             };
