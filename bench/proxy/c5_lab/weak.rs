@@ -141,7 +141,9 @@ fn buffered_screen() {
 #[test]
 #[ignore = "release-only Raw BBR reassembly probe, not a paired acceptance test"]
 fn raw_bbr_reassembly() {
-    assert!(!cfg!(debug_assertions), "release only");
+    if cfg!(debug_assertions) {
+        panic!("release only");
+    }
     let trial = Trial::Screen {
         seed: 36053030,
         pct: 15,

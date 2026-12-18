@@ -548,13 +548,28 @@ async fn link_run<T>(
 ) -> io::Result<T> {
     let pair = quic::Pair::new();
     // Complete the platform capacity check before Quinn's shared test builder unwraps listen().
-    let mut measured = if ledger.is_some() {
-        [
-            Some(udp::bind_endpoint(0, trial.buffered())?),
-            Some(udp::bind_endpoint(1, trial.buffered())?),
-        ]
+    #[cfg(target_os = "linux")]
+    let prepared = if ledger.is_some() && trial.buffered() {
+        super::kernel::take_prepared()
     } else {
-        [None, None]
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let prepared: Option<[std::net::UdpSocket; 3]> = None;
+    let is_prepared = prepared.is_some();
+    let (mut measured, prepared_hop) = if let Some([a, b, hop]) = prepared {
+        // Each FD and exact effective capacity were kernel-verified as one authenticated bundle.
+        ([Some(a), Some(b)], Some(hop))
+    } else if ledger.is_some() {
+        (
+            [
+                Some(udp::bind_endpoint(0, trial.buffered())?),
+                Some(udp::bind_endpoint(1, trial.buffered())?),
+            ],
+            None,
+        )
+    } else {
+        ([None, None], None)
     };
     let eps = [0, 1].map(|i| {
         let configure = |cfg: &mut quinn::TransportConfig| {
@@ -575,9 +590,15 @@ async fn link_run<T>(
             None => pair.configured_endpoint(i, link::MTU, configure),
         }
     });
-    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let socket = if let Some(hop) = prepared_hop {
+        UdpSocket::from_std(hop)?
+    } else {
+        UdpSocket::bind("127.0.0.1:0").await?
+    };
     let handle = socket2::SockRef::from(&socket);
-    if trial.buffered() {
+    if is_prepared {
+        assert_eq!(handle.recv_buffer_size()?, udp::BUFFERED_RECV_CAPACITY);
+    } else if trial.buffered() {
         udp::set_receive_capacity(&handle, udp::BUFFERED_RECV_CAPACITY)?;
     } else {
         handle.set_recv_buffer_size(4 << 20)?;
@@ -701,7 +722,9 @@ fn bbr_stream_credit() {
 #[test]
 #[ignore = "release-only Split CUBIC drain probe, not a throughput acceptance arm"]
 fn cubic_drain() {
-    assert!(!cfg!(debug_assertions), "release only");
+    if cfg!(debug_assertions) {
+        panic!("release only");
+    }
     attempt(ARMS[1], Trial::CubicDrain).expect("invalid Split CUBIC drain probe");
 }
 
@@ -737,6 +760,56 @@ fn run(trial: Trial) {
         ARMS.len(),
         "calibration incomplete; do not progress to loss testing"
     );
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn kernel_smoke(split: bool) -> io::Result<()> {
+    const TX: usize = 64 * 1024 + 17;
+    const RX: usize = 8 * 1024 + 5;
+    let arm = Arm { split, bbr: true };
+    link_run(arm, None, Trial::Plain, async |peers, c| {
+        let sides=[Side::new(), Side::new()];
+        let work=Work::default();
+        let first=sample(c,&sides,&work,None);
+        let (mut src, a)=mailbox(1);
+        let (mut dst, b)=mailbox(1);
+        let sender=async {
+            send(&src.tx, TX, 0).await?;
+            verify(&mut src.rx, RX, 1<<63, None).await
+        };
+        let receiver=async {
+            verify(&mut dst.rx, TX, 0, None).await?;
+            send(&dst.tx, RX, 1<<63).await
+        };
+        tokio::try_join!(sender, receiver, side(0,split,peers[0],c[0],a,Some(&sides[0])),
+            side(1,split,peers[1],c[1],b,Some(&sides[1])))?;
+        let last=sample(c,&sides,&work,None);
+        if !route(split,&first,&last) { return Err(gone("unaccounted native smoke route")); }
+        println!("kernel_smoke split={split} forward_verified={TX} reverse_verified={RX} route=true legs={:?} raw={:?} native_netem=NOT_RUN gate=NOT_EVALUATED",last.legs,last.raw);
+        Ok(())
+    }).await
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn kernel_buffer_size() -> usize {
+    udp::BUFFERED_RECV_CAPACITY
+}
+#[cfg(target_os = "linux")]
+pub(super) fn kernel_arm(split: bool, prepared: bool) {
+    if cfg!(debug_assertions) {
+        panic!("release only");
+    }
+    let trial = Trial::Screen {
+        seed: 36053030,
+        pct: 15,
+        group: 1,
+        mode: weak::Mode::Buffered,
+    };
+    let result = attempt(ARMS[if split { 3 } else { 2 }], trial);
+    println!(
+        "C5_KERNEL_DIAG split={split} prepared_buffers={prepared} result={result:?} native_netem=NOT_RUN gate=NOT_EVALUATED"
+    );
+    result.expect("invalid kernel endpoint diagnostic");
 }
 
 fn within_arm_budget(elapsed: Duration, row: weak::Row) -> weak::Row {

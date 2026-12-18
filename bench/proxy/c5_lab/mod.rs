@@ -1,6 +1,8 @@
 //! C5_LAB_COUPLED. No TUN, system TCP, address input or throughput verdict.
 mod auth;
 mod bdp;
+#[cfg(target_os = "linux")]
+mod kernel;
 mod offset;
 mod tcp;
 mod wire;
@@ -112,10 +114,14 @@ async fn side(
             wire::raw(host, c, peer, packets, meters.map(|m| &m.raw)).await
         }
     };
-    tokio::try_join!(
-        tcp::drive(host, false, ip, app, meters.map(|m| &m.host)),
-        path
-    )?;
+    let endpoint = async {
+        #[cfg(target_os = "linux")]
+        if let Some(kernel) = kernel::take(host) {
+            return kernel::drive(kernel, host, split, ip, app, meters.map(|m| &m.host)).await;
+        }
+        tcp::drive(host, false, ip, app, meters.map(|m| &m.host)).await
+    };
+    tokio::try_join!(endpoint, path)?;
     Ok(())
 }
 
