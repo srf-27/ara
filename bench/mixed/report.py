@@ -176,7 +176,7 @@ def report(trace):
         saved = base - results["duplicate"]["missed"]
         results["duplicate"]["miss_reduction_fraction"] = saved / base if base else None
     return {**trace, "arms": results, "deadline_ns": DEADLINE,
-            "evidence": "offline replay only", "native_comparison": "NOT RUN"}
+            "evidence": "offline replay only", "native_comparison": "NOT_EVALUATED"}
 
 
 def unique_object(pairs):

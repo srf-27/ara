@@ -184,7 +184,7 @@ class OfflineTests(unittest.TestCase):
                                   capture_output=True, text=True, timeout=10)
             if source == raw:
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertEqual(json.loads(proc.stdout)["native_comparison"], "NOT RUN")
+                self.assertEqual(json.loads(proc.stdout)["native_comparison"], "NOT_EVALUATED")
             else:
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertEqual(proc.stdout, "")
