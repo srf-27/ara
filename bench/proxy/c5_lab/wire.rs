@@ -193,13 +193,13 @@ fn raw_cap(mtu: u16, reported: Option<usize>) -> io::Result<usize> {
         .ok_or_else(|| gone("insufficient DATAGRAM budget"))
 }
 
-async fn submit(
+async fn submit<E>(
     ip: &IpPacket,
     sequence: u64,
     cap: usize,
     meter: Option<&Cell<RawCounts>>,
-    mut send: impl AsyncFnMut(Bytes) -> io::Result<()>,
-) -> io::Result<()> {
+    mut send: impl AsyncFnMut(Bytes) -> Result<(), E>,
+) -> Result<(), E> {
     for wire in fragments::encode(ip, sequence, cap) {
         send(wire).await?;
         if let Some(m) = meter {
@@ -216,6 +216,48 @@ async fn submit(
     Ok(())
 }
 
+async fn submit_raw(
+    ip: &IpPacket,
+    sequence: u64,
+    mtu: u16,
+    reported: Option<usize>,
+    meter: Option<&Cell<RawCounts>>,
+    mut send: impl AsyncFnMut(Bytes) -> Result<(), quinn::SendDatagramError>,
+) -> io::Result<()> {
+    let live = reported.ok_or_else(|| gone("no DATAGRAM"))?;
+    let whole = OverlayHeader::LEN + ip.payload.len();
+    let fits_fragments = |cap: usize| {
+        cap.saturating_sub(OverlayHeader::LEN + ara_proto::FragmentHeader::LEN)
+            .saturating_mul(4)
+            >= ip.payload.len()
+    };
+    // Quinn reports min(peer limit, path budget); subtracting path growth can understate a peer limit.
+    let floor = raw_cap(mtu, reported)
+        .ok()
+        .filter(|&cap| fits_fragments(cap));
+    let cap = if whole <= live {
+        match (submit(ip, sequence, live, meter, &mut send).await, floor) {
+            (Err(quinn::SendDatagramError::TooLarge), Some(f)) if f < whole => f,
+            (result, _) => return result.map_err(io::Error::other),
+        }
+    } else if let Some(f) = floor {
+        f
+    } else if fits_fragments(live) {
+        // Minimize the largest frame for this fragment count instead of filling the peer ceiling.
+        let header = OverlayHeader::LEN + ara_proto::FragmentHeader::LEN;
+        let count = ip.payload.len().div_ceil(live - header);
+        header + ip.payload.len().div_ceil(count)
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Raw packet exceeds four fragments",
+        ));
+    };
+    submit(ip, sequence, cap, meter, send)
+        .await
+        .map_err(io::Error::other)
+}
+
 pub(super) async fn raw(
     host: usize,
     c: &Connection,
@@ -228,17 +270,22 @@ pub(super) async fn raw(
         while let Some(packet) = packets.rx.recv().await {
             let p = tcp::bypass(host, packet)?;
             sequence += 1;
-            let cap = raw_cap(c.stats().path.current_mtu, c.max_datagram_size())?;
-            submit(&p, sequence, cap, meter, async |wire| {
-                let len = wire.len();
-                c.send_datagram_wait(wire).await.map_err(|e| {
-                    let path = c.stats().path;
-                    io::Error::other(format!(
-                        "invalid Raw host={host} length={len} cap={cap} now={:?} mtu={} black_holes={} {e}",
-                        c.max_datagram_size(), path.current_mtu, path.black_holes_detected
-                    ))
-                })
-            }).await?;
+            let mtu = c.stats().path.current_mtu;
+            let reported = c.max_datagram_size();
+            submit_raw(&p, sequence, mtu, reported, meter, async |wire| {
+                c.send_datagram_wait(wire).await
+            })
+            .await
+            .map_err(|e| {
+                let path = c.stats().path;
+                io::Error::other(format!(
+                    "invalid Raw host={host} ip_length={} cap={reported:?} now={:?} mtu={} black_holes={} {e}",
+                    p.payload.len(),
+                    c.max_datagram_size(),
+                    path.current_mtu,
+                    path.black_holes_detected
+                ))
+            })?;
         }
         assert!(sequence > 0);
         Ok(())
@@ -475,7 +522,7 @@ async fn floor_fit_preserves_sequence_and_accounts_only_accepted_frames() {
             // Simulate a fall to 1200 between pre-encoding and first acceptance.
             assert!(frame.len() <= raw_cap(1200, Some(1162))?);
             sent.push(frame);
-            Ok(())
+            Ok::<(), io::Error>(())
         })
         .await
         .unwrap();
@@ -519,6 +566,46 @@ async fn floor_fit_preserves_sequence_and_accounts_only_accepted_frames() {
             (meter.get().frames_accepted, meter.get().ip_submitted),
             (fail_at - 1, 0)
         );
+    }
+}
+
+#[tokio::test]
+async fn raw_uses_live_packet_budget_and_only_retries_before_acceptance() {
+    let ip = tcp::packet(vec![7; 1200].into());
+    for (first_error, expected, result_ok) in [
+        (None, vec![1216], true),
+        (
+            Some(quinn::SendDatagramError::TooLarge),
+            vec![1216, 1162, 86],
+            true,
+        ),
+        (Some(quinn::SendDatagramError::Disabled), vec![1216], false),
+    ] {
+        let mut first_error = first_error;
+        let sent = Cell::new(RawCounts::default());
+        let peer = PeerId([1; 32]);
+        let mut table = fragments::Table::default();
+        let mut attempted = Vec::new();
+        let mut delivered = None;
+        let mut accepted = 0;
+        let result = submit_raw(&ip, 7, 1280, Some(1242), Some(&sent), async |wire| {
+            attempted.push(wire.len());
+            if let Some(e) = first_error.take() {
+                return Err(e);
+            }
+            if let Some(packet) = table.receive(peer, wire, Instant::now()).unwrap() {
+                assert!(delivered.replace(packet).is_none());
+            }
+            accepted += 1;
+            Ok(())
+        })
+        .await;
+        assert_eq!(result.is_ok(), result_ok);
+        assert_eq!(attempted, expected);
+        assert_eq!(sent.get().frames_accepted, accepted);
+        assert_eq!(sent.get().ip_submitted, u64::from(result_ok));
+        assert_eq!(delivered, result_ok.then(|| (7, ip.payload.clone())));
+        assert!(table.empty());
     }
 }
 

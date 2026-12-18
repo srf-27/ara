@@ -18,14 +18,15 @@ pub(super) enum Mode {
 impl Mode {
     pub(super) fn tag(self) -> &'static str {
         match self {
-            Self::Original => "C5_WEAK_SCREEN_03",
-            Self::Buffered => "C5_WEAK_RXBUF_05",
+            Self::Original => "C5_WEAK_BDP",
+            Self::Buffered => "C5_WEAK_BDP_RXBUF",
         }
     }
 }
 
 pub(super) fn floor(pct: u64) -> u64 {
     match pct {
+        5 => 0, // Relative comparison only.
         15 => 40_000_000,
         25 => 20_000_000,
         _ => unreachable!("unregistered screen"),
@@ -37,7 +38,13 @@ fn compare(raw: Row, split: Row, pct: u64) -> (&'static str, &'static str, &'sta
         return ("INVALID", "INVALID", "INVALID");
     };
     let enough = u128::from(s.bytes) * 8_000_000_000 >= u128::from(floor(pct)) * s.ns;
-    let threshold = if enough { "PASS" } else { "FAIL" };
+    let threshold = if pct == 5 {
+        "N/A"
+    } else if enough {
+        "PASS"
+    } else {
+        "FAIL"
+    };
     let Ok(r) = raw else {
         return (threshold, "INVALID", "INVALID");
     };
@@ -54,13 +61,12 @@ fn drive(mode: Mode, mut record: impl FnMut(&str), mut run: impl FnMut(Arm, Tria
     let mut primary = true;
     let mut matched = true;
     let mut n = 0;
-    for (seed, pct) in [
-        (36053030, 0),
-        (36053030, 15),
-        (36053030, 25),
-        (36053031, 15),
-        (36053031, 25),
-    ] {
+    let losses = [1, 4].into_iter().flat_map(|group| {
+        [36053030, 36053031]
+            .into_iter()
+            .flat_map(move |seed| [15, 25, 5].map(|pct| (seed, pct, group)))
+    });
+    for (seed, pct, group) in std::iter::once((36053030, 0, 1)).chain(losses) {
         let rows = ARMS.map(|arm| {
             let id = if pct == 0 {
                 format!("P{}", n + 1)
@@ -69,11 +75,19 @@ fn drive(mode: Mode, mut record: impl FnMut(&str), mut run: impl FnMut(Arm, Tria
             };
             n += 1;
             let key = format!(
-                "row={id} seed={seed} loss_pct={pct} split={} bbr={}",
+                "row={id} seed={seed} loss_pct={pct} group={group} split={} bbr={}",
                 arm.split, arm.bbr
             );
             record(&format!("BEGIN {key}"));
-            let row = run(arm, Trial::Screen { seed, pct, mode });
+            let row = run(
+                arm,
+                Trial::Screen {
+                    seed,
+                    pct,
+                    group,
+                    mode,
+                },
+            );
             record(&format!("END {key} result={row:?}"));
             row
         });
@@ -94,7 +108,7 @@ fn drive(mode: Mode, mut record: impl FnMut(&str), mut run: impl FnMut(Arm, Tria
         ] {
             let (minimum, gain, decision) = compare(raw, split, pct);
             record(&format!(
-                "pair={label} seed={seed} loss_pct={pct} floor_bps={} minimum={minimum} strictly_faster={gain} decision={decision}",
+                "pair={label} seed={seed} loss_pct={pct} group={group} floor_bps={} minimum={minimum} strictly_faster={gain} decision={decision}",
                 floor(pct)
             ));
             if is_primary {
@@ -104,7 +118,7 @@ fn drive(mode: Mode, mut record: impl FnMut(&str), mut run: impl FnMut(Arm, Tria
             }
         }
     }
-    let green = primary && matched && n == 20;
+    let green = primary && matched && n == 52;
     record(&format!(
         "matrix_rows={} primary_all_pass={primary} matched_all_pass={matched} all_pass={green} native=BLOCKED",
         n - 4
@@ -124,14 +138,51 @@ fn buffered_screen() {
     measure(Mode::Buffered);
 }
 
+#[test]
+#[ignore = "release-only Raw BBR reassembly probe, not a paired acceptance test"]
+fn raw_bbr_reassembly() {
+    assert!(!cfg!(debug_assertions), "release only");
+    let trial = Trial::Screen {
+        seed: 36053030,
+        pct: 15,
+        group: 1,
+        mode: Mode::Buffered,
+    };
+    with_screen_clock(|| super::super::tcp::trace::diagnose(|| attempt(ARMS[2], trial)))
+        .expect("invalid Raw BBR reassembly probe");
+}
+
 fn measure(mode: Mode) {
     if cfg!(debug_assertions) {
         panic!("release only");
     }
-    assert!(
-        drive(mode, |s| println!("{s}"), attempt),
-        "incomplete or failing matrix"
-    );
+    let passed = with_screen_clock(|| drive(mode, |s| println!("{s}"), attempt));
+    assert!(passed, "incomplete or failing matrix");
+}
+
+fn with_screen_clock<T>(run: impl FnOnce() -> T) -> T {
+    // A 15.6 ms Windows tick can round two 40 ms hop timers past the 90 ms RTT ceiling.
+    #[cfg(windows)]
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn timeBeginPeriod(period: u32) -> u32;
+        fn timeEndPeriod(period: u32) -> u32;
+    }
+    #[cfg(windows)]
+    // SAFETY: both calls take only a scalar period, paired for this test process.
+    assert_eq!(unsafe { timeBeginPeriod(1) }, 0);
+    #[cfg(windows)]
+    struct Period;
+    #[cfg(windows)]
+    impl Drop for Period {
+        fn drop(&mut self) {
+            // SAFETY: release the successful request above, including on panic.
+            assert_eq!(unsafe { timeEndPeriod(1) }, 0);
+        }
+    }
+    #[cfg(windows)]
+    let _period = Period;
+    run()
 }
 
 fn warm(bytes: u64) -> Row {
@@ -170,6 +221,7 @@ fn only_the_new_screen_changes_receive_capacity_and_keeps_the_ledger_gate() {
 
 #[test]
 fn unrounded_floor_strict_gain_and_missing_members_are_independent() {
+    assert_eq!(compare(warm(2), warm(2), 5), ("N/A", "FAIL", "FAIL"));
     for (pct, bytes) in [(15, 75_000_000), (25, 37_500_000)] {
         let exact = warm(bytes);
         let slow = Ok(Warm {
@@ -217,8 +269,8 @@ fn prerequisite_rejects_each_invalid_slot_before_any_loss() {
 }
 
 #[test]
-fn sixteen_rows_once_and_all_comparisons_survive_an_invalid_raw() {
-    for bad in [None, Some(4), Some(6), Some(19)] {
+fn all_profiles_once_and_all_comparisons_survive_an_invalid_raw() {
+    for bad in [None, Some(4), Some(6), Some(51)] {
         let mut seen = Vec::new();
         let mut output = Vec::new();
         let green = drive(
@@ -227,7 +279,7 @@ fn sixteen_rows_once_and_all_comparisons_survive_an_invalid_raw() {
             |arm, trial| {
                 assert!(trial.buffered());
                 let i = seen.len();
-                seen.push((arm.split, arm.bbr, trial.network()));
+                seen.push((arm.split, arm.bbr, trial.network(), trial.group()));
                 if bad == Some(i) {
                     Err("INVALID_IO")
                 } else if i < 4 || arm.split {
@@ -238,20 +290,23 @@ fn sixteen_rows_once_and_all_comparisons_survive_an_invalid_raw() {
             },
         );
         assert_eq!(green, bad.is_none());
-        assert_eq!(seen.len(), 20);
+        assert_eq!(seen.len(), 52);
         for (i, item) in seen.into_iter().enumerate() {
             let net = if i < 4 {
                 (36053030, 0)
             } else {
                 (
-                    36053030 + (i - 4) as u64 / 8,
-                    if (i - 4) % 8 < 4 { 15 } else { 25 },
+                    36053030 + (i - 4) as u64 / 12 % 2,
+                    [15, 25, 5][(i - 4) / 4 % 3],
                 )
             };
-            assert_eq!(item, (i % 2 == 1, i % 4 >= 2, net));
+            assert_eq!(
+                item,
+                (i % 2 == 1, i % 4 >= 2, net, if i < 28 { 1 } else { 4 })
+            );
         }
-        assert_eq!(output.iter().filter(|s| s.starts_with("END ")).count(), 20);
-        assert_eq!(output.iter().filter(|s| s.starts_with("pair=")).count(), 12);
+        assert_eq!(output.iter().filter(|s| s.starts_with("END ")).count(), 52);
+        assert_eq!(output.iter().filter(|s| s.starts_with("pair=")).count(), 36);
         if bad == Some(4) {
             assert!(output.iter().any(|s| {
                 s.starts_with("pair=primary_rc_sb seed=36053030 loss_pct=15 ")
@@ -286,6 +341,6 @@ fn failed_threshold_cannot_hide_behind_a_valid_measurement() {
     assert!(
         log.last()
             .unwrap()
-            .contains("matrix_rows=16 primary_all_pass=true matched_all_pass=false all_pass=false")
+            .contains("matrix_rows=48 primary_all_pass=true matched_all_pass=false all_pass=false")
     );
 }
