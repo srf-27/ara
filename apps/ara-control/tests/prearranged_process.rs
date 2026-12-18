@@ -43,9 +43,10 @@ impl Drop for Server {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires an explicitly supplied local disposable PostgreSQL port and password"]
-async fn binary_serves_prearranged_tls_with_durable_floor() {
+#[path = "continuity/file.rs"]
+mod file_continuity;
+
+async fn lab_db() -> (String, PgStore) {
     let port: u16 = std::env::var("ARA_PROFILE_TEST_PORT")
         .unwrap()
         .parse()
@@ -61,6 +62,65 @@ async fn binary_serves_prearranged_tls_with_durable_floor() {
     )
     .await
     .unwrap();
+    (url, pg)
+}
+
+fn profile_cmd_at(url: &str, bind: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ara-control"));
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("ARA_CONTROL_")
+        {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.args(["--prearranged-profile", "--bind", bind])
+        .env("RUST_LOG", "warn")
+        .env("DATABASE_URL", url)
+        .env("ARA_CONTROL_AUTHORITY_SEED_HEX", hex::encode([1; 32]))
+        .env("ARA_CONTROL_DEVICE_SEED_HEX", hex::encode([2; 32]))
+        .env("ARA_CONTROL_HMAC_SECRET_HEX", hex::encode([5; 32]))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    cmd
+}
+
+fn start_profile(cmd: &mut Command, pins: &serde_json::Value) -> Server {
+    let mut proc = Server(cmd.spawn().unwrap());
+    proc.0
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(pins.to_string().as_bytes())
+        .unwrap();
+    proc
+}
+
+fn listener(proc: &mut Server) -> SocketAddr {
+    let (tx, rx) = mpsc::channel();
+    let stdout = proc.0.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for l in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(text) = l.strip_prefix("prearranged_listen=") {
+                let _ = tx.send(text.to_owned());
+                break;
+            }
+        }
+    });
+    let addr: SocketAddr = rx
+        .recv_timeout(Duration::from_secs(15))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(addr.ip().is_loopback());
+    addr
+}
+
+#[tokio::test]
+#[ignore = "requires an explicitly supplied local disposable PostgreSQL port and password"]
+async fn binary_serves_prearranged_tls_with_durable_floor() {
+    let (url, pg) = lab_db().await;
     let (authority, server, client) = (
         DeviceKey::from_seed(&[1; 32]),
         DeviceKey::from_seed(&[2; 32]),
@@ -106,50 +166,10 @@ async fn binary_serves_prearranged_tls_with_durable_floor() {
         ControlTrust::load(scope, Arc::new(ClientFloor(Mutex::new(0))), &signed).unwrap();
     let pins = serde_json::json!({"client_cert_der_hex":hex::encode(client.tls_identity().unwrap().0),
         "bind_context_hex":hex::encode(ctx.encode()),"signed_snapshot_hex":hex::encode(signed.encode_to_vec())});
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ara-control"));
-    for (k, _) in std::env::vars_os() {
-        if k.to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("ARA_CONTROL_")
-        {
-            cmd.env_remove(k);
-        }
-    }
-    cmd.args(["--prearranged-profile", "--bind", "127.0.0.1:0"])
-        .env("RUST_LOG", "warn")
-        .env("DATABASE_URL", &url)
-        .env("ARA_CONTROL_AUTHORITY_SEED_HEX", hex::encode([1; 32]))
-        .env("ARA_CONTROL_DEVICE_SEED_HEX", hex::encode([2; 32]))
-        .env("ARA_CONTROL_HMAC_SECRET_HEX", hex::encode([5; 32]))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
-    let start = |cmd: &mut Command| {
-        let mut proc = Server(cmd.spawn().unwrap());
-        proc.0
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(pins.to_string().as_bytes())
-            .unwrap();
-        proc
-    };
+    let mut cmd = profile_cmd_at(&url, "127.0.0.1:0");
+    let start = |cmd: &mut Command| start_profile(cmd, &pins);
     let mut proc = start(&mut cmd);
-    let (tx, rx) = mpsc::channel();
-    let stdout = proc.0.stdout.take().unwrap();
-    std::thread::spawn(move || {
-        for l in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Some(text) = l.strip_prefix("prearranged_listen=") {
-                let _ = tx.send(text.to_owned());
-                break;
-            }
-        }
-    });
-    let addr: SocketAddr = rx
-        .recv_timeout(Duration::from_secs(15))
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert!(addr.ip().is_loopback());
+    let addr = listener(&mut proc);
     tokio::time::timeout(Duration::from_secs(6), async {
         let mut tls = connect(
             TcpStream::connect(addr).await.unwrap(),
