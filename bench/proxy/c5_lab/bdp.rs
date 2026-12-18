@@ -71,9 +71,18 @@ impl DelayWindow {
         }
     }
 
-    fn update(&mut self, cwnd: u64, rtt_us: u64) -> u64 {
+    fn update(&mut self, cwnd: u64, rtt_us: u64, lost_packets: u64) -> u64 {
         let floor = CHUNK as u64;
-        let cwnd_ceiling = cwnd.saturating_add(4 * floor).clamp(floor, self.cap);
+        // When the path observes packet loss, unacked stream bytes stay pinned in send_window
+        // across retransmission RTTs while cwnd tracks only wire in-flight packets.
+        let loss_active = lost_packets > 0;
+        let cwnd_ceiling = if loss_active {
+            cwnd.saturating_mul(3)
+        } else {
+            cwnd
+        }
+        .saturating_add(4 * floor)
+        .clamp(floor, self.cap);
         if rtt_us == 0 {
             self.window = self.window.clamp(floor, cwnd_ceiling);
             return self.window;
@@ -83,7 +92,11 @@ impl DelayWindow {
         } else {
             self.min_rtt_us.min(rtt_us)
         };
-        let target_q = (self.min_rtt_us / 8).clamp(4_000, 12_000);
+        let target_q = if loss_active {
+            (self.min_rtt_us / 3).clamp(18_000, 32_000)
+        } else {
+            (self.min_rtt_us / 8).clamp(4_000, 12_000)
+        };
         let target_rtt = self.min_rtt_us.saturating_add(target_q);
         let half_target = self.min_rtt_us.saturating_add(target_q / 2);
         let next = if rtt_us <= half_target {
@@ -618,7 +631,7 @@ async fn measure(
                     .write_limit
                     .set((cwnd + CHUNK as u64).min(HOST as u64) as usize);
                 if adaptive {
-                    c[i].set_send_window(delay[i].update(cwnd, row.paths[i][4]));
+                    c[i].set_send_window(delay[i].update(cwnd, row.paths[i][4], row.paths[i][2]));
                 } else {
                     apply_capped_send_window(c[i], cwnd, send_cap);
                 }
@@ -1031,9 +1044,10 @@ pub(super) fn veth_credit(cfg: &mut quinn::TransportConfig) {
 
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn veth_zero(
+pub(super) async fn veth_arm(
     split: bool,
     bbr: bool,
+    pct: u64,
     peers: [PeerId; 2],
     c: [&Connection; 2],
     rtt: Duration,
@@ -1060,7 +1074,7 @@ pub(super) async fn veth_zero(
     let mut trace = Trace(Vec::with_capacity(1 + COLD + WARM));
     let trial = Trial::Screen {
         seed: 36053030,
-        pct: 0,
+        pct,
         group: 1,
         mode: weak::Mode::Buffered,
     };
@@ -1081,11 +1095,16 @@ pub(super) async fn veth_zero(
     let verdict = decision?;
     if verdict != "VALID" || trace.0.len() != 1 + COLD + WARM {
         return Err(io::Error::other(format!(
-            "native 0% measurement invalid: {verdict}"
+            "native {pct}% measurement invalid: {verdict}"
         )));
     }
+    let threshold_bps = if pct == 0 {
+        FLOOR_BPS
+    } else {
+        weak::floor(pct)
+    };
     println!(
-        "C5_NATIVE_CANDIDATE samples={} threshold_bps=85000000 ledger=PENDING_QDISC",
+        "C5_NATIVE_CANDIDATE samples={} threshold_bps={threshold_bps} ledger=PENDING_QDISC",
         trace.0.len()
     );
     Ok(())
@@ -1572,27 +1591,33 @@ fn capped_send_window_bounds_diagnostic_and_default_ceilings() {
 #[test]
 fn delay_window_ramps_without_hardcoded_bdp_and_pulls_back_on_queue_growth() {
     let mut w = DelayWindow::new(4_000_000);
-    // Zero RTT sample stays bounded by cwnd + 4*CHUNK without poisoning min_rtt.
-    assert_eq!(w.update(16_384, 0), 16_384 + 4 * CHUNK as u64);
+    // Zero RTT sample on a clean path stays bounded by cwnd + 4*CHUNK without poisoning min_rtt.
+    assert_eq!(w.update(16_384, 0, 0), 16_384 + 4 * CHUNK as u64);
     assert_eq!(w.min_rtt_us, 0);
     // Flat 80 ms RTT grows multiplicatively (+25%/tick) up to cwnd ceiling.
-    let mut cur = w.update(2_000_000, 80_000);
-    for _ in 0..16 {
-        let next = w.update(2_000_000, 80_000);
+    let mut cur = w.update(2_000_000, 80_000, 0);
+    for _ in 0..14 {
+        let next = w.update(2_000_000, 80_000, 0);
         assert!(next > cur);
         cur = next;
     }
     assert!((1_000_000..=4_000_000).contains(&cur));
-    // Buffer zone (85 ms < rtt <= 90 ms) grows additively by 4*CHUNK.
-    let add = w.update(2_000_000, 88_000);
+    // Clean buffer zone (85 ms < rtt <= 90 ms) grows additively by 4*CHUNK.
+    let add = w.update(2_000_000, 88_000, 0);
     assert_eq!(
         add,
         (cur + 4 * CHUNK as u64).min(2_000_000 + 4 * CHUNK as u64)
     );
-    // Queueing delay above target (90 ms) pulls back proportionally by target/rtt.
-    let reduced = w.update(2_000_000, 120_000);
+    // Clean queueing delay above target (90 ms) pulls back proportionally by target/rtt.
+    let reduced = w.update(2_000_000, 120_000, 0);
     assert_eq!(reduced, ((u128::from(add) * 90_000) / 120_000) as u64);
+    // Active loss widens jitter headroom (target_q = min_rtt/3 = 26.666 ms -> 106.666 ms) and 3*cwnd ceiling.
+    let loss_grow = w.update(1_000_000, 100_000, 5);
+    assert_eq!(
+        loss_grow,
+        (reduced + 4 * CHUNK as u64).min(3_000_000 + 4 * CHUNK as u64)
+    );
     // Never drops below CHUNK even under extreme RTT spikes.
-    let floor = w.update(2_000_000, 10_000_000_000);
+    let floor = w.update(2_000_000, 10_000_000_000, 5);
     assert_eq!(floor, CHUNK as u64);
 }

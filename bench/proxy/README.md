@@ -4,11 +4,11 @@
 
 `s2_2_c5` 使用真实 Quinn、双向证书和 SESSION_BIND。软件矩阵在本机 UDP 回环上运行，Raw 将 IP 包分片后发 DATAGRAM，Split 用两段 smoltcp TCP 和一条 QUIC 流。测试覆盖背压、正常 FIN、意外断路和逐字节核验。
 
-Linux 原生夹具另有[内核 TCP/TUN 与软件丢包配对](../../docs/benchmarks/reports/gate-2-linux-admission.md)和[双 veth/netem 校准](../../docs/benchmarks/reports/gate-2-veth.md)。后者的四个 0% 臂均有实际丢包，不能沿用回环 4/4 的结果启动原生有损矩阵。
+Linux 原生对照见[内核 TCP/TUN](../../docs/benchmarks/reports/gate-2-linux-admission.md)与[双 veth/netem](../../docs/benchmarks/reports/gate-2-veth.md)。各轮分别判定，历史通过的校准不能覆盖后续失败。
 
 已有同钟 `C5_NATIVE_TX` 与 `C5_NATIVE_QDISC` 日志可用 `python -B bench/harness/analyze_c5_pacing.py --drop-only` 从标准输入复算。Linux 分开采集队长、出队和丢包计数，不能把三者的和当作原子入队计数。旧的 `C5_NATIVE_QUEUE` 相对时间日志不能用于此分析。
 
-[本轮结果](../../WORKPLAN-CHECKLIST.md)保留无效组合和未达标样本。
+有损实验须保留每一臂的失败与无效配对。
 
 ## 运行
 

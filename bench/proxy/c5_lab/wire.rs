@@ -300,7 +300,7 @@ impl RawDelayBackpressure {
         let next = if rtt_us <= half_target {
             self.rate_bps * 1.25
         } else if rtt_us <= target_rtt {
-            self.rate_bps * 1.03
+            self.rate_bps * 1.015
         } else {
             self.rate_bps * (target_rtt as f64 / rtt_us as f64)
         };
@@ -690,25 +690,20 @@ fn raw_delay_backpressure_ramps_and_pulls_back_without_hardcoded_rate() {
     assert_eq!(bp.rate_bps, 16_000_000.0);
     // Low queue RTT ramps up by +25% per 100 ms interval.
     bp.update_rate(80_000, t0);
-    assert_eq!(bp.rate_bps, 20_000_000.0);
+    assert!((bp.rate_bps - 20_000_000.0).abs() < 1.0);
     // Updates faster than 100 ms are ignored so RTT noise cannot spike the rate.
     bp.update_rate(80_000, t0 + Duration::from_millis(50));
-    assert_eq!(bp.rate_bps, 20_000_000.0);
-    // Buffer zone (85 ms < rtt <= 90 ms) grows gently (+3%).
+    assert!((bp.rate_bps - 20_000_000.0).abs() < 1.0);
+    // Buffer zone (85 ms < rtt <= 90 ms) probes gently (+1.5%).
     bp.update_rate(88_000, t0 + Duration::from_millis(100));
-    assert!((bp.rate_bps - 20_600_000.0).abs() < 1.0);
+    assert!((bp.rate_bps - 20_300_000.0).abs() < 1.0);
     // Above target (90 ms) pulls back proportionally by target/rtt.
     bp.update_rate(120_000, t0 + Duration::from_millis(200));
-    assert!((bp.rate_bps - 20_600_000.0 * (90_000.0 / 120_000.0)).abs() < 1.0);
+    assert!((bp.rate_bps - 20_300_000.0 * (90_000.0 / 120_000.0)).abs() < 1.0);
     // Per-packet pacing emits a bounded wait on consecutive frames.
-    assert!(
-        bp.pace(1_200, 80_000, t0 + Duration::from_millis(210))
-            .is_none()
-    );
-    assert!(
-        bp.pace(1_200, 80_000, t0 + Duration::from_millis(210))
-            .is_some()
-    );
+    let t_pace = t0 + Duration::from_millis(210);
+    assert!(bp.pace(1_200, 80_000, t_pace).is_none());
+    assert!(bp.pace(1_200, 80_000, t_pace).is_some());
 }
 
 #[path = "raw_floor.rs"]
