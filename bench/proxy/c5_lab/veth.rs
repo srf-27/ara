@@ -116,7 +116,9 @@ enum Mode {
     Echo {
         bbr: bool,
     },
-    DirectCubic,
+    DirectCubic {
+        pacing: bool,
+    },
     Zero {
         split: bool,
         bbr: bool,
@@ -130,7 +132,7 @@ async fn run(mode: Mode, sockets: [UdpSocket; 2], rtt: Duration) -> io::Result<(
         Mode::Echo { bbr } => (false, bbr),
         Mode::Zero { bbr, .. } => (true, bbr),
         Mode::Smoke { .. } => (false, true),
-        Mode::DirectCubic => (true, false),
+        Mode::DirectCubic { .. } => (true, false),
     };
     let addrs = sockets.each_ref().map(|s| s.local_addr().unwrap());
     let wire = [NativeWire::new(addrs[1]), NativeWire::new(addrs[0])];
@@ -173,7 +175,9 @@ async fn run(mode: Mode, sockets: [UdpSocket; 2], rtt: Duration) -> io::Result<(
     }
     let out = match mode {
         Mode::Smoke { split } => bdp::kernel_exchange(split, peers, c).await,
-        Mode::DirectCubic => bdp::direct_quinn::measure(c, rtt).await,
+        Mode::DirectCubic { pacing } => {
+            bdp::direct_quinn::measure(c, rtt, pacing.then_some(&wire[0])).await
+        }
         Mode::Echo { .. } => bdp::echo(peers, c).await.and_then(|rtt| {
             if !(Duration::from_millis(75)..=Duration::from_millis(90)).contains(&rtt) {
                 return Err(io::Error::other(format!(
@@ -209,7 +213,7 @@ async fn run(mode: Mode, sockets: [UdpSocket; 2], rtt: Duration) -> io::Result<(
 
 fn arm(mode: Mode) {
     let use_inner_tcp = matches!(mode, Mode::Smoke { .. } | Mode::Zero { .. });
-    let prepared = matches!(mode, Mode::Zero { .. } | Mode::DirectCubic);
+    let prepared = matches!(mode, Mode::Zero { .. } | Mode::DirectCubic { .. });
     let (sockets, rtt) = installed(prepared).expect("run using private kernel_veth.py");
     if use_inner_tcp {
         kernel::install_endpoints().expect("native inner TCP fixture");
@@ -275,7 +279,13 @@ zero!(zero_split_bbr, true, true);
 #[test]
 #[ignore = "Direct Quinn CUBIC over the private veth, diagnostic only; never a calibration member"]
 fn zero_direct_cubic() {
-    arm(Mode::DirectCubic);
+    arm(Mode::DirectCubic { pacing: false });
+}
+
+#[test]
+#[ignore = "Direct Quinn CUBIC same-clock pacing attribution diagnostic, never a calibration member"]
+fn zero_direct_cubic_pacing() {
+    arm(Mode::DirectCubic { pacing: true });
 }
 
 #[test]
