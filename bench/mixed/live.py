@@ -1,9 +1,7 @@
 """Coordinate one paired Linux test over two trusted, binary-clean stdio channels."""
 import asyncio
 import ipaddress
-import json
 import secrets
-import shlex
 import struct
 import sys
 import time
@@ -163,18 +161,6 @@ async def run(arm, commands, ips, change=None, mbps=100, step_trace=False, hop=N
                     pass
         for p in procs:
             await p.wait()
-
-
-def legacy_cli():
-    # Kept for a future separately authorized launcher with verifiable topology.
-    _, arm, mbps, left, right, a, b, *relay = sys.argv
-    paths = [s.split(",") if "," in s else [s, s] for s in (left, right)]
-    hop = None
-    if relay:
-        cmd, hop_ips, client_ips = relay
-        hop = (shlex.split(cmd), hop_ips.split(","), client_ips.split(","))
-    pair = run(arm, [shlex.split(a), shlex.split(b)], paths, mbps=int(mbps), hop=hop)
-    print(json.dumps(asyncio.run(asyncio.wait_for(pair, 55))))
 
 
 if __name__ == "__main__":

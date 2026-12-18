@@ -6,11 +6,11 @@
   "deadline_ns": 20000000,
   "profiles": {
     "normal": {
-      "network": "pending calibrated normal profile",
+      "network": "100 Mbps, 5 ms per leg",
       "arms": ["game_only", "single", "dual", "file_reference", "file_only"]
     },
     "weak": {
-      "network": "pending calibrated weak profile",
+      "network": "100 Mbps, 40 ms per leg, 5 ms jitter and 15% loss on direct forward only",
       "arms": ["game_only", "single", "dual", "file_reference", "file_only"]
     },
     "independent": {
@@ -20,7 +20,7 @@
     },
     "shared": {
       "direct_rtt_ms": 30, "relay_rtt_ms": 45,
-      "forward_loss_bp": [2000, 2000], "correlation": "same forward drop event",
+      "forward_loss_bp": [2000, 2000], "correlation": "shared 200 ms forward outage scheduled each second",
       "arms": ["dual", "duplicate"]
     },
     "step": {
