@@ -1,8 +1,8 @@
 # Ara 实施进度
 
-截至 2026-12-17，Gate 1 的契约和 Mock 集成已落地。**Gate 2 未通过**。Linux 客户端已有只采集计数和代际的[隔离 TUN 诊断命令](docs/benchmarks/reports/p2-tun.md)，尚非完整 Daemon；中继已有[固定对端回环 UDP 入口](apps/ara-relayd/README.md)，尚未开放公网监听。勾选只覆盖该行所列范围。
+截至 2026-12-18，Gate 1 的契约和 Mock 集成已落地。**Gate 2 未通过**。Linux 客户端已有只采集计数和代际的[隔离 TUN 诊断命令](docs/benchmarks/reports/p2-tun.md)，尚非完整 Daemon；中继已有[固定对端回环 UDP 入口](apps/ara-relayd/README.md)，尚未开放公网监听。勾选只覆盖该行所列范围。
 
-此前领先远端的四个提交已快进推送。提交 `13eea32` 的 [GitHub Actions](https://github.com/srf-27/ara/actions/runs/50032015547) 三项通过；后续提交须按各自 SHA 查看 CI。
+[abf1af9 的 CI](https://github.com/srf-27/ara/actions/runs/50199718622) 三项均通过；后续提交按各自 SHA 核验。硬件与手动门禁不因 CI 通过而放行。
 
 ## 已交付
 
@@ -15,12 +15,12 @@
 
 | 项目 | 已有实现与实测 | 剩余验收 |
 | --- | --- | --- |
-| S2-2 | [TCP 分片、yamux、Raw / Split](bench/proxy/README.md)。原 1,800 秒回环最高 1,024 流，17,999 轮，核验 18,874,368,000 字节。有调度欠发。[历史弱网短筛](bench/transport/loss_results.md)未达标。 | 100 Mbps、80 ms 下按相同条件配对 Raw 与 Split、CUBIC 与 BBR，覆盖 0/5/15/25% 和突发。15% 须 ≥40 Mbps、25% 须 ≥20 Mbps，并优于对应 Raw。 |
+| S2-2 | [TCP 台架](bench/proxy/README.md)与[最新 Raw / Split 矩阵](docs/benchmarks/reports/gate-2.md)。0% 校准 4/4；弱网 48 个测量臂中 22 个有效，15% 和 25% 全部 24 项比较均因至少一臂无效而无法判定。 | 同条件下 15% ≥40 Mbps、25% ≥20 Mbps 且优于 Raw。尚无合格高丢包配对和原生 TCP/TUN/netem 门禁。 |
 | S2-3A | 固定绑定的单跳 Relay 已由真实进程完成三套接字回环；源与目的地址族不匹配时在报告就绪前拒绝启动。 | 8 核、10 GbE 上 ≥7 Gbps 和 ≥100 万 PPS。 |
-| S2-3B | [混合流量夹具和统计](docs/benchmarks/reports/s2-3b.md)。 | 实机游戏、文件与切换并发，核对 P99 和双路丢包。 |
-| S2-4 | [批量队列与 TUN](docs/benchmarks/reports/p2-tun.md)。WSL2 独立网络命名空间内，两代 Linux 原生双队列生命周期和单队列 UDP 实包往返通过；内核真实删除设备后，旧代际终止，新代际重开后再次收发。 | 字面零字节 EOF、Wintun、1 GbE 往返 ≥850 Mbps 和同吞吐 CPU 对照。 |
+| S2-3B | [两台 Linux VM 的原始记录复算](docs/benchmarks/reports/p2-mixed.md)：独立丢包副本臂最终各丢 1/360；20 ms 截止未达改善仅 17.86% / −33.80%，未达 70%。 | 混合流量验收仍未通过；隔离 veth 与物理 WAN 分开。 |
+| S2-4 | [Linux TUN 原生隔离实测](docs/benchmarks/reports/p2-tun.md)：两代设备重开成功；WSL2 和两台 Linux VM 各自的内核往返校验每样本 32,768 包。对照要求实际 offload 与请求一致且每队列均处理过包。 | Wintun、跨物理 1 GbE ≥850 Mbps、等吞吐 CPU 及字面零字节 EOF 未验。 |
 
-### 2026-12-17 弱网复测
+### 历史：2026-12-17 弱网复测（非最新矩阵）
 
 Windows release，回环模拟，四组 0% 校准全部通过。以下为 15 秒热窗的 Split BBR 吞吐。两种子、两档丢包共四次，均未达门槛。
 
@@ -33,13 +33,13 @@ Windows release，回环模拟，四组 0% 校准全部通过。以下为 15 秒
 
 ## 并行工作
 
-- [ ] S4-1　控制面服务、迁移、签名快照、ACL、目录与防回滚已实现。PostgreSQL、Unix 套接字、单机 Docker 故障切换和[三物理域 HA/DCS](deploy/control/three-domain-acceptance.md) 已实测。主库崩溃与主域分区均由 Patroni 自动升主，三库找回全部 573 笔已确认探针写入。预先约定单一对端的本地 TLS listener 已验证健康请求、默认拒绝注册与正常取消。仍缺生产端点、首次入网签发与真实数据面连续性。
+- [ ] S4-1　[三物理域 HA/DCS](deploy/control/three-domain-acceptance.md)的主库崩溃与主域分区由 Patroni 自动升主，三库找回全部 573 笔已确认探针写入。单对端回环 `--prearranged-profile` 已用 PostgreSQL 与实际二进制验证：C1/TLS 健康请求通过，等版本重启被持久高水位拒绝。同一授权房间快照绑定的本机 QUIC 文件流贯穿控制进程退出与同地址重启：两次独立验证均在无控制进程期间交付 12×64 KiB，全文件 12 MiB 校验通过。非开发模式的 `/readyz` 仍为 503；生产多入口、首次入网、IP/TUN 及跨物理域数据面连续性未通过。
 - [ ] S5-1　恢复协调器和事件水位已合入。Windows IP Helper 两轮实读各 68 条路由，涉及 10 个接口。读表没有证明 Wintun 归属，睡眠、换网、删除托管路由后 ≤5 秒恢复尚未测。
-- [ ] S5-2　[QUIC 文件夹具](crates/ara-transfer/tests/quinn_file_smoke.rs)在 Windows 与同机 WSL2 间验证双向身份、拒绝、损坏、禁止覆盖、64 KiB 落盘和取消后从头重传 128 KiB。收发端已有 64 KiB 顺序分块与按窗口背压，接收后先同步并回读校验，再由调用方发布。Windows 双进程断开首次 QUIC、重新打开专用暂存文件并用第二条 QUIC 续传：1,048,595 B 中复用 1,048,576 B，仅重传 19 B。未验证进程崩溃、跨物理机、4–8 流并发、端到端文件授权和无 GUI 传输 CLI。
+- [ ] S5-2　[文件传输契约与限制](docs/contracts/contract-06-transfer.md)。Windows↔同机 WSL2 两次认证 QUIC 连接复用 1 MiB，仅补发 19 B。独立进程强杀后重开暂存文件也通过，不是断电或跨物理主机。单个 16 MiB 文件的独立双进程专用夹具实测 8 条持久流，一路未授信时另七路先落盘 15 块，再完整回读对哈希。生产条带协商、条带崩溃恢复、端到端文件授权、无 GUI CLI 及广域性能仍未验。
 
 ### 复测 Windows 与 WSL2 文件传输
 
-Windows 和 Ubuntu WSL2 各自从同一版本执行 `cargo +1.95.0 test --locked -p ara-transfer --test quinn_file_smoke --no-run`。Windows 构建目录用 `target/codex`，将 Linux 可执行文件放在 `target/codex/native-linux/quinn_file_smoke`。从 PowerShell 7.4+ 运行 [wsl_smoke.ps1](bench/transfer/wsl_smoke.ps1)。脚本检查 WSL NAT 直连地址并用标准输入输出交换公开握手材料，不改防火墙或路由。
+Windows 和 Ubuntu WSL2 分别以 `--locked` 编译同一源树的 `ara-transfer --test quinn_file_smoke --no-run`：Windows 目标目录为 `target/codex`，Linux 为 `target/codex/native-linux`。从 PowerShell 7.4+ 运行 [wsl_smoke.ps1](bench/transfer/wsl_smoke.ps1)，存在多个候选时用 `-WindowsTestBinary` 和 `-LinuxTestBinary` 传入 Cargo 打印的准确可执行文件路径。脚本只走 WSL NAT 直连，不改防火墙或路由。
 
 ## 仍待交付
 
