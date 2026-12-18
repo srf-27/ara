@@ -1,5 +1,7 @@
 //! Contract 6. TUN-bypassing 1 MiB chunked P2P file transfer engine.
 
+mod chunk_dispatch;
+pub use chunk_dispatch::{ChunkDispatch, DEFAULT_CHUNK_LANES, MAX_CHUNK_LANES};
 mod receiver;
 pub use receiver::receive_to_staging;
 mod resumable;
