@@ -508,8 +508,7 @@ async fn measure(
     #[cfg(target_os = "linux")]
     let mut pacing = match &evidence {
         LedgerSource::VethPending {
-            pacing: Some(wire),
-            ..
+            pacing: Some(wire), ..
         } => Some(PacingTrace::new(wire)),
         _ => None,
     };
@@ -517,8 +516,7 @@ async fn measure(
         LedgerSource::Software(l) => (l, false, None),
         #[cfg(target_os = "linux")]
         LedgerSource::VethPending {
-            send_window_cap,
-            ..
+            send_window_cap, ..
         } => (None, true, send_window_cap),
     };
     let loss = trial.network().1 > 0;
