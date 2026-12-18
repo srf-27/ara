@@ -11,6 +11,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Read one C7 snapshot from an already running trusted Linux daemon.
+    #[cfg(target_os = "linux")]
+    Snapshot {
+        /// Live PID supplied by your trusted daemon launcher or supervisor.
+        #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
+        daemon_pid: i32,
+    },
     /// Inspect a private Linux TUN without changing the host network.
     Tun {
         #[command(subcommand)]
@@ -88,11 +95,34 @@ fn observe(args: Observe) -> io::Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn snapshot(daemon_pid: i32) -> io::Result<()> {
+    use std::io::Write;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
+    let report = runtime.block_on(ara_client::ipc::get_snapshot(daemon_pid))?;
+    writeln!(
+        io::stdout().lock(),
+        "sequence={} peers={} transfers={} tx_bytes_per_sec={} game_p99_ms={}",
+        report.sequence,
+        report.peers.len(),
+        report.transfers.len(),
+        report.tx_bytes_per_sec,
+        report.game_p99_ms,
+    )
+}
+
 fn main() -> ExitCode {
-    let Command::Tun {
-        command: TunCommand::Observe(args),
-    } = Cli::parse().command;
-    match observe(args) {
+    let result = match Cli::parse().command {
+        #[cfg(target_os = "linux")]
+        Command::Snapshot { daemon_pid } => snapshot(daemon_pid),
+        Command::Tun {
+            command: TunCommand::Observe(args),
+        } => observe(args),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("ara-client: {:?}: {e}", e.kind());

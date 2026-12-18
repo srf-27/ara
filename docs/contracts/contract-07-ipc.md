@@ -9,6 +9,12 @@
 - Windows 使用拒绝远程客户端的本机命名管道、精确 DACL 和真实 Token/PID 校验。Linux 使用受控目录中的 `/run/ara/<uid>/control.sock`，权限 0600，并校验属主和 SO_PEERCRED。双方均验证对端身份。消息中不接受调用者自报的系统身份。
 - 连接认证、请求去重、速率限制、文件授权与订阅背压由 IPC 服务实现。解码成功只表明消息结构合法。
 
+## Linux CLI: read-only snapshot
+
+`ara-client snapshot --daemon-pid PID` queries one snapshot from an already running per-user daemon. Supply a live PID obtained from the trusted launcher or supervisor, not a socket response or a user-writable PID file. The CLI refuses root and mixed real/effective user IDs. It checks that `/run` and `/run/ara` are root-owned directories not writable by group or others, that `/run/ara/<uid>` is owned by the caller with mode 0700, and that `control.sock` is a non-symlink socket owned by that UID with mode 0600. Before writing, it requires the same socket inode after connecting, checks SO_PEERCRED against the expected UID and PID, and checks the pinned pidfd is live. Linux without pidfd support fails closed.
+
+The command sends only GetSnapshot, validates the canonical bounded response and request ID, and prints aggregate counters. A three-second deadline bounds the operation. These checks identify the live process selected by the caller, not an arbitrary same-UID process as Ara. They do not authenticate the client for the daemon, start a daemon, or support privileged daemons, Windows named pipes, or any other C7 command.
+
 ## Envelope
 
 字段 1 为 `version: uint32 = 1`，字段 2 为非零 `request_id: uint64`，其余恰好一个 Body。响应回显请求 ID。重试同一操作保持 ID 和正文不变。服务端按认证用户和请求 ID 去重，同一 ID 的不同请求应拒绝。
