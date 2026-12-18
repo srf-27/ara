@@ -2,7 +2,7 @@
 #[path = "stream.rs"]
 mod stream;
 #[path = "udp.rs"]
-mod udp;
+pub(super) mod udp;
 #[path = "weak.rs"]
 mod weak;
 
@@ -400,15 +400,26 @@ fn verdict(
     }
 }
 
+enum LedgerSource<'a> {
+    Software(Option<&'a udp::Ledger>),
+    #[cfg(target_os = "linux")]
+    VethPending,
+}
+
 async fn measure(
     arm: Arm,
     peers: [PeerId; 2],
     c: [&Connection; 2],
     rtt: Duration,
     trace: &mut Vec<Sample>,
-    ledger: Option<&udp::Ledger>,
+    evidence: LedgerSource<'_>,
     trial: Trial,
 ) -> io::Result<&'static str> {
+    let (ledger, external_ledger) = match evidence {
+        LedgerSource::Software(l) => (l, false),
+        #[cfg(target_os = "linux")]
+        LedgerSource::VethPending => (None, true),
+    };
     let loss = trial.network().1 > 0;
     let mut sides = [Side::new(), Side::new()];
     let offsets = trial == Trial::Offsets || trial.traces_stream();
@@ -519,7 +530,7 @@ async fn measure(
     let bytes = last.delivered - warm.delivered;
     let status = if !arm.split && !routed {
         "UNACCOUNTED"
-    } else if !ledger_ok {
+    } else if !external_ledger && !ledger_ok {
         "INVALID_LEDGER"
     } else if trial == Trial::Polls && !ledger.is_some_and(udp::Ledger::polls_usable) {
         "INVALID_POLLS"
@@ -528,9 +539,25 @@ async fn measure(
     } else {
         verdict(rtt, routed, on_time, elapsed, bytes)
     };
-    let tag = trial.tag();
+    let tag = if external_ledger {
+        "C5_NATIVE_BODY"
+    } else {
+        trial.tag()
+    };
+    let screen_field = if external_ledger {
+        "body_screen"
+    } else {
+        "screen"
+    };
+    let ledger_status = if external_ledger {
+        "PENDING_EXTERNAL"
+    } else if ledger_ok {
+        "true"
+    } else {
+        "false"
+    };
     println!(
-        "{tag} {arm:?} echo_ns={} route={routed} windows={on_time} warm_ns={} warm_bytes={bytes} warm_mbps={:.6} final_verified={} screen={status} native=BLOCKED ledger_ok={ledger_ok}",
+        "{tag} {arm:?} echo_ns={} route={routed} windows={on_time} warm_ns={} warm_bytes={bytes} warm_mbps={:.6} final_verified={} {screen_field}={status} native=BLOCKED ledger_ok={ledger_status}",
         rtt.as_nanos(),
         elapsed.as_nanos(),
         bytes as f64 * 8e-6 / elapsed.as_secs_f64(),
@@ -651,7 +678,7 @@ async fn link_run<T>(
     result
 }
 
-async fn echo(_: [PeerId; 2], [a, b]: [&Connection; 2]) -> io::Result<Duration> {
+pub(super) async fn echo(_: [PeerId; 2], [a, b]: [&Connection; 2]) -> io::Result<Duration> {
     let (mut tx, mut reply) = a.open_bi().await.map_err(gone)?;
     let t = Instant::now();
     tx.write_all(b"x").await?;
@@ -678,7 +705,16 @@ async fn calibrate(
         .and_then(|l| l.tape.clone())
         .map(tracing::subscriber::set_default);
     link_run(arm, ledger, trial, async |peers, c| {
-        measure(arm, peers, c, rtt, trace, ledger, trial).await
+        measure(
+            arm,
+            peers,
+            c,
+            rtt,
+            trace,
+            LedgerSource::Software(ledger),
+            trial,
+        )
+        .await
     })
     .await
 }
@@ -764,30 +800,117 @@ fn run(trial: Trial) {
 
 #[cfg(target_os = "linux")]
 pub(super) async fn kernel_smoke(split: bool) -> io::Result<()> {
-    const TX: usize = 64 * 1024 + 17;
-    const RX: usize = 8 * 1024 + 5;
     let arm = Arm { split, bbr: true };
     link_run(arm, None, Trial::Plain, async |peers, c| {
-        let sides=[Side::new(), Side::new()];
-        let work=Work::default();
-        let first=sample(c,&sides,&work,None);
-        let (mut src, a)=mailbox(1);
-        let (mut dst, b)=mailbox(1);
-        let sender=async {
-            send(&src.tx, TX, 0).await?;
-            verify(&mut src.rx, RX, 1<<63, None).await
-        };
-        let receiver=async {
-            verify(&mut dst.rx, TX, 0, None).await?;
-            send(&dst.tx, RX, 1<<63).await
-        };
-        tokio::try_join!(sender, receiver, side(0,split,peers[0],c[0],a,Some(&sides[0])),
-            side(1,split,peers[1],c[1],b,Some(&sides[1])))?;
-        let last=sample(c,&sides,&work,None);
-        if !route(split,&first,&last) { return Err(gone("unaccounted native smoke route")); }
-        println!("kernel_smoke split={split} forward_verified={TX} reverse_verified={RX} route=true legs={:?} raw={:?} native_netem=NOT_RUN gate=NOT_EVALUATED",last.legs,last.raw);
-        Ok(())
-    }).await
+        kernel_exchange(split, peers, c).await
+    })
+    .await?;
+    println!("kernel_software_smoke native_netem=NOT_RUN gate=NOT_EVALUATED");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn kernel_exchange(
+    split: bool,
+    peers: [PeerId; 2],
+    c: [&Connection; 2],
+) -> io::Result<()> {
+    const TX: usize = 64 * 1024 + 17;
+    const RX: usize = 8 * 1024 + 5;
+    let sides = [Side::new(), Side::new()];
+    let work = Work::default();
+    let first = sample(c, &sides, &work, None);
+    let (mut src, a) = mailbox(1);
+    let (mut dst, b) = mailbox(1);
+    let sender = async {
+        send(&src.tx, TX, 0).await?;
+        verify(&mut src.rx, RX, 1 << 63, None).await
+    };
+    let receiver = async {
+        verify(&mut dst.rx, TX, 0, None).await?;
+        send(&dst.tx, RX, 1 << 63).await
+    };
+    tokio::try_join!(
+        sender,
+        receiver,
+        side(0, split, peers[0], c[0], a, Some(&sides[0])),
+        side(1, split, peers[1], c[1], b, Some(&sides[1]))
+    )?;
+    let last = sample(c, &sides, &work, None);
+    if !route(split, &first, &last) {
+        return Err(gone("unaccounted native smoke route"));
+    }
+    println!(
+        "kernel_smoke split={split} forward_verified={TX} reverse_verified={RX} route=true legs={:?} raw={:?} gate=NOT_EVALUATED",
+        last.legs, last.raw
+    );
+    Ok(())
+}
+
+// Reuse the original measurement window, byte verifier, Raw/Split routing, and threshold.
+#[cfg(target_os = "linux")]
+pub(super) fn veth_credit(cfg: &mut quinn::TransportConfig) {
+    Trial::Screen {
+        seed: 36053030,
+        pct: 0,
+        group: 1,
+        mode: weak::Mode::Buffered,
+    }
+    .configure_credit(0, cfg);
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn veth_zero(
+    split: bool,
+    bbr: bool,
+    peers: [PeerId; 2],
+    c: [&Connection; 2],
+    rtt: Duration,
+) -> io::Result<()> {
+    struct Trace(Vec<Sample>);
+    impl Drop for Trace {
+        fn drop(&mut self) {
+            let Some(first) = self.0.first() else {
+                return;
+            };
+            for (i, row) in self.0.iter().enumerate() {
+                println!(
+                    "C5_VETH_WINDOW tick={i} t_ns={} submitted={} verified={}",
+                    row.at.duration_since(first.at).as_nanos(),
+                    row.offered,
+                    row.delivered
+                );
+            }
+        }
+    }
+    let mut trace = Trace(Vec::with_capacity(1 + COLD + WARM));
+    let trial = Trial::Screen {
+        seed: 36053030,
+        pct: 0,
+        group: 1,
+        mode: weak::Mode::Buffered,
+    };
+    let decision = measure(
+        Arm { split, bbr },
+        peers,
+        c,
+        rtt,
+        &mut trace.0,
+        LedgerSource::VethPending,
+        trial,
+    )
+    .await;
+    let verdict = decision?;
+    if verdict != "VALID" || trace.0.len() != 1 + COLD + WARM {
+        return Err(io::Error::other(format!(
+            "native 0% measurement invalid: {verdict}"
+        )));
+    }
+    println!(
+        "C5_NATIVE_CANDIDATE samples={} threshold_bps=85000000 ledger=PENDING_QDISC",
+        trace.0.len()
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

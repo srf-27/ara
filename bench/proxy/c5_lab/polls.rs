@@ -299,6 +299,8 @@ fn fake_socket_and_hop_count_only_full_sends_in_the_target_direction() {
     let target = Observed {
         socket,
         rx: ledger.directions[1].rx.clone(),
+        #[cfg(target_os = "linux")]
+        native: None,
     };
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let mut storage = [[0u8; 9]; 3];

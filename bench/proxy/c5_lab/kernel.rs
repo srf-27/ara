@@ -40,7 +40,7 @@ fn reject(why: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, why)
 }
 
-fn check_consumer(prepared: bool) -> io::Result<()> {
+pub(super) fn check_process() -> io::Result<()> {
     let status = fs::read_to_string("/proc/self/status")?;
     let field = |n: &str| {
         status
@@ -66,6 +66,11 @@ fn check_consumer(prepared: bool) -> io::Result<()> {
             "refusing non-isolated or privileged Rust data plane",
         ));
     }
+    Ok(())
+}
+
+fn check_consumer(prepared: bool) -> io::Result<()> {
+    check_process()?;
     let stdin = io::stdin().as_fd().try_clone_to_owned()?;
     let (proof, receipts) = if prepared {
         use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
@@ -85,28 +90,7 @@ fn check_consumer(prepared: bool) -> io::Result<()> {
     } else {
         (File::from(stdin), Vec::new())
     };
-    let meta = proof.metadata()?;
-    if !meta.is_file()
-        || meta.uid() != 0
-        || meta.mode() & 0o777 != 0o444
-        || meta.len() > 100
-        || fs::read_link(format!("/proc/self/fd/{}", proof.as_raw_fd()))?.to_string_lossy()
-            != "/memfd:ara-c5-namespace (deleted)"
-    {
-        return Err(reject("missing sealed namespace reference"));
-    }
-    // SAFETY: fcntl(F_GET_SEALS) takes a borrowed, valid fd and no third argument.
-    let seals = unsafe { nix::libc::fcntl(proof.as_raw_fd(), nix::libc::F_GET_SEALS) };
-    if seals
-        != nix::libc::F_SEAL_SEAL
-            | nix::libc::F_SEAL_GROW
-            | nix::libc::F_SEAL_SHRINK
-            | nix::libc::F_SEAL_WRITE
-    {
-        return Err(reject("invalid namespace proof seals"));
-    }
-    let mut txt = String::new();
-    (&proof).read_to_string(&mut txt)?;
+    let txt = read_proof(proof)?;
     let words = txt.split_ascii_whitespace().collect::<Vec<_>>();
     let outer = fs::metadata("/proc/self/ns/net")?.ino();
     if words.len() != (if prepared { 6 } else { 3 })
@@ -165,7 +149,33 @@ fn check_consumer(prepared: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn cookie(fd: &impl AsRawFd) -> io::Result<u64> {
+pub(super) fn read_proof(proof: File) -> io::Result<String> {
+    let meta = proof.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != 0
+        || meta.mode() & 0o777 != 0o444
+        || meta.len() > 256
+        || fs::read_link(format!("/proc/self/fd/{}", proof.as_raw_fd()))?.to_string_lossy()
+            != "/memfd:ara-c5-namespace (deleted)"
+    {
+        return Err(reject("missing sealed namespace reference"));
+    }
+    // SAFETY: fcntl(F_GET_SEALS) takes a borrowed, valid fd and no third argument.
+    let seals = unsafe { nix::libc::fcntl(proof.as_raw_fd(), nix::libc::F_GET_SEALS) };
+    if seals
+        != nix::libc::F_SEAL_SEAL
+            | nix::libc::F_SEAL_GROW
+            | nix::libc::F_SEAL_SHRINK
+            | nix::libc::F_SEAL_WRITE
+    {
+        return Err(reject("invalid namespace proof seals"));
+    }
+    let mut txt = String::new();
+    (&proof).read_to_string(&mut txt)?;
+    Ok(txt)
+}
+
+pub(super) fn cookie(fd: &impl AsRawFd) -> io::Result<u64> {
     let mut value = 0u64;
     let mut size = size_of::<u64>() as nix::libc::socklen_t;
     // SAFETY: fd remains borrowed and both output pointers are valid for their declared sizes.
@@ -195,7 +205,7 @@ impl Drop for ChildGuard {
     }
 }
 
-fn bundle(fd: RawFd, count: usize) -> io::Result<(String, Vec<OwnedFd>)> {
+pub(super) fn bundle(fd: RawFd, count: usize) -> io::Result<(String, Vec<OwnedFd>)> {
     use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
     let mut bytes = [0u8; 128];
     // Linux SCM_MAX_FD is 253. Even on a wrong-sized bundle, own and drop all rights.
@@ -346,6 +356,10 @@ pub(super) fn take_prepared() -> Option<[std::net::UdpSocket; 3]> {
 }
 fn install(prepared: bool) -> io::Result<()> {
     check_consumer(prepared)?;
+    install_endpoints()
+}
+
+pub(super) fn install_endpoints() -> io::Result<()> {
     let outer = fs::metadata("/proc/self/ns/net")?.ino();
     let done = Rc::new([Cell::new(false), Cell::new(false)]);
     let (a, an, ac) = receive_host(0, done.clone(), outer)?;
