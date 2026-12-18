@@ -62,7 +62,22 @@ impl LinuxQueue {
             MTU,
             || Ok(()),
             || {
-                let n = dev.recv_multiple(&mut input, &mut segments, &mut sizes, 0)?;
+                let mut n = dev.recv_multiple(&mut input, &mut segments, &mut sizes, 0)?;
+                // Without virtio, tun-rs reads just one packet per recv_multiple.
+                if offset == 0 && n == 1 {
+                    let start = std::time::Instant::now();
+                    while n < segments.len() && super::may_drain(n, start.elapsed()) {
+                        match dev.recv(&mut segments[n]) {
+                            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+                            Ok(len) => {
+                                sizes[n] = len;
+                                n += 1;
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
                 if n == 0 || sizes[..n].contains(&0) {
                     return Err(ErrorKind::UnexpectedEof.into());
                 }
