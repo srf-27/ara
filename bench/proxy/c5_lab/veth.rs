@@ -124,16 +124,21 @@ enum Mode {
         split: bool,
         bbr: bool,
         pacing: bool,
+        send_window_cap: Option<u64>,
     },
 }
 
 async fn run(mode: Mode, sockets: [UdpSocket; 2], rtt: Duration) -> io::Result<()> {
     let start = std::time::Instant::now();
-    let (buffered, bbr, credit_cap) = match mode {
-        Mode::Echo { bbr } => (false, bbr, None),
-        Mode::Zero { bbr, .. } => (true, bbr, None),
-        Mode::Smoke { .. } => (false, true, None),
-        Mode::DirectCubic { credit, .. } => (true, false, credit),
+    let (buffered, bbr, credit_cap, send_window_cap) = match mode {
+        Mode::Echo { bbr } => (false, bbr, None, None),
+        Mode::Zero {
+            bbr,
+            send_window_cap,
+            ..
+        } => (true, bbr, None, send_window_cap),
+        Mode::Smoke { .. } => (false, true, None, None),
+        Mode::DirectCubic { credit, .. } => (true, false, credit, None),
     };
     let addrs = sockets.each_ref().map(|s| s.local_addr().unwrap());
     let wire = [NativeWire::new(addrs[1]), NativeWire::new(addrs[0])];
@@ -155,6 +160,9 @@ async fn run(mode: Mode, sockets: [UdpSocket; 2], rtt: Duration) -> io::Result<(
                         .send_window(window.into());
                 } else if buffered {
                     bdp::veth_credit(cfg);
+                    if let Some(send_cap) = send_window_cap {
+                        cfg.send_window(send_cap);
+                    }
                 }
             },
             |sc, loopback| {
@@ -192,8 +200,22 @@ async fn run(mode: Mode, sockets: [UdpSocket; 2], rtt: Duration) -> io::Result<(
             println!("C5_VETH_ECHO rtt_ns={}", rtt.as_nanos());
             Ok(())
         }),
-        Mode::Zero { split, bbr, pacing } => {
-            bdp::veth_zero(split, bbr, peers, c, rtt, pacing.then_some(&wire[0])).await
+        Mode::Zero {
+            split,
+            bbr,
+            pacing,
+            send_window_cap,
+        } => {
+            bdp::veth_zero(
+                split,
+                bbr,
+                peers,
+                c,
+                rtt,
+                pacing.then_some(&wire[0]),
+                send_window_cap,
+            )
+            .await
         }
     };
     bound.close();
@@ -272,6 +294,7 @@ macro_rules! zero {
                 split: $split,
                 bbr: $bbr,
                 pacing: false,
+                send_window_cap: None,
             });
         }
     };
@@ -315,5 +338,39 @@ fn zero_split_bbr_pacing() {
         split: true,
         bbr: true,
         pacing: true,
+        send_window_cap: None,
+    });
+}
+
+#[test]
+#[ignore = "Raw CUBIC same-clock pacing attribution diagnostic, never a calibration member"]
+fn zero_raw_cubic_pacing() {
+    arm(Mode::Zero {
+        split: false,
+        bbr: false,
+        pacing: true,
+        send_window_cap: None,
+    });
+}
+
+#[test]
+#[ignore = "Split CUBIC same-clock pacing attribution diagnostic, never a calibration member"]
+fn zero_split_cubic_pacing() {
+    arm(Mode::Zero {
+        split: true,
+        bbr: false,
+        pacing: true,
+        send_window_cap: None,
+    });
+}
+
+#[test]
+#[ignore = "Split CUBIC single-variable 1.4 MB send_window-only diagnostic, never a calibration member"]
+fn zero_split_cubic_send_window_pacing() {
+    arm(Mode::Zero {
+        split: true,
+        bbr: false,
+        pacing: true,
+        send_window_cap: Some(1_400_000),
     });
 }

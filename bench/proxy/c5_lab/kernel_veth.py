@@ -130,8 +130,9 @@ def verify_pacing_trace(mode, tx_output, qdisc_output):
         require(len(rows) == len(tx) and all(int(row[0]) == i for i, row in enumerate(rows))
                 and all(int(a[1]) < int(b[1]) and int(a[2]) <= int(b[2]) for a, b in zip(rows, rows[1:])),
                 "invalid_direct_windows")
-    # Direct CUBIC needs slow-start coverage too. A warm-only trace cannot locate the first drop.
-    require(all(w["qlen_samples"] for w in (windows if direct else windows[100:])),
+    # CUBIC diagnostics need slow-start coverage too. A warm-only trace cannot locate the first drop.
+    full_window = mode in {"zero_direct_cubic", "zero_raw_cubic", "zero_split_cubic"}
+    require(all(w["qlen_samples"] for w in (windows if full_window else windows[100:])),
             "missing_qdisc_samples")
     warm_samples = sum(w["qlen_samples"] for w in windows[100:])
     print(f"C5_NATIVE_PACING_VERIFIED mode={mode} tx_ticks={len(tx)} windows={len(windows)} "
@@ -139,7 +140,7 @@ def verify_pacing_trace(mode, tx_output, qdisc_output):
           "diagnostic_only=true gate=NOT_EVALUATED", flush=True)
 
 
-def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing=False, window_cap=False):
+def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing=False, window_cap=False, send_window_cap=False):
     import fcntl
 
     prepared = mode.startswith("zero_")
@@ -159,7 +160,9 @@ def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing
         fcntl.fcntl(proof, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK
                     | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE)
         test = f"{mode}_smoke" if mode in {"raw", "split"} else mode
-        if window_cap:
+        if send_window_cap:
+            test += "_send_window_pacing"
+        elif window_cap:
             test += "_window_pacing"
         elif trace_pacing:
             test += "_pacing"
@@ -231,7 +234,7 @@ def check_direct(output):
             "direct control missing workload or matching bilateral FIN evidence")
 
 
-def run(binary, mode, trace_queue=False, trace_pacing=False, window_cap=False):
+def run(binary, mode, trace_queue=False, trace_pacing=False, window_cap=False, send_window_cap=False):
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(HERE.parents[2] / "harness"))
     import calibrate_c5_native as setup
@@ -246,7 +249,7 @@ def run(binary, mode, trace_queue=False, trace_pacing=False, window_cap=False):
         echo, echo_elapsed = capture(setup, legs, binary, "echo_" + mode.rsplit("_", 1)[1])
         rtt = re.search(r"^C5_VETH_ECHO rtt_ns=(\d+)$", echo, re.M)
         require(rtt, "missing valid canonical echo")
-        output, elapsed = capture(setup, legs, binary, mode, int(rtt[1]), trace_queue, trace_pacing, window_cap)
+        output, elapsed = capture(setup, legs, binary, mode, int(rtt[1]), trace_queue, trace_pacing, window_cap, send_window_cap)
         require(echo_elapsed + elapsed <= 45_000_000_000, "echo and work exceeded original arm deadline")
         if mode == "zero_direct_cubic":
             check_direct(output)
@@ -272,17 +275,22 @@ if __name__ == "__main__":
         "raw", "split", "zero_raw_cubic", "zero_split_cubic", "zero_raw_bbr", "zero_split_bbr", "zero_direct_cubic",
     }) or (len(sys.argv) == 4 and tuple(sys.argv[2:]) in {
         ("zero_raw_cubic", "--trace-queue"),
+        ("zero_raw_cubic", "--trace-pacing"),
+        ("zero_split_cubic", "--trace-pacing"),
+        ("zero_split_cubic", "--trace-pacing-send-window"),
         ("zero_split_bbr", "--trace-pacing"),
         ("zero_direct_cubic", "--trace-pacing"),
         ("zero_direct_cubic", "--trace-pacing-window"),
     }):
         mode = sys.argv[2]
         window_cap = sys.argv[3:] == ["--trace-pacing-window"]
+        send_window_cap = sys.argv[3:] == ["--trace-pacing-send-window"]
         try:
             run(str(Path(sys.argv[1]).resolve(strict=True)), mode,
                 trace_queue=sys.argv[3:] == ["--trace-queue"],
-                trace_pacing=sys.argv[3:] == ["--trace-pacing"] or window_cap,
-                window_cap=window_cap)
+                trace_pacing=sys.argv[3:] == ["--trace-pacing"] or window_cap or send_window_cap,
+                window_cap=window_cap,
+                send_window_cap=send_window_cap)
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
             print(f"C5_VETH_RESULT=FAIL mode={mode} reason={json.dumps(str(exc))} gate=NOT_EVALUATED",
                   file=sys.stderr, flush=True)
