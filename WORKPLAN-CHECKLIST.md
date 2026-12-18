@@ -45,6 +45,6 @@ Windows 和 Ubuntu WSL2 分别以 `--locked` 编译同一源树的 `ara-transfer
 
 - [ ] S3-1 至 S3-4　真实 Direct / Relay、NAT、PeerSession、双路径调度与去重、按 SYN 分流、熔断与 TCP 443 回退。
 - [ ] S4-2 / S4-3　中继分配、地址验证、转发限额、跨区双中继与 TCP 桥接。
-- [ ] S6-2 / S6-3　Daemon、IPC 安全端点、Tauri 权限、真实 UI、拖拽、通知、大列表与恢复。
+- [ ] S6-2 / S6-3　Linux 已有[只读 GetSnapshot 客户端](docs/contracts/contract-07-ipc.md)：固定路径、受信启动器传入的 PID 与 SO_PEERCRED 匹配后才写请求。私有 /run 双进程验证过正常查询及拒绝错误 PID/响应 ID、超长帧、静默、符号链接和不安全权限。响应来自测试服务；生产 Daemon、Windows 命名管道、Tauri 接线、真实 UI、拖拽、通知、大列表与恢复仍未验。
 - [ ] S7-1 / S7-2　边界设备和应用互通、多路径回退、桌面与 CLI 集成、故障恢复及候选版本。
 - [ ] S8-1 / S8-2　安全与协议验证、视觉和可访问性、容量与长稳、安装卸载、72 小时实测和发布签名。
