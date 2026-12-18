@@ -134,8 +134,11 @@ dependencies = [
 name = "ara-control"
 version = "0.1.0"
 dependencies = [
+ "ara-core",
  "ara-identity",
  "ara-proto",
+ "ara-transfer",
+ "ara-transport",
  "axum",
  "bytes",
  "clap",
@@ -145,9 +148,11 @@ dependencies = [
  "ipnet",
  "metrics",
  "metrics-exporter-prometheus",
+ "quinn",
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tokio",
  "tokio-rustls",
