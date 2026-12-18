@@ -4,13 +4,14 @@ import os
 import socket
 import subprocess
 import sys
+import time
 
 
 def ip(*args):
     return json.loads(subprocess.check_output(["ip", "-j", *args]))
 
 
-def remove_test_link():
+def test_link():
     links = [item for item in ip("-d", "link", "show") if item["ifname"] != "lo"]
     if len(links) != 1 or links[0].get("linkinfo", {}).get("info_kind") != "tun":
         raise RuntimeError("expected exactly the new TUN in this lab")
@@ -19,10 +20,74 @@ def remove_test_link():
     if not any(a["local"] == "198.18.0.1" and a["prefixlen"] == 24
                for item in addresses for a in item["addr_info"]):
         raise RuntimeError("refusing to remove a different interface")
-    subprocess.run(["ip", "link", "del", "dev", name], check=True)
+    return name
 
 
-def main(exe):
+def remove_test_link():
+    subprocess.run(["ip", "link", "del", "dev", test_link()], check=True)
+
+
+
+LAB_ROUTE = "198.19.0.0/24"
+THIRD_PARTY = "198.18.2.0/24"
+
+
+def exact_route(prefix):
+    return ip("-4", "-N", "route", "show", "table", "main", "exact", prefix)
+
+
+def route(command, prefix, device, protocol, metric):
+    subprocess.run(["ip", "-4", "route", command, prefix, "dev", device,
+                    "proto", protocol, "scope", "link", "metric", metric, "table", "main"],
+                   check=True)
+
+
+def verify_route_recovery(exe):
+    require_lab()
+    subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+    assert not exact_route(LAB_ROUTE) and not exact_route(THIRD_PARTY)
+    cmd = [exe, "tun", "observe", "--address", "198.18.0.1/24", "--packets", "1",
+           "--timeout-secs", "4", "--repair-lab-route"]
+    route("add", THIRD_PARTY, "lo", "static", "77")
+    unrelated = exact_route(THIRD_PARTY)
+    assert len(unrelated) == 1
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        assert p.stdout.readline().strip() == "tun_ready generation=1"
+        dev = test_link()
+        own = exact_route(LAB_ROUTE)
+        assert len(own) == 1 and own[0]["dev"] == dev
+        assert str(own[0]["protocol"]) == "99" and own[0]["metric"] == 4242
+        route("del", LAB_ROUTE, dev, "99", "4242")
+        deleted_ns = time.monotonic_ns()
+        assert p.stdout.readline().strip() == "tun_route_restored generation=1 route=" + LAB_ROUTE
+        recovered_ms = (time.monotonic_ns() - deleted_ns) / 1_000_000
+        assert exact_route(LAB_ROUTE) == own and exact_route(THIRD_PARTY) == unrelated
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.bind(("198.18.0.1", 0))
+            udp.sendto(b"ara", ("198.19.0.2", 9000))
+        tail, _ = p.communicate(timeout=3)
+        assert p.returncode == 0 and "packets=1 bytes=31 generation=1" in tail, tail
+        assert not exact_route(LAB_ROUTE) and exact_route(THIRD_PARTY) == unrelated
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+    route("add", LAB_ROUTE, "lo", "static", "51")
+    conflict = exact_route(LAB_ROUTE)
+    assert len(conflict) == 1
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+    assert result.returncode != 0 and not result.stdout and "AlreadyExists" in result.stderr
+    assert exact_route(LAB_ROUTE) == conflict and exact_route(THIRD_PARTY) == unrelated
+    assert [i["ifname"] for i in ip("link", "show")] == ["lo"]
+    route("del", LAB_ROUTE, "lo", "static", "51")
+    route("del", THIRD_PARTY, "lo", "static", "77")
+    print("tun_route_repair=PASS fixed_egress=PASS conflict_unchanged=PASS third_party_unchanged=PASS "
+          f"route_cleanup=PASS generation=1 delete_ack_to_restore_report_ms={recovered_ms:.2f}")
+
+
+def require_lab():
     if not __debug__:
         raise RuntimeError("test assertions must be enabled")
     ns = [os.readlink("/proc/self/ns/" + n) for n in ("net", "mnt")]
@@ -31,6 +96,10 @@ def main(exe):
             or os.environ.get("ARA_TUN_LIFECYCLE_LAB") != ",".join(ns)
             or [i["ifname"] for i in ip("link", "show")] != ["lo"]):
         raise RuntimeError("only run in the empty tun_lifecycle.sh lab")
+
+
+def main(exe):
+    require_lab()
     cmd = [exe, "tun", "observe", "--address", "198.18.0.1/24", "--packets", "2", "--timeout-secs"]
     timed = subprocess.run(cmd + ["1"], capture_output=True, text=True, timeout=4)
     assert timed.returncode != 0 and "tun_ready generation=1" in timed.stdout
@@ -60,6 +129,7 @@ def main(exe):
                 p.kill()
                 p.wait()
     print("tun_observe=PASS timeout=PASS automatic_reopen=PASS replacement_budget=PASS verified_ipv4_packets=2 verified_ipv4_bytes=64")
+    verify_route_recovery(exe)
 
 
 if __name__ == "__main__":

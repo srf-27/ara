@@ -27,6 +27,29 @@ fn require_lab_binding() -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires the private TUN network and mount namespaces"]
+fn native_linux_lab_route_refuses_exact_existing_row() {
+    require_lab_binding().unwrap();
+    let device = OsTunDevice::open_isolated_linux(
+        &DesiredNetwork {
+            addresses: vec![ara_platform::linux_route::LAB_ADDRESS.into()],
+            routes: vec![],
+            mtu: 1500,
+            disable_offload: true,
+        },
+        DeviceGeneration::INITIAL,
+    )
+    .unwrap();
+    device.install_isolated_lab_route().unwrap();
+    assert_eq!(
+        device.install_isolated_lab_route().unwrap_err().kind(),
+        ErrorKind::AlreadyExists,
+    );
+    assert!(!device.ensure_isolated_lab_route().unwrap());
+    println!("native_linux_lab_route_existing_row=REFUSED_AND_PRESERVED");
+}
+
 fn observe_idle(queue: LinuxQueue) -> io::Result<()> {
     let result = queue.run(|port| match port.read(Duration::from_millis(100)) {
         Err(e) if e.kind() == ErrorKind::TimedOut => Ok(true),

@@ -20,6 +20,8 @@ use tun_rs::{DeviceBuilder, InterruptEvent, Layer, SyncDevice};
 
 /// Experimental, not a new frozen device contract.
 pub mod batch_bench;
+#[cfg(target_os = "linux")]
+pub mod linux_route;
 pub mod recovery;
 #[cfg(windows)]
 pub mod windows_observation;
@@ -104,6 +106,8 @@ pub struct OsTunDevice {
     interrupt: InterruptEvent,
     mtu: AtomicU16,
     generation: DeviceGeneration,
+    #[cfg(target_os = "linux")]
+    isolated_route_netns: Option<std::path::PathBuf>,
 }
 
 impl OsTunDevice {
@@ -152,6 +156,8 @@ impl OsTunDevice {
             interrupt,
             mtu: AtomicU16::new(actual_mtu),
             generation,
+            #[cfg(target_os = "linux")]
+            isolated_route_netns: None,
         })
     }
 
@@ -170,7 +176,11 @@ impl OsTunDevice {
             return Err(ErrorKind::InvalidInput.into());
         }
         batch_bench::require_linux_lab()?;
-        Self::open(None, desired, generation)
+        let mut device = Self::open(None, desired, generation)?;
+        if desired.addresses.as_slice() == [IpNet::V4(linux_route::LAB_ADDRESS)] {
+            device.isolated_route_netns = Some(std::fs::read_link("/proc/thread-self/ns/net")?);
+        }
+        Ok(device)
     }
 
     pub fn generation(&self) -> DeviceGeneration {
