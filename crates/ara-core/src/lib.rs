@@ -1,5 +1,6 @@
 //! Contract 3. Logical peer session and its offline driver.
 
+mod direct_quinn;
 mod file_quinn;
 
 use ara_proto::{ErrorCode, IpPacket, PathId, PeerId, SessionId};
@@ -59,6 +60,7 @@ pub struct StreamRequest {
 #[derive(Clone)]
 pub struct PeerSessionHandle {
     ip: Option<mpsc::Sender<IpPacket>>,
+    direct: Option<Arc<direct_quinn::Route>>,
     streams: mpsc::Sender<StreamRequest>,
     state: watch::Receiver<SessionSnapshot>,
     events: Arc<broadcast::Receiver<SessionEvent>>,
@@ -92,6 +94,7 @@ impl PeerSessionHandle {
         (
             Self {
                 ip,
+                direct: None,
                 streams,
                 state: snapshot,
                 events: Arc::new(receiver),
@@ -102,13 +105,44 @@ impl PeerSessionHandle {
     }
 
     pub fn try_send_ip(&self, packet: &IpPacket) -> Result<(), ErrorCode> {
-        self.ip
+        let ip = self
+            .ip
             .as_ref()
-            .ok_or(ErrorCode::NotFound)?
-            .try_reserve()
-            .map_err(queue_error)?
-            .send(packet.clone());
+            .filter(|tx| !tx.is_closed())
+            .ok_or(ErrorCode::NotFound)?;
+        let _trust = self
+            .direct
+            .as_ref()
+            .map(|route| {
+                let trust = route.authorized()?;
+                route.validate(packet, false)?;
+                Ok::<_, ErrorCode>(trust)
+            })
+            .transpose()?;
+        ip.try_reserve().map_err(queue_error)?.send(packet.clone());
         Ok(())
+    }
+
+    /// Recheck incoming packets at local delivery, rather than trusting an earlier queue admission.
+    /// The synchronous callback must deliver only this batch and must not update the verifier.
+    pub fn with_authorized_ip_egress<T>(
+        &self,
+        packets: &[IpPacket],
+        deliver: impl FnOnce() -> T,
+    ) -> Result<T, ErrorCode> {
+        self.ip.as_ref().ok_or(ErrorCode::NotFound)?;
+        let _trust = self
+            .direct
+            .as_ref()
+            .map(|route| {
+                let trust = route.authorized()?;
+                for packet in packets {
+                    route.validate(packet, true)?;
+                }
+                Ok::<_, ErrorCode>(trust)
+            })
+            .transpose()?;
+        Ok(deliver())
     }
 
     pub async fn open_stream(&self, purpose: StreamPurpose) -> Result<ReliableStream, ErrorCode> {
