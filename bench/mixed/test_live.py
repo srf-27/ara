@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from live import END, NS, run, summarize
+from netns import main
 from report import due_ns
 
 
@@ -25,11 +26,17 @@ class LiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "private namespace references required"):
             asyncio.run(run("dual", [], []))
 
+    def test_switch_diagnostic_requires_the_authenticated_relay_before_startup(self):
+        with self.assertRaisesRegex(ValueError, "requires an authenticated relay fixture"):
+            main("unused", "switch")
+
     def test_cut_requires_a_new_path_and_counts_unobserved_sends(self):
         self.tx["CUT"] = [END // 2]
         self.rx["RX"].append([180, 1, END // 2 + 9])
         result = summarize("switch", self.events)["stats"]
         self.assertEqual((result["switch_ns"], result["unknown"]), (9, 358))
+        self.assertEqual((result["switch_cut_ns"], result["first_relay_rx_ns"], result["first_relay_seq"]),
+                         (END // 2, END // 2 + 9, 180))
         self.assertEqual(result["paths"]["direct"], dict(sent=180, received=1, drop=0, unknown=179))
         self.assertEqual(result["paths"]["relay"], dict(sent=180, received=1, drop=0, unknown=179))
         self.assertEqual((result["sent"], result["redundant_bytes"], result["duplicate_arrivals"]), (360, 0, 0))

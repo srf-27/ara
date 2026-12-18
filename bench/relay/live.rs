@@ -431,6 +431,12 @@ async fn paired() {
         assert_eq!(conn.remote_address(), to);
         connections.push(conn);
     }
+    if arm == "switch" {
+        let (direct, spare) = (&connections[0], &connections[2]);
+        assert_ne!(direct.stable_id(), spare.stable_id());
+        assert_ne!(direct.remote_address(), spare.remote_address());
+        println!("LIVE DISTINCT_QUIC");
+    }
     println!(
         "LIVE READY {arm} rtt_us={:?}",
         connections
