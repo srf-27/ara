@@ -170,7 +170,7 @@ impl LabControl {
             token: registration.auth_token,
         }
     }
-    fn boot(&self, version: u64, bind: SocketAddr) -> (Server, SocketAddr, ControlTrust) {
+    fn profile(&self, version: u64) -> (serde_json::Value, ControlTrust) {
         let members = [&self.server, &self.user]
             .into_iter()
             .enumerate()
@@ -191,6 +191,10 @@ impl LabControl {
             .unwrap();
         let trust = ControlTrust::load(self.scope, self.journal.clone(), &snap).unwrap();
         let pins = serde_json::json!({"bind_context_hex":hex::encode(self.ctx.encode()),"client_cert_der_hex":hex::encode(self.user.tls_identity().unwrap().0),"signed_snapshot_hex":hex::encode(snap.encode_to_vec())});
+        (pins, trust)
+    }
+    fn boot(&self, version: u64, bind: SocketAddr) -> (Server, SocketAddr, ControlTrust) {
+        let (pins, trust) = self.profile(version);
         let mut child = start_profile(&mut profile_cmd_at(&self.url, &bind.to_string()), &pins);
         let addr = listener(&mut child);
         (child, addr, trust)
@@ -220,6 +224,52 @@ impl LabControl {
         SignedSnapshot::decode_frame(buf[end..].to_vec().into()).unwrap()
     }
 }
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "only in a disposable loopback-only Docker network namespace shared with the fixture PG"]
+async fn container_control_snapshot_fixture() {
+    use std::io::{self, BufRead, Write};
+
+    // No external service credentials. The synthetics and preregistered clients
+    // are the same as the local-process continuity test.
+    assert_eq!(
+        std::env::var("ARA_CONTAINER_CAPTURE").as_deref(),
+        Ok("local-only")
+    );
+    let links = std::fs::read_dir("/sys/class/net")
+        .unwrap()
+        .map(|l| l.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(links, ["lo"]);
+    let fixture = LabControl::with_subnet(Some("100.127.254.0/30".into())).await;
+    let addr = "127.0.0.1:18080".parse().unwrap();
+    let emit = |row: serde_json::Value| {
+        println!("\nARA_DOCKER_CONTROL {row}");
+        io::stdout().flush().unwrap();
+    };
+    let mut input = io::stdin().lock().lines().map(|v| v.unwrap());
+    let (pins, trust) = fixture.profile(1);
+    emit(serde_json::json!({"pins":pins}));
+    assert_eq!(input.next().as_deref(), Some("running"));
+    let signed = fixture.latest(addr, &trust).await;
+    emit(
+        serde_json::json!({"room":hex::encode(fixture.room), "authority":hex::encode(fixture.authority.peer_id().0), "signed":hex::encode(signed.encode_to_vec())}),
+    );
+
+    assert_eq!(input.next().as_deref(), Some("exited"));
+    assert_eq!(
+        TcpStream::connect(addr).await.unwrap_err().kind(),
+        io::ErrorKind::ConnectionRefused
+    );
+    let (pins, trust) = fixture.profile(2);
+    emit(serde_json::json!({"pins":pins}));
+    assert_eq!(input.next().as_deref(), Some("recovered"));
+    assert_eq!(fixture.latest(addr, &trust).await, signed);
+    emit(
+        serde_json::json!({"snapshot_sha256":hex::encode(Sha256::digest(signed.encode_to_vec()))}),
+    );
+}
+
 fn roots(peer: &DeviceKey) -> Arc<RootCertStore> {
     let mut r = RootCertStore::empty();
     r.add(peer.tls_identity().unwrap().0).unwrap();

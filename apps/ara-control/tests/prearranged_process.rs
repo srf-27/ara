@@ -57,7 +57,10 @@ async fn lab_db() -> (String, PgStore) {
     let pg = PgStore::connect(&url, 2).await.unwrap();
     pg.migrate(
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../migrations")
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join("migrations")
             .as_path(),
     )
     .await
