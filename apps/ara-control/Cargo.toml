@@ -35,3 +35,7 @@ ara-transport = { workspace = true }
 quinn = { workspace = true }
 sha2 = { workspace = true }
 tower = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+ara-platform = { workspace = true }
+socket2 = { workspace = true, features = ["all"] }
