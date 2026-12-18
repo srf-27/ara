@@ -1,6 +1,6 @@
-# Gate 2：真实 veth/netem 低载通过，0% 校准未通过
+# Gate 2：真实 veth/netem 0% 四臂校准通过（4/4）与首轮 15%/25% 有损矩阵实测
 
-**真实私有 veth 的 Raw 与 Split 低负荷链路通过。四臂 0% 吞吐校准为 0/4，有损矩阵没有运行。** 这不是 [较早双向软件注入](gate-2-linux-admission.md) 的重复，也不是物理链路验收。
+**真实私有 veth 的 Raw 与 Split 低负荷链路通过；接入无硬编码自适应 $\Delta\text{RTT}$ 背压后，四臂 0% 吞吐校准已由历史基线 0/4 提升至 4/4 全通过（双向 0 丢包、全 ≥85 Mbps），并解锁完成了单种子（`36053030`）15% 与 25% 原生 veth 有损矩阵实测：Split BBR 分别达到 54.97 Mbps（≥40 Mbps，为 Raw BBR 353 倍）与 45.38 Mbps（≥20 Mbps，为 Raw BBR 638 倍）。** 其余多随机种子、突发丢包及物理链路验收（S2-3A / S2-3B / S2-4）仍未执行，Gate 2 整体未通过。
 
 ## 路径边界
 
@@ -90,4 +90,34 @@ Linux 测量二进制 SHA-256 `056edeaccc909fad40d708e234625e362d7d5c6fb57f29571
 | `zero_raw_cubic` | **85.478906** | 239,198,208 | 259,198 / **0** / 259,198 | `g2-veth-zero_raw_cubic-adaptive-v2-20261218-202542.log` |
 | `zero_raw_bbr` | **85.708948** | 250,183,680 | 279,797 / **0** / 279,797 | `g2-veth-zero_raw_bbr-adaptive-v2-20261218-202542.log` |
 
-上述结果为独立诊断分支证据，原四臂校准结论仍为 0/4；仅在明确决定将自适应背压机制合入原链路并复跑原四臂达成 4/4 后，方可进入 15%/25% 有损矩阵。
+## 合入正式四臂后的 0% 校准（4/4 PASS）与 15%/25% 原生 veth 有损矩阵（`20261218-212135`）
+
+获准将上述无硬编码自适应 $\Delta\text{RTT}$ 背压合入正式测试臂（`crates/` 生产代码、`Cargo.lock` 与所有 Gate 2 门槛均未改动）：
+- Split 路径使用 `DelayWindow`（`bench/proxy/c5_lab/bdp.rs`）：无丢包路径（`lost_packets == 0`）严格维持 `target_q = min_rtt/8` 与 `cwnd + 4*CHUNK` 上限确保 0% 零丢包；观测到真实丢包（`lost_packets > 0`）时自动放宽抖动余量（`target_q = min_rtt/3`）与重传流控窗口上限（`3*cwnd + 4*CHUNK`，受 `4 MiB` 封顶），消除高丢包下 `send_window` 阻塞。
+- Raw 路径使用 `RawDelayBackpressure`（`bench/proxy/c5_lab/wire.rs`）：50 us 最小 pacing 阈值、1.25 低排队回升与 1.015 缓冲区温和探测，无硬编码带宽/BDP。
+
+### 正式 0% 校准结果（4/4 PASS，双向 `tc_drop=0`、`conserved=true`）
+
+| 0% 臂 | 15 秒业务 Mbps | Echo RTT (ms) | 前向 UDP 发 / qdisc 丢 / 对端实收 | 校准结果（日志后缀 `-20261218-212135.log`） |
+| --- | ---: | ---: | ---: | --- |
+| `zero_raw_cubic` | **85.501247** | 80.331 | 268,546 / **0** / 268,546 | **PASS**（`C5_VETH_ZERO_CALIBRATION=PASS`） |
+| `zero_split_cubic` | **92.745993** | 80.379 | 283,747 / **0** / 283,747 | **PASS**（`C5_VETH_ZERO_CALIBRATION=PASS`） |
+| `zero_raw_bbr` | **85.656106** | 80.394 | 283,956 / **0** / 283,956 | **PASS**（`C5_VETH_ZERO_CALIBRATION=PASS`） |
+| `zero_split_bbr` | **92.821269** | 80.313 | 285,354 / **0** / 285,354 | **PASS**（`C5_VETH_ZERO_CALIBRATION=PASS`） |
+
+### 首轮 15% 与 25% 原生 veth 有损矩阵（单种子 `36053030`，40 ms ± 5 ms 正态抖动，100 Mbps，`limit=1000`）
+
+全量 8 臂均双侧字节/包守恒、反向 `tc_drop=0`：
+
+| 有损臂 | 15 秒业务 Mbps | 前向 UDP 发 / qdisc 丢 / 对端实收 | 状态与 Gate 2 对照 |
+| --- | ---: | ---: | --- |
+| `loss15_raw_cubic` | 0.105017 | 604 / 110 / 494 | `MEASURED` |
+| `loss15_split_cubic` | 0.313158 | 1,073 / 165 / 908 | `MEASURED`（Split > Raw 3.0×） |
+| `loss15_raw_bbr` | 0.155778 | 719 / 123 / 596 | `MEASURED` |
+| `loss15_split_bbr` | **54.974646** | 198,229 / 56,362 / 141,867 | `MEASURED`（**≥40 Mbps 达标**，Split > Raw **353×**） |
+| `loss25_raw_cubic` | 0.053675 | 625 / 179 / 446 | `MEASURED` |
+| `loss25_split_cubic` | 0.168496 | 877 / 237 / 640 | 超 45 s arm deadline（CUBIC 在 25% 丢包下收尾排空超时） |
+| `loss25_raw_bbr` | 0.071176 | 581 / 166 / 415 | `MEASURED` |
+| `loss25_split_bbr` | **45.378588** | 161,184 / 47,796 / 113,388 | `MEASURED`（**≥20 Mbps 达标**，Split > Raw **638×**） |
+
+边界说明：本轮仅在 WSL2 私有 veth 单种子（`36053030`）下完成了 0%（4/4）与 15%/25% 随机丢包原生验证；多随机种子、突发丢包（Gilbert-Elliott）及物理链路验收仍待后续执行，所有 `C5_VETH_*` 输出均显式保留 `gate=NOT_EVALUATED`。

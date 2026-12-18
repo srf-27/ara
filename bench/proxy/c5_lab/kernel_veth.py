@@ -73,6 +73,7 @@ def reconcile_zero(mode, output, rows0, rows1):
     require(len(rows0) == len(rows1) == 2, "missing_qdisc_direction")
     reason = None
     direct = mode == "zero_direct_cubic"
+    loss_mode = mode.startswith(("loss15_", "loss25_"))
     observed_drops = []
     for i, (before, after) in enumerate(zip(rows0, rows1, strict=True)):
         _, tx, tx_bytes, _, _, invalid = records[i]
@@ -85,9 +86,12 @@ def reconcile_zero(mode, output, rows0, rows1):
         if invalid or not settled or not conserved or before["options"] != after["options"]:
             reason = verdict = "udp_qdisc_conservation_failed"
         elif drops:
-            verdict = "configured_zero_loss_but_qdisc_dropped"
-            if not direct and reason is None:
-                reason = verdict
+            if loss_mode and i == 0:
+                verdict = "VALID"
+            else:
+                verdict = "configured_zero_loss_but_qdisc_dropped"
+                if not direct and reason is None:
+                    reason = verdict
         else:
             verdict = "VALID"
         print(f"C5_VETH_LEDGER phase={mode} direction={i} udp_send={tx} tc_delivered={packets} "
@@ -143,9 +147,12 @@ def verify_pacing_trace(mode, tx_output, qdisc_output):
 def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing=False, window_cap=False, send_window_cap=False, adaptive=False):
     import fcntl
 
-    prepared = mode.startswith("zero_")
+    prepared = mode.startswith(("zero_", "loss15_", "loss25_"))
+    profile = ("loss-15-80ms-100m" if mode.startswith("loss15_")
+               else "loss-25-80ms-100m" if mode.startswith("loss25_")
+               else "loss-0-80ms-100m")
     qdisc_output = ""
-    with setup.seeded_arm(legs, "loss-0-80ms-100m", 36053030) as qdisc, ExitStack() as descriptors, ExitStack() as diagnostic:
+    with setup.seeded_arm(legs, profile, 36053030) as qdisc, ExitStack() as descriptors, ExitStack() as diagnostic:
         bundles = [receive_udp(i, prefix, descriptors, prepared)
                    for i, (prefix, _) in enumerate(legs)]
         rows0 = qdisc.before()
@@ -263,7 +270,14 @@ def run(binary, mode, trace_queue=False, trace_pacing=False, window_cap=False, s
         end = re.search(r"^C5_VETH_WINDOW tick=250 t_ns=(\d+) submitted=\d+ verified=(\d+)$", output, re.M)
         require(start and end and "C5_NATIVE_CANDIDATE samples=251" in output, "no valid calibration candidate")
         ns, n = (int(end[i]) - int(start[i]) for i in (1, 2))
-        require(ns >= 15_000_000_000 and n * 8_000_000_000 >= 85_000_000 * ns,
+        require(ns >= 15_000_000_000, "invalid warm measurement window")
+        if mode.startswith(("loss15_", "loss25_")):
+            mbps = n * 8e-6 / (ns * 1e-9)
+            print(f"C5_VETH_LOSS_MEASURED mode={mode} bytes={n} ns={ns} mbps={mbps:.6f} "
+                  f"work_elapsed_ns={elapsed} echo_elapsed_ns={echo_elapsed} prepared=true gate=NOT_EVALUATED",
+                  flush=True)
+            return
+        require(n * 8_000_000_000 >= 85_000_000 * ns,
                 "0% capacity screen below 85 Mbps or invalid window")
         status = "DIAGNOSTIC" if trace_queue or trace_pacing else "PASS"
         print(f"C5_VETH_ZERO_CALIBRATION={status} mode={mode} bytes={n} ns={ns} "
@@ -274,7 +288,10 @@ if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] in {"--socket", "--socket-prepared"} and sys.argv[2] in {"0", "1"}:
         udp_endpoint(int(sys.argv[2]), int(sys.argv[3]), sys.argv[1] == "--socket-prepared")
     elif (len(sys.argv) == 3 and sys.argv[2] in {
-        "raw", "split", "zero_raw_cubic", "zero_split_cubic", "zero_raw_bbr", "zero_split_bbr", "zero_direct_cubic",
+        "raw", "split",
+        "zero_raw_cubic", "zero_split_cubic", "zero_raw_bbr", "zero_split_bbr", "zero_direct_cubic",
+        "loss15_raw_cubic", "loss15_split_cubic", "loss15_raw_bbr", "loss15_split_bbr",
+        "loss25_raw_cubic", "loss25_split_cubic", "loss25_raw_bbr", "loss25_split_bbr",
     }) or (len(sys.argv) == 4 and tuple(sys.argv[2:]) in {
         ("zero_raw_cubic", "--trace-queue"),
         ("zero_raw_cubic", "--trace-pacing"),
@@ -305,4 +322,4 @@ if __name__ == "__main__":
             raise SystemExit(1) from exc
     else:
         raise SystemExit("unshare --net --mount --propagation private -- python3 -I "
-                         "kernel_veth.py BINARY raw|split|zero_raw_cubic|zero_split_cubic|zero_raw_bbr|zero_split_bbr|zero_direct_cubic")
+                         "kernel_veth.py BINARY raw|split|zero_raw_cubic|zero_split_cubic|zero_raw_bbr|zero_split_bbr|zero_direct_cubic|loss15_*|loss25_*")

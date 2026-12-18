@@ -64,6 +64,20 @@ class SeededQdiscTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(RuntimeError, reason):
                         reconcile("zero_direct_cubic", output, rows(), after)
+        # Lossy native arms allow conserved forward drops but still reject reverse drops.
+        output_conserved = ("C5_VETH_UDP side=0 sent_packets=2 sent_bytes=20 recv_packets=1 "
+                            "recv_bytes=10 invalid=0\n"
+                            "C5_VETH_UDP side=1 sent_packets=1 sent_bytes=10 recv_packets=1 recv_bytes=10 invalid=0")
+        with redirect_stdout(io.StringIO()):
+            reconcile("loss15_split_bbr", output_conserved, rows(), after)
+        rev_drop = rows(packets=1, bytes=52)
+        rev_drop[1]["drops"] = 1
+        output_rev_drop = ("C5_VETH_UDP side=0 sent_packets=1 sent_bytes=10 recv_packets=1 "
+                           "recv_bytes=10 invalid=0\n"
+                           "C5_VETH_UDP side=1 sent_packets=2 sent_bytes=20 recv_packets=1 recv_bytes=10 invalid=0")
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(
+                RuntimeError, "configured_zero_loss_but_qdisc_dropped"):
+            reconcile("loss15_split_bbr", output_rev_drop, rows(), rev_drop)
 
     def test_direct_diagnostic_requires_both_ends_and_matching_bytes(self):
         script = Path(__file__).resolve().parents[1] / "proxy/c5_lab/kernel_veth.py"
