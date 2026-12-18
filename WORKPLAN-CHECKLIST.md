@@ -2,7 +2,7 @@
 
 截至 2026-12-18，Gate 1 的契约和 Mock 集成已落地。**Gate 2 未通过**。Linux 客户端已有只采集计数和代际的[隔离 TUN 诊断命令](docs/benchmarks/reports/p2-tun.md)，尚非完整 Daemon；中继已有[固定对端回环 UDP 入口](apps/ara-relayd/README.md)，尚未开放公网监听。勾选只覆盖该行所列范围。
 
-[abf1af9 的 CI](https://github.com/srf-27/ara/actions/runs/50199718622) 三项均通过；后续提交按各自 SHA 核验。硬件与手动门禁不因 CI 通过而放行。
+[30f028e 的 CI](https://github.com/srf-27/ara/actions/runs/50201344059) 三项均通过；后续提交按各自 SHA 核验。硬件与手动门禁不因 CI 通过而放行。
 
 ## 已交付
 
@@ -33,7 +33,7 @@ Windows release，回环模拟，四组 0% 校准全部通过。以下为 15 秒
 
 ## 并行工作
 
-- [ ] S4-1　[三物理域 HA/DCS](deploy/control/three-domain-acceptance.md)的主库崩溃与主域分区由 Patroni 自动升主，三库找回全部 573 笔已确认探针写入。单对端回环 `--prearranged-profile` 已用 PostgreSQL 与实际二进制验证：C1/TLS 健康请求通过，等版本重启被持久高水位拒绝。同一授权房间快照绑定的本机 QUIC 文件流贯穿控制进程退出与同地址重启：两次独立验证均在无控制进程期间交付 12×64 KiB，全文件 12 MiB 校验通过。非开发模式的 `/readyz` 仍为 503；生产多入口、首次入网、IP/TUN 及跨物理域数据面连续性未通过。
+- [ ] S4-1　[三物理域 HA/DCS](deploy/control/three-domain-acceptance.md)的主库崩溃与主域分区由 Patroni 自动升主，三库找回全部 573 笔已确认探针写入。单对端回环 `--prearranged-profile` 已用 PostgreSQL 与实际二进制验证：C1/TLS 健康请求通过，等版本重启被持久高水位拒绝。同一授权房间快照绑定的本机 QUIC 文件流贯穿控制进程退出与同地址重启：两次独立验证均在无控制进程期间交付 12×64 KiB，全文件 12 MiB 校验通过。同一签名房间上的本机原生 Linux TUN/双向 UDP 独立故障用例也已复跑：故障前、确认无控制进程期间、同地址认证恢复后各 16/16 包；48 个 IP 及应用载荷均校验，未混用两机时钟。这不是容器或三物理域的端到端验收。非开发模式的 `/readyz` 仍为 503，生产多入口、首次入网和跨域数据面故障连续性未通过。
 - [ ] S5-1　恢复协调器和事件水位已合入。Windows IP Helper 两轮实读各 68 条路由，涉及 10 个接口。读表没有证明 Wintun 归属，睡眠、换网、删除托管路由后 ≤5 秒恢复尚未测。
 - [ ] S5-2　[文件传输契约与限制](docs/contracts/contract-06-transfer.md)。Windows↔同机 WSL2 两次认证 QUIC 连接复用 1 MiB，仅补发 19 B。独立进程强杀后重开暂存文件也通过，不是断电或跨物理主机。单个 16 MiB 文件的独立双进程专用夹具实测 8 条持久流，一路未授信时另七路先落盘 15 块，再完整回读对哈希。生产条带协商、条带崩溃恢复、端到端文件授权、无 GUI CLI 及广域性能仍未验。
 
