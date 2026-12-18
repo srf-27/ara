@@ -15,7 +15,7 @@
 
 | 项目 | 已有实现与实测 | 剩余验收 |
 | --- | --- | --- |
-| S2-2 | [TCP 台架](bench/proxy/README.md)与[最新 Raw / Split 矩阵](docs/benchmarks/reports/gate-2.md)。0% 校准 4/4；弱网 48 个测量臂中 22 个有效，15% 和 25% 全部 24 项比较均因至少一臂无效而无法判定。 | 同条件下 15% ≥40 Mbps、25% ≥20 Mbps 且优于 Raw。另有[真实 Linux TCP/TUN 的首组诊断配对](docs/benchmarks/reports/gate-2-linux-admission.md)：私有预配套接字、双向软件随机丢包 15%，Raw 0.044924 / Split 58.235333 Mbps。该组不是规范的非对称 netem，未通过正式门禁。 |
+| S2-2 | [TCP 台架](bench/proxy/README.md)与[最新 Raw / Split 矩阵](docs/benchmarks/reports/gate-2.md)。0% 校准 4/4；弱网 48 个测量臂中 22 个有效，15% 和 25% 全部 24 项比较均因至少一臂无效而无法判定。 | 同条件下 15% ≥40 Mbps、25% ≥20 Mbps 且优于 Raw。另有[真实 Linux TCP/TUN 的首组诊断配对](docs/benchmarks/reports/gate-2-linux-admission.md)：私有预配套接字、双向软件随机丢包 15%，Raw 0.044924 / Split 58.235333 Mbps。该组不是规范的非对称 netem。[双 veth 低载校准](bench/harness/calibrate_c5_native.py)另验 160 发、135 收、正向丢 25、反向丢 0、均值 RTT 79.350 ms，未运行吞吐或通过正式门禁。 |
 | S2-3A | 固定绑定的单跳 Relay 已由真实进程完成三套接字回环；源与目的地址族不匹配时在报告就绪前拒绝启动。 | 8 核、10 GbE 上 ≥7 Gbps 和 ≥100 万 PPS。 |
 | S2-3B | [两台 Linux VM 的原始记录复算](docs/benchmarks/reports/p2-mixed.md)：独立丢包副本臂最终各丢 1/360；20 ms 截止未达改善仅 17.86% / −33.80%，未达 70%。 | 混合流量验收仍未通过；隔离 veth 与物理 WAN 分开。 |
 | S2-4 | [Linux TUN 原生隔离实测](docs/benchmarks/reports/p2-tun.md)：两代设备重开成功；WSL2 和两台 Linux VM 各自的内核往返校验每样本 32,768 包。对照要求实际 offload 与请求一致且每队列均处理过包。 | Wintun、跨物理 1 GbE ≥850 Mbps、等吞吐 CPU 及字面零字节 EOF 未验。 |
@@ -33,9 +33,9 @@ Windows release，回环模拟，四组 0% 校准全部通过。以下为 15 秒
 
 ## 并行工作
 
-- [ ] S4-1　[三物理域 HA/DCS](deploy/control/three-domain-acceptance.md)的主库崩溃与主域分区由 Patroni 自动升主，三库找回全部 573 笔已确认探针写入。单对端回环 `--prearranged-profile` 已用 PostgreSQL 与实际二进制验证：C1/TLS 健康请求通过，等版本重启被持久高水位拒绝。同一授权房间快照绑定的本机 QUIC 文件流贯穿控制进程退出与同地址重启：两次独立验证均在无控制进程期间交付 12×64 KiB，全文件 12 MiB 校验通过。同一签名房间上的本机原生 Linux TUN/双向 UDP 独立故障用例也已复跑：故障前、确认无控制进程期间、同地址认证恢复后各 16/16 包；48 个 IP 及应用载荷均校验，未混用两机时钟。这不是容器或三物理域的端到端验收。非开发模式的 `/readyz` 仍为 503，生产多入口、首次入网和跨域数据面故障连续性未通过。
+- [ ] S4-1　[三物理域 HA/DCS](deploy/control/three-domain-acceptance.md)的主库崩溃与主域分区由 Patroni 自动升主，三库找回全部 573 笔已确认探针写入。单对端回环 `--prearranged-profile` 已用 PostgreSQL 与实际二进制验证：C1/TLS 健康请求通过，等版本重启被持久高水位拒绝。同一授权房间快照绑定的本机 QUIC 文件流贯穿控制进程退出与同地址重启：两次独立验证均在无控制进程期间交付 12×64 KiB，全文件 12 MiB 校验通过。同一签名房间上的本机原生 Linux TUN/双向 UDP 独立故障用例也已复跑：故障前、确认无控制进程期间、同地址认证恢复后各 16/16 包；48 个 IP 及应用载荷均校验，未混用两机时钟。另在[本地真实控制容器停启](deploy/control/local-continuity.md)用例中，两次独立执行均由原始校验器验得停前 / 确认退出期间 / 恢复后各 4 包；每次都是同一容器重启、同一认证数据连接、12 个独立 IP 摘要。两次无控制容器进程的确认窗口分别为 116.299 和 137.797 ms。这不是三物理域端到端验收。非开发模式的 `/readyz` 仍为 503，生产多入口、首次入网和跨域数据面故障连续性未通过。
 - [ ] S5-1　恢复协调器和事件水位已合入。Windows IP Helper 两轮实读各 68 条路由，涉及 10 个接口。读表没有证明 Wintun 归属，睡眠、换网、删除托管路由后 ≤5 秒恢复尚未测。
-- [ ] S5-2　[文件传输契约与限制](docs/contracts/contract-06-transfer.md)。Windows↔同机 WSL2 两次认证 QUIC 连接复用 1 MiB，仅补发 19 B。独立进程强杀后重开暂存文件也通过，不是断电或跨物理主机。单个 16 MiB 文件的独立双进程专用夹具实测 8 条持久流，一路未授信时另七路先落盘 15 块，再完整回读对哈希。生产条带协商、条带崩溃恢复、端到端文件授权、无 GUI CLI 及广域性能仍未验。
+- [ ] S5-2　[文件传输契约与限制](docs/contracts/contract-06-transfer.md)。Windows↔同机 WSL2 两次认证 QUIC 连接复用 1 MiB；恢复时遇到零授信或不够一块的授信会先等候，在补足后仅发送缺少的 19 B。独立进程强杀后重开暂存文件也通过，不是断电或跨物理主机。单个 16 MiB 文件的独立双进程专用夹具实测 8 条持久流，一路未授信时另七路先落盘 15 块，再完整回读对哈希。生产条带协商、条带崩溃恢复、端到端文件授权、无 GUI CLI 及广域性能仍未验。
 
 ### 复测 Windows 与 WSL2 文件传输
 
