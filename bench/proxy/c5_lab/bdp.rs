@@ -44,18 +44,27 @@ enum Trial {
     Offsets,
     Stream,
     StreamCredit,
+    CubicDrain,
     Screen {
         seed: u64,
         pct: u64,
+        group: u64,
         mode: weak::Mode,
     },
 }
 
 impl Trial {
+    fn group(self) -> u64 {
+        match self {
+            Self::Screen { group, .. } => group,
+            _ => 1,
+        }
+    }
+
     fn network(self) -> (u64, u64) {
         match self {
             Self::Screen { seed, pct, .. } => (seed, pct),
-            Self::Offsets | Self::Stream | Self::StreamCredit => (36053030, 15),
+            Self::Offsets | Self::Stream | Self::StreamCredit | Self::CubicDrain => (36053030, 15),
             Self::Plain | Self::Observed | Self::Polls => (link::SEED, 0),
         }
     }
@@ -66,6 +75,7 @@ impl Trial {
             Self::Offsets
                 | Self::Stream
                 | Self::StreamCredit
+                | Self::CubicDrain
                 | Self::Screen {
                     mode: weak::Mode::Buffered,
                     ..
@@ -78,7 +88,13 @@ impl Trial {
     }
 
     fn configure_credit(self, endpoint: usize, cfg: &mut quinn::TransportConfig) {
-        if self == Self::StreamCredit && endpoint == 1 {
+        if matches!(self, Self::Screen { .. }) {
+            // Allow reordering over several RTTs while reducing Quinn's default 10 MB send budget.
+            let window = (4 * BDP) as u32;
+            cfg.stream_receive_window(window.into())
+                .receive_window(window.into())
+                .send_window(window.into());
+        } else if self == Self::StreamCredit && endpoint == 1 {
             cfg.stream_receive_window(2_500_000u32.into());
         }
     }
@@ -90,6 +106,7 @@ impl Trial {
             Self::Offsets => "C5_OFFSET_DIAG_09",
             Self::Stream => "C5_STREAM_DIAG_10",
             Self::StreamCredit => "C5_STREAM_CREDIT_DIAG_11",
+            Self::CubicDrain => "C5_CUBIC_DRAIN",
             Self::Observed => "C5_UDP_DIAG_02",
             Self::Plain => "C5_BDP_DIAG_01",
         }
@@ -133,6 +150,7 @@ pub(super) struct Counts {
 
 pub(super) struct Meter {
     pub ring: usize,
+    pub write_limit: Cell<usize>,
     pub counts: Cell<Counts>,
     pub offset: Option<offset::Probe>,
     pub expected_stream: Option<quinn::StreamId>,
@@ -147,6 +165,7 @@ impl Side {
     fn new() -> Self {
         let meter = |ring| Meter {
             ring,
+            write_limit: Cell::new(ring),
             counts: Cell::default(),
             offset: None,
             expected_stream: None,
@@ -420,7 +439,22 @@ async fn measure(
     tokio::pin!(traffic);
     let mut on_time = true;
     let step = Duration::from_millis(STEP_MS);
-    trace.push(sample(c, &sides, &work, ledger));
+    let snapshot = || {
+        let row = sample(c, &sides, &work, ledger);
+        if matches!(trial, Trial::Screen { .. }) {
+            for (i, side) in sides.iter().enumerate() {
+                let cwnd = row.paths[i][3];
+                // Keep enough whole chunks available to fill cwnd and avoid app-limited startup.
+                side.host
+                    .write_limit
+                    .set((cwnd + CHUNK as u64).min(HOST as u64) as usize);
+                // Bound unsent stream data by the actual path, including during slow start.
+                c[i].set_send_window((2 * cwnd).clamp(CHUNK as u64, (4 * BDP) as u64));
+            }
+        }
+        row
+    };
+    trace.push(snapshot());
     for ticks in [COLD, WARM] {
         let start = trace.last().unwrap().at;
         for i in 1..=ticks {
@@ -430,14 +464,35 @@ async fn measure(
                 _ = sleep_until(due.into()) => {}
                 done = &mut traffic => { done?; return Err(gone("premature completion")); }
             }
-            let row = sample(c, &sides, &work, ledger);
+            let row = snapshot();
             on_time &= row.at >= due && row.at < due + step;
             trace.push(row);
         }
     }
     work.stop.set(true);
-    traffic.await?;
-    let strict_ledger = offsets || matches!(trial, Trial::Screen { .. } | Trial::Polls);
+    if trial == Trial::CubicDrain {
+        let mut next = Instant::now();
+        loop {
+            tokio::select! {
+                done = &mut traffic => { done?; break; }
+                _ = sleep_until(next.into()) => {
+                    // Extra drain diagnostics are not timed ledger samples.
+                    let row = sample(c, &sides, &work, None);
+                    println!("cubic_drain elapsed_ms={} submitted={} verified={} paths={:?} legs={:?}",
+                        row.at.duration_since(trace.last().unwrap().at).as_millis(),
+                        row.offered, row.delivered, row.paths, row.legs);
+                    next = row.at + Duration::from_secs(1);
+                }
+            }
+        }
+    } else {
+        traffic.await?;
+    }
+    let strict_ledger = offsets
+        || matches!(
+            trial,
+            Trial::Screen { .. } | Trial::Polls | Trial::CubicDrain
+        );
     let socket_cut = if let Some(l) = ledger.filter(|_| strict_ledger) {
         l.settle_socket_cut(rtt).await
     } else {
@@ -517,11 +572,19 @@ async fn link_run<T>(
         l.set_hop(dst);
     }
     let (seed, pct) = trial.network();
-    let hop = link::forward_observed(socket, ends, pct, 1, seed, state, |i, stage, len| {
-        if let Some(l) = ledger {
-            l.observe(i, stage, len);
-        }
-    });
+    let hop = link::forward_observed(
+        socket,
+        ends,
+        pct,
+        trial.group(),
+        seed,
+        state,
+        |i, stage, len| {
+            if let Some(l) = ledger {
+                l.observe(i, stage, len);
+            }
+        },
+    );
     tokio::pin!(hop);
     let session = async {
         let bound = pair.bind(&eps, dst, 0, 1, [1, 1]).await;
@@ -617,6 +680,13 @@ fn bbr_stream_credit() {
     single(Trial::StreamCredit);
 }
 
+#[test]
+#[ignore = "release-only Split CUBIC drain probe, not a throughput acceptance arm"]
+fn cubic_drain() {
+    assert!(!cfg!(debug_assertions), "release only");
+    attempt(ARMS[1], Trial::CubicDrain).expect("invalid Split CUBIC drain probe");
+}
+
 fn single(trial: Trial) {
     if cfg!(debug_assertions) {
         panic!("release only");
@@ -668,7 +738,8 @@ fn attempt(arm: Arm, trial: Trial) -> weak::Row {
         weak::floor(pct)
     };
     println!(
-        "{tag} start {arm:?} loss_pct={pct} model_bps={MODEL_BPS} bdp={BDP} host_ring={HOST} proxy_ring={PROXY} floor_bps={floor} seed={seed} group=1"
+        "{tag} start {arm:?} loss_pct={pct} model_bps={MODEL_BPS} bdp={BDP} host_ring={HOST} proxy_ring={PROXY} floor_bps={floor} seed={seed} group={}",
+        trial.group()
     );
     // Only completed snapshots survive an aborted arm. Never reuse its runtime or sockets.
     let mut trace = Vec::with_capacity(1 + COLD + WARM);
@@ -680,7 +751,9 @@ fn attempt(arm: Arm, trial: Trial) -> weak::Row {
             l.tape = Some(stream::Tape::new());
             Some(l)
         }
-        Trial::Screen { .. } | Trial::Observed | Trial::Offsets => Some(udp::Ledger::new()),
+        Trial::Screen { .. } | Trial::Observed | Trial::Offsets | Trial::CubicDrain => {
+            Some(udp::Ledger::new())
+        }
     };
     // A cooperative timer can lose a race with a long, successful last poll.
     let started = Instant::now();
@@ -841,7 +914,7 @@ mod bulk_tests {
 }
 
 #[test]
-fn only_credit_diagnostic_changes_the_receiving_endpoint_stream_window() {
+fn screen_bounds_both_directions_and_credit_diagnostic_changes_only_the_receiver() {
     // Pinned Quinn exposes the private window fields via Debug, not getters.
     let config = |trial: Trial, i| {
         let mut cfg = quinn::TransportConfig::default();
@@ -854,6 +927,11 @@ fn only_credit_diagnostic_changes_the_receiving_endpoint_stream_window() {
     assert_eq!(default, format!("{expected:?}"));
     expected.stream_receive_window(2_500_000u32.into());
     let doubled = format!("{expected:?}");
+    expected
+        .stream_receive_window(4_000_000u32.into())
+        .receive_window(4_000_000u32.into())
+        .send_window(4_000_000);
+    let screen = format!("{expected:?}");
     assert_ne!(default, doubled);
     for i in [0, 1] {
         for trial in [
@@ -869,9 +947,10 @@ fn only_credit_diagnostic_changes_the_receiving_endpoint_stream_window() {
             let trial = Trial::Screen {
                 seed: 36053030,
                 pct: 15,
+                group: 1,
                 mode,
             };
-            assert_eq!(config(trial, i), default);
+            assert_eq!(config(trial, i), screen);
         }
     }
     let trial = Trial::StreamCredit;

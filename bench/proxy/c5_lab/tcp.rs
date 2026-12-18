@@ -1,4 +1,6 @@
 //! Local smoltcp endpoint, used unchanged for both application hosts and proxy legs.
+#[path = "tcp_trace.rs"]
+pub(super) mod trace;
 use super::{CHUNK, Mail, gone};
 use ara_proto::{ErrorCode, FlowId, IpPacket, TrafficClass};
 use ara_proxy::{TcpDisposition, TcpSplitIngress};
@@ -90,7 +92,8 @@ impl Device for Port {
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
-        caps.max_transmission_unit = MTU;
+        // Even after a PMTU fallback, a full TCP segment must fit one C1 DATAGRAM.
+        caps.max_transmission_unit = 1162 - ara_proto::OverlayHeader::LEN;
         caps
     }
 
@@ -109,7 +112,28 @@ struct Stack {
     iface: Interface,
     sockets: SocketSet<'static>,
     handle: SocketHandle,
+    trace: Option<trace::Trace>,
     deadline: Option<Instant>,
+}
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        if let Some(trace) = &self.trace {
+            eprintln!("inner_tcp {trace:?}");
+        }
+        // Normally the driver removes the socket. A cancelled arm must retain its last state.
+        if let Some((_, smoltcp::socket::Socket::Tcp(socket))) = self.sockets.iter().next() {
+            eprintln!(
+                "tcp_unreleased local={:?} remote={:?} state={:?} send_queue={} recv_queue={} pending_ip={}",
+                socket.local_endpoint(),
+                socket.remote_endpoint(),
+                socket.state(),
+                socket.send_queue(),
+                socket.recv_queue(),
+                self.port.tx.is_some()
+            );
+        }
+    }
 }
 
 impl Stack {
@@ -138,6 +162,7 @@ impl Stack {
             iface,
             sockets,
             handle,
+            trace: trace::Trace::new(local),
             deadline: Some(start),
         }
     }
@@ -149,6 +174,9 @@ impl Stack {
     fn input(&mut self, payload: Bytes, now: Instant) -> Result<(), ErrorCode> {
         if self.port.tx.is_some() {
             return Err(ErrorCode::Busy);
+        }
+        if let Some(trace) = &mut self.trace {
+            trace.incoming(&payload, now.duration_since(self.start));
         }
         self.port.rx = Some(payload);
         self.iface
@@ -166,6 +194,9 @@ impl Stack {
                 .poll_egress(tick, &mut self.port, &mut self.sockets);
         }
         let out = self.port.tx.take();
+        if let (Some(trace), Some(p)) = (&mut self.trace, &out) {
+            trace.outgoing(&p.payload, now.duration_since(self.start));
+        }
         self.deadline = if out.is_some() {
             Some(now)
         } else {
@@ -298,7 +329,8 @@ async fn drive_on(
                     socket.state(),
                     State::CloseWait | State::Closing | State::LastAck | State::TimeWait
                 ));
-        let can_write = socket.can_send() && socket.send_capacity() - socket.send_queue() >= CHUNK;
+        let limit = meter.map_or(socket.send_capacity(), |m| m.write_limit.get());
+        let can_write = socket.can_send() && socket.send_queue() + CHUNK <= limit;
         let blocked = meter.map(|m| {
             let mut counts = m.counts.get();
             counts.rx_high = counts.rx_high.max(socket.recv_queue());
@@ -374,6 +406,20 @@ async fn drive_on(
             m.counts.set(counts);
         }
     }
+}
+
+#[test]
+fn full_segment_needs_no_reassembly_at_the_quic_floor() {
+    let mtu = Port::default().capabilities().max_transmission_unit;
+    let frames = crate::fragments::encode(&packet(vec![0; mtu].into()), 1, 1162);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].len(), 1162);
+    assert!(
+        ara_proto::OverlayHeader::decode_packet(&frames[0])
+            .unwrap()
+            .1
+            .is_none()
+    );
 }
 
 #[test]
