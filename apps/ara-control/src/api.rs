@@ -41,6 +41,7 @@ const MAX_CONTROL_BODY_BYTES: usize = 64 * 1024;
 const LIMITER_HOUSEKEEPING_INTERVAL: u64 = 1_024;
 const MAX_RATE_LIMIT_KEYS: usize = 65_536;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const SESSION_READY_PATH: &str = "/v1/session/ready";
 
 #[derive(Debug, Clone)]
 pub struct RateLimitConfig {
@@ -214,6 +215,7 @@ pub fn build_router(state: ControlState) -> Router {
     let v1_routes = Router::new()
         .route("/v1/devices", post(register_device))
         .route("/v1/rooms", post(create_room))
+        .route(SESSION_READY_PATH, get(session_ready))
         .route("/v1/rooms/{network_id}/snapshots", post(publish_snapshot))
         .route(
             "/v1/rooms/{network_id}/snapshots/latest",
@@ -251,6 +253,7 @@ pub fn build_router(state: ControlState) -> Router {
         .layer(DefaultBodyLimit::max(MAX_CONTROL_BODY_BYTES))
         .layer(middleware::from_fn(timeout_middleware))
         .layer(middleware::from_fn(metrics_middleware))
+        .layer(middleware::from_fn(session_no_store))
         .with_state(state)
 }
 
@@ -470,6 +473,44 @@ async fn readyz(State(state): State<ControlState>) -> Result<impl IntoResponse, 
         status: "ready",
         region: state.inner.region.clone(),
     }))
+}
+
+/// This is a peer-scoped diagnostic, not the public /readyz or a write probe.
+async fn session_ready(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+) -> Result<impl IntoResponse, ControlError> {
+    let unavailable = || {
+        ControlError::busy(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "session readiness unavailable",
+        )
+    };
+    let (Some(connection), Store::Postgres(pg)) = (&credentials.connection, state.store()) else {
+        return Err(unavailable());
+    };
+    if !connection.has_durable_floor_in(pg) {
+        return Err(unavailable());
+    }
+    authenticate_caller(&state, &credentials).await?;
+    pg.health_check().await.map_err(|_| unavailable())?;
+    // Recheck expiry, membership and the durable floor after waiting for the DB.
+    connection
+        .current()
+        .await
+        .map_err(ControlError::from_proto)?;
+    Ok(Json(serde_json::json!({"status":"session-ready"})))
+}
+
+pub(crate) async fn session_no_store(request: Request, next: Next) -> Response {
+    let session_probe = request.uri().path() == SESSION_READY_PATH;
+    let mut response = next.run(request).await;
+    if session_probe {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
 }
 
 async fn scrape_metrics(State(state): State<ControlState>) -> Response {

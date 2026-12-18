@@ -28,11 +28,19 @@ pub(crate) type Reply<'a> =
     std::pin::Pin<Box<dyn Future<Output = Result<Floor, ErrorCode>> + Send + 'a>>;
 
 pub(crate) trait SignedFloor: Send + Sync {
+    fn backed_by(&self, _pg: &PgStore) -> bool {
+        false
+    }
+
     fn apply<'a>(&'a self, authority: PeerId, network_id: [u8; 16], op: Operation<'a>)
     -> Reply<'a>;
 }
 
 impl SignedFloor for PgStore {
+    fn backed_by(&self, pg: &PgStore) -> bool {
+        self.same_store(pg)
+    }
+
     fn apply<'a>(
         &'a self,
         authority: PeerId,

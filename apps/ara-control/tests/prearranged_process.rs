@@ -173,27 +173,65 @@ async fn binary_serves_prearranged_tls_with_durable_floor() {
     let start = |cmd: &mut Command| start_profile(cmd, &pins);
     let mut proc = start(&mut cmd);
     let addr = listener(&mut proc);
-    tokio::time::timeout(Duration::from_secs(6), async {
-        let mut tls = connect(
-            TcpStream::connect(addr).await.unwrap(),
-            &client,
-            &client_trust,
-            Agreement {
-                context: ctx,
-                remote_cert: server.tls_identity().unwrap().0,
-            },
+    // Pre-enrolled synthetic fixture only: the diagnostic does not enroll peers or write.
+    let token = pg
+        .register_device(
+            client.peer_id(),
+            "readiness fixture",
+            None,
+            authority.peer_id(),
+            &[5; 32],
+            system_clock()(),
         )
         .await
-        .unwrap();
-        tls.write_all(b"GET /healthz HTTP/1.1\r\nHost: peer.ara\r\nConnection: close\r\n\r\n")
+        .unwrap()
+        .auth_token;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        for (path, bearer, expected) in [
+            ("/healthz", None, 200),
+            ("/readyz", Some(token.as_str()), 503),
+            ("/v1/session/ready", None, 401),
+            (
+                "/v1/session/ready",
+                Some("00000000000000000000000000000000"),
+                401,
+            ),
+            ("/v1/session/ready", Some(token.as_str()), 200),
+        ] {
+            let mut tls = connect(
+                TcpStream::connect(addr).await.unwrap(),
+                &client,
+                &client_trust,
+                Agreement {
+                    context: ctx,
+                    remote_cert: server.tls_identity().unwrap().0,
+                },
+            )
             .await
             .unwrap();
-        let mut response = Vec::new();
-        tls.take(8192).read_to_end(&mut response).await.unwrap();
-        assert!(
-            response.starts_with(b"HTTP/1.1 200 "),
-            "missing authenticated health response"
-        );
+            let authorization =
+                bearer.map_or_else(String::new, |b| format!("Authorization: Bearer {b}\r\n"));
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: peer.ara\r\n{authorization}Connection: close\r\n\r\n"
+            );
+
+            tls.write_all(req.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            tls.take(8192).read_to_end(&mut response).await.unwrap();
+            assert!(
+                response.starts_with(format!("HTTP/1.1 {expected} ").as_bytes()),
+                "{path}"
+            );
+            if path == "/v1/session/ready" && expected == 200 {
+                let rendered = String::from_utf8(response).unwrap();
+                let (head, body) = rendered.split_once("\r\n\r\n").unwrap();
+                assert!(
+                    head.lines()
+                        .any(|line| line.eq_ignore_ascii_case("cache-control: no-store"))
+                );
+                assert_eq!(body, r#"{"status":"session-ready"}"#);
+            }
+        }
     })
     .await
     .unwrap();

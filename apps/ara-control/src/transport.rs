@@ -533,6 +533,10 @@ impl Connection {
         self.peer.peer_id()
     }
 
+    pub(crate) fn has_durable_floor_in(&self, pg: &PgStore) -> bool {
+        matches!(&self.trust.source, Source::Durable { store, .. } if store.backed_by(pg))
+    }
+
     pub(crate) async fn current(&self) -> Result<PeerId, ErrorCode> {
         self.trust.authorize(self.peer.context()).await?;
         Ok(self.peer.peer_id())
@@ -672,6 +676,8 @@ pub async fn serve_bound(
     };
     let app = build_router(state)
         .layer(middleware::from_fn(require_live_connection))
+        // Apply even when the transport rejects the session before routing.
+        .layer(middleware::from_fn(crate::api::session_no_store))
         .into_make_service_with_connect_info::<Connection>();
     axum::serve(incoming, app)
         .with_graceful_shutdown(stop.cancelled_owned())
