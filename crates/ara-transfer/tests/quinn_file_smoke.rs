@@ -3,20 +3,20 @@
 //! messages and exporter confirmations travel over distinct real QUIC streams.
 #[path = "quinn_file_smoke/resume.rs"]
 mod resume;
-use ara_core::{MockSession, StreamPurpose};
+use ara_core::{PeerSessionHandle, StreamPurpose};
 use ara_identity::{BindContext, DeviceKey, SnapshotVerifier};
 use ara_proto::{
     ErrorCode, Message, PathId, PeerId, SessionId,
-    control::{Control, ControlMessage, Member, NetworkSnapshot, SignedSnapshot},
+    control::{Member, NetworkSnapshot, SignedSnapshot},
     file::{BLOCK_SIZE, Block, File, FileMessage, Offer},
 };
 use ara_transfer::{
     TransferEngine, TransferEvent, TransferRequest, read_file_frame, receive_to_staging,
     write_file_frame,
 };
-use ara_transport::QuinnSession;
+use ara_transport::{BoundQuinnSession, QuinnSession};
 use quinn::{
-    Endpoint, RecvStream, SendStream,
+    Endpoint, RecvStream,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
 };
 use rustls::{
@@ -33,7 +33,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     time::{sleep, timeout},
 };
 
@@ -208,10 +208,10 @@ fn allowed(trust: &SnapshotVerifier, id: PeerId) -> bool {
 async fn bind(
     dir: &Path,
     key: &DeviceKey,
-    session: &QuinnSession,
+    session: QuinnSession,
     trust: &SnapshotVerifier,
     server: bool,
-) -> PeerId {
+) -> Arc<BoundQuinnSession> {
     let context = BindContext {
         network_id: [1; 16],
         session_id: SessionId(peer(dir, "authority.id").0[..16].try_into().unwrap()),
@@ -222,44 +222,43 @@ async fn bind(
         server: peer(dir, "server.id"),
         server_epoch: 6,
     };
-    let binding = key.bind(session, context).unwrap();
-    let (mut tx, mut rx) = if server {
-        session.connection().accept_bi().await.unwrap()
-    } else {
-        session.connection().open_bi().await.unwrap()
-    };
-    let bytes = ControlMessage {
-        body: Some(Control::SessionBind(binding.message())),
-    }
-    .encode_to_vec();
-    tx.write_u32(bytes.len() as u32).await.unwrap();
-    tx.write_all(&bytes).await.unwrap();
-    tx.finish().unwrap();
-    let len = rx.read_u32().await.unwrap() as usize;
-    assert!((1..=ControlMessage::MAX_LEN).contains(&len));
-    let bytes = rx.read_to_end(len).await.unwrap();
-    assert_eq!(bytes.len(), len);
-    let Control::SessionBind(msg) = ControlMessage::decode_frame(bytes.into()).unwrap() else {
-        panic!("expected SessionBind");
-    };
-    let remote = binding.verify(&msg, trust, now()).unwrap().peer_id();
+    let address = session.connection().remote_address();
+    let bound = session
+        .authorize(key, context, trust, Duration::from_secs(5))
+        .await
+        .unwrap();
     assert_eq!(
-        remote,
+        bound.peer().peer_id(),
         if server {
-            context.client
+            peer(dir, "client.id")
         } else {
-            context.server
+            peer(dir, "server.id")
         }
     );
     println!(
-        "pid={} TLS1.3 SessionBind verified over QUIC peer={}",
-        std::process::id(),
-        session.connection().remote_address()
+        "pid={} TLS1.3 SessionBind verified over QUIC peer={address}",
+        std::process::id()
     );
-    remote
+    Arc::new(bound)
 }
 
-async fn send(tx: &mut SendStream, id: u64, body: File) {
+fn file_handle(bound: Arc<BoundQuinnSession>, trust: Arc<SnapshotVerifier>) -> PeerSessionHandle {
+    PeerSessionHandle::from_file_quinn(
+        bound,
+        std::num::NonZeroUsize::new(2).unwrap(),
+        move |peer| {
+            let current = trust.current(now())?;
+            current
+                .members
+                .iter()
+                .any(|m| m.peer_id.as_ref() == peer.peer_id().0 && m.allow_files)
+                .then_some(())
+                .ok_or(ErrorCode::Forbidden)
+        },
+    )
+}
+
+async fn send(tx: &mut (impl AsyncWrite + Unpin), id: u64, body: File) {
     write_file_frame(
         tx,
         &FileMessage {
@@ -271,7 +270,7 @@ async fn send(tx: &mut SendStream, id: u64, body: File) {
     .unwrap();
 }
 
-async fn read(rx: &mut RecvStream, id: u64) -> File {
+async fn read(rx: &mut (impl AsyncRead + Unpin), id: u64) -> File {
     let frame = read_file_frame(rx).await.unwrap().unwrap();
     assert_eq!(frame.transfer_id, id);
     frame.body.unwrap()
@@ -316,7 +315,7 @@ fn persist(path: &Path, offer: &Offer, data: &[u8]) -> File {
 // A valid block is held only in RAM. The second credit is the receipt
 // barrier, not a durable checkpoint or a resumable C6 acknowledgement.
 async fn receive_retry(
-    session: &QuinnSession,
+    session: &quinn::Connection,
     trust: &SnapshotVerifier,
     sender: PeerId,
     existing: &Path,
@@ -331,7 +330,7 @@ async fn receive_retry(
     };
     let mut cancelled = None;
     for id in [CANCEL, RETRY] {
-        let (mut tx, mut rx) = session.connection().accept_bi().await.unwrap();
+        let (mut tx, mut rx) = session.accept_bi().await.unwrap();
         let File::Offer(offer) = read(&mut rx, id).await else {
             panic!("expected two-block offer")
         };
@@ -381,7 +380,7 @@ async fn receive_retry(
 }
 
 async fn send_retry(
-    session: &QuinnSession,
+    session: &quinn::Connection,
     trust: &SnapshotVerifier,
     recipient: PeerId,
     source: &Path,
@@ -396,7 +395,7 @@ async fn send_retry(
         let data = bytes::Bytes::from(fs::read(&path).unwrap());
         assert_eq!(&data[..], generated);
         let hash = Sha256::digest(&data);
-        let (mut tx, mut rx) = session.connection().open_bi().await.unwrap();
+        let (mut tx, mut rx) = session.open_bi().await.unwrap();
         send(
             &mut tx,
             id,
@@ -495,13 +494,15 @@ async fn receive(dir: PathBuf, link: Link) {
     assert_eq!(session.connection().remote_address(), expected);
     let mut trust = SnapshotVerifier::new(peer(&dir, "authority.id"), [1; 16], 0).unwrap();
     apply(&dir, &mut trust, "denied");
-    let sender = bind(&dir, &key, &session, &trust, true).await;
+    let connection = session.connection().clone();
+    let bound = bind(&dir, &key, session, &trust, true).await;
+    let sender = bound.peer().peer_id();
     let mut original = None;
     for id in DENY..=OCCUPIED {
         if id == CORRUPT {
             apply(&dir, &mut trust, "allowed");
         }
-        let (mut tx, mut rx) = session.connection().accept_bi().await.unwrap();
+        let (mut rx, mut tx) = bound.accept_stream().await.unwrap().into_inner();
         let File::Offer(offer) = read(&mut rx, id).await else {
             panic!("missing offer")
         };
@@ -544,29 +545,25 @@ async fn receive(dir: PathBuf, link: Link) {
             assert_eq!(Some(after), original);
         }
         send(&mut tx, id, response).await;
-        tx.finish().unwrap();
+        tx.shutdown().await.unwrap();
         if id == DENY {
             assert!(read_file_frame(&mut rx).await.unwrap().is_none());
         }
     }
-    receive_retry(&session, &trust, sender, &output).await;
+    receive_retry(&connection, &trust, sender, &output).await;
     assert!(allowed(&trust, sender));
-    resume::receive(&session, &inbox, sender, true).await;
+    resume::receive(&bound, &inbox, &trust, true).await;
     let incoming = endpoint.accept().await.unwrap();
     assert_eq!(incoming.remote_address(), expected);
     let rebound = QuinnSession::establish(incoming.accept().unwrap())
         .await
         .unwrap();
-    assert_ne!(
-        session.connection().stable_id(),
-        rebound.connection().stable_id()
-    );
-    let peer = bind(&dir, &key, &rebound, &trust, true).await;
-    assert_eq!(peer, sender);
-    assert!(allowed(&trust, peer));
-    resume::receive(&rebound, &inbox, peer, false).await;
+    assert_ne!(connection.stable_id(), rebound.connection().stable_id());
+    let rebound = bind(&dir, &key, rebound, &trust, true).await;
+    assert_eq!(rebound.peer().peer_id(), sender);
+    resume::receive(&rebound, &inbox, &trust, false).await;
     assert!(matches!(
-        rebound.connection().closed().await,
+        rebound.closed().await,
         quinn::ConnectionError::ApplicationClosed(_)
     ));
     endpoint.wait_idle().await;
@@ -651,16 +648,29 @@ async fn sender(run: &mut Run, nonce: u128, authority: DeviceKey, link: Link) {
     .await
     .unwrap();
     assert_eq!(session.connection().remote_address(), remote);
-    let recipient = bind(dir, &key, &session, &trust, false).await;
+    let connection = session.connection().clone();
+    let trust = Arc::new(trust);
+    let bound = bind(dir, &key, session, &trust, false).await;
+    let recipient = bound.peer().peer_id();
     let source = dir.join("outbox");
     fs::create_dir(&source).unwrap();
-    // Only request dispatch is a fixture. Every transfer frame uses the
-    // authenticated QUIC connection to the separate receiver process.
-    let (handle, mut driver) = MockSession::pair(
-        recipient,
-        SessionId(peer(dir, "authority.id").0[..16].try_into().unwrap()),
-        1,
+    let handle = file_handle(bound, trust.clone());
+    assert_eq!(handle.snapshot().peer_id, recipient);
+    let mut events = handle.subscribe();
+    assert_eq!(
+        handle.try_send_ip(&ara_proto::IpPacket {
+            flow_id: ara_proto::FlowId(9),
+            class: ara_proto::TrafficClass::Realtime,
+            payload: bytes::Bytes::from_static(b"not a file stream")
+        }),
+        Err(ErrorCode::NotFound)
     );
+    for purpose in [StreamPurpose::Control, StreamPurpose::TcpSplit] {
+        assert!(matches!(
+            handle.open_stream(purpose).await,
+            Err(ErrorCode::Forbidden)
+        ));
+    }
     let mut engine = TransferEngine::new(1);
     for (id, expected) in [
         (DENY, File::Cancel(ErrorCode::Forbidden as i32)),
@@ -686,17 +696,7 @@ async fn sender(run: &mut Run, nonce: u128, authority: DeviceKey, link: Link) {
             size,
             sha256: hash.into(),
         };
-        let (offered, ()) = tokio::join!(engine.offer(&handle, request), async {
-            let request = driver.streams.recv().await.unwrap();
-            assert_eq!(request.purpose, StreamPurpose::File);
-            let (tx, rx) = session.connection().open_bi().await.unwrap();
-            request
-                .reply
-                .send(Ok(tokio::io::join(Box::new(rx), Box::new(tx))))
-                .ok()
-                .unwrap();
-        });
-        assert_eq!(offered.unwrap(), id);
+        assert_eq!(engine.offer(&handle, request).await.unwrap(), id);
         let mut event = engine.recv_peer_event(id).await.unwrap();
         if id != DENY {
             assert_eq!(event, TransferEvent::Accepted { transfer_id: id });
@@ -729,19 +729,25 @@ async fn sender(run: &mut Run, nonce: u128, authority: DeviceKey, link: Link) {
             hex(&hash)
         );
     }
-    send_retry(&session, &trust, recipient, &source).await;
-    resume::interrupt(&session, &source).await;
+    send_retry(&connection, &trust, recipient, &source).await;
+    resume::interrupt(&handle, &connection, &source).await;
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        ara_core::SessionEvent::Closed(ErrorCode::NotFound)
+    );
     let next = QuinnSession::establish(endpoint.connect_with(config, remote, "peer.ara").unwrap())
         .await
         .unwrap();
-    assert_ne!(
-        session.connection().stable_id(),
-        next.connection().stable_id()
-    );
-    assert_eq!(bind(dir, &key, &next, &trust, false).await, recipient);
-    assert!(allowed(&trust, recipient));
-    resume::finish_source(&next, &source).await;
-    next.connection().close(0u32.into(), b"done");
+    assert_ne!(connection.stable_id(), next.connection().stable_id());
+    let next_connection = next.connection().clone();
+    let bound = bind(dir, &key, next, &trust, false).await;
+    assert_eq!(bound.peer().peer_id(), recipient);
+    let handle = file_handle(bound, trust);
+    resume::finish_source(&handle, &source).await;
+    next_connection.close(0u32.into(), b"done");
     endpoint.wait_idle().await;
     while let Some(child) = run.receiver.as_mut() {
         if let Some(status) = child.try_wait().unwrap() {

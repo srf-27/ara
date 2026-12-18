@@ -1,5 +1,7 @@
 //! Contract 3. Logical peer session and its offline driver.
 
+mod file_quinn;
+
 use ara_proto::{ErrorCode, IpPacket, PathId, PeerId, SessionId};
 use ara_transport::{ReliableStream, TransportKind};
 use std::{
@@ -56,7 +58,7 @@ pub struct StreamRequest {
 
 #[derive(Clone)]
 pub struct PeerSessionHandle {
-    ip: mpsc::Sender<IpPacket>,
+    ip: Option<mpsc::Sender<IpPacket>>,
     streams: mpsc::Sender<StreamRequest>,
     state: watch::Receiver<SessionSnapshot>,
     events: Arc<broadcast::Receiver<SessionEvent>>,
@@ -70,8 +72,39 @@ fn queue_error<T>(err: mpsc::error::TrySendError<T>) -> ErrorCode {
 }
 
 impl PeerSessionHandle {
+    fn with_stream_requests(
+        peer_id: PeerId,
+        session_id: SessionId,
+        ip: Option<mpsc::Sender<IpPacket>>,
+        streams: mpsc::Sender<StreamRequest>,
+        capacity: usize,
+    ) -> (
+        Self,
+        watch::Sender<SessionSnapshot>,
+        broadcast::Sender<SessionEvent>,
+    ) {
+        let (state, snapshot) = watch::channel(SessionSnapshot {
+            peer_id,
+            session_id,
+            paths: Arc::default(),
+        });
+        let (events, receiver) = broadcast::channel(capacity);
+        (
+            Self {
+                ip,
+                streams,
+                state: snapshot,
+                events: Arc::new(receiver),
+            },
+            state,
+            events,
+        )
+    }
+
     pub fn try_send_ip(&self, packet: &IpPacket) -> Result<(), ErrorCode> {
         self.ip
+            .as_ref()
+            .ok_or(ErrorCode::NotFound)?
             .try_reserve()
             .map_err(queue_error)?
             .send(packet.clone());
@@ -110,19 +143,15 @@ impl MockSession {
     ) -> (PeerSessionHandle, Self) {
         let (ip, sent_ip) = mpsc::channel(capacity);
         let (requests, streams) = mpsc::channel(capacity);
-        let (state, snapshot) = watch::channel(SessionSnapshot {
+        let (handle, state, events) = PeerSessionHandle::with_stream_requests(
             peer_id,
             session_id,
-            paths: Arc::default(),
-        });
-        let (events, receiver) = broadcast::channel(capacity);
+            Some(ip),
+            requests,
+            capacity,
+        );
         (
-            PeerSessionHandle {
-                ip,
-                streams: requests,
-                state: snapshot,
-                events: Arc::new(receiver),
-            },
+            handle,
             Self {
                 sent_ip,
                 streams,

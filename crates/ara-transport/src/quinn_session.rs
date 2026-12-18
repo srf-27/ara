@@ -125,6 +125,11 @@ impl QuinnSession {
 }
 
 impl BoundQuinnSession {
+    /// Resolve when this transport closes, even if no application stream is active.
+    pub async fn closed(&self) -> quinn::ConnectionError {
+        self.connection.closed().await
+    }
+
     pub fn peer(&self) -> &AuthenticatedPeer {
         &self.peer
     }
