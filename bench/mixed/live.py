@@ -62,9 +62,11 @@ def summarize(arm, events, step=None):
         result.update(game_stats(rows, arm == "duplicate", END, DRAIN, step, switch_seq))
         if arm == "switch":
             cut, = events[0]["CUT"]
-            recovered = [at for _, path, at in events[1]["RX"] if path == 1]
-            require(END // 2 <= cut < END and all(at >= cut for at in recovered), "invalid cut")
-            result["switch_ns"] = min(recovered) - cut if recovered else None
+            recovered = [(at, seq) for seq, path, at in events[1]["RX"] if path == 1]
+            require(END // 2 <= cut < END and all(at >= cut for at, _ in recovered), "invalid cut")
+            first, seq = min(recovered, default=(None, None))
+            result.update(switch_cut_ns=cut, first_relay_rx_ns=first, first_relay_seq=seq,
+                          switch_ns=None if first is None else first - cut)
     return dict(arm=arm, step_ns=step, events=trace, stats=result)
 
 
@@ -95,7 +97,7 @@ async def run(arm, commands, ips, change=None, mbps=100, step_trace=False, hop=N
                 events[i]["TX"].append((int(sent), status))
             elif kind in ("RX", "BULK", "VERIFIED"):
                 events[i][kind].append(list(map(int, data)))
-            elif kind in ("TOTAL", "FILE", "CUT"):
+            elif kind in ("TOTAL", "FILE", "CUT", "DISTINCT_QUIC"):
                 require(kind not in events[i], "duplicate counter")
                 events[i][kind] = list(map(int, data))
         raise RuntimeError(f"agent {i} stopped before {stage}")
@@ -146,7 +148,11 @@ async def run(arm, commands, ips, change=None, mbps=100, step_trace=False, hop=N
         for p in procs:
             await p.communicate()
             require(p.returncode == 0, "agent exit")
-        return dict(start_ns=start, mbps=mbps, hop_counts=counts, **summarize(arm, events, step))
+        result = summarize(arm, events, step)
+        if arm == "switch":
+            require(all(e.get("DISTINCT_QUIC") == [] for e in events), "missing distinct QUIC evidence")
+            result["stats"]["distinct_quic_connections"] = True
+        return dict(start_ns=start, mbps=mbps, hop_counts=counts, **result)
     finally:
         for p in procs:
             p.stdin.close()
