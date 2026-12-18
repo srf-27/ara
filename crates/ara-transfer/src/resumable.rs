@@ -99,6 +99,7 @@ async fn bind_stage(
 /// local authorized handle; its entire contents must still match the pinned Offer, even when
 /// the peer can reuse every block. On cancellation, discard this transport stream.
 /// Returns Busy before Offer when all local resumable sender slots are occupied.
+/// At each manifest boundary the caller can cancel a stalled credit wait by dropping the stream.
 pub async fn send_resumable<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     rx: &mut R,
     tx: &mut W,
@@ -138,7 +139,13 @@ pub async fn send_resumable<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         )
         .await?;
         let ack = have(chunk + 1);
-        let reply = next(rx, id).await?;
+        let reply = loop {
+            match next(rx, id).await? {
+                // Zero pauses; a smaller absolute grant still cannot cover this chunk.
+                File::FileCredit(limit) if limit < end => continue,
+                reply => break reply,
+            }
+        };
         if reply == ack {
             stats.reused += n as u64;
         } else if matches!(reply,File::FileCredit(limit) if limit>=end) {

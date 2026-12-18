@@ -99,8 +99,47 @@ pub(super) async fn receive(
     let dest = inbox.join("resumed.bin");
     let mut stage = open(part.clone(), fresh).await;
     let mut meta = open(binding.clone(), fresh).await;
-    let result =
-        receive_resumable(&mut rx, &mut tx, id, peer_id, &offer, &mut stage, &mut meta).await;
+    let result = if fresh {
+        receive_resumable(&mut rx, &mut tx, id, peer_id, &offer, &mut stage, &mut meta).await
+    } else {
+        // Exercise the sender's C1 pause semantics on the independent bound connection.
+        // The real receiver still supplies the prefix acknowledgement and final credit.
+        let (mut local_tx, mut replies) = tokio::io::duplex(256);
+        let (result, ()) = tokio::join!(
+            async {
+                let result = receive_resumable(
+                    &mut rx,
+                    &mut local_tx,
+                    id,
+                    peer_id,
+                    &offer,
+                    &mut stage,
+                    &mut meta,
+                )
+                .await;
+                drop(local_tx);
+                result
+            },
+            async {
+                let mut pause_count = 0;
+                while let Some(frame) = read_file_frame(&mut replies).await.unwrap() {
+                    assert_eq!(frame.transfer_id, id);
+                    let body = frame.body.unwrap();
+                    if let File::FileCredit(limit) = body {
+                        send(&mut tx, id, File::FileCredit(0)).await;
+                        send(&mut tx, id, File::FileCredit(limit - 1)).await;
+                        sleep(Duration::from_millis(25)).await;
+                        assert_eq!(fs::metadata(&part).unwrap().len(), u64::from(CHUNK_SIZE));
+                        pause_count += 1;
+                    }
+                    send(&mut tx, id, body).await;
+                }
+                assert_eq!(pause_count, 1);
+                println!("authenticated resume paused at durable_bytes={CHUNK_SIZE} then resumed");
+            }
+        );
+        result
+    };
     drop(stage);
     drop(meta);
     assert!(!dest.try_exists().unwrap());
