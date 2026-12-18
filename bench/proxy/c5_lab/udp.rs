@@ -72,10 +72,70 @@ impl Receiver {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct NativeSend {
+    to: SocketAddr,
+    packets: AtomicU64,
+    bytes: AtomicU64,
+}
+
 #[derive(Debug)]
 struct Observed {
     socket: Arc<dyn AsyncUdpSocket>,
     rx: Arc<Receiver>,
+    #[cfg(target_os = "linux")]
+    native: Option<Arc<NativeSend>>,
+}
+
+#[cfg(target_os = "linux")]
+pub(in super::super) struct NativeWire {
+    rx: Arc<Receiver>,
+    tx: Arc<NativeSend>,
+}
+
+#[cfg(target_os = "linux")]
+impl NativeWire {
+    pub(in super::super) fn new(peer: SocketAddr) -> Self {
+        let rx = Arc::new(Receiver::default());
+        rx.hop.set(peer).unwrap();
+        let tx = Arc::new(NativeSend {
+            to: peer,
+            packets: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+        });
+        Self { rx, tx }
+    }
+
+    pub(in super::super) fn listen(
+        &self,
+        socket: UdpSocket,
+        config: ServerConfig,
+    ) -> io::Result<Endpoint> {
+        let runtime = quinn::default_runtime().ok_or_else(|| io::Error::other("no runtime"))?;
+        let socket = Arc::new(Observed {
+            socket: runtime.wrap_udp_socket(socket)?,
+            rx: self.rx.clone(),
+            native: Some(self.tx.clone()),
+        });
+        Endpoint::new_with_abstract_socket(EndpointConfig::default(), Some(config), socket, runtime)
+    }
+
+    pub(in super::super) fn report(&self, i: usize) -> io::Result<()> {
+        let rx = self.rx.count();
+        let invalid = self.rx.invalid.load(Relaxed);
+        println!(
+            "C5_VETH_UDP side={i} sent_packets={} sent_bytes={} recv_packets={} recv_bytes={} invalid={invalid}",
+            self.tx.packets.load(Relaxed),
+            self.tx.bytes.load(Relaxed),
+            rx.packets,
+            rx.bytes
+        );
+        if invalid != 0 {
+            return Err(io::Error::other("veth UDP sources or metadata invalid"));
+        }
+        Ok(())
+    }
 }
 
 impl AsyncUdpSocket for Observed {
@@ -105,6 +165,22 @@ impl AsyncUdpSocket for Observed {
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(sent) = &self.native {
+            if transmit.destination != sent.to
+                || transmit.contents.is_empty()
+                || transmit.segment_size.is_some()
+            {
+                return Err(io::Error::other(
+                    "unexpected native veth destination or segmentation",
+                ));
+            }
+            self.socket.try_send(transmit)?;
+            sent.packets.fetch_add(1, Relaxed);
+            sent.bytes
+                .fetch_add(transmit.contents.len() as u64, Relaxed);
+            return Ok(());
+        }
         self.socket.try_send(transmit)
     }
 
@@ -291,6 +367,8 @@ impl Ledger {
         let socket = Arc::new(Observed {
             socket: runtime.wrap_udp_socket(socket)?,
             rx: self.directions[1 - i].rx.clone(),
+            #[cfg(target_os = "linux")]
+            native: None,
         });
         Endpoint::new_with_abstract_socket(EndpointConfig::default(), Some(config), socket, runtime)
     }
@@ -504,6 +582,8 @@ fn callback_preserves_poll_batches_and_offload() {
     let observed = Arc::new(Observed {
         socket: socket.clone(),
         rx: Arc::default(),
+        #[cfg(target_os = "linux")]
+        native: None,
     });
     let addr = socket.local_addr().unwrap();
     observed.rx.hop.set(addr).unwrap();

@@ -5,6 +5,8 @@ mod bdp;
 mod kernel;
 mod offset;
 mod tcp;
+#[cfg(target_os = "linux")]
+mod veth;
 mod wire;
 
 use crate::{link, quic};
