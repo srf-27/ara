@@ -1,4 +1,4 @@
-"""One S2-3B comparison in a fresh Linux network and mount namespace."""
+"""One S2-3B comparison or switch diagnostic in fresh Linux namespaces."""
 import asyncio
 import json
 import os
@@ -82,6 +82,15 @@ async def compare(binary, profile, child, relay, ns_refs):
     if relay:
         hop = (ns + agent(relay, "relay::hop::paired"),
                [ips[1][1], ips[1][1]], [ips[0][1], ips[1][1]])
+    if profile == "switch":
+        result = await asyncio.wait_for(run("switch", [cmd, ns+cmd], ips, mbps=1,
+                                            hop=hop, ns_refs=ns_refs), 55)
+        paths, counts = result["stats"]["paths"], result["hop_counts"]
+        require(all(path["received"] > 0 for path in paths.values()), "both switch paths must deliver P1")
+        require(counts is not None and len(counts) == 3 and min(counts[:2]) > 0 and counts[2] >= 0,
+                "authenticated relay must forward in both directions")
+        return dict(diagnostic="switch", topology="private Linux netns with authenticated relay",
+                    acceptance_gate=False, **result)
     trace = dict(schema=MANIFEST["schema"], profile=profile, pair_id=f"netns-{time.time_ns()}",
                  seed=23, end_ns=END, drain_ns=DRAIN, step_ns=None, arms={})
     for arm in MANIFEST["profiles"][profile]["arms"]:
@@ -108,7 +117,8 @@ def namespace_refs(stack, pid):
 
 
 def main(binary, profile, relay=None):
-    require(profile in MANIFEST["profiles"], "unknown profile")
+    require(profile == "switch" or profile in MANIFEST["profiles"], "unknown profile")
+    require(profile != "switch" or relay, "switch diagnostic requires an authenticated relay fixture")
     for kind in ("net", "mnt"):
         require(os.readlink(f"/proc/self/ns/{kind}") != os.readlink(f"/proc/1/ns/{kind}"), "isolation required")
     links = execute("ip", "-o", "link")
