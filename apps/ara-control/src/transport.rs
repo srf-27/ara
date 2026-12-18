@@ -28,7 +28,7 @@ use rustls::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
-    sync::{Semaphore, mpsc},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     Clock, ControlError, ControlState, PgStore, build_router,
-    floor::{Floor, Operation, SignedFloor},
+    floor::{Floor, Operation, SignedFloor, snapshot_digest},
     system_clock,
 };
 
@@ -65,12 +65,14 @@ pub trait VersionJournal: Send + Sync {
 
 #[derive(Default)]
 struct SnapshotState {
-    installed: Option<(u64, SnapshotVerifier)>,
+    installed: Option<(u64, [u8; 32], SnapshotVerifier)>,
     pending: Option<(u64, SignedSnapshot)>,
 }
 
 enum Source {
     Journal(Arc<dyn VersionJournal>),
+    #[cfg(target_os = "linux")]
+    OutboundCommitted(sqlx::PgPool),
     Durable {
         store: Arc<dyn SignedFloor>,
         checks: Semaphore,
@@ -101,7 +103,8 @@ impl ControlTrust {
     /// Explicitly opt into a trusted, writable PG store and an independently pinned
     /// scope. No provisioning. A committed version cannot be loaded again; only
     /// the exact signed pending update or a strictly newer snapshot can recover.
-    /// A shared floor rejects stale instances; it does not distribute snapshots.
+    /// A live instance can follow a newer, bound committed frame. Cold starts still
+    /// require a strictly newer signed snapshot; a legacy row cannot be followed.
     /// Each authorization samples the row, not a lease spanning later API writes.
     /// Per trust instance, admit at most the pool's configured maximum concurrent
     /// authorization reads. Excess checks fail Busy without waiting for a slot.
@@ -159,7 +162,7 @@ impl ControlTrust {
             .map_err(|_| ErrorCode::Busy)?
             .installed
             .as_ref()
-            .map(|(version, _)| *version))
+            .map(|(version, _, _)| *version))
     }
 
     /// Synchronous journals only. Revoking even the last endpoint must advance the floor.
@@ -182,7 +185,7 @@ impl ControlTrust {
         if journal.highest(authority, network_id)? != version {
             return Err(ErrorCode::Rollback);
         }
-        self.publish(version, verifier)
+        self.publish(version, verifier, signed)
     }
 
     /// For load_durable only. Cancellation or a failed write/readback leaves the
@@ -197,17 +200,21 @@ impl ControlTrust {
         let (v, verifier) = self.prepare(signed, installed)?;
         let run = |op| store.apply(self.scope.authority, self.scope.network_id, op);
         match run(Operation::Inspect).await? {
-            Floor::Committed(n) if installed <= n && n < v => {}
+            Floor::Committed(n) | Floor::Bound(n, _) if installed <= n && n < v => {}
             Floor::Pending(n) if installed < n && n <= v => {}
             _ => return Err(ErrorCode::Rollback),
         }
+        let expected = Floor::Bound(
+            v,
+            snapshot_digest(self.scope.authority, self.scope.network_id, v, signed),
+        );
         if run(Operation::Stage(signed)).await? != Floor::Pending(v)
-            || run(Operation::Commit(signed)).await? != Floor::Committed(v)
-            || run(Operation::Inspect).await? != Floor::Committed(v)
+            || run(Operation::Commit(signed)).await? != expected
+            || run(Operation::Inspect).await? != expected
         {
             return Err(ErrorCode::Rollback);
         }
-        self.publish(v, verifier)
+        self.publish(v, verifier, signed)
     }
 
     fn prepare(
@@ -223,7 +230,7 @@ impl ControlTrust {
             if state
                 .installed
                 .as_ref()
-                .is_some_and(|(live, _)| *live >= version)
+                .is_some_and(|(live, _, _)| *live >= version)
                 || state.pending.as_ref().is_some_and(|(min, original)| {
                     version < *min || (version == *min && original != signed)
                 })
@@ -238,14 +245,70 @@ impl ControlTrust {
         Ok((version, verifier))
     }
 
-    fn publish(&self, version: u64, verifier: SnapshotVerifier) -> Result<(), ErrorCode> {
+    fn publish(
+        &self,
+        version: u64,
+        verifier: SnapshotVerifier,
+        signed: &SignedSnapshot,
+    ) -> Result<(), ErrorCode> {
         let mut state = self.state.write().map_err(|_| ErrorCode::Busy)?;
         if state.pending.as_ref().map(|(v, _)| *v) != Some(version) {
             return Err(ErrorCode::Rollback);
         }
         verifier.current(self.now()?)?;
-        state.installed = Some((version, verifier));
+        state.installed = Some((
+            version,
+            snapshot_digest(self.scope.authority, self.scope.network_id, version, signed),
+            verifier,
+        ));
         state.pending = None;
+        Ok(())
+    }
+
+    fn local_version_for_check(&self) -> Result<u64, ErrorCode> {
+        let state = self.state.read().map_err(|_| ErrorCode::Busy)?;
+        if state.pending.is_some() {
+            return Err(ErrorCode::Rollback);
+        }
+        state
+            .installed
+            .as_ref()
+            .map(|v| v.0)
+            .ok_or(ErrorCode::Forbidden)
+    }
+
+    fn adopt_committed(
+        &self,
+        observed_from: u64,
+        target: u64,
+        digest: [u8; 32],
+        exact: &SignedSnapshot,
+    ) -> Result<(), ErrorCode> {
+        if observed_from >= target
+            || snapshot_digest(self.scope.authority, self.scope.network_id, target, exact) != digest
+        {
+            return Err(ErrorCode::Rollback);
+        }
+        let mut verifier =
+            SnapshotVerifier::new(self.scope.authority, self.scope.network_id, observed_from)?;
+        if verifier.apply(exact, self.now()?)?.version != target {
+            return Err(ErrorCode::Rollback);
+        }
+        let mut state = self.state.write().map_err(|_| ErrorCode::Busy)?;
+        // Do not clear a writer's local latch or overwrite a concurrent newer
+        // install. No await while holding either local lock.
+        if state.pending.is_some() {
+            return Err(ErrorCode::Rollback);
+        }
+        let (current, current_digest, _) = state.installed.as_ref().ok_or(ErrorCode::Forbidden)?;
+        if *current == target && *current_digest == digest {
+            return Ok(()); // another follower just published this exact frame
+        }
+        if *current < observed_from || *current >= target {
+            return Err(ErrorCode::Rollback);
+        }
+        verifier.current(self.now()?)?;
+        state.installed = Some((target, digest, verifier));
         Ok(())
     }
 
@@ -268,30 +331,42 @@ impl ControlTrust {
         }
         match &self.source {
             Source::Journal(j) => {
-                self.check_local(ctx, || j.highest(authority, network_id), verify)
+                self.check_local(ctx, || j.highest(authority, network_id), None, verify)
+            }
+            #[cfg(target_os = "linux")]
+            Source::OutboundCommitted(pool) => {
+                let head = crate::floor::read_probe_head(pool, authority, network_id).await?;
+                // A probe never adopts or advances while executing. A changed
+                // or pending head must fail this one shot.
+                self.check_local(ctx, || Ok(head.version), Some(head.digest), verify)
             }
             Source::Durable { store, checks } => {
-                if self
-                    .state
-                    .read()
-                    .map_err(|_| ErrorCode::Busy)?
-                    .pending
-                    .is_some()
-                {
+                let installed = self.local_version_for_check()?;
+                let _permit = checks.try_acquire().map_err(|_| ErrorCode::Busy)?;
+                let bound = store
+                    .apply(authority, network_id, Operation::Inspect)
+                    .await?;
+                let Floor::Bound(version, digest) = bound else {
                     return Err(ErrorCode::Rollback);
-                }
-                // Inspect serializes with Stage/Commit, not the later HTTP mutation.
-                // Recheck local latch, installed version and expiry after the await.
-                let inspected = {
-                    let _permit = checks.try_acquire().map_err(|_| ErrorCode::Busy)?;
-                    store
+                };
+                if installed < version {
+                    let frame = store
+                        .fetch_committed(authority, network_id, version, digest)
+                        .await?;
+                    self.adopt_committed(installed, version, digest, &frame)?;
+                    // Recheck after the frame was read and verified. An in-flight
+                    // Stage or newer commit must not authorize this request.
+                    if store
                         .apply(authority, network_id, Operation::Inspect)
                         .await?
-                };
-                let Floor::Committed(version) = inspected else {
-                    return Err(ErrorCode::Rollback);
-                };
-                self.check_local(ctx, || Ok(version), verify)
+                        != bound
+                    {
+                        return Err(ErrorCode::Rollback);
+                    }
+                }
+                // Inspect samples the row, not a lease across subsequent API
+                // mutations. Local state, signature binding and expiry are checked again.
+                self.check_local(ctx, || Ok(version), Some(digest), verify)
             }
         }
     }
@@ -300,16 +375,17 @@ impl ControlTrust {
         &self,
         ctx: &BindContext,
         highest: impl FnOnce() -> Result<u64, ErrorCode>,
+        digest: Option<[u8; 32]>,
         verify: impl FnOnce(&SnapshotVerifier, u64) -> Result<T, ErrorCode>,
     ) -> Result<T, ErrorCode> {
         let state = self.state.read().map_err(|_| ErrorCode::Busy)?;
         if state.pending.is_some() {
             return Err(ErrorCode::Rollback);
         }
-        let (_, verifier) = state.installed.as_ref().ok_or(ErrorCode::Forbidden)?;
+        let (_, local_digest, verifier) = state.installed.as_ref().ok_or(ErrorCode::Forbidden)?;
         let now = self.now()?;
         let current = verifier.current(now)?;
-        if highest()? != current.version {
+        if highest()? != current.version || digest.is_some_and(|hash| hash != *local_digest) {
             return Err(ErrorCode::Rollback);
         }
         for id in [ctx.client, self.scope.server] {
@@ -376,15 +452,11 @@ fn pinned(cert: CertificateDer<'static>) -> Result<RootCertStore, ErrorCode> {
     Ok(roots)
 }
 
-fn server_config(
-    key: &DeviceKey,
-    cert: CertificateDer<'static>,
-) -> Result<ServerConfig, ErrorCode> {
+fn server_config(key: &DeviceKey, roots: RootCertStore) -> Result<ServerConfig, ErrorCode> {
     let provider = provider();
-    let verifier =
-        WebPkiClientVerifier::builder_with_provider(Arc::new(pinned(cert)?), provider.clone())
-            .build()
-            .map_err(|_| ErrorCode::Crypto)?;
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .map_err(|_| ErrorCode::Crypto)?;
     let (leaf, private) = key.tls_identity()?;
     let mut cfg = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])
@@ -475,11 +547,47 @@ pub async fn connect(
     .map_err(|_| ErrorCode::Busy)?
 }
 
+/// Open only an outbound C1 diagnostic connection starting from the exact
+/// current committed proof on the independently trusted local primary.
+/// No inbound trust handle is returned and no floor is written or advanced.
+#[cfg(target_os = "linux")]
+pub(crate) async fn connect_committed_probe(
+    tcp: TcpStream,
+    key: &DeviceKey,
+    scope: ControlScope,
+    expected: Agreement,
+    proof_pool: sqlx::PgPool,
+) -> Result<client::TlsStream<TcpStream>, ErrorCode> {
+    let head =
+        crate::floor::read_probe_head(&proof_pool, scope.authority, scope.network_id).await?;
+    let trust = ControlTrust::new(scope, Source::OutboundCommitted(proof_pool))?;
+    // The live head came from the independently authenticated, read-only
+    // database reader, not from a caller or peer. Require its exact version
+    // before running the existing cryptographic verifier in a fresh scratch
+    // instance (not a journal or an authorization floor).
+    let claimed = ara_proto::control::NetworkSnapshot::decode(head.signed.payload.clone())
+        .map_err(|_| ErrorCode::InvalidFrame)?;
+    if claimed.version != head.version {
+        return Err(ErrorCode::Rollback);
+    }
+    let mut verifier = SnapshotVerifier::new(scope.authority, scope.network_id, 0)?;
+    if verifier.apply(&head.signed, trust.now()?)?.version != head.version {
+        return Err(ErrorCode::Rollback);
+    }
+    trust.state.write().map_err(|_| ErrorCode::Busy)?.installed =
+        Some((head.version, head.digest, verifier));
+    let context = expected.context;
+    let tls = connect(tcp, key, &trust, expected).await?;
+    trust.authorize(&context).await?;
+    Ok(tls)
+}
+
 pub struct BoundSocket {
     tls: server::TlsStream<TcpStream>,
     trust: Arc<ControlTrust>,
     peer: AuthenticatedPeer,
     address: SocketAddr,
+    slot: Option<OwnedSemaphorePermit>,
 }
 
 /// The authenticated identity stays inseparable from its own TLS stream until Axum dispatch.
@@ -493,29 +601,124 @@ pub async fn accept(
         let ctx = expected.context;
         trust.authorize(&ctx).await?;
         let address = fixture_peer(&tcp, key.peer_id(), ctx.server)?;
-        let acceptor =
-            TlsAcceptor::from(Arc::new(server_config(key, expected.remote_cert.clone())?));
-        let mut tls = acceptor
+        let acceptor = TlsAcceptor::from(Arc::new(server_config(
+            key,
+            pinned(expected.remote_cert.clone())?,
+        )?));
+        let tls = acceptor
             .accept(tcp)
             .await
             .map_err(|_| ErrorCode::Unauthenticated)?;
-        let session = tls.get_ref().1;
-        check_tls(session, &expected.remote_cert)?;
-        let binding = key.bind(session, ctx)?;
-        let reply = binding.message();
-        let peer = trust
-            .confirm(&ctx, binding, receive(&mut tls).await?)
-            .await?;
-        send(&mut tls, reply).await?;
-        Ok(BoundSocket {
-            tls,
-            trust,
-            peer,
-            address,
-        })
+        finish_bound(tls, address, key, trust, &expected).await
     })
     .await
     .map_err(|_| ErrorCode::Busy)?
+}
+
+/// Explicit peers on one IPv4-loopback listener, sharing one signed control scope.
+pub const MAX_PREARRANGED_PEERS: usize = 8;
+pub const MAX_PREARRANGED_CERT_LEN: usize = 16 * 1024;
+
+/// Validated local certificate-to-context roster. TLS pins are selected only
+/// after the same connection's mutual handshake completes.
+pub struct PrearrangedPeers {
+    acceptor: TlsAcceptor,
+    agreements: Vec<Agreement>,
+    server: PeerId,
+    network: [u8; 16],
+}
+
+impl PrearrangedPeers {
+    pub fn new(key: &DeviceKey, agreements: Vec<Agreement>) -> Result<Self, ErrorCode> {
+        if !(1..=MAX_PREARRANGED_PEERS).contains(&agreements.len()) {
+            return Err(ErrorCode::InvalidLength);
+        }
+        let server = key.peer_id();
+        let network = agreements[0].context.network_id;
+        let mut roots = RootCertStore::empty();
+        for (i, entry) in agreements.iter().enumerate() {
+            let ctx = entry.context;
+            if ctx.network_id != network || ctx.server != server || ctx.client == server {
+                return Err(ErrorCode::Forbidden);
+            }
+            if !(1..=MAX_PREARRANGED_CERT_LEN).contains(&entry.remote_cert.len()) {
+                return Err(ErrorCode::InvalidLength);
+            }
+            if agreements[..i].iter().any(|past| {
+                past.context.client == ctx.client
+                    || past.context.session_id == ctx.session_id
+                    || past.remote_cert == entry.remote_cert
+            }) {
+                return Err(ErrorCode::InvalidFrame);
+            }
+            roots
+                .add(entry.remote_cert.clone())
+                .map_err(|_| ErrorCode::Crypto)?;
+            ara_identity::check_peer_certificate(&entry.remote_cert, ctx.client)?;
+        }
+        let acceptor = TlsAcceptor::from(Arc::new(server_config(key, roots)?));
+        Ok(Self {
+            acceptor,
+            agreements,
+            server,
+            network,
+        })
+    }
+
+    async fn accept(
+        &self,
+        tcp: TcpStream,
+        key: &DeviceKey,
+        trust: Arc<ControlTrust>,
+    ) -> Result<BoundSocket, ErrorCode> {
+        timeout(PREFACE_TIMEOUT, async {
+            let address = fixture_peer(&tcp, key.peer_id(), self.server)?;
+            let tls = self
+                .acceptor
+                .accept(tcp)
+                .await
+                .map_err(|_| ErrorCode::Unauthenticated)?;
+            let leaf = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .ok_or(ErrorCode::Unauthenticated)?;
+            let expected = self
+                .agreements
+                .iter()
+                .find(|entry| &entry.remote_cert == leaf)
+                .ok_or(ErrorCode::Unauthenticated)?;
+            finish_bound(tls, address, key, trust, expected).await
+        })
+        .await
+        .map_err(|_| ErrorCode::Busy)?
+    }
+}
+
+async fn finish_bound(
+    mut tls: server::TlsStream<TcpStream>,
+    address: SocketAddr,
+    key: &DeviceKey,
+    trust: Arc<ControlTrust>,
+    expected: &Agreement,
+) -> Result<BoundSocket, ErrorCode> {
+    let ctx = expected.context;
+    let session = tls.get_ref().1;
+    check_tls(session, &expected.remote_cert)?;
+    let binding = key.bind(session, ctx)?;
+    let reply = binding.message();
+    let peer = trust
+        .confirm(&ctx, binding, receive(&mut tls).await?)
+        .await?;
+    send(&mut tls, reply).await?;
+    Ok(BoundSocket {
+        tls,
+        trust,
+        peer,
+        address,
+        slot: None,
+    })
 }
 
 pub type RegistrationCheck = Arc<dyn Fn(&AuthenticatedPeer) -> Result<(), ErrorCode> + Send + Sync>;
@@ -526,6 +729,7 @@ pub(crate) struct Connection {
     peer: Arc<AuthenticatedPeer>,
     trust: Arc<ControlTrust>,
     registration: Option<RegistrationCheck>,
+    _slot: Option<Arc<OwnedSemaphorePermit>>,
 }
 
 impl Connection {
@@ -577,6 +781,7 @@ impl Listener for Incoming {
                         peer: Arc::new(bound.peer),
                         trust: bound.trust,
                         registration: self.registration.clone(),
+                        _slot: bound.slot.map(Arc::new),
                     },
                 );
             }
@@ -619,9 +824,27 @@ pub async fn serve_prearranged(
     registration: Option<RegistrationCheck>,
     stop: CancellationToken,
 ) -> io::Result<()> {
+    let peers = PrearrangedPeers::new(&key, vec![agreement]).map_err(io::Error::other)?;
+    serve_prearranged_peers(listener, state, key, trust, peers, registration, stop).await
+}
+
+/// Serve an explicitly pinned roster on one loopback listener. No enrollment
+/// or peer discovery; the same live trust and registration gates serve every peer.
+pub async fn serve_prearranged_peers(
+    listener: tokio::net::TcpListener,
+    state: ControlState,
+    key: Arc<DeviceKey>,
+    trust: Arc<ControlTrust>,
+    peers: PrearrangedPeers,
+    registration: Option<RegistrationCheck>,
+    stop: CancellationToken,
+) -> io::Result<()> {
     const PENDING: usize = 8;
+    const MAX_CONNECTIONS: usize = 32;
     if listener.local_addr()?.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST)
-        || key.peer_id() != agreement.context.server
+        || key.peer_id() != peers.server
+        || trust.scope.server != peers.server
+        || trust.scope.network_id != peers.network
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -629,13 +852,20 @@ pub async fn serve_prearranged(
     let server = serve_bound(state, trust.clone(), rx, registration);
     let intake = async move {
         let mut handshakes = tokio::task::JoinSet::new();
+        let peers = Arc::new(peers);
+        let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         loop {
             tokio::select! {
                 _ = stop.cancelled() => return Ok(()),
                 result = listener.accept(), if handshakes.len() < PENDING => {
                     let (tcp, _) = result?;
-                    let (key, trust, agreement) = (key.clone(), trust.clone(), agreement.clone());
-                    handshakes.spawn(async move { accept(tcp, &key, trust, agreement).await });
+                    let Ok(slot) = slots.clone().try_acquire_owned() else { continue; };
+                    let (key, trust, peers) = (key.clone(), trust.clone(), peers.clone());
+                    handshakes.spawn(async move {
+                        let mut bound = peers.accept(tcp, &key, trust).await?;
+                        bound.slot = Some(slot);
+                        Ok::<_, ErrorCode>(bound)
+                    });
                 }
                 Some(result) = handshakes.join_next(), if !handshakes.is_empty() => {
                     if let Ok(bound) = result.map_err(io::Error::other)? {

@@ -7,7 +7,7 @@
 //! diagnostics. The [transport] library requires an externally provisioned control scope,
 //! durable version journal, prearranged mutual TLS + C1 session, and a separate registration
 //! policy. Its fixture profile does not specify first enrollment or production negotiation.
-//! The opt-in `--prearranged-profile` serves a single preconfigured peer on IPv4 localhost.
+//! The opt-in `--prearranged-profile` serves a bounded, explicitly preconfigured roster on IPv4 localhost.
 //! It is not a production ingress: `/healthz` reports liveness, but `/readyz`
 //! returns 503 outside isolated development, even when the store is healthy.
 //! `GET /v1/session/ready` is a separate, non-cacheable diagnostic for a bound,
@@ -26,6 +26,8 @@ pub mod api;
 pub(crate) mod floor;
 pub mod model;
 pub mod pg;
+#[cfg(target_os = "linux")]
+pub mod session_probe;
 pub mod store;
 pub mod transport;
 

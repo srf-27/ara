@@ -5,7 +5,7 @@ use ara_proto::control::NetworkSnapshot;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 use super::*;
-use Floor::{Committed, Pending};
+use Floor::{Bound, Committed, Pending};
 use Operation::{Commit, Inspect, Stage};
 
 const NET: [u8; 16] = [7; 16];
@@ -29,6 +29,8 @@ fn snapshot(version: u64, expiry: u64) -> SignedSnapshot {
 fn initial(committed: u64) -> Stored {
     Stored {
         committed,
+        committed_digest: None,
+        committed_frame: None,
         pending: None,
     }
 }
@@ -77,7 +79,10 @@ fn pending_is_an_exact_latch_not_an_alternate_c1_load() {
         assert_eq!(try_op(op), Err(ErrorCode::Rollback));
     }
     assert_eq!(try_op(Stage(&a)), Ok(Pending(HIGH)));
-    assert_eq!(try_op(Commit(&a)), Ok(Committed(HIGH)));
+    let chosen = snapshot_digest(authority(), NET, HIGH, &a);
+    let different = snapshot_digest(authority(), NET, HIGH, &b);
+    assert_ne!(chosen, different);
+    assert_eq!(try_op(Commit(&a)), Ok(Bound(HIGH, chosen)));
     assert_eq!(
         Stored::transition(Some(start()), authority(), NET, Commit(&a), 20).err(),
         Some(ErrorCode::Expired)
@@ -89,7 +94,11 @@ fn pending_is_an_exact_latch_not_an_alternate_c1_load() {
     );
     let newer = Stored::transition(Some(start()), authority(), NET, Stage(&max), 21).unwrap();
     let done = Stored::transition(Some(newer), authority(), NET, Commit(&max), 21).unwrap();
-    assert_eq!(done.floor(), Committed(u64::MAX));
+    assert_eq!(
+        done.floor(),
+        Bound(u64::MAX, snapshot_digest(authority(), NET, u64::MAX, &max))
+    );
+    assert_eq!(done.committed_frame, Some(max.clone()));
     for op in [Stage(&max), Commit(&max)] {
         assert_eq!(
             Stored::transition(Some(initial(done.committed)), authority(), NET, op, 21).err(),
@@ -114,6 +123,8 @@ fn neither_caller_nor_database_bytes_authenticate_a_request() {
     for op in [Stage(&forged), Commit(&forged)] {
         let corrupt = Stored {
             committed: 0,
+            committed_digest: None,
+            committed_frame: None,
             pending: Some((1, forged.clone())),
         };
         assert_eq!(
@@ -279,7 +290,7 @@ async fn exercise(options: PgConnectOptions) {
     );
     assert_eq!(
         right.control_floor(id, NET, Commit(&a)).await,
-        Ok(Committed(HIGH - 1))
+        Ok(Bound(HIGH - 1, snapshot_digest(id, NET, HIGH - 1, &a)))
     );
     assert_eq!(
         left.control_floor(id, NET, Commit(&a)).await,
@@ -299,7 +310,7 @@ async fn exercise(options: PgConnectOptions) {
     }
     assert_eq!(
         right.control_floor(id, NET, Commit(&max)).await,
-        Ok(Committed(u64::MAX))
+        Ok(Bound(u64::MAX, snapshot_digest(id, NET, u64::MAX, &max)))
     );
     left.pool().close().await;
     right.pool().close().await;
@@ -311,7 +322,7 @@ async fn exercise(options: PgConnectOptions) {
     );
     assert_eq!(
         restarted.control_floor(id, NET, Inspect).await,
-        Ok(Committed(u64::MAX))
+        Ok(Bound(u64::MAX, snapshot_digest(id, NET, u64::MAX, &max)))
     );
     for op in [Stage(&max), Commit(&max), Commit(&b)] {
         assert_eq!(

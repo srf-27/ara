@@ -31,7 +31,7 @@ fn binding() -> (SessionBinding, SessionBind) {
     );
     let mut server = rustls::Connection::Server(
         rustls::ServerConnection::new(Arc::new(
-            server_config(&key(SERVER), agreement(CLIENT).remote_cert).unwrap(),
+            server_config(&key(SERVER), pinned(agreement(CLIENT).remote_cert).unwrap()).unwrap(),
         ))
         .unwrap(),
     );
@@ -59,6 +59,7 @@ async fn connection(trust: Arc<ControlTrust>) -> Connection {
     let (binding, message) = binding();
     let peer = trust.confirm(&context(), binding, message).await.unwrap();
     Connection {
+        _slot: None,
         address: "127.0.0.1:1".parse().unwrap(),
         peer: Arc::new(peer),
         trust,
@@ -132,7 +133,7 @@ async fn pins_missing_rows_and_wrong_modes_never_fallback() {
         Err(ErrorCode::Forbidden)
     );
     assert_eq!(live.authorize(&context()).await, Ok(()));
-    assert_eq!(db.floor(), Some(Floor::Committed(1)));
+    assert!(matches!(db.floor(), Some(Floor::Bound(1, _))));
     assert_eq!(load(&db, &first).await.err(), Some(ErrorCode::Rollback));
 }
 
@@ -144,7 +145,7 @@ async fn failed_before_stage_latches_only_this_instance_until_exact_or_higher() 
         let revoke = snapshot(3, &[SERVER]);
         db.script(script);
         assert_eq!(live.install_durable(&revoke).await, Err(ErrorCode::Busy));
-        assert_eq!(db.floor(), Some(Floor::Committed(1)));
+        assert!(matches!(db.floor(), Some(Floor::Bound(1, _))));
         assert_eq!(live.authorize(&context()).await, Err(ErrorCode::Rollback));
         for invalid in [members(2), members(3)] {
             assert_eq!(
@@ -182,10 +183,10 @@ async fn another_writers_pending_and_commit_deny_handshake_keepalive_and_registr
     assert_eq!(conn.current().await, Err(ErrorCode::Rollback));
     assert_eq!(conn.registration(id).await, Err(ErrorCode::Rollback));
     let recovered = load(&db, &revoke).await.unwrap();
-    assert_eq!(db.floor(), Some(Floor::Committed(3)));
-    assert_eq!(live.authorize(&context()).await, Err(ErrorCode::Rollback));
-    assert_eq!(conn.current().await, Err(ErrorCode::Rollback));
-    assert_eq!(conn.registration(id).await, Err(ErrorCode::Rollback));
+    assert!(matches!(db.floor(), Some(Floor::Bound(3, _))));
+    assert_eq!(live.authorize(&context()).await, Err(ErrorCode::Forbidden));
+    assert_eq!(conn.current().await, Err(ErrorCode::Forbidden));
+    assert_eq!(conn.registration(id).await, Err(ErrorCode::Forbidden));
     assert_eq!(
         recovered.authorize(&context()).await,
         Err(ErrorCode::Forbidden)
@@ -204,13 +205,13 @@ async fn lost_commit_or_readback_cannot_republish_equal_version() {
         let v2 = members(2);
         db.script(script);
         assert_eq!(live.install_durable(&v2).await, Err(ErrorCode::Busy));
-        assert_eq!(db.floor(), Some(Floor::Committed(2)));
+        assert!(matches!(db.floor(), Some(Floor::Bound(2, _))));
         assert_eq!(live.authorize(&context()).await, Err(ErrorCode::Rollback));
         assert_eq!(live.install_durable(&v2).await, Err(ErrorCode::Rollback));
         assert_eq!(load(&db, &v2).await.err(), Some(ErrorCode::Rollback));
         live.install_durable(&members(u64::MAX)).await.unwrap();
         assert_eq!(live.authorize(&context()).await, Ok(()));
-        assert_eq!(db.floor(), Some(Floor::Committed(u64::MAX)));
+        assert!(matches!(db.floor(), Some(Floor::Bound(u64::MAX, _))));
     }
 }
 
@@ -233,7 +234,7 @@ async fn delayed_older_stage_or_readback_cannot_publish_over_newer_revoke() {
         resume.send(()).unwrap();
         assert_eq!(delayed.await.unwrap(), Err(ErrorCode::Rollback));
         assert_eq!(live.authorize(&context()).await, Err(ErrorCode::Forbidden));
-        assert_eq!(db.floor(), Some(Floor::Committed(3)));
+        assert!(matches!(db.floor(), Some(Floor::Bound(3, _))));
     }
 }
 
@@ -267,7 +268,7 @@ async fn stale_outer_http_inspect_is_not_a_ticket_for_the_later_handler() {
         // Outer Inspect already sampled v1. Both handlers must check again after extraction.
         load(&db, &snapshot(2, &[])).await.unwrap();
         resume.send(()).unwrap();
-        assert_eq!(dispatched.await.unwrap().unwrap().status(), 409);
+        assert_eq!(dispatched.await.unwrap().unwrap().status(), 403);
     }
 }
 
@@ -411,7 +412,7 @@ async fn saturated_read_does_not_gate_revoke_or_an_independent_instance() {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(db.floor(), Some(Floor::Committed(2)));
+    assert!(matches!(db.floor(), Some(Floor::Bound(2, _))));
     release.send(()).unwrap();
     assert_eq!(reader.await.unwrap(), Err(ErrorCode::Rollback));
     assert_eq!(live.authorize(&context()).await, Err(ErrorCode::Forbidden));
@@ -484,17 +485,20 @@ async fn check_pg_bridge(left: PgStore, right: PgStore) {
     assert_eq!(
         left.control_floor(scope().authority, NETWORK, Operation::Inspect)
             .await,
-        Ok(Floor::Committed(2))
+        Ok(Floor::Bound(
+            2,
+            snapshot_digest(scope().authority, NETWORK, 2, &revoke)
+        ))
     );
-    assert_eq!(conn.current().await, Err(ErrorCode::Rollback));
+    assert_eq!(conn.current().await, Err(ErrorCode::Forbidden));
     assert_eq!(
         recovered.authorize(&context()).await,
         Err(ErrorCode::Forbidden)
     );
     recovered.install_durable(&members(3)).await.unwrap();
     assert_eq!(recovered.authorize(&context()).await, Ok(()));
-    assert_eq!(conn.current().await, Err(ErrorCode::Rollback));
-    assert_eq!(conn.registration(id).await, Err(ErrorCode::Rollback));
+    assert_eq!(conn.current().await, Ok(id));
+    assert_eq!(conn.registration(id).await, Ok(()));
 
     let mut socket = right.pool().acquire().await.unwrap();
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
@@ -559,4 +563,51 @@ async fn check_pg_bridge(left: PgStore, right: PgStore) {
     drop(tx);
     app.await.unwrap().unwrap();
     eprintln!("Unix PG backend {pid} -> {next_pid}, v2/v3 rejected, v4 TLS/C1 HTTP sessions=2");
+}
+
+#[tokio::test]
+async fn follower_rejects_missing_or_alternate_signed_commit_bytes() {
+    let db = repository(Some(0));
+    let follower = load(&db, &members(1)).await.unwrap();
+    let original = members(2);
+    load(&db, &original).await.unwrap();
+    for wrong in [None, Some(snapshot(2, &[SERVER]))] {
+        db.replace_committed_frame(wrong);
+        assert_eq!(
+            follower.authorize(&context()).await,
+            Err(ErrorCode::Rollback)
+        );
+        assert_eq!(follower.installed_version().unwrap(), Some(1));
+    }
+    db.replace_committed_frame(Some(original.clone()));
+    assert_eq!(follower.authorize(&context()).await, Ok(()));
+    assert_eq!(follower.installed_version().unwrap(), Some(2));
+    assert_eq!(load(&db, &original).await.err(), Some(ErrorCode::Rollback));
+}
+
+#[tokio::test]
+async fn follower_rechecks_floor_after_waiting_for_committed_frame() {
+    let db = repository(Some(0));
+    let follower = load(&db, &members(1)).await.unwrap();
+    load(&db, &members(2)).await.unwrap();
+    let (started, entered) = oneshot::channel();
+    let (resume, held) = oneshot::channel();
+    db.hold_next_fetch(started, held);
+    let check = {
+        let follower = follower.clone();
+        tokio::spawn(async move { follower.authorize(&context()).await })
+    };
+    timeout(Duration::from_secs(2), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    let revoked = snapshot(3, &[SERVER]);
+    load(&db, &revoked).await.unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(check.await.unwrap(), Err(ErrorCode::Rollback));
+    assert_eq!(
+        follower.authorize(&context()).await,
+        Err(ErrorCode::Forbidden)
+    );
+    assert_eq!(follower.installed_version().unwrap(), Some(3));
 }

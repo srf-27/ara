@@ -572,3 +572,58 @@ async fn no_enrollment_default_and_expiry_for_http_and_handshake() {
 
 #[path = "durable_tests.rs"]
 mod durable;
+
+#[test]
+fn prearranged_roster_requires_distinct_local_pins() {
+    let server = key(SERVER);
+    let a = agreement(CLIENT);
+    let mut b = agreement(4);
+    b.context.client = key(4).peer_id();
+    b.context.session_id = SessionId([0x5b; 16]);
+    assert!(PrearrangedPeers::new(&server, vec![a.clone(), b.clone()]).is_ok());
+    let mut swapped = [a.clone(), b.clone()];
+    let [left, right] = &mut swapped;
+    std::mem::swap(&mut left.remote_cert, &mut right.remote_cert);
+    assert!(matches!(
+        PrearrangedPeers::new(&server, swapped.into()),
+        Err(ErrorCode::Unauthenticated)
+    ));
+    assert!(matches!(
+        PrearrangedPeers::new(&server, vec![]),
+        Err(ErrorCode::InvalidLength)
+    ));
+    assert!(matches!(
+        PrearrangedPeers::new(&server, vec![a.clone(); MAX_PREARRANGED_PEERS + 1]),
+        Err(ErrorCode::InvalidLength)
+    ));
+    for duplicate in [
+        Agreement {
+            remote_cert: a.remote_cert.clone(),
+            ..b.clone()
+        },
+        Agreement {
+            context: BindContext {
+                client: a.context.client,
+                ..b.context
+            },
+            ..b.clone()
+        },
+        Agreement {
+            context: BindContext {
+                session_id: a.context.session_id,
+                ..b.context
+            },
+            ..b.clone()
+        },
+    ] {
+        assert!(matches!(
+            PrearrangedPeers::new(&server, vec![a.clone(), duplicate]),
+            Err(ErrorCode::InvalidFrame)
+        ));
+    }
+    b.context.network_id[0] ^= 1;
+    assert!(matches!(
+        PrearrangedPeers::new(&server, vec![a, b]),
+        Err(ErrorCode::Forbidden)
+    ));
+}

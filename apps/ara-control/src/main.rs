@@ -44,7 +44,7 @@ struct Cli {
     #[arg(long)]
     bootstrap_json: Option<PathBuf>,
 
-    /// Serve one externally prearranged TLS peer using a bounded public profile on stdin.
+    /// Serve externally prearranged TLS peers using a bounded public profile on stdin.
     #[arg(long, conflicts_with_all = ["migrate_only", "bootstrap_json"])]
     prearranged_profile: bool,
 
@@ -54,6 +54,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Operator {
+    /// Probe one authenticated IPv4-loopback control session.
+    #[cfg(target_os = "linux")]
+    ProbeSessionReady {
+        /// Local control listener port. Use the private inherited stdin pipe for the profile.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
     /// Allocate a new C1 control domain; never restore a lost authorization floor.
     ProvisionFreshFloor {
         /// Pinned 32-byte Ed25519 authority public key in hex (never a seed).
@@ -127,12 +134,29 @@ async fn connect_ready(url: &str, max: u32) -> Result<PgStore, ara_control::Cont
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
-    if let Some(Operator::ProvisionFreshFloor {
-        authority_public_key,
-    }) = cli.operator
-    {
-        return provision_fresh_floor(&authority_public_key).await;
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        // Do not echo stray arguments on this operator path, even on misuse.
+        Err(err) if err.use_stderr() && env::args_os().any(|arg| arg == "probe-session-ready") => {
+            eprintln!("ara-control: invalid session probe arguments; see --help");
+            std::process::exit(2);
+        }
+        Err(err) => err.exit(),
+    };
+    match cli.operator {
+        Some(Operator::ProvisionFreshFloor {
+            authority_public_key,
+        }) => {
+            return provision_fresh_floor(&authority_public_key).await;
+        }
+        #[cfg(target_os = "linux")]
+        Some(Operator::ProbeSessionReady { port }) => {
+            let port = std::num::NonZeroU16::new(port).ok_or("invalid session probe port")?;
+            return ara_control::session_probe::run(port)
+                .await
+                .map_err(|error| error.to_string().into());
+        }
+        None => {}
     }
 
     tracing_subscriber::fmt()

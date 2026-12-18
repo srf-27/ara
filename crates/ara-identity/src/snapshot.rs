@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use ara_proto::{
     ErrorCode, Message, PeerId,
@@ -35,6 +35,7 @@ pub struct SnapshotVerifier {
     network_id: [u8; 16],
     highest_version: u64,
     current: Option<NetworkSnapshot>,
+    source: Arc<()>,
 }
 
 impl SnapshotVerifier {
@@ -49,6 +50,7 @@ impl SnapshotVerifier {
             network_id,
             highest_version,
             current: None,
+            source: Arc::new(()),
         })
     }
 
@@ -96,6 +98,14 @@ impl SnapshotVerifier {
         }
         self.highest_version = snapshot.version;
         Ok(self.current.insert(snapshot))
+    }
+
+    pub(crate) fn source(&self) -> &Arc<()> {
+        &self.source
+    }
+
+    pub(crate) fn authority_id(&self) -> PeerId {
+        PeerId(self.authority.to_bytes())
     }
 
     pub fn current(&self, now: u64) -> Result<&NetworkSnapshot, ErrorCode> {
