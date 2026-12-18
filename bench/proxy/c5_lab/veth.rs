@@ -118,6 +118,7 @@ enum Mode {
     },
     DirectCubic {
         pacing: bool,
+        credit: Option<u32>,
     },
     Zero {
         split: bool,
@@ -128,11 +129,11 @@ enum Mode {
 
 async fn run(mode: Mode, sockets: [UdpSocket; 2], rtt: Duration) -> io::Result<()> {
     let start = std::time::Instant::now();
-    let (buffered, bbr) = match mode {
-        Mode::Echo { bbr } => (false, bbr),
-        Mode::Zero { bbr, .. } => (true, bbr),
-        Mode::Smoke { .. } => (false, true),
-        Mode::DirectCubic { .. } => (true, false),
+    let (buffered, bbr, credit_cap) = match mode {
+        Mode::Echo { bbr } => (false, bbr, None),
+        Mode::Zero { bbr, .. } => (true, bbr, None),
+        Mode::Smoke { .. } => (false, true, None),
+        Mode::DirectCubic { credit, .. } => (true, false, credit),
     };
     let addrs = sockets.each_ref().map(|s| s.local_addr().unwrap());
     let wire = [NativeWire::new(addrs[1]), NativeWire::new(addrs[0])];
@@ -148,7 +149,11 @@ async fn run(mode: Mode, sockets: [UdpSocket; 2], rtt: Duration) -> io::Result<(
                         quinn::congestion::BbrConfig::default(),
                     ));
                 }
-                if buffered {
+                if let Some(window) = credit_cap {
+                    cfg.stream_receive_window(window.into())
+                        .receive_window(window.into())
+                        .send_window(window.into());
+                } else if buffered {
                     bdp::veth_credit(cfg);
                 }
             },
@@ -175,7 +180,7 @@ async fn run(mode: Mode, sockets: [UdpSocket; 2], rtt: Duration) -> io::Result<(
     }
     let out = match mode {
         Mode::Smoke { split } => bdp::kernel_exchange(split, peers, c).await,
-        Mode::DirectCubic { pacing } => {
+        Mode::DirectCubic { pacing, .. } => {
             bdp::direct_quinn::measure(c, rtt, pacing.then_some(&wire[0])).await
         }
         Mode::Echo { .. } => bdp::echo(peers, c).await.and_then(|rtt| {
@@ -279,13 +284,28 @@ zero!(zero_split_bbr, true, true);
 #[test]
 #[ignore = "Direct Quinn CUBIC over the private veth, diagnostic only; never a calibration member"]
 fn zero_direct_cubic() {
-    arm(Mode::DirectCubic { pacing: false });
+    arm(Mode::DirectCubic {
+        pacing: false,
+        credit: None,
+    });
 }
 
 #[test]
 #[ignore = "Direct Quinn CUBIC same-clock pacing attribution diagnostic, never a calibration member"]
 fn zero_direct_cubic_pacing() {
-    arm(Mode::DirectCubic { pacing: true });
+    arm(Mode::DirectCubic {
+        pacing: true,
+        credit: None,
+    });
+}
+
+#[test]
+#[ignore = "Direct Quinn CUBIC single-variable 1.4 MB credit-cap diagnostic, never a calibration member"]
+fn zero_direct_cubic_window_pacing() {
+    arm(Mode::DirectCubic {
+        pacing: true,
+        credit: Some(1_400_000),
+    });
 }
 
 #[test]
