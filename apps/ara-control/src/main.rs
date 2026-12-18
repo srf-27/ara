@@ -1,3 +1,5 @@
+mod prearranged;
+
 use std::{
     env,
     io::{self, Write},
@@ -41,6 +43,10 @@ struct Cli {
 
     #[arg(long)]
     bootstrap_json: Option<PathBuf>,
+
+    /// Serve one externally prearranged TLS peer using a bounded public profile on stdin.
+    #[arg(long, conflicts_with_all = ["migrate_only", "bootstrap_json"])]
+    prearranged_profile: bool,
 
     #[command(subcommand)]
     operator: Option<Operator>,
@@ -157,6 +163,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("migrations"))
     });
+    if cli.prearranged_profile
+        && (bind.ip() != std::net::Ipv4Addr::LOCALHOST
+            || isolated
+            || database_url.is_none()
+            || opt_or_env(None, "ARA_CONTROL_BOOTSTRAP_JSON").is_some())
+    {
+        return Err("prearranged profile requires IPv4 localhost, PostgreSQL, and no development or bootstrap mode".into());
+    }
     let authority_seed_hex = opt_or_env(None, "ARA_CONTROL_AUTHORITY_SEED_HEX");
     let hmac_secret_hex = opt_or_env(None, "ARA_CONTROL_HMAC_SECRET_HEX");
     let bootstrap_json = cli
@@ -198,10 +212,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => random_bytes::<32>()?,
     };
 
+    let profile = if cli.prearranged_profile {
+        let seed = opt_or_env(None, "ARA_CONTROL_DEVICE_SEED_HEX").ok_or(
+            "a separate ARA_CONTROL_DEVICE_SEED_HEX is required for the prearranged profile",
+        )?;
+        Some(prearranged::Profile::read(
+            io::stdin().lock(),
+            &seed,
+            authority_key.peer_id(),
+        )?)
+    } else {
+        None
+    };
+
     let store = match &database_url {
         Some(url) => {
             let pg = connect_ready(url, cli.max_db_conns).await?;
-            pg.migrate(&migrations_dir).await?;
+            if profile.is_none() {
+                pg.migrate(&migrations_dir).await?;
+            }
             Store::Postgres(pg)
         }
         None => {
@@ -223,6 +252,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     cfg.isolated_development = isolated;
     let state = ControlState::new(store, cfg);
 
+    if let Some(profile) = profile {
+        return profile.serve(bind, state).await;
+    }
     if let Some(path) = &bootstrap_json {
         let raw = tokio::fs::read_to_string(path).await?;
         let bootstrap: BootstrapDirectoryConfig = serde_json::from_str(&raw)?;

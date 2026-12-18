@@ -7,7 +7,8 @@
 //! diagnostics. The [transport] library requires an externally provisioned control scope,
 //! durable version journal, prearranged mutual TLS + C1 session, and a separate registration
 //! policy. Its fixture profile does not specify first enrollment or production negotiation.
-//! No production adapter ships in this binary: `/healthz` reports liveness, but `/readyz`
+//! The opt-in `--prearranged-profile` serves a single preconfigured peer on IPv4 localhost.
+//! It is not a production ingress: `/healthz` reports liveness, but `/readyz`
 //! returns 503 outside isolated development, even when the store is healthy.
 //! For disposable, network-isolated fixtures only, set `ARA_CONTROL_MODE=isolated-development`.
 //! Bind published ports to host loopback. Never supply real credentials to that mode.
