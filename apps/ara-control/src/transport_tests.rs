@@ -406,13 +406,18 @@ async fn request(
         io.read_line(&mut line).await.unwrap();
         assert!(line.starts_with(&format!("HTTP/1.1 {expected} ")), "{line}");
         let mut len = None;
+        let mut no_store = false;
         loop {
             line.clear();
             assert!(io.read_line(&mut line).await.unwrap() > 0);
             if line == "\r\n" {break;}
+            no_store |= line.trim().eq_ignore_ascii_case("cache-control: no-store");
             if let Some(size) = line.to_lowercase().strip_prefix("content-length:") {
                 len = Some(size.trim().parse::<usize>().unwrap());
             }
+        }
+        if method_path == "GET /v1/session/ready" {
+            assert!(no_store, "session diagnostics, including auth failures, must not be cached");
         }
         let mut bytes = vec![0; len.unwrap()];
         io.read_exact(&mut bytes).await.unwrap();
@@ -465,8 +470,10 @@ async fn axum_authenticated_http_and_revoke_on_same_keepalive() {
     );
     request(&mut io, "GET /v1/directory", "", "", 401).await;
     request(&mut io, "GET /v1/directory", &auth, "", 200).await;
+    request(&mut io, "GET /v1/session/ready", &auth, "", 503).await;
     journal.offline.store(true, Ordering::SeqCst);
     request(&mut io, "GET /v1/directory", &auth, "", 429).await;
+    request(&mut io, "GET /v1/session/ready", &auth, "", 429).await;
     journal.offline.store(false, Ordering::SeqCst);
     domain.install(&snapshot(2, &[SERVER, CLIENT])).unwrap();
     request(&mut io, "GET /v1/directory", &auth, "", 200).await;
@@ -493,6 +500,7 @@ async fn axum_authenticated_http_and_revoke_on_same_keepalive() {
         Err(ErrorCode::Rollback)
     );
     request(&mut io, "GET /v1/directory", &auth, "", 403).await;
+    request(&mut io, "GET /v1/session/ready", &auth, "", 403).await;
     request(&mut io, "POST /v1/devices", "", &registration(CLIENT), 403).await;
     drop((io, tx));
     timeout(Duration::from_secs(3), app)
@@ -551,6 +559,7 @@ async fn no_enrollment_default_and_expiry_for_http_and_handshake() {
     request(&mut io, "POST /v1/devices", "", &registration(CLIENT), 403).await;
     now.fetch_add(1200, Ordering::SeqCst);
     request(&mut io, "GET /healthz", "", "", 410).await;
+    request(&mut io, "GET /v1/session/ready", "", "", 410).await;
     let (a, b) = pair(agreement(SERVER), agreement(CLIENT), domain).await;
     assert!(a.is_err() && matches!(b, Err(ErrorCode::Expired)));
     drop((io, tx));

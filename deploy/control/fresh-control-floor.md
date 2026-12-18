@@ -28,3 +28,17 @@ existing domain, recover the independently trusted monotonic floor before servin
 if that is not possible, keep that domain closed and use a deliberately new scope
 with separately verified participant pins. Restore/failover of the journal must not
 lower the highest previously accepted floor.
+
+## Inspect one prearranged session
+
+From an already bound C1/mTLS session, a preregistered device may send
+`GET /v1/session/ready` with its existing bearer token. HTTP 200 contains only
+`{"status":"session-ready"}`; responses to this diagnostic are not cacheable.
+
+This is a point-in-time check: the request must still have a valid signed
+membership and the current committed floor, and its API and floor must share
+the same PostgreSQL store. PostgreSQL must report it is not in recovery and
+that the checked transaction is not read-only. The check does not attempt a
+write, certify write commit or replication, grant enrollment, or imply HA.
+Ordinary `/readyz` still returns 503 outside isolated development, including
+when the caller has a bound C1 session.

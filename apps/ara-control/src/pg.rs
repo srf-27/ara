@@ -1,4 +1,4 @@
-use std::{collections::HashSet, path::Path, str::FromStr};
+use std::{collections::HashSet, path::Path, str::FromStr, sync::Arc};
 
 use ara_identity::DeviceKey;
 use ara_proto::{ErrorCode, Message, PeerId, control::SignedSnapshot};
@@ -24,6 +24,7 @@ use crate::{
 #[derive(Clone)]
 pub struct PgStore {
     pool: PgPool,
+    identity: Arc<()>,
 }
 
 fn db_err(_err: sqlx::Error) -> ControlError {
@@ -76,7 +77,14 @@ async fn ensure_active_device_tx(
 
 impl PgStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            identity: Arc::new(()),
+        }
+    }
+
+    pub(crate) fn same_store(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.identity, &other.identity)
     }
 
     pub async fn connect(database_url: &str, max_connections: u32) -> Result<Self, ControlError> {
@@ -86,7 +94,7 @@ impl PgStore {
             .connect(database_url)
             .await
             .map_err(db_err)?;
-        Ok(Self { pool })
+        Ok(Self::new(pool))
     }
 
     pub async fn migrate(&self, migrations_dir: &Path) -> Result<(), ControlError> {
