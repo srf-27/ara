@@ -126,6 +126,8 @@ dependencies = [
  "libc",
  "metrics",
  "prost",
+ "quinn",
+ "rustls",
  "tokio",
  "tokio-util",
  "tracing",

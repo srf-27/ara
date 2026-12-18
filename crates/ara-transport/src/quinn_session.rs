@@ -1,18 +1,145 @@
 use ara_identity::TlsSession;
 use ara_proto::{ErrorCode, Message};
 use rustls::{ProtocolVersion, Side, pki_types::CertificateDer};
+use std::net::SocketAddr;
+
+/// One explicit loopback socket. No public raw endpoint or rebind access.
+pub struct LoopbackQuinnEndpoint {
+    inner: quinn::Endpoint,
+    local: SocketAddr,
+    server: bool,
+}
+
+impl LoopbackQuinnEndpoint {
+    pub fn client(local: SocketAddr, config: quinn::ClientConfig) -> Result<Self, ErrorCode> {
+        require_loopback(local)?;
+        let mut inner = quinn::Endpoint::client(local).map_err(|_| ErrorCode::NotFound)?;
+        inner.set_default_client_config(config);
+        Self::new(inner, false)
+    }
+
+    pub fn server(local: SocketAddr, mut config: quinn::ServerConfig) -> Result<Self, ErrorCode> {
+        require_loopback(local)?;
+        config
+            .max_incoming(1)
+            .incoming_buffer_size(64 * 1024)
+            .incoming_buffer_size_total(64 * 1024)
+            .migration(false)
+            .preferred_address_v4(None)
+            .preferred_address_v6(None);
+        let inner = quinn::Endpoint::server(config, local).map_err(|_| ErrorCode::NotFound)?;
+        Self::new(inner, true)
+    }
+
+    fn new(inner: quinn::Endpoint, server: bool) -> Result<Self, ErrorCode> {
+        let local = inner.local_addr().map_err(|_| ErrorCode::NotFound)?;
+        require_loopback(local)?;
+        Ok(Self {
+            inner,
+            local,
+            server,
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local
+    }
+}
+
+struct LoopbackProof {
+    endpoint: LoopbackQuinnEndpoint,
+    remote: SocketAddr,
+}
+
+impl LoopbackProof {
+    fn check(&self, connection: &quinn::Connection) -> bool {
+        let local = self.endpoint.local;
+        local.ip().is_loopback()
+            && self.remote.ip().is_loopback()
+            && self.endpoint.inner.local_addr().ok() == Some(local)
+            && connection.remote_address() == self.remote
+            && connection.local_ip().is_none_or(|ip| ip == local.ip())
+    }
+}
 
 /// Only Connecting.await guarantees establishment. A raw Connection may still be in 0-RTT.
-pub struct QuinnSession(quinn::Connection);
+pub struct QuinnSession(quinn::Connection, Option<LoopbackProof>);
 
 impl QuinnSession {
     pub async fn establish(connecting: quinn::Connecting) -> Result<Self, quinn::ConnectionError> {
-        connecting.await.map(Self)
+        connecting.await.map(|connection| Self(connection, None))
+    }
+
+    /// Establish through this verified loopback socket, rather than trying to infer
+    /// the client socket address from a connection after its handshake.
+    pub async fn connect_loopback(
+        endpoint: LoopbackQuinnEndpoint,
+        remote: SocketAddr,
+        timeout: Duration,
+    ) -> Result<Self, ErrorCode> {
+        require_loopback(remote)?;
+        if endpoint.server {
+            return Err(ErrorCode::Forbidden);
+        }
+        let connecting = endpoint
+            .inner
+            .connect(remote, "peer.ara")
+            .map_err(|_| ErrorCode::NotFound)?;
+        tokio::time::timeout(
+            timeout.min(Duration::from_secs(30)),
+            establish_loopback(endpoint, remote, connecting),
+        )
+        .await
+        .map_err(|_| ErrorCode::Expired)?
+    }
+
+    pub async fn accept_loopback(
+        endpoint: LoopbackQuinnEndpoint,
+        timeout: Duration,
+    ) -> Result<Self, ErrorCode> {
+        if !endpoint.server {
+            return Err(ErrorCode::Forbidden);
+        }
+        tokio::time::timeout(timeout.min(Duration::from_secs(30)), async move {
+            let incoming = endpoint.inner.accept().await.ok_or(ErrorCode::NotFound)?;
+            let remote = incoming.remote_address();
+            if !remote.ip().is_loopback() {
+                incoming.refuse();
+                return Err(ErrorCode::Forbidden);
+            }
+            let connecting = incoming.accept().map_err(|_| ErrorCode::NotFound)?;
+            // This socket will never accept a second session.
+            endpoint.inner.set_server_config(None);
+            establish_loopback(endpoint, remote, connecting).await
+        })
+        .await
+        .map_err(|_| ErrorCode::Expired)?
     }
 
     pub fn connection(&self) -> &quinn::Connection {
         &self.0
     }
+}
+
+fn require_loopback(addr: SocketAddr) -> Result<(), ErrorCode> {
+    addr.ip()
+        .is_loopback()
+        .then_some(())
+        .ok_or(ErrorCode::Forbidden)
+}
+
+async fn establish_loopback(
+    endpoint: LoopbackQuinnEndpoint,
+    remote: SocketAddr,
+    connecting: quinn::Connecting,
+) -> Result<QuinnSession, ErrorCode> {
+    let connection = connecting.await.map_err(|_| ErrorCode::NotFound)?;
+    let proof = LoopbackProof { endpoint, remote };
+    if !proof.check(&connection) {
+        connection.close(0u32.into(), b"local endpoint changed");
+        return Err(ErrorCode::Forbidden);
+    }
+    Ok(QuinnSession(connection, Some(proof)))
 }
 
 impl TlsSession for QuinnSession {
@@ -50,6 +177,7 @@ use crate::ReliableStream;
 pub struct BoundQuinnSession {
     connection: quinn::Connection,
     peer: AuthenticatedPeer,
+    loopback: Option<LoopbackProof>,
 }
 
 impl QuinnSession {
@@ -115,7 +243,11 @@ impl QuinnSession {
         .unwrap_or(Err(ErrorCode::Expired));
 
         match result {
-            Ok(peer) => Ok(BoundQuinnSession { connection, peer }),
+            Ok(peer) => Ok(BoundQuinnSession {
+                connection,
+                peer,
+                loopback: self.1,
+            }),
             Err(err) => {
                 connection.close(0u32.into(), b"session bind rejected");
                 Err(err)
@@ -128,6 +260,22 @@ impl BoundQuinnSession {
     /// Resolve when this transport closes, even if no application stream is active.
     pub async fn closed(&self) -> quinn::ConnectionError {
         self.connection.closed().await
+    }
+
+    /// A live scope proof from the exact loopback endpoint that established this connection.
+    pub fn is_loopback(&self) -> bool {
+        self.loopback
+            .as_ref()
+            .is_some_and(|proof| proof.check(&self.connection))
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.connection.close_reason().is_some()
+    }
+
+    pub fn close(&self, reason: ErrorCode) {
+        self.connection
+            .close((reason as u32).into(), b"session closed");
     }
 
     pub fn peer(&self) -> &AuthenticatedPeer {
