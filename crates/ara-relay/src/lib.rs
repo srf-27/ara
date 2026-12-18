@@ -1,5 +1,5 @@
 //! Bounded single-hop forwarding of authenticated UDP datagrams.
-use ara_identity::{ReplayWindow, sign_relay};
+use ara_identity::{RelaySigner, ReplayWindow};
 use ara_proto::{ErrorCode, RelayHeader};
 use std::{
     collections::HashMap,
@@ -23,8 +23,7 @@ struct Route {
     source: SocketAddr,
     destination: SocketAddr,
     incoming: ReplayWindow,
-    outgoing_handle: u64,
-    outgoing_key: [u8; 32],
+    outgoing: RelaySigner,
     outgoing_counter: u32,
     expires: Instant,
 }
@@ -101,8 +100,7 @@ impl Relay {
                     source: binding.source,
                     destination: binding.destination,
                     incoming: ReplayWindow::new(binding.incoming_handle, binding.incoming_key),
-                    outgoing_handle: binding.outgoing_handle,
-                    outgoing_key: binding.outgoing_key,
+                    outgoing: RelaySigner::new(binding.outgoing_handle, binding.outgoing_key),
                     outgoing_counter: 0,
                     expires: now + Duration::from_secs(60),
                 },
@@ -140,12 +138,7 @@ impl Relay {
         if !self.budget.take(len, now) {
             return Err(ErrorCode::Busy);
         }
-        let outgoing = sign_relay(
-            &route.outgoing_key,
-            route.outgoing_handle,
-            route.outgoing_counter,
-            payload,
-        );
+        let outgoing = route.outgoing.sign(route.outgoing_counter, payload);
         route.outgoing_counter += 1;
         head.copy_from_slice(&outgoing.encode());
         Ok(route.destination)

@@ -1,4 +1,6 @@
-use ara_identity::{ReplayWindow, hmac_sha256_128, sign_relay, verify_hmac_sha256_128};
+use ara_identity::{
+    RelaySigner, ReplayWindow, hmac_sha256_128, sign_relay, verify_hmac_sha256_128,
+};
 use ara_proto::ErrorCode;
 
 #[test]
@@ -37,6 +39,14 @@ fn relay_mac_covers_prefix_and_payload_before_window_changes() {
     let payload = [0xde, 0xad, 0xbe, 0xef];
     let route = 0x0102030405060708;
     let header = sign_relay(&key, route, 0x090a0b0c, &payload);
+    let signer = RelaySigner::new(route, key);
+    for counter in [0, 1, u32::MAX] {
+        let signed = signer.sign(counter, &payload);
+        assert_eq!(
+            signed.auth_tag,
+            hmac_sha256_128(&key, &[&signed.prefix(), &payload])
+        );
+    }
     assert_eq!(
         header.auth_tag,
         [
