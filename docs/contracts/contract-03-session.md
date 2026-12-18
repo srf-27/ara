@@ -43,3 +43,11 @@
 ## 专用文件 QUIC 连接
 
 `PeerSessionHandle::from_file_quinn` 使用已完成 C1 绑定的专用文件连接，以绑定身份建立快照；它只开放 `File`，不提供 IP 通道、多路径调度或线路 purpose 前缀。发送端在等待 QUIC 流额度前、交付流前复查当前 ACL，接收端仍须凭已认证身份独立校验每个 `File::Offer`，已开流的撤销由业务层执行。连接关闭时驱动发布 `Closed(NotFound)`。
+
+## 本机专用 IPv4/UDP 直连
+
+`PeerSessionHandle::from_local_udp_quinn` 只接受以 `QuinnSession::connect_loopback` 或 `accept_loopback` 消费独占的 `LoopbackQuinnEndpoint`、且已完成 C1 绑定的连接。端点只绑定明确的回环地址，不公开重绑句柄；服务端只接受一次连接。调用方显式批准一对不同的 RFC 1918 或 CGNAT 虚拟 IPv4 地址，交入此次绑定所用的实时快照验证器。当前签名成员快照必须仍把这对地址分配给相应身份；它本身不授予通用路由或方向 ACL，也不借用文件权限。
+
+单一后台任务驱动有界队列。只支持可放入当前 QUIC DATAGRAM 的完整、无选项、未分片 IPv4/UDP；C1 头也计入空间，超限、未知地址、其他协议和开流不受支持。通过授权且有效的重复或过期序列只丢该包，256 位滑窗不影响后续新包。更新快照撤权后，之前排队的包也不能通过 `ClientDataplane::deliver_session_egress` 写入 TUN。
+
+本路径不监听公网、不设置默认路由，也不提供分片重组、远端协调或多路径。使用 `cargo +1.95.0 test --locked -p ara-client --test local_raw_quinn --no-run` 编译测试后，可在带有现成 TUN 设备的 Linux 上用 `sh bench/harness/tun_local_quinn.sh <测试二进制路径>` 执行私有命名空间内的一端真实 TUN 回环。它不验证物理网卡、双端物理 TUN 或 Gate 2 吞吐。

@@ -138,14 +138,25 @@ where
         if packets.is_empty() {
             return Ok(0);
         }
-        self.session_batch.extend(
-            packets
-                .iter()
-                .take(self.rx_batch.len())
-                .map(|pkt| pkt.payload.clone()),
-        );
-        let result = self.tun.send_batch(&self.session_batch);
-        self.session_batch.clear();
-        result
+        let packets = &packets[..packets.len().min(self.rx_batch.len())];
+        let batch = &mut self.session_batch;
+        let tun = &self.tun;
+        self.session
+            .with_authorized_ip_egress(packets, || {
+                batch.extend(packets.iter().map(|pkt| pkt.payload.clone()));
+                let result = tun.send_batch(batch);
+                batch.clear();
+                result
+            })
+            .map_err(|reason| {
+                let kind = match reason {
+                    ErrorCode::NotFound => io::ErrorKind::BrokenPipe,
+                    ErrorCode::InvalidLength | ErrorCode::InvalidFrame => {
+                        io::ErrorKind::InvalidInput
+                    }
+                    _ => io::ErrorKind::PermissionDenied,
+                };
+                io::Error::new(kind, reason)
+            })?
     }
 }

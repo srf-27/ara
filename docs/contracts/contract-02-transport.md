@@ -27,9 +27,13 @@
 
 ## 身份接入
 
-[QuinnSession](../../crates/ara-transport/src/quinn_session.rs) 的唯一入口是 `QuinnSession::establish(connecting).await`。等待 Quinn 0.11.12 的 `Connecting` 完成，失败透传 `ConnectionError`。不接受从 `into_0rtt` 取得的裸连接。握手前没有可用于绑定的包装值。
+[QuinnSession](../../crates/ara-transport/src/quinn_session.rs) 的通用入口 `QuinnSession::establish(connecting).await` 等待 Quinn 0.11.12 的 `Connecting` 完成，失败透传 `ConnectionError`。不接受从 `into_0rtt` 取得的裸连接。握手前没有可用于绑定的包装值。
 
-调用方必须配置双向验证的 Quinn rustls 后端。用 `key.bind(&session, context)` 借用该包装，后续通过 `session.connection()` 使用同一连接。角色取自 `side()`，QUIC 使用 TLS 1.3。`peer_identity()` 必须能还原为证书链，从首项取叶证书。缺失、类型错误或空链返回 `None`，绑定报 `Unauthenticated`。常规 `export_keying_material` 使用身份层给定的标签与上下文，导出 32 B，失败映射为 `Crypto`。导出值不得记录或传输。
+[本机 IPv4/UDP 直连](contract-03-session.md#本机专用-ipv4udp-直连)另用 `connect_loopback` 或 `accept_loopback` 建连。两者保留专用回环端点并核对连接地址，通用入口不会产生这项证明。
+
+调用方必须配置双向验证的 Quinn rustls 后端。双方调用 `session.authorize(&key, context, &trust, timeout).await`，在专用双向流上并发读写 C1 绑定帧并核验 EOF、对端身份和当前签名快照。失败关闭连接，超时返回 `Expired`。成功得到 `BoundQuinnSession`，通过它读取认证身份、收发数据报和开流或接流。文件权限另按 [C6](contract-06-transfer.md) 核对。
+
+底层 `key.bind(&session, context)` 从同一连接的 `side()` 取角色，QUIC 使用 TLS 1.3。`peer_identity()` 必须能还原为证书链，从首项取叶证书。缺失、类型错误或空链返回 `None`，绑定报 `Unauthenticated`。常规 `export_keying_material` 使用身份层给定的标签与上下文，导出 32 B，失败映射为 `Crypto`。导出值不得记录或传输。
 
 TCP/TLS 使用 tokio-rustls 具体客户端或服务端流的 `get_ref().1` 直接调用 `DeviceKey::bind`。两种路径都必须按 C1 以本地期望的上下文和当前有效快照完成 `SessionBinding::verify` 才能授权。
 
