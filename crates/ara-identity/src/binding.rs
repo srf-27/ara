@@ -1,7 +1,8 @@
 use ara_proto::{ErrorCode, PathId, PeerId, SessionId, VERSION, control::SessionBind};
 use bytes::{Buf, BufMut, Bytes};
 use ed25519_dalek::{VerifyingKey, pkcs8::DecodePublicKey};
-use rustls::{ProtocolVersion, Side, server::ParsedCertificate};
+use rustls::{ProtocolVersion, Side, pki_types::CertificateDer, server::ParsedCertificate};
+use std::sync::Arc;
 
 use crate::{DeviceKey, SnapshotVerifier, TlsSession, hmac_sha256_128, verify_hmac_sha256_128};
 
@@ -71,6 +72,20 @@ pub struct SessionBinding {
     inbound: &'static [u8],
 }
 
+/// Check the device identity in a leaf certificate. TLS still verifies proof of possession.
+pub fn check_peer_certificate(
+    leaf: &CertificateDer<'_>,
+    expected: PeerId,
+) -> Result<(), ErrorCode> {
+    let cert = ParsedCertificate::try_from(leaf).map_err(|_| ErrorCode::Unauthenticated)?;
+    let key = VerifyingKey::from_public_key_der(cert.subject_public_key_info().as_ref())
+        .map_err(|_| ErrorCode::Unauthenticated)?;
+    if key.to_bytes() != expected.0 || key.is_weak() {
+        return Err(ErrorCode::Unauthenticated);
+    }
+    Ok(())
+}
+
 impl DeviceKey {
     /// Use the completed mutual TLS connection and the locally expected session parameters.
     pub fn bind(
@@ -88,12 +103,7 @@ impl DeviceKey {
         if local != self.peer_id() || remote == local {
             return Err(ErrorCode::Unauthenticated);
         }
-        let cert = ParsedCertificate::try_from(&leaf).map_err(|_| ErrorCode::Unauthenticated)?;
-        let key = VerifyingKey::from_public_key_der(cert.subject_public_key_info().as_ref())
-            .map_err(|_| ErrorCode::Unauthenticated)?;
-        if key.to_bytes() != remote.0 || key.is_weak() {
-            return Err(ErrorCode::Unauthenticated);
-        }
+        check_peer_certificate(&leaf, remote)?;
         let secret = tls.export_binding(LABEL, &context.encode())?;
         Ok(SessionBinding {
             context,
@@ -125,18 +135,112 @@ impl SessionBinding {
             return Err(ErrorCode::Unauthenticated);
         }
         verify_hmac_sha256_128(&self.secret, &[self.inbound], &received.confirmation)?;
-        let snapshot = trust.current(now)?;
-        if snapshot.network_id.as_ref() != context.network_id
-            || ![context.client, context.server]
-                .iter()
-                .all(|id| snapshot.members.iter().any(|m| m.peer_id.as_ref() == id.0))
-        {
-            return Err(ErrorCode::Forbidden);
-        }
+        let (_, snapshot_floor) = bound_members(trust, &context, now)?;
         Ok(AuthenticatedPeer {
             id: self.remote,
             context,
+            authority: trust.authority_id(),
+            snapshot_floor,
+            source: trust.source().clone(),
         })
+    }
+}
+
+fn bound_members<'a>(
+    trust: &'a SnapshotVerifier,
+    context: &BindContext,
+    now: u64,
+) -> Result<([&'a ara_proto::control::Member; 2], u64), ErrorCode> {
+    let snapshot = trust.current(now)?;
+    if snapshot.network_id.as_ref() != context.network_id {
+        return Err(ErrorCode::Forbidden);
+    }
+    let find = |peer: PeerId| {
+        snapshot
+            .members
+            .iter()
+            .find(|m| m.peer_id.as_ref() == peer.0)
+            .ok_or(ErrorCode::Forbidden)
+    };
+    Ok((
+        [find(context.client)?, find(context.server)?],
+        snapshot.version,
+    ))
+}
+
+impl SnapshotVerifier {
+    fn live_members<'a>(
+        &'a self,
+        peer: &AuthenticatedPeer,
+        now: u64,
+    ) -> Result<[&'a ara_proto::control::Member; 2], ErrorCode> {
+        if self.authority_id() != peer.authority {
+            return Err(ErrorCode::Forbidden);
+        }
+        let (members, version) = bound_members(self, peer.context(), now)?;
+        if version < peer.snapshot_floor {
+            return Err(ErrorCode::Rollback);
+        }
+        // Equal signer, network, and version do not imply shared revocation state.
+        if !Arc::ptr_eq(self.source(), &peer.source) {
+            return Err(ErrorCode::Forbidden);
+        }
+        Ok(members)
+    }
+
+    /// Check file permission for the remote member using the live verifier used for C1.
+    /// Moving that verifier is safe; another verifier requires rebinding the connection.
+    pub fn authorize_file(&self, peer: &AuthenticatedPeer, now: u64) -> Result<(), ErrorCode> {
+        let [client, server] = self.live_members(peer, now)?;
+        let remote = if peer.peer_id() == peer.context().client {
+            client
+        } else {
+            server
+        };
+        remote.allow_files.then_some(()).ok_or(ErrorCode::Forbidden)
+    }
+
+    /// Check that an explicitly approved address pair is still assigned to the bound peers.
+    /// This does not confer route or directional ACL permission by itself.
+    pub fn authorize_ipv4_pair(
+        &self,
+        peer: &AuthenticatedPeer,
+        now: u64,
+        local: std::net::Ipv4Addr,
+        remote: std::net::Ipv4Addr,
+    ) -> Result<(), ErrorCode> {
+        let [client, server] = self.live_members(peer, now)?;
+        let (here, there) = if peer.peer_id() == peer.context().client {
+            (server, client)
+        } else {
+            (client, server)
+        };
+        if here.virtual_ip.as_ref() != local.octets()
+            || there.virtual_ip.as_ref() != remote.octets()
+        {
+            return Err(ErrorCode::Forbidden);
+        }
+        Ok(())
+    }
+
+    /// Check the live snapshot's provenance, freshness and floor without scanning its members.
+    /// A caller may skip revalidating an already approved pair only while this version is unchanged.
+    pub fn bound_snapshot_version(
+        &self,
+        peer: &AuthenticatedPeer,
+        now: u64,
+    ) -> Result<u64, ErrorCode> {
+        let snapshot = self.current(now)?;
+        if self.authority_id() != peer.authority
+            || !Arc::ptr_eq(self.source(), &peer.source)
+            || snapshot.network_id.as_ref() != peer.context().network_id
+        {
+            return Err(ErrorCode::Forbidden);
+        }
+        if snapshot.version < peer.snapshot_floor {
+            return Err(ErrorCode::Rollback);
+        }
+        Ok(snapshot.version)
     }
 }
 
@@ -144,6 +248,9 @@ impl SessionBinding {
 pub struct AuthenticatedPeer {
     id: PeerId,
     context: BindContext,
+    authority: PeerId,
+    snapshot_floor: u64,
+    source: Arc<()>,
 }
 
 impl AuthenticatedPeer {
