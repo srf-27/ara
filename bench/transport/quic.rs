@@ -196,7 +196,7 @@ pub(crate) mod bootstrap {
     }
 
     pub(crate) struct Local {
-        key: DeviceKey,
+        pub(crate) key: DeviceKey,
         tls_key: rustls::pki_types::PrivateKeyDer<'static>,
         public: PublicPeer,
     }

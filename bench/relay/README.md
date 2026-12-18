@@ -1,6 +1,6 @@
-# S2-3A · 本机协议和混跑夹具
+# S2-3A · 单跳转发与混跑夹具
 
-只有 `ara-relay`、`ara-core` 集成测试引用本目录。真实 UDP 和 Quinn 只绑定本机回环临时端口，密钥和身份是测试输入。无外部目标参数，不启用生产服务，不改 C1 算法、系统路由或设备。常规测试包含 16 帧 UDP 转发回环、篡改及重放拒绝。实测命令如下。
+只有 `ara-relay`、`ara-core` 集成测试引用本目录。常规测试只使用回环，包含 16 帧 UDP 转发、篡改及重放拒绝。显式启动的 Linux `relay::hop::paired` 和 `mixed::live::paired` 通过可信标准输入接收测试地址及一次性绑定材料，使用临时 UDP 端口。旧 `bench/mixed/live.py` 独立 CLI 会拒绝启动。只通过 `bench/mixed/netns.py` 的固定私有拓扑运行：启动器在降权前传入 PID 1 与实验的只读 net/mnt namespace 引用；子进程核对实际 namespace、固定 veth、地址和路由后才绑定。本夹具不支持跨主机实验，不开启生产服务。离线统计和验收口径见[报告](../../docs/benchmarks/reports/s2-3b.md)。
 
 ```powershell
 $env:CARGO_TARGET_DIR = "target/codex"
@@ -13,6 +13,8 @@ cargo +1.95.0 test --locked --release -p ara-core --test s2_3a_mixed compare_lay
 ```
 
 ## 中继口径
+
+同一二进制对照 `hmac-uncached` 和 `hmac-sha256-128`，前者每包初始化出站 HMAC，后者使用生产 `RelaySigner`。下述表容量和热路径是基准夹具的配置，生产 `Relay::new` 每个固定绑定集合最多 1024 条。实测单跳走生产 `Relay::forward`，只把已验签、通过防重放和额度检查的帧送往预绑定目的端。
 
 - `MICRO`：帧长含 RelayHeader 28 B，不含 UDP/IP；另列净载荷。预签名不计时。每轮 128 个 Allocation、1024 条 Route 顺序轮用，32,768 个不同计数器/路由组合，5 轮按纳秒取中位样本。热路径含头解码、查表、来源和双端到期检查、入站认证、128 位防重放、源端 governor 字节额度、出站计数和独立密钥重签、原地换头。合法数据即使随后被限额拒绝，入站计数也不可复用。C1 逐跳 HMAC 直接用 ReplayWindow / sign_relay；BLAKE3 实验组只替换认证实现，同样认证 12 B 前缀与全部载荷，截左 16 B，恒时比较，另测同样的窗口边界。无协商或回退。
 - `cycles_pkt` 在 Windows 取 QueryThreadCycleTime 增量，不用 MHz 换算；不支持时标记 NOT_MEASURED。单线程未绑核，`single_worker_Mpps = 1000/ns_pkt`，不是多核心或网卡吞吐。`auth_replay_sign_ns` 为另一次预解码、预解析路由引用的认证+重放+重签计时。`paired_ratio_pct` 可能超过 100%，不是同次 CPU 采样占比，不能判断 MAC 门槛。

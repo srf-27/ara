@@ -29,7 +29,7 @@ def due_ns(seq):
     return seq * NS // HZ
 
 
-def game_stats(rows, duplicate, end, drain, step):
+def game_stats(rows, duplicate, end, drain, step, switch_seq=None):
     count = (end * HZ + NS - 1) // NS
     require(isinstance(rows, list) and len(rows) == count, "incomplete game schedule")
     stats = {p: dict(sent=0, received=0, drop=0, unknown=0) for p in ("direct", "relay")}
@@ -40,8 +40,11 @@ def game_stats(rows, duplicate, end, drain, step):
         require(isinstance(row, list) and len(row) == 3, "expected [seq, direct, relay]")
         seq, direct, relay = row
         require(number(seq) == i, "missing or repeated sequence")
-        require(relay is None or (duplicate and direct is not None), "unpaired copy")
-        if direct is None:
+        if switch_seq is not None and i >= switch_seq:
+            require(not duplicate and direct is None and relay != "breaker", "wrong generation")
+        else:
+            require(relay is None or (duplicate and direct is not None), "unpaired copy")
+        if direct is None and relay is None:
             continue
         if relay == "breaker":
             suppressed += 1
@@ -54,7 +57,7 @@ def game_stats(rows, duplicate, end, drain, step):
                 continue
             require(isinstance(event, list) and len(event) == 2, "expected [send_ns, outcome]")
             sent = number(event[0], due, end - 1)
-            if path == "relay":
+            if path == "relay" and duplicate:
                 require(sent >= direct[0], "copy precedes primary")
             outcome = event[1]
             counters = stats[path]
@@ -82,7 +85,7 @@ def game_stats(rows, duplicate, end, drain, step):
     latencies.sort()
     unique = len(latencies)
     direct, relay = stats["direct"], stats["relay"]
-    sent = direct["sent"]
+    sent = direct["sent"] + (relay["sent"] if switch_seq is not None else 0)
     missed = count - unique + late
     result = dict(
         scheduled=count, sent=sent, unsent=count - sent, unique=unique,
@@ -90,7 +93,7 @@ def game_stats(rows, duplicate, end, drain, step):
         undelivered=sent - unique, confirmed_dropped=drops, unknown=sent - unique - drops,
         effective_loss_fraction=(sent - unique) / sent if sent else None,
         duplicate_arrivals=direct["received"] + relay["received"] - unique,
-        redundant_bytes=relay["sent"] * FRAME, explicit_breaker_suppressed=suppressed,
+        redundant_bytes=relay["sent"] * FRAME if duplicate else 0, explicit_breaker_suppressed=suppressed,
         paths=stats,
     )
     for p in (50, 95, 99):
