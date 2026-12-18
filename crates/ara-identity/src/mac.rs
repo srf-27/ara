@@ -14,8 +14,12 @@ fn mac(mut mac: Hmac<Sha256>, parts: &[&[u8]]) -> Hmac<Sha256> {
 }
 
 pub fn hmac_sha256_128(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
+    tag128(keyed(key), parts)
+}
+
+fn tag128(state: Hmac<Sha256>, parts: &[&[u8]]) -> [u8; 16] {
     let mut tag = [0; 16];
-    tag.copy_from_slice(&mac(keyed(key), parts).finalize().into_bytes()[..16]);
+    tag.copy_from_slice(&mac(state, parts).finalize().into_bytes()[..16]);
     tag
 }
 
@@ -31,13 +35,32 @@ fn verify_tag(state: Hmac<Sha256>, parts: &[&[u8]], tag: &[u8; 16]) -> Result<()
 }
 
 pub fn sign_relay(key: &[u8; 32], route_handle: u64, counter: u32, payload: &[u8]) -> RelayHeader {
-    let mut header = RelayHeader {
-        route_handle,
-        counter,
-        auth_tag: [0; 16],
-    };
-    header.auth_tag = hmac_sha256_128(key, &[&header.prefix(), payload]);
-    header
+    RelaySigner::new(route_handle, *key).sign(counter, payload)
+}
+
+/// One initialized MAC per outbound route. Counters remain owned by the route.
+pub struct RelaySigner {
+    handle: u64,
+    mac: Hmac<Sha256>,
+}
+
+impl RelaySigner {
+    pub fn new(handle: u64, key: [u8; 32]) -> Self {
+        Self {
+            handle,
+            mac: keyed(&key),
+        }
+    }
+
+    pub fn sign(&self, counter: u32, payload: &[u8]) -> RelayHeader {
+        let mut header = RelayHeader {
+            route_handle: self.handle,
+            counter,
+            auth_tag: [0; 16],
+        };
+        header.auth_tag = tag128(self.mac.clone(), &[&header.prefix(), payload]);
+        header
+    }
 }
 
 /// One window per inbound route and directional key. Rekey before counter rollover.
