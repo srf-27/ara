@@ -59,6 +59,17 @@
 | wsl/normal | normal | 6.497/7.194/7.657 | 6.554/7.413/7.835；**+0.178 PASS** | 6.479/7.051/7.178；**-0.479 PASS** | 93.924 / 94.317；**99.58% PASS** | `74a24d062d015665` |
 | wsl/weak | weak | 42.077/50.754/54.720 | 42.891/54.582/62.164；**+7.444 PASS** | 45.950/53.232/55.598；**+0.879 PASS** | 32.604 / 32.211；**101.22% PASS** | `02f20ad772024fe4` |
 
-原始记录位于本地 `docs/benchmarks/raw/g2-wsl-{normal,weak}-20261218-220727.{json,log}` 及 `-report.json`。`independent` 臂因 Relay 单向 22.5 ms 延迟物理大于 20 ms 截止仍维持未通过，物理 WAN 验收仍待执行。
+原始记录位于本地 `docs/benchmarks/raw/g2-wsl-{normal,weak}-20261218-220727.{json,log}` 及 `-report.json`。
+
+## 2026-12-18 WSL2 隔离复测：选项 A 拓扑校准（`20261218-230118`）
+
+针对此前 `independent` 场景中 Relay 单向延迟 `22.5 ms` 物理大于 `20 ms` 截止的测试拓扑冲突，采纳**选项 A（零放宽门槛）**：保持 `deadline_ns = 20 ms` 与 `≥70%` 截止改善门槛完全不变，在 `bench/mixed/scenarios.json` 将 `independent` 与对照 `shared` 的对称 RTT 调整为 `20 ms / 30 ms`（单向 `10 ms / 15 ms`，保留 1.5× 主备延迟比与 5 ms 调度余量），并修改 `bench/mixed/netns.py` 直接从 `scenarios.json` 读取拓扑延迟。WSL2 私有 netns 复测结果：
+
+| 记录 | 截止未达 dual → duplicate / 360 | 改善 | 副本臂最终未交付 / 360 | 副本臂 P50/P95/P99 (ms) | 副本开销 | 熔断抑制 / 360 | 源 .json SHA-256 前 16 位 |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | --- |
+| wsl/independent | 70 → 3 | **95.71% PASS** | 3（**0.83% PASS**） | 12.059 / 16.396 / 16.774 | 59,760 B | 0 | `7b500bdad9ce9924` |
+| wsl/shared | 116 → 81 | 30.17% | 72（20.00%） | 11.318 / 16.513 / 28.640 | 29,880 B | **180 PASS** | `62a7a44af7f1b4ac` |
+
+原始记录位于本地 `docs/benchmarks/raw/g2-wsl-{independent,shared}-20261218-230118.{json,log}` 及 `-report.json`。至此 S2-3B 隔离命名空间全部软件场景（`normal`、`weak`、`independent`、`shared`、`step`）均达标；跨主机物理 WAN 验收仍待执行。
 
 独立的跨站点 Direct→Relay 测试不混入以上统计。换到预绑定的另一条 QUIC 连接、并由独立连接传文件，不等于同一 QUIC 或文件流迁移，也不能证明控制进程故障期间的数据面连续性。

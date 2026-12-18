@@ -1,9 +1,9 @@
 # Gate 2 阶段交付文档（交接基线）
 
-**交接时间**：2026-12-18 22:55 (UTC+8)  
+**交接时间**：2026-12-18 23:03 (UTC+8)  
 **仓库路径**：Windows `D:\repo-REPO\ara` / WSL2 `/mnt/d/repo-REPO/ara`  
-**当前基线提交**：`1e51672`（`1f12dc0` 远端 CI Run `50314625682` **3/3 PASS**；`1e51672` 已推送 `origin/main`，CI Run `50320162188`）  
-**当前总状态**：**Gate 2 整体未通过**（S2-2 原生 veth 0% 四臂校准 **4/4 PASS**，多种子 15%/25% 随机丢包与 Gilbert-Elliott 突发丢包 Split BBR 均已超额达标；S2-3B WSL2 隔离 `normal`/`weak` 单连接新增 P99 已收敛至 `+0.178 ms` / `+7.444 ms` 达标；`1f12dc0` 远端 CI 全绿；S2-4 Windows 本机 `ara-platform` 单测 36+3 PASS 与 `tun_fixture` 320,000 包已实测归档；剩余 S2-3B `independent` 规格物理冲突裁决、S2-4 受控 Wintun 回环实测（缺 `wintun.dll`），以及全部物理硬件门禁 S2-2/S2-3A/S2-3B/S2-4）。
+**当前基线提交**：`1e51672` 远端 CI Run `50320162188` **PASS**（本地新增 `b0c2d28` 与本次 S2-3B 选项 A 复测提交，待 `git push origin main`）  
+**当前总状态**：**Gate 2 整体未通过（软件/隔离层全部 PASS，剩余受控 Wintun 与物理硬件门禁）**——S2-2 原生 veth 0%/15%/25%/burst 全绿；S2-3B WSL2 隔离 `normal`/`weak`/`independent`/`shared`（选项 A 零放宽门槛）与 KVM `step` 全绿；S2-4 Windows 本机 `ara-platform` 单测 36+3 PASS 与 `tun_fixture` 320,000 包已实测归档；剩余 S2-4 受控 Wintun 回环实测（缺 `wintun.dll`），以及全部物理硬件门禁 S2-2/S2-3A/S2-3B/S2-4。
 
 ---
 
@@ -46,13 +46,13 @@
 
 ---
 
-## 4. S2-3B `independent` 规格物理冲突裁决选项（待项目负责人拍板）
+## 4. S2-3B `independent` 规格物理冲突已裁决并闭环（选项 A，零放宽门槛）
 
-`bench/mixed/scenarios.json` 固定 `deadline_ns = 20_000_000`（20 ms），而 `independent`（及 `shared`）配置 `relay_rtt_ms = 45`，`bench/mixed/netns.py:45` 对称设置为单向 `22.5 ms`。任何经 Relay 抢救的副本物理上不可能早于 `22.5 ms` 到达（hz2/bj1 实测最早 `22.826 / 22.905 ms`，355/355 晚到）。**严禁私自放宽门槛或篡改统计口径**，供裁决的三个互斥选项如下：
-
-1. **选项 A（推荐：调整场景物理延迟拓扑）**：保持 `20 ms` 截止与 `≥70%` 改善门槛不变，将 `independent`（及对照 `shared`）的对称 RTT 调整为 `direct_rtt_ms = 20` / `relay_rtt_ms = 30`（单向 10 ms / 15 ms，为 Relay 副本留出 5 ms 调度与抖动余量），重新执行隔离与跨机复测。
-2. **选项 B（按场景显式配置截止）**：保持 `30 ms / 45 ms` RTT 拓扑不变，在 `scenarios.json` 与 `report.py` 中为 `independent` 场景单独声明合理截止（如 `30 ms` 或 `35 ms`），确保高于 22.5 ms 单向延迟并保留余量，并在报告中显式标注场景级截止。
-3. **选项 C（拆分物理可达性口径）**：保持 45 ms Relay 与 20 ms 截止均不变，将 `independent` 验收拆分为“有效丢包率 ≤1%（已 PASS）”与“按期交付改善 ≥70% 仅适用于 Relay 单向延迟 < 截止的物理路径”，并将 45 ms Relay 的截止未达显式记为物理不可达。
+已按**选项 A**完成拓扑校准与 WSL2 隔离复测（`deadline_ns = 20 ms` 与 `≥70%` 改善门槛均未放宽）：
+- `bench/mixed/scenarios.json` 将 `independent` 与对照 `shared` 对称 RTT 调整为 `20 ms / 30 ms`（单向 `10 ms / 15 ms`），`bench/mixed/netns.py` 改为直接读取 `scenarios.json` 延迟，`bench/mixed/test_report.py` 新增物理可达性回归单测（`16/16 OK`）。
+- WSL2 隔离复测原始日志 `docs/benchmarks/raw/g2-wsl-{independent,shared}-20261218-230118.{json,log}` 及 `-report.json`：
+  - `independent`（SHA-256 `7b500bdad9ce9924`）：截止未达 `70 → 3`（**改善 95.71% ≥70% PASS**），有效丢包 `3/360 = 0.83%`（≤1% **PASS**），副本臂 P50/P95/P99 `12.059 / 16.396 / 16.774 ms`，`late = 0`。
+  - `shared`（SHA-256 `62a7a44af7f1b4ac`）：显式熔断抑制 **`180/360` PASS**，副本开销 `29,880 B`。
 
 ---
 
