@@ -1,9 +1,9 @@
 # Gate 2 阶段交付文档（交接基线）
 
-**交接时间**：2026-12-18 22:50 (UTC+8)  
+**交接时间**：2026-12-18 22:55 (UTC+8)  
 **仓库路径**：Windows `D:\repo-REPO\ara` / WSL2 `/mnt/d/repo-REPO/ara`  
-**当前基线提交**：`1f12dc0a0e37f24acd4b56f03dd46863680cf66e1b9104e97153017ad04bdc50`（远端 CI Run `50314625682` **3/3 PASS**；本次文档更新同步提交并推送至 `origin/main`）  
-**当前总状态**：**Gate 2 整体未通过**（S2-2 原生 veth 0% 四臂校准 **4/4 PASS**，多种子 15%/25% 随机丢包与 Gilbert-Elliott 突发丢包 Split BBR 均已超额达标；S2-3B WSL2 隔离 `normal`/`weak` 单连接新增 P99 已收敛至 `+0.178 ms` / `+7.444 ms` 达标；`1f12dc0` 远端 CI 已确认全绿；剩余 S2-3B `independent` 规格物理冲突裁决、S2-4 Windows 管理员 `ara-platform` 单测与受控 Wintun 回环实测，以及全部物理硬件门禁 S2-2/S2-3A/S2-3B/S2-4）。
+**当前基线提交**：`1e51672`（`1f12dc0` 远端 CI Run `50314625682` **3/3 PASS**；`1e51672` 已推送 `origin/main`，CI Run `50320162188`）  
+**当前总状态**：**Gate 2 整体未通过**（S2-2 原生 veth 0% 四臂校准 **4/4 PASS**，多种子 15%/25% 随机丢包与 Gilbert-Elliott 突发丢包 Split BBR 均已超额达标；S2-3B WSL2 隔离 `normal`/`weak` 单连接新增 P99 已收敛至 `+0.178 ms` / `+7.444 ms` 达标；`1f12dc0` 远端 CI 全绿；S2-4 Windows 本机 `ara-platform` 单测 36+3 PASS 与 `tun_fixture` 320,000 包已实测归档；剩余 S2-3B `independent` 规格物理冲突裁决、S2-4 受控 Wintun 回环实测（缺 `wintun.dll`），以及全部物理硬件门禁 S2-2/S2-3A/S2-3B/S2-4）。
 
 ---
 
@@ -38,10 +38,11 @@
     - `Windows Client & Desktop Build`（`2026-12-18T14:23:07Z -> 14:25:24Z`）
     - `Linux x86_64 Rust 1.100.0 Forward Compatibility`（`2026-12-18T14:23:11Z -> 14:25:58Z`）
   - 本地 Python 单测（上一会话已核验）：`python -B -m unittest discover -s bench/mixed -p test_*.py -v` **15/15 OK**；`python -B -m unittest discover -s bench/harness -p test_c5_*.py -v` **26/26 OK**。
-- **S2-4 Windows 可测子项代码审计与本机环境核验（零 `crates/` 改动）**：
-  - 字面零字节 EOF：`crates/ara-platform/src/lib.rs:229-244` 的 `received_packet()` 已将 `Ok(0)` 与 `Err(UnexpectedEof)` 统一映射为 `retire()` + `Err(UnexpectedEof)`，单元测试 `native_eof_retires_the_generation_but_batch_exhaustion_does_not`（`lib.rs:575-588`）已覆盖；`crates/ara-platform/src/batch_bench.rs:177-206` 的 Windows `OsTunDevice::try_read` 同样在 `Ok(0)` 时返回 `UnexpectedEof`。
-  - Wintun 回环前置条件：递归检索确认仓库内**无 `wintun.dll`**（0 匹配），当前仅存在离线 `MockTunDevice` 夹具（`examples/tun_fixture.rs`）与 Linux 隔离生命周期测试（`tests/linux_tun_lifecycle.rs`），未编写 Windows 原生 Wintun 回环集成测试。
-  - 本会话执行边界：当前代理 PowerShell 为非管理员权限（`IsAdmin: False`），且本地命令策略评估器拦截 `cargo`/`rustup` 调用（探针生成的 273 B 空壳日志 `docs/benchmarks/raw/g2-s24-win-unit-20261218-224802.log` 不作有效证据），未能代跑 `ara-platform` 单测与 `tun_fixture`；须由用户在具备管理员权限的 Windows PowerShell 5.1 终端直接执行并归档原始日志。
+- **S2-4 Windows 本机实测归档与 Wintun 边界核验（零 `crates/` 改动）**：
+  - Windows 本机实测已由用户在管理员 PowerShell 5.1 完成并归档至 `docs/benchmarks/raw/g2-s24-win-unit-20261218-225311.log`（忽略此前探针生成的 273 B 空壳日志 `g2-s24-win-unit-20261218-224802.log`）：
+    - `cargo +1.95.0 test --locked --target-dir target/gemini -p ara-platform -- --nocapture`：`EXIT_CODE_TEST=0`，`src/lib.rs` **36 passed / 0 failed / 1 ignored**（`native_eof_retires_the_generation_but_batch_exhaustion_does_not`、`eof_does_not_turn_into_a_successful_empty_batch`、`r3_external_read_interrupt_fails_the_trial` 等全绿），`tests/platform.rs` **3 passed / 0 failed**。
+    - `cargo +1.95.0 run --locked --target-dir target/gemini -p ara-platform --example tun_fixture`：`EXIT_CODE_FIXTURE=0`，`source=synthetic_mock physical_gate=NOT_RUN payload_bytes=1400 packets=320000 verified_bytes=448000000 wall_s=0.352444 mock_mbps=10168.980`。
+  - Wintun 回环前置条件：递归检索确认仓库内仍**无 `wintun.dll`**（0 匹配），当前仅存在离线 `MockTunDevice` 夹具（`examples/tun_fixture.rs`）与 Linux 隔离生命周期测试（`tests/linux_tun_lifecycle.rs`），未编写 Windows 原生 Wintun 回环集成测试。
 
 ---
 

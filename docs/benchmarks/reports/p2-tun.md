@@ -50,12 +50,13 @@ sh bench/harness/tun_lifecycle.sh "$test_binary" "$CARGO_TARGET_DIR/debug/ara-cl
 - 停机不依赖原生唤醒。驱动返回或展开时先取消循环并释放双向通道，再收回两线程；Windows/Mock 最后仅调用一次 `interrupt()`，保留首次失败。Linux 队列按所有权释放。在途 I/O 报 Interrupted 不属于本轮主动停机，不能算成功。
 - 每对工作线程向受控实验驱动提供 `Port::read(timeout)` 和 `Port::try_write(&packets)`。读写各有 4 批容量。写入最多 64 包，满队列整批返回 WouldBlock；Linux GSO 读取可能拆出超过 64 包，写回时须分批。入队不等于对端确认。驱动必须限制等待，在返回前核验所有已交付字节；返回即停止本轮实验，不能把未排空数据计入结果。当前未附带通用转发器或真实对端。
 
-## 2026-12-18 Windows 本机可测子项与硬件门禁分层核对
+## 2026-12-18 Windows 本机实测与硬件门禁分层核对
 
 - **已有代码与单测覆盖（未改动 `crates/`）**：`crates/ara-platform/src/lib.rs:229-244` 的 `received_packet()` 在 `Ok(0)` 与 `Err(ErrorKind::UnexpectedEof)` 时均调用 `retire()` 并返回 `UnexpectedEof`，`lib.rs:575-588` 已有单元测试 `native_eof_retires_the_generation_but_batch_exhaustion_does_not` 覆盖字面零字节 EOF 语义；`crates/ara-platform/src/batch_bench.rs:177-206` 的 Windows `OsTunDevice::try_read` 同样在首包或排空返回 `Ok(0)` 时报错 `UnexpectedEof`。
-- **Windows 本机管理员可测子项（与物理吞吐门禁严格分离）**：
-  1. 在 Windows PowerShell 5.1 执行 `cargo +1.95.0 test --locked --target-dir target/gemini -p ara-platform -- --nocapture` 与 `cargo +1.95.0 run --locked --target-dir target/gemini -p ara-platform --example tun_fixture`，原始输出归档至 `docs/benchmarks/raw/`。
-  2. 仓库内当前无 `wintun.dll` 及 Windows 原生 Wintun 回环集成夹具；放置官方签名 `wintun.dll` 并在具备管理员权限的隔离环境完成受控 Wintun 适配器创建、回环、主动中断与拆除 `UnexpectedEof` 实测后，仅作为驱动生命周期与 EOF 证据，**不计作 1 GbE 吞吐或等吞吐 CPU 门禁**。
+- **Windows 本机实测已归档（`docs/benchmarks/raw/g2-s24-win-unit-20261218-225311.log`，Rust 1.95.0，`--locked`，与物理吞吐门禁严格分离）**：
+  1. `cargo +1.95.0 test --locked --target-dir target/gemini -p ara-platform -- --nocapture`：`EXIT_CODE_TEST=0`；`src/lib.rs` 单元测试 **36 passed / 0 failed / 1 ignored**（`native_table_read_decode_twice` 默认忽略），其中 `tests::native_eof_retires_the_generation_but_batch_exhaustion_does_not`、`batch_bench::tests::eof_does_not_turn_into_a_successful_empty_batch`、`r3_external_read_interrupt_fails_the_trial` 与 `partial_writes_keep_order_and_shutdown_interrupts_both_threads` 全部通过；`tests/platform.rs` **3 passed / 0 failed**。
+  2. `cargo +1.95.0 run --locked --target-dir target/gemini -p ara-platform --example tun_fixture`：`EXIT_CODE_FIXTURE=0`；输出 `source=synthetic_mock physical_gate=NOT_RUN payload_bytes=1400 packets=320000 verified_bytes=448000000 wall_s=0.352444 mock_mbps=10168.980`（合成 Mock 基线，不计作网卡吞吐或 1 GbE 物理门禁）。
+  3. 仓库内当前仍无 `wintun.dll` 及 Windows 原生 Wintun 回环集成夹具；放置官方签名 `wintun.dll` 并在具备管理员权限的隔离环境完成受控 Wintun 适配器创建、回环、主动中断与拆除 `UnexpectedEof` 实测后，仅作为驱动生命周期与 EOF 证据，**不计作 1 GbE 吞吐或等吞吐 CPU 门禁**。
 
 ## 尚需采证
 
