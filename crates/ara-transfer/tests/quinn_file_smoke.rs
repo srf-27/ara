@@ -3,6 +3,8 @@
 //! messages and exporter confirmations travel over distinct real QUIC streams.
 #[path = "quinn_file_smoke/resume.rs"]
 mod resume;
+#[path = "quinn_file_smoke/striped.rs"]
+mod striped;
 use ara_core::{PeerSessionHandle, StreamPurpose};
 use ara_identity::{BindContext, DeviceKey, SnapshotVerifier};
 use ara_proto::{
@@ -562,6 +564,9 @@ async fn receive(dir: PathBuf, link: Link) {
     let rebound = bind(&dir, &key, rebound, &trust, true).await;
     assert_eq!(rebound.peer().peer_id(), sender);
     resume::receive(&rebound, &inbox, &trust, false).await;
+    if link.bridge.is_none() {
+        striped::receive(&rebound, &inbox, &trust).await;
+    }
     assert!(matches!(
         rebound.closed().await,
         quinn::ConnectionError::ApplicationClosed(_)
@@ -747,6 +752,9 @@ async fn sender(run: &mut Run, nonce: u128, authority: DeviceKey, link: Link) {
     assert_eq!(bound.peer().peer_id(), recipient);
     let handle = file_handle(bound, trust);
     resume::finish_source(&handle, &source).await;
+    if link.bridge.is_none() {
+        striped::transmit(&handle, &source).await;
+    }
     next_connection.close(0u32.into(), b"done");
     endpoint.wait_idle().await;
     while let Some(child) = run.receiver.as_mut() {
