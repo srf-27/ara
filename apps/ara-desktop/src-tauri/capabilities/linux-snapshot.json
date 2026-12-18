@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "linux-snapshot",
+  "description": "Only the read-only main-window Linux snapshot command.",
+  "windows": ["main"],
+  "platforms": ["linux"],
+  "permissions": ["allow-get-snapshot"]
+}

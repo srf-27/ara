@@ -23,5 +23,10 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 ts-rs = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ara-client = { path = "../../ara-client" }
+libc = "=0.2.191"
+serde_json = { workspace = true }
+
 [build-dependencies]
 tauri-build = { workspace = true }

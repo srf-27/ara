@@ -1,7 +1,28 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "linux")]
+mod snapshot;
+
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "linux")]
+    {
+        use tauri::Manager;
+
+        builder
+            .manage(snapshot::SnapshotState::from_launcher())
+            .invoke_handler(tauri::generate_handler![snapshot::get_snapshot])
+            .build(tauri::generate_context!())
+            .expect("error while building ara-desktop")
+            .run(|app, event| {
+                // The event loop can exit the process without dropping managed state.
+                if matches!(event, tauri::RunEvent::Exit) {
+                    app.state::<snapshot::SnapshotState>().stop_owned_service();
+                }
+            });
+    }
+    #[cfg(not(target_os = "linux"))]
+    builder
         .run(tauri::generate_context!())
         .expect("error while running ara-desktop");
 }

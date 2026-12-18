@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { applyPolicy, checkFile, create, recover, repair, room, scenario, send, tick, updateTask } from "./mock.ts";
-import { diagnostics, progress, validLimit, validRoomCode } from "./telemetry.ts";
+import { bytes, diagnostics, progress, validLimit, validRoomCode } from "./telemetry.ts";
+import { isSnapshotSummary, localGameP99Ms } from "./snapshot.ts";
 
 const demo = room("fixture-name", "000027", undefined, true);
 const { preferred, transfers, peers } = demo.snapshot;
@@ -108,4 +109,44 @@ test("one byte per second rotates among three active tasks without exceeding the
     assert.equal(state.snapshot.transfers.reduce((sum, t) => sum + BigInt(t.bytes_per_sec), 0n), 1n);
   }
   state.snapshot.transfers.forEach((t, i) => assert.equal(BigInt(t.persisted) - BigInt(transfers[i].persisted), 1n));
+});
+
+test("read-only incoming snapshot preserves decimal u64 values without Number coercion", () => {
+  const incoming = {
+    sequence: "9007199254740993", room_name: null, peer_count: 1, transfer_count: 1,
+    tx_bytes_per_sec: "18446744073709551615", game_p99_ms: 17,
+    first_peer_id: "aa".repeat(32), first_path_id: "18446744073709551615",
+    first_transfer_id: "9007199254740997",
+  };
+  assert.equal(isSnapshotSummary(incoming), true);
+  for (const invalid of [
+    { ...incoming, sequence: Number(incoming.sequence) },
+    { ...incoming, tx_bytes_per_sec: "18446744073709551616" },
+    { ...incoming, first_path_id: "01" },
+    { ...incoming, first_peer_id: "AA".repeat(32) },
+    { ...incoming, first_transfer_id: "0" },
+    { ...incoming, peer_count: 0 },
+  ]) assert.equal(isSnapshotSummary(invalid), false);
+});
+
+test("idle local snapshots do not turn an absent game sample into zero latency", () => {
+  const idle = { room_name: null, peer_count: 0, game_p99_ms: 0 };
+  assert.equal(localGameP99Ms(idle), null);
+  assert.equal(localGameP99Ms({ ...idle, room_name: "room" }), 0);
+  assert.equal(localGameP99Ms({ ...idle, peer_count: 1 }), 0);
+  assert.equal(localGameP99Ms({ ...idle, game_p99_ms: 17 }), 17);
+});
+
+test("IEC units preserve exact BigInt boundaries and do not round up", () => {
+  assert.equal(bytes("0"), "0 B");
+  assert.equal(bytes("1023"), "1023 B");
+  const names = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+  for (const [i, unit] of names.entries()) {
+    const scale = 1024n ** BigInt(i + 1);
+    assert.equal(bytes(scale.toString()), "1.0 " + unit);
+    if (i > 0) assert.equal(bytes((scale - 1n).toString()), "1023.9 " + names[i - 1]);
+    assert.equal(bytes((scale + scale / 2n).toString()), "1.5 " + unit);
+  }
+  assert.equal(bytes("9007199254740995"), "8.0 PiB");
+  assert.equal(bytes("18446744073709551615"), "15.9 EiB");
 });

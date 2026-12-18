@@ -1,0 +1,6 @@
+{
+  "app": {
+    "withGlobalTauri": true,
+    "security": { "capabilities": ["main-shell", "linux-snapshot"] }
+  }
+}

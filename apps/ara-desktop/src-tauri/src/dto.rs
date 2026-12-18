@@ -678,6 +678,7 @@ mod tests {
         for debug in [format!("{accept:?}"), format!("{accept:#?}")] {
             assert!(!debug.contains("b2b2"));
             assert!(debug.contains("transfer_id"));
+            assert!(debug.contains("\"7\""));
         }
     }
 

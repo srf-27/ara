@@ -15,6 +15,22 @@
 
 The command sends only GetSnapshot, validates the canonical bounded response and request ID, and prints aggregate counters. A three-second deadline bounds the operation. These checks identify the live process selected by the caller, not an arbitrary same-UID process as Ara. They do not authenticate the client for the daemon, start a daemon, or support privileged daemons, Windows named pipes, or any other C7 command.
 
+### Linux desktop (read-only)
+
+A trusted local launcher may start `ara-desktop --daemon-pid PID` with the verified live per-user daemon PID. The Rust backend pins that process once at startup. Every later read uses the same pidfd and the CLI's path, inode and peer credential checks; if the process dies, a replacement needs a new launch, not another click. Without a valid startup argument or on Windows the UI remains offline.
+
+Only the Linux main window can invoke `get_snapshot`; it has no frontend arguments and never accepts a PID, path, arbitrary envelope, or mutation from the webview. The displayed result is a read-only summary of one validated snapshot, not a live subscription. Sample IDs and u64 counters stay decimal strings. Failed reads clear the view instead of presenting demo data or stale data as live. Demo is separately entered and visibly labelled. This integration is not a full daemon and adds no file grants, TUN actions, Windows IPC, or other commands.
+
+### Linux foreground idle snapshot service
+
+With matching installed `ara-desktop` and `ara-client` binaries, use `ara-desktop --start-readonly-daemon` to start this foreground instance with the desktop as its native parent. The [desktop setup notes](../../apps/ara-desktop/README.md) describe the binary layout and prerequisites.
+
+A trusted native launcher may start the actual product binary with `ara-client snapshot-serve --supervisor-fd FD`. It creates a private Unix stream socketpair, inherits only the child end into the service, and keeps the other end open in the same process that will query C7. The service checks the kernel credentials on that inherited socket against its actual live parent and pins that parent with a pidfd. It replies once with readiness byte `0x01` after binding `/run/ara/<uid>/control.sock` (0600); the launcher can then pin the service PID. The launcher sends no data on the lifetime socket. Closing its end or exiting stops the service. Another process, including a CLI spawned separately under the same UID, is not authorized merely by knowing the service PID.
+
+This foreground instance reports only its own disconnected state: no room, peer sessions, transfers, or network activity. It does not observe system-wide state or launch the full daemon. Only GetSnapshot is permitted. The sample sequence is local to this instance. Up to 4096 distinct canonical request IDs are tracked per launch without eviction; a new ID beyond that limit returns Busy, and an authorized restart is needed to reset the window. Use startup and manual refresh rather than automatic polling.
+
+The caller must be non-root and the controlled runtime directories must already exist as described above. The service does not provision them or replace any existing socket; it fails closed on a path conflict. Graceful shutdown only reclaims a path still matching its recorded socket inode. A killed process may leave a stale entry for the operator to inspect; never treat an occupied path as permission to remove it.
+
 ## Envelope
 
 字段 1 为 `version: uint32 = 1`，字段 2 为非零 `request_id: uint64`，其余恰好一个 Body。响应回显请求 ID。重试同一操作保持 ID 和正文不变。服务端按认证用户和请求 ID 去重，同一 ID 的不同请求应拒绝。
