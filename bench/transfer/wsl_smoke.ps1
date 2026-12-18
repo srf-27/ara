@@ -1,12 +1,24 @@
 #requires -Version 7.4
 # Both test executables must come from the current checkout. Only public bootstrap records use stdio.
+param([string]$WindowsTestBinary, [string]$LinuxTestBinary)
 $ErrorActionPreference = 'Stop'
 $base = (Resolve-Path "$PSScriptRoot/../..").Path
 $raw = (New-Item -ItemType Directory -Path "$base/docs/benchmarks/raw" -Force).FullName
-$bin = @(Get-ChildItem -Path "$base/target/codex/debug/deps/quinn_file_smoke-*.exe")
-if ($bin.Count -ne 1) { throw 'Build the Windows quinn_file_smoke test first. Expected one binary.' }
-$exe = $bin[0].FullName
-$linux = (Resolve-Path "$base/target/codex/native-linux/quinn_file_smoke").Path
+function Get-CargoTest([string]$dir, [string]$path, [string]$pattern) {
+    $dir = (Resolve-Path -LiteralPath $dir).Path
+    if ($path) {
+        $file = Get-Item -LiteralPath $path
+        if ($file.PSIsContainer -or $file.DirectoryName -ne $dir -or $file.Name -notmatch $pattern) {
+            throw "Expected a quinn_file_smoke test executable under $dir"
+        }
+        return $file.FullName
+    }
+    $matches = @(Get-ChildItem -LiteralPath $dir -File | Where-Object Name -Match $pattern)
+    if ($matches.Count -ne 1) { throw "Pass the exact test executable printed by cargo test --no-run for $dir" }
+    return $matches[0].FullName
+}
+$exe = Get-CargoTest "$base/target/codex/debug/deps" $WindowsTestBinary '^quinn_file_smoke-[0-9a-f]+\.exe$'
+$linux = Get-CargoTest "$base/target/codex/native-linux/debug/deps" $LinuxTestBinary '^quinn_file_smoke-[0-9a-f]+$'
 $LinuxELF = wsl.exe -d Ubuntu -u nobody --exec /usr/bin/wslpath -a $linux
 if ($LASTEXITCODE) { throw 'Cannot resolve Linux executable in WSL' }
 $net = wsl.exe -d Ubuntu -u nobody --exec /usr/sbin/ip -4 -j route show default | ConvertFrom-Json
@@ -129,6 +141,7 @@ try {
     if ($tx.ExitCode -or $rx.ExitCode -or $txout.Result -notmatch 'test result: ok. 1 passed' -or
         $rxout.Result -notmatch 'test result: ok. 1 passed' -or
         !$txout.Result.Contains("sender local=$clientAddr expected=$serverAddr") -or
+        !$txout.Result.Contains('verified durable prefix=1048576 transmitted missing=19 published=1048595') -or
         !$rxout.Result.Contains('receiver synced + reopened bytes=131072')) {
         throw "QUIC transfer failed. See $log"
     }

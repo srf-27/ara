@@ -39,3 +39,7 @@
 `MockSession::pair(peer_id, session_id, capacity)` 返回普通句柄与离线驱动。正数容量分别用于 IP、开流请求队列和有界广播，广播按 Tokio 的环形缓冲规则取整。驱动用 `sent_ip` 观察出站包，`set_paths` 替换统计，`close(reason)` 关闭入口并发出终止通知。
 
 [集成测试](../../crates/ara-core/tests/session.rs) 示范用 `tokio::join!` 同时驱动 `open_stream` 与 `streams.recv()`。驱动检查 `StreamRequest.purpose`，通过 `reply` 返回 `mock_stream_pair` 的一端或指定错误。整个过程无需网络、证书、TUN 或后台任务。Mock 不产生身份凭证。
+
+## 专用文件 QUIC 连接
+
+`PeerSessionHandle::from_file_quinn` 使用已完成 C1 绑定的专用文件连接，以绑定身份建立快照；它只开放 `File`，不提供 IP 通道、多路径调度或线路 purpose 前缀。发送端在等待 QUIC 流额度前、交付流前复查当前 ACL，接收端仍须凭已认证身份独立校验每个 `File::Offer`，已开流的撤销由业务层执行。连接关闭时驱动发布 `Closed(NotFound)`。
