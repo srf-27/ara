@@ -39,9 +39,18 @@ const WARM: usize = 150;
 const FLOOR_BPS: u64 = 85_000_000;
 const ARM_LIMIT: Duration = Duration::from_secs(45);
 
-fn apply_screen_send_window(c: &Connection, cwnd: u64) {
+fn capped_send_window(cwnd: u64, cap: u64) -> u64 {
     // Bound unsent stream data by the actual path, including during slow start.
-    c.set_send_window((2 * cwnd).clamp(CHUNK as u64, (4 * BDP) as u64));
+    (2 * cwnd).clamp(CHUNK as u64, cap.max(CHUNK as u64))
+}
+
+#[cfg(target_os = "linux")]
+fn apply_screen_send_window(c: &Connection, cwnd: u64) {
+    c.set_send_window(capped_send_window(cwnd, (4 * BDP) as u64));
+}
+
+fn apply_capped_send_window(c: &Connection, cwnd: u64, cap: u64) {
+    c.set_send_window(capped_send_window(cwnd, cap));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -481,7 +490,10 @@ impl Drop for PacingTrace<'_> {
 enum LedgerSource<'a> {
     Software(Option<&'a udp::Ledger>),
     #[cfg(target_os = "linux")]
-    VethPending(Option<&'a udp::NativeWire>),
+    VethPending {
+        pacing: Option<&'a udp::NativeWire>,
+        send_window_cap: Option<u64>,
+    },
 }
 
 async fn measure(
@@ -495,13 +507,19 @@ async fn measure(
 ) -> io::Result<&'static str> {
     #[cfg(target_os = "linux")]
     let mut pacing = match &evidence {
-        LedgerSource::VethPending(Some(wire)) => Some(PacingTrace::new(wire)),
+        LedgerSource::VethPending {
+            pacing: Some(wire),
+            ..
+        } => Some(PacingTrace::new(wire)),
         _ => None,
     };
-    let (ledger, external_ledger) = match evidence {
-        LedgerSource::Software(l) => (l, false),
+    let (ledger, external_ledger, send_window_cap) = match evidence {
+        LedgerSource::Software(l) => (l, false, None),
         #[cfg(target_os = "linux")]
-        LedgerSource::VethPending(_) => (None, true),
+        LedgerSource::VethPending {
+            send_window_cap,
+            ..
+        } => (None, true, send_window_cap),
     };
     let loss = trial.network().1 > 0;
     let mut sides = [Side::new(), Side::new()];
@@ -533,6 +551,7 @@ async fn measure(
     tokio::pin!(traffic);
     let mut on_time = true;
     let step = Duration::from_millis(STEP_MS);
+    let send_cap = send_window_cap.unwrap_or((4 * BDP) as u64);
     let snapshot = || {
         let row = sample(c, &sides, &work, ledger);
         if matches!(trial, Trial::Screen { .. }) {
@@ -542,7 +561,7 @@ async fn measure(
                 side.host
                     .write_limit
                     .set((cwnd + CHUNK as u64).min(HOST as u64) as usize);
-                apply_screen_send_window(c[i], cwnd);
+                apply_capped_send_window(c[i], cwnd, send_cap);
             }
         }
         row
@@ -958,6 +977,7 @@ pub(super) async fn veth_zero(
     c: [&Connection; 2],
     rtt: Duration,
     pacing: Option<&udp::NativeWire>,
+    send_window_cap: Option<u64>,
 ) -> io::Result<()> {
     struct Trace(Vec<Sample>);
     impl Drop for Trace {
@@ -988,7 +1008,10 @@ pub(super) async fn veth_zero(
         c,
         rtt,
         &mut trace.0,
-        LedgerSource::VethPending(pacing),
+        LedgerSource::VethPending {
+            pacing,
+            send_window_cap,
+        },
         trial,
     )
     .await;
@@ -1471,4 +1494,14 @@ fn completed_ip_sequences_allow_bounded_reordering_not_gaps_or_replays() {
     let mut gap = RawCounts::default();
     gap.delivered(129);
     assert!(!gap.complete());
+}
+
+#[test]
+fn capped_send_window_bounds_diagnostic_and_default_ceilings() {
+    assert_eq!(capped_send_window(0, 4_000_000), CHUNK as u64);
+    assert_eq!(capped_send_window(1_000_000, 4_000_000), 2_000_000);
+    assert_eq!(capped_send_window(2_500_000, 4_000_000), 4_000_000);
+    assert_eq!(capped_send_window(1_000_000, 1_400_000), 1_400_000);
+    assert_eq!(capped_send_window(500_000, 1_400_000), 1_000_000);
+    assert_eq!(capped_send_window(100_000, 0), CHUNK as u64);
 }

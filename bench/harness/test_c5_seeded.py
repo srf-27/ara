@@ -200,6 +200,16 @@ class SeededQdiscTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "invalid_pacing_trace"):
             verify("zero_direct_cubic", tx_text, reset_drop)
 
+        # Raw and Split CUBIC diagnostics also require full 250-window qdisc coverage.
+        tx_only = "".join(tx_rows)
+        for mode in ("zero_raw_cubic", "zero_split_cubic"):
+            with redirect_stdout(io.StringIO()) as out:
+                verify(mode, tx_only, qdisc_text)
+            self.assertIn(f"C5_NATIVE_PACING_VERIFIED mode={mode} tx_ticks=251 windows=250",
+                          out.getvalue())
+            with self.subTest(mode=mode), self.assertRaisesRegex(RuntimeError, "missing_qdisc_samples"):
+                verify(mode, tx_only, qdisc_text.replace(qdisc_rows[9], ""))
+
 
 if __name__ == "__main__":
     unittest.main()
