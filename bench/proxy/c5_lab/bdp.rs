@@ -53,6 +53,53 @@ fn apply_capped_send_window(c: &Connection, cwnd: u64, cap: u64) {
     c.set_send_window(capped_send_window(cwnd, cap));
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DelayWindow {
+    min_rtt_us: u64,
+    window: u64,
+    cap: u64,
+}
+
+impl DelayWindow {
+    fn new(cap: u64) -> Self {
+        let floor = CHUNK as u64;
+        let cap = cap.max(floor);
+        Self {
+            min_rtt_us: 0,
+            window: (8 * CHUNK as u64).min(cap),
+            cap,
+        }
+    }
+
+    fn update(&mut self, cwnd: u64, rtt_us: u64) -> u64 {
+        let floor = CHUNK as u64;
+        let cwnd_ceiling = cwnd.saturating_add(4 * floor).clamp(floor, self.cap);
+        if rtt_us == 0 {
+            self.window = self.window.clamp(floor, cwnd_ceiling);
+            return self.window;
+        }
+        self.min_rtt_us = if self.min_rtt_us == 0 {
+            rtt_us
+        } else {
+            self.min_rtt_us.min(rtt_us)
+        };
+        let target_q = (self.min_rtt_us / 8).clamp(4_000, 12_000);
+        let target_rtt = self.min_rtt_us.saturating_add(target_q);
+        let half_target = self.min_rtt_us.saturating_add(target_q / 2);
+        let next = if rtt_us <= half_target {
+            self.window
+                .saturating_add((self.window / 4).max(floor))
+                .min(cwnd_ceiling)
+        } else if rtt_us <= target_rtt {
+            self.window.saturating_add(4 * floor).min(cwnd_ceiling)
+        } else {
+            ((u128::from(self.window) * u128::from(target_rtt)) / u128::from(rtt_us)) as u64
+        };
+        self.window = next.clamp(floor, self.cap);
+        self.window
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trial {
     Plain,
@@ -176,6 +223,7 @@ pub(super) struct Side {
     pub host: Meter,
     pub proxy: Meter,
     pub raw: Cell<RawCounts>,
+    pub adaptive: bool,
 }
 
 impl Side {
@@ -191,6 +239,7 @@ impl Side {
             host: meter(HOST),
             proxy: meter(PROXY),
             raw: Cell::default(),
+            adaptive: false,
         }
     }
 }
@@ -493,6 +542,7 @@ enum LedgerSource<'a> {
     VethPending {
         pacing: Option<&'a udp::NativeWire>,
         send_window_cap: Option<u64>,
+        adaptive: bool,
     },
 }
 
@@ -512,15 +562,22 @@ async fn measure(
         } => Some(PacingTrace::new(wire)),
         _ => None,
     };
-    let (ledger, external_ledger, send_window_cap) = match evidence {
-        LedgerSource::Software(l) => (l, false, None),
+    let (ledger, external_ledger, send_window_cap, adaptive) = match evidence {
+        LedgerSource::Software(l) => (l, false, None, false),
         #[cfg(target_os = "linux")]
         LedgerSource::VethPending {
-            send_window_cap, ..
-        } => (None, true, send_window_cap),
+            send_window_cap,
+            adaptive,
+            ..
+        } => (None, true, send_window_cap, adaptive),
     };
     let loss = trial.network().1 > 0;
     let mut sides = [Side::new(), Side::new()];
+    if adaptive {
+        for side in &mut sides {
+            side.adaptive = true;
+        }
+    }
     let offsets = trial == Trial::Offsets || trial.traces_stream();
     if offsets {
         let zero = Instant::now();
@@ -550,7 +607,8 @@ async fn measure(
     let mut on_time = true;
     let step = Duration::from_millis(STEP_MS);
     let send_cap = send_window_cap.unwrap_or((4 * BDP) as u64);
-    let snapshot = || {
+    let mut delay = [DelayWindow::new(send_cap); 2];
+    let mut snapshot = || {
         let row = sample(c, &sides, &work, ledger);
         if matches!(trial, Trial::Screen { .. }) {
             for (i, side) in sides.iter().enumerate() {
@@ -559,7 +617,11 @@ async fn measure(
                 side.host
                     .write_limit
                     .set((cwnd + CHUNK as u64).min(HOST as u64) as usize);
-                apply_capped_send_window(c[i], cwnd, send_cap);
+                if adaptive {
+                    c[i].set_send_window(delay[i].update(cwnd, row.paths[i][4]));
+                } else {
+                    apply_capped_send_window(c[i], cwnd, send_cap);
+                }
             }
         }
         row
@@ -968,6 +1030,7 @@ pub(super) fn veth_credit(cfg: &mut quinn::TransportConfig) {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn veth_zero(
     split: bool,
     bbr: bool,
@@ -976,6 +1039,7 @@ pub(super) async fn veth_zero(
     rtt: Duration,
     pacing: Option<&udp::NativeWire>,
     send_window_cap: Option<u64>,
+    adaptive: bool,
 ) -> io::Result<()> {
     struct Trace(Vec<Sample>);
     impl Drop for Trace {
@@ -1009,6 +1073,7 @@ pub(super) async fn veth_zero(
         LedgerSource::VethPending {
             pacing,
             send_window_cap,
+            adaptive,
         },
         trial,
     )
@@ -1502,4 +1567,32 @@ fn capped_send_window_bounds_diagnostic_and_default_ceilings() {
     assert_eq!(capped_send_window(1_000_000, 1_400_000), 1_400_000);
     assert_eq!(capped_send_window(500_000, 1_400_000), 1_000_000);
     assert_eq!(capped_send_window(100_000, 0), CHUNK as u64);
+}
+
+#[test]
+fn delay_window_ramps_without_hardcoded_bdp_and_pulls_back_on_queue_growth() {
+    let mut w = DelayWindow::new(4_000_000);
+    // Zero RTT sample stays bounded by cwnd + 4*CHUNK without poisoning min_rtt.
+    assert_eq!(w.update(16_384, 0), 16_384 + 4 * CHUNK as u64);
+    assert_eq!(w.min_rtt_us, 0);
+    // Flat 80 ms RTT grows multiplicatively (+25%/tick) up to cwnd ceiling.
+    let mut cur = w.update(2_000_000, 80_000);
+    for _ in 0..16 {
+        let next = w.update(2_000_000, 80_000);
+        assert!(next > cur);
+        cur = next;
+    }
+    assert!((1_000_000..=4_000_000).contains(&cur));
+    // Buffer zone (85 ms < rtt <= 90 ms) grows additively by 4*CHUNK.
+    let add = w.update(2_000_000, 88_000);
+    assert_eq!(
+        add,
+        (cur + 4 * CHUNK as u64).min(2_000_000 + 4 * CHUNK as u64)
+    );
+    // Queueing delay above target (90 ms) pulls back proportionally by target/rtt.
+    let reduced = w.update(2_000_000, 120_000);
+    assert_eq!(reduced, ((u128::from(add) * 90_000) / 120_000) as u64);
+    // Never drops below CHUNK even under extreme RTT spikes.
+    let floor = w.update(2_000_000, 10_000_000_000);
+    assert_eq!(floor, CHUNK as u64);
 }
