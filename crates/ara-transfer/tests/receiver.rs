@@ -161,6 +161,53 @@ async fn refuses_wrong_order_length_hash_cancel_and_nonempty_staging() {
 }
 
 #[tokio::test]
+async fn single_stream_receivers_do_not_negotiate_a_striped_lane() {
+    use ara_proto::{PeerId, file::ManifestPage};
+    use ara_transfer::receive_resumable;
+
+    let mut data = vec![0; CHUNK_SIZE as usize + 1];
+    data[CHUNK_SIZE as usize] = 7;
+    let offer = offer(&data);
+    let manifest = File::ManifestPage(ManifestPage {
+        first_chunk: 1,
+        hashes: Bytes::copy_from_slice(&Sha256::digest([7])),
+    });
+    let input = wire([manifest.clone()]).await;
+    // This is valid C1 framing. Rejection is in the active C6 modes, not the parser.
+    assert_eq!(
+        read_file_frame(&mut input.as_slice())
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+        Some(manifest)
+    );
+    let (_part, mut file) = stage().await;
+    let (_binding, mut binding) = stage().await;
+    assert_eq!(
+        receive_to_staging(&mut input.as_slice(), &mut Vec::new(), 1, &offer, &mut file).await,
+        Err(ErrorCode::InvalidFrame)
+    );
+    assert_eq!(
+        receive_resumable(
+            &mut input.as_slice(),
+            &mut Vec::new(),
+            1,
+            PeerId([7; 32]),
+            &offer,
+            &mut file,
+            &mut binding
+        )
+        .await,
+        Err(ErrorCode::InvalidFrame)
+    );
+    assert_eq!(file.metadata().await.unwrap().len(), 0);
+    println!(
+        "valid C1 lane manifest first_chunk=1 rejected in both C6 receiver modes; staged_bytes=0"
+    );
+}
+
+#[tokio::test]
 async fn interruption_after_a_full_block_never_reports_complete() {
     let size = BLOCK_SIZE as usize + 1;
     let data = vec![0x45; size];
