@@ -3,7 +3,7 @@ import os
 import socket
 import struct
 import sys
-from time import perf_counter_ns, sleep
+from time import CLOCK_MONOTONIC, clock_gettime_ns, sleep
 
 NL_HEADER = struct.Struct("=IHHII")
 TC_HEADER = struct.Struct("=BBHiIII")
@@ -56,31 +56,41 @@ def query(sock, iface, seq):
                 if a.get(1) != b"netem\x00":
                     raise ValueError("unexpected private qdisc")
                 stats = attrs(a[7])  # TCA_STATS2
-                row = struct.unpack_from("=IIIII", stats[3])  # TCA_STATS_QUEUE
+                queue = struct.unpack_from("=IIIII", stats[3])  # TCA_STATS_QUEUE
+                _, pkts = struct.unpack_from("=QI", stats[1])  # TCA_STATS_BASIC
+                if 8 in stats:  # TCA_STATS_PKT64, when 32-bit packet count has overflowed
+                    pkts, = struct.unpack_from("=Q", stats[8])
+                row = (*queue, pkts)
 
 
 def main():
-    if (len(sys.argv) != 2 or os.stat("/proc/self/ns/net").st_ino in
+    trace_pacing = len(sys.argv) == 3 and sys.argv[2] == "--pacing"
+    if ((not trace_pacing and len(sys.argv) != 2) or os.stat("/proc/self/ns/net").st_ino in
             (os.stat("/proc/1/ns/net").st_ino, int(sys.argv[1])) or
             {n for _, n in socket.if_nameindex()} != {"lo", DEV}):
         raise SystemExit("sampler requires validated C5 forward netns")
     iface = socket.if_nametoindex(DEV)
     prev_drop = max_qlen = 0
-    origin = next_sample = perf_counter_ns()
+    origin = next_sample = clock_gettime_ns(CLOCK_MONOTONIC)
     with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE) as sock:
         sock.bind((0, 0))
         sock.settimeout(1)
         for seq in range(1, 25_001):
-            qlen, backlog, drops, requeues, overlimits = query(sock, iface, seq)
-            now = perf_counter_ns()
+            start = clock_gettime_ns(CLOCK_MONOTONIC)
+            qlen, backlog, drops, requeues, overlimits, dequeued = query(sock, iface, seq)
+            now = clock_gettime_ns(CLOCK_MONOTONIC)
+            if trace_pacing:
+                print(f"C5_NATIVE_QDISC query_start_ns={start} query_end_ns={now} "
+                      f"qlen={qlen} drops={drops} dequeued={dequeued}", flush=True)
             if drops != prev_drop or qlen > max_qlen or seq == 1 or seq % 100 == 0:
                 print(f"C5_NATIVE_QUEUE elapsed_ns={now-origin} index={seq} qlen={qlen} "
                       f"backlog={backlog} drops={drops} previous_drops={prev_drop} "
                       f"old_peak={max_qlen} requeues={requeues} overlimits={overlimits}", flush=True)
             max_qlen = max(max_qlen, qlen)
             prev_drop = drops
-            next_sample += 2_000_000
-            sleep(max(0, (next_sample-perf_counter_ns())/1_000_000_000))
+            # Don't try to catch up with a long burst of diagnostics after scheduler stalls.
+            next_sample = max(next_sample + 2_000_000, now)
+            sleep(max(0, (next_sample-clock_gettime_ns(CLOCK_MONOTONIC))/1_000_000_000))
 
 
 if __name__ == "__main__":

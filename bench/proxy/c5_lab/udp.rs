@@ -121,6 +121,11 @@ impl NativeWire {
         Endpoint::new_with_abstract_socket(EndpointConfig::default(), Some(config), socket, runtime)
     }
 
+    // Quinn's UDP wrapper reports offered packets; independent qdisc counters certify admission.
+    pub(super) fn reported_offered(&self) -> (u64, u64) {
+        (self.tx.packets.load(Relaxed), self.tx.bytes.load(Relaxed))
+    }
+
     pub(in super::super) fn report(&self, i: usize) -> io::Result<()> {
         let rx = self.rx.count();
         let invalid = self.rx.invalid.load(Relaxed);

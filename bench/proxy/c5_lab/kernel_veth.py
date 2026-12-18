@@ -1,6 +1,5 @@
 """Run one 0%-loss C5 smoke over real private veth/netem, not an acceptance arm."""
 from contextlib import ExitStack
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -72,17 +71,22 @@ def reconcile_zero(mode, output, rows0, rows1):
     require([r[0] for r in records] == [0, 1], "missing_udp_endpoint_observations")
     require(len(rows0) == len(rows1) == 2, "missing_qdisc_direction")
     reason = None
+    direct = mode == "zero_direct_cubic"
+    observed_drops = []
     for i, (before, after) in enumerate(zip(rows0, rows1, strict=True)):
         _, tx, tx_bytes, _, _, invalid = records[i]
         _, _, _, rx, rx_bytes, _ = records[1 - i]
         packets, wire, drops = (after[k] - before[k] for k in ("packets", "bytes", "drops"))
+        observed_drops.append(drops)
         settled = not (after["qlen"] or after["backlog"])
-        conserved = (tx > 0 and tx == packets + drops and rx == packets and tx_bytes >= rx_bytes
+        conserved = (tx > 0 and drops >= 0 and tx == packets + drops and rx == packets and tx_bytes >= rx_bytes
                      and wire == rx_bytes + 42 * packets and (drops or tx_bytes == rx_bytes))
         if invalid or not settled or not conserved or before["options"] != after["options"]:
-            verdict = "udp_qdisc_conservation_failed"
+            reason = verdict = "udp_qdisc_conservation_failed"
         elif drops:
             verdict = "configured_zero_loss_but_qdisc_dropped"
+            if not direct and reason is None:
+                reason = verdict
         else:
             verdict = "VALID"
         print(f"C5_VETH_LEDGER phase={mode} direction={i} udp_send={tx} tc_delivered={packets} "
@@ -90,12 +94,15 @@ def reconcile_zero(mode, output, rows0, rows1):
               f"rx_payload_bytes={rx_bytes} invalid={invalid} qlen={after['qlen']} "
               f"backlog={after['backlog']} conserved={str(bool(conserved)).lower()} verdict={verdict}",
               flush=True)
-        if verdict != "VALID":
-            reason = verdict if reason is None else reason
     require(reason is None, reason)
+    if direct:
+        print(f"C5_DIRECT_QDISC direction0_drops={observed_drops[0]} direction1_drops={observed_drops[1]} "
+              f"zero_loss_compatible={str(not any(observed_drops)).lower()}", flush=True)
 
 
-def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False):
+def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing=False):
+    import fcntl
+
     prepared = mode.startswith("zero_")
     with setup.seeded_arm(legs, "loss-0-80ms-100m", 36053030) as qdisc, ExitStack() as descriptors, ExitStack() as diagnostic:
         bundles = [receive_udp(i, prefix, descriptors, prepared)
@@ -112,13 +119,15 @@ def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False):
         fcntl.fcntl(proof, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK
                     | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE)
         test = f"{mode}_smoke" if mode in {"raw", "split"} else mode
+        if trace_pacing:
+            test += "_pacing"
         cmd = ["/usr/bin/time", "-f", "C5_VETH_RESOURCE user_s=%U sys_s=%S elapsed_s=%e rss_kib=%M",
                "/usr/bin/setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--no-new-privs",
                "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=-all", "--", binary,
                f"c5_lab::veth::{test}", "--ignored", "--exact", "--nocapture"]
         print(f"C5_VETH_PHASE outer={net()} mode={mode} fixed_local_pair=true "
               f"prepared_buffers={str(prepared).lower()} gate=NOT_EVALUATED", flush=True)
-        if trace_queue:
+        if trace_queue or trace_pacing:
             for prefix, (dev, _) in legs:
                 features = setup.command(*prefix, "ethtool", "-k", dev)
                 print(f"C5_NATIVE_OFFLOAD dev={dev}\n{features}", flush=True)
@@ -126,7 +135,8 @@ def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False):
                     require(re.search(rf"^{flag}: off(?: |$)", features, re.M),
                             f"offload unexpectedly active: {dev} {flag}")
             sampler = subprocess.Popen([*legs[0][0], "/usr/bin/python3", "-I",
-                                        str(HERE.with_name("queue_c5_native.py")), str(net())], env=ENV)
+                                        str(HERE.with_name("queue_c5_native.py")), str(net()),
+                                        *(["--pacing"] if trace_pacing else [])], env=ENV)
             def stop_sampler():
                 if sampler.poll() is None:
                     sampler.terminate()
@@ -155,7 +165,15 @@ def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False):
         return result.stdout, int(elapsed[1])
 
 
-def run(binary, mode, trace_queue=False):
+def check_direct(output):
+    sent = re.findall(r"^C5_DIRECT_CLIENT forward_sent=(\d+) reply_verified=(\d+) both_fin=true$", output, re.M)
+    received = re.findall(r"^C5_DIRECT_SERVER forward_verified=(\d+) reply_sent=(\d+) both_fin=true$", output, re.M)
+    require(re.search(r"^C5_DIRECT_BODY samples=251 .* windows=true ", output, re.M)
+            and len(sent) == 1 and sent == received and all(map(int, sent[0])),
+            "direct control missing workload or matching bilateral FIN evidence")
+
+
+def run(binary, mode, trace_queue=False, trace_pacing=False):
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(HERE.parents[2] / "harness"))
     import calibrate_c5_native as setup
@@ -170,15 +188,21 @@ def run(binary, mode, trace_queue=False):
         echo, echo_elapsed = capture(setup, legs, binary, "echo_" + mode.rsplit("_", 1)[1])
         rtt = re.search(r"^C5_VETH_ECHO rtt_ns=(\d+)$", echo, re.M)
         require(rtt, "missing valid canonical echo")
-        output, elapsed = capture(setup, legs, binary, mode, int(rtt[1]), trace_queue)
+        output, elapsed = capture(setup, legs, binary, mode, int(rtt[1]), trace_queue, trace_pacing)
         require(echo_elapsed + elapsed <= 45_000_000_000, "echo and work exceeded original arm deadline")
+        if mode == "zero_direct_cubic":
+            check_direct(output)
+            print(f"C5_DIRECT_RESULT=MEASURED work_elapsed_ns={elapsed} echo_elapsed_ns={echo_elapsed} "
+                  "no_inner_tcp=true no_tun=true no_proxy_bridge=true diagnostic_only=true gate=NOT_EVALUATED",
+                  flush=True)
+            return
         start = re.search(r"^C5_VETH_WINDOW tick=100 t_ns=(\d+) submitted=\d+ verified=(\d+)$", output, re.M)
         end = re.search(r"^C5_VETH_WINDOW tick=250 t_ns=(\d+) submitted=\d+ verified=(\d+)$", output, re.M)
         require(start and end and "C5_NATIVE_CANDIDATE samples=251" in output, "no valid calibration candidate")
         ns, n = (int(end[i]) - int(start[i]) for i in (1, 2))
         require(ns >= 15_000_000_000 and n * 8_000_000_000 >= 85_000_000 * ns,
                 "0% capacity screen below 85 Mbps or invalid window")
-        status = "DIAGNOSTIC" if trace_queue else "PASS"
+        status = "DIAGNOSTIC" if trace_queue or trace_pacing else "PASS"
         print(f"C5_VETH_ZERO_CALIBRATION={status} mode={mode} bytes={n} ns={ns} "
               f"work_elapsed_ns={elapsed} echo_elapsed_ns={echo_elapsed} prepared=true gate=NOT_EVALUATED", flush=True)
 
@@ -187,15 +211,19 @@ if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] in {"--socket", "--socket-prepared"} and sys.argv[2] in {"0", "1"}:
         udp_endpoint(int(sys.argv[2]), int(sys.argv[3]), sys.argv[1] == "--socket-prepared")
     elif (len(sys.argv) == 3 and sys.argv[2] in {
-        "raw", "split", "zero_raw_cubic", "zero_split_cubic", "zero_raw_bbr", "zero_split_bbr",
-    }) or (len(sys.argv) == 4 and sys.argv[2:] == ["zero_raw_cubic", "--trace-queue"]):
+        "raw", "split", "zero_raw_cubic", "zero_split_cubic", "zero_raw_bbr", "zero_split_bbr", "zero_direct_cubic",
+    }) or (len(sys.argv) == 4 and tuple(sys.argv[2:]) in {
+        ("zero_raw_cubic", "--trace-queue"), ("zero_split_bbr", "--trace-pacing"),
+    }):
         mode = sys.argv[2]
         try:
-            run(str(Path(sys.argv[1]).resolve(strict=True)), mode, trace_queue=len(sys.argv) == 4)
+            run(str(Path(sys.argv[1]).resolve(strict=True)), mode,
+                trace_queue=sys.argv[3:] == ["--trace-queue"],
+                trace_pacing=sys.argv[3:] == ["--trace-pacing"])
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
             print(f"C5_VETH_RESULT=FAIL mode={mode} reason={json.dumps(str(exc))} gate=NOT_EVALUATED",
                   file=sys.stderr, flush=True)
             raise SystemExit(1) from exc
     else:
         raise SystemExit("unshare --net --mount --propagation private -- python3 -I "
-                         "kernel_veth.py BINARY raw|split|zero_raw_cubic|zero_split_cubic|zero_raw_bbr|zero_split_bbr")
+                         "kernel_veth.py BINARY raw|split|zero_raw_cubic|zero_split_cubic|zero_raw_bbr|zero_split_bbr|zero_direct_cubic")
