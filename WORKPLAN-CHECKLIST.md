@@ -15,9 +15,9 @@
 
 | 项目 | 已有实现与实测 | 剩余验收 |
 | --- | --- | --- |
-| S2-2 | [TCP 台架](bench/proxy/README.md)、[历史软件矩阵](docs/benchmarks/reports/gate-2.md)与[原生 veth/netem 报告](docs/benchmarks/reports/gate-2-veth.md)。接入无硬编码自适应 $\Delta\text{RTT}$ 背压后，**原生 veth 0% 校准已达 4/4 全通过**（Raw/Split CUBIC 与 BBR 分别为 85.50 / 92.75 / 85.66 / 92.82 Mbps，双向 0 丢包、守恒）；单种子（`36053030`）原生 veth 有损矩阵实测：**15% Split BBR 54.97 Mbps**（≥40 Mbps，353× Raw BBR 0.16 Mbps）、**25% Split BBR 45.38 Mbps**（≥20 Mbps，638× Raw BBR 0.07 Mbps），全部双侧守恒、反向 0 丢包（`loss25_split_cubic` 因 25% 丢包下 CUBIC 收尾排空超 45 s 截止）。 | 多随机种子、突发丢包（Gilbert-Elliott）复测及跨物理链路复验；硬件门禁（S2-3A / S2-3B / S2-4）仍未验。 |
+| S2-2 | [TCP 台架](bench/proxy/README.md)、[历史软件矩阵](docs/benchmarks/reports/gate-2.md)与[原生 veth/netem 报告](docs/benchmarks/reports/gate-2-veth.md)。接入无硬编码自适应 $\Delta\text{RTT}$ 背压后，**原生 veth 0% 校准稳定达 4/4 PASS**（双向 0 丢包、85.40–92.82 Mbps）；完成 3 组随机种子（`36053030`/`36053031`/`36053032`）15%/25% 与 2 组种子（`36053030`/`36053031`）Gilbert-Elliott 突发丢包（`burst-gemodel-20`）原生 veth 实测：Split BBR 在 15% 达 **54.97 / 56.07 / 57.02 Mbps**（≥40 Mbps，276×–353× Raw）、25% 达 **45.38 / 44.19 / 39.70 Mbps**（≥20 Mbps，357×–638× Raw）、突发丢包达 **45.39 / 43.10 Mbps**（≥20 Mbps，109×–182× Raw），全部双侧守恒、反向 0 丢包。 | 跨物理链路复验；硬件门禁（S2-3A / S2-3B / S2-4）仍未验。 |
 | S2-3A | 固定绑定的单跳 Relay 已由真实进程完成三套接字回环；源与目的地址族不匹配时在报告就绪前拒绝启动。 | 8 核、10 GbE 上 ≥7 Gbps 和 ≥100 万 PPS。 |
-| S2-3B | [两台 Linux VM 的原始记录复算](docs/benchmarks/reports/p2-mixed.md)中，独立丢包副本臂最终各丢 1/360，20 ms 截止未达改善仅 17.86% / −33.80%，未达 70%。北京弱网单连接 P99 增量 59.512 ms，超过 30 ms。另一次[私有命名空间切换诊断](bench/relay/README.md)中，直连和认证中继各收到 180/180 包。 | 混合流量验收仍未通过。隔离切换使用两条独立 QUIC 连接，物理 WAN 另验。 |
+| S2-3B | [Linux KVM 与 WSL2 隔离复算](docs/benchmarks/reports/p2-mixed.md)：修复 `single` 臂共享连接 `send_window` 与排队退避后，WSL2 隔离复测 `normal`（+0.178 ms ≤15 ms）与 `weak`（**+7.444 ms ≤30 ms**）单/双连接及文件吞吐比（99.58% / 101.22% ≥90%）均 PASS；`independent` 臂最终有效丢包降至 1/360（≤1% PASS），但因 Relay 单向 22.5 ms 延迟物理大于 20 ms 截止，截止未达改善仍仅 17.86% / −33.80%（未达 70%）。另一次[私有命名空间切换诊断](bench/relay/README.md)中，直连和认证中继各收到 180/180 包。 | `independent` 22.5 ms vs 20 ms 口径裁决与物理 WAN 验收仍待完成。 |
 | S2-4 | [Linux TUN 原生隔离实测](docs/benchmarks/reports/p2-tun.md)：两代设备重开成功；WSL2 和两台 Linux VM 各自的内核往返校验每样本 32,768 包。对照要求实际 offload 与请求一致且每队列均处理过包。 | Wintun、跨物理 1 GbE ≥850 Mbps、等吞吐 CPU 及字面零字节 EOF 未验。 |
 
 ### 历史：2026-12-17 弱网复测（非最新矩阵）
