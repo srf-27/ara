@@ -268,6 +268,90 @@ mod linux {
             ip(&["link", "del", "dev", self.vrf]);
         }
     }
+    struct Probe {
+        header: OverlayHeader,
+        raw: PacketBuffer,
+        src: SocketAddr,
+        app: [u8; 40],
+    }
+    async fn send_ip(
+        port: &[Port; 2],
+        sessions: &[ara_transport::BoundQuinnSession; 2],
+        i: usize,
+        seq: u64,
+    ) -> Probe {
+        let j = 1 - i;
+        let src = port[i].app.local_addr().unwrap();
+        let dst = port[j].app.local_addr().unwrap();
+        let app = payload(seq, i as u64);
+        assert_eq!(port[i].app.send_to(&app, dst).unwrap(), app.len());
+        let mut packets = [PacketBuffer::new()];
+        assert_eq!(
+            port[i]
+                .tun
+                .recv_batch_timeout(&mut packets, Duration::from_secs(1))
+                .unwrap(),
+            1
+        );
+        let raw = std::mem::take(&mut packets[0]);
+        assert_eq!(raw.len(), 68);
+        assert_eq!((raw[0], raw[9]), (0x45, 17));
+        assert_eq!(&raw[12..16], &HOSTS[i]);
+        assert_eq!(&raw[16..20], &HOSTS[j]);
+        assert_eq!(&raw[20..22], &src.port().to_be_bytes());
+        assert_eq!(&raw[22..24], &dst.port().to_be_bytes());
+        let header = OverlayHeader {
+            class: TrafficClass::Realtime,
+            fragmented: false,
+            body_len: raw.len().try_into().unwrap(),
+            flow_id: FlowId((i + 1) as u32),
+            sequence: seq,
+        };
+        let frame = [header.encode().unwrap().as_slice(), raw.as_ref()].concat();
+        assert!(frame.len() <= sessions[i].max_datagram_size().unwrap());
+        sessions[i].send_datagram(frame.into()).await.unwrap();
+        Probe {
+            header,
+            raw,
+            src,
+            app,
+        }
+    }
+    async fn receive_ip(
+        port: &[Port; 2],
+        sessions: &[ara_transport::BoundQuinnSession; 2],
+        i: usize,
+        probe: Probe,
+    ) -> serde_json::Value {
+        let j = 1 - i;
+        let Probe {
+            header,
+            raw,
+            src,
+            app,
+        } = probe;
+        let wire = timeout(Duration::from_secs(1), sessions[j].read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let (h, no_frag, opened) = OverlayHeader::decode_packet(&wire).unwrap();
+        assert_eq!((h, no_frag), (header, None));
+        assert_eq!(opened, raw.as_ref());
+        assert_eq!(
+            port[j]
+                .tun
+                .send_batch(&[PacketBuffer::copy_from_slice(opened)])
+                .unwrap(),
+            1
+        );
+        let mut got = [0; 64];
+        let (n, remote) = port[j].app.recv_from(&mut got).unwrap();
+        assert_eq!(remote, src);
+        assert_eq!(&got[..n], app.as_slice());
+        serde_json::json!({"seq":h.sequence,"flow":h.flow_id.0,"size":opened.len(),
+            "ip_tx_sha256":hex::encode(Sha256::digest(&raw)),"ip_rx_sha256":hex::encode(Sha256::digest(opened)),
+            "app_rx_sha256":hex::encode(Sha256::digest(&got[..n]))})
+    }
     fn say(v: serde_json::Value) {
         println!("\n{PREFIX}{v}");
         io::stdout().flush().unwrap();
@@ -351,68 +435,39 @@ mod linux {
         say(
             serde_json::json!({"verified_context":hex::encode(sessions[0].peer().context().encode()),"connections":ids_h,"snapshot_sha256":hex::encode(Sha256::digest(signed.encode_to_vec()))}),
         );
-        for phase in 0..3u64 {
-            assert_eq!(
-                lines.next().unwrap().unwrap().parse::<u64>().unwrap(),
-                phase
-            );
-            let mut seen = vec![];
-            for seq in phase * COUNT..(phase + 1) * COUNT {
-                for i in 0..2 {
-                    let j = 1 - i;
-                    let src = port[i].app.local_addr().unwrap();
-                    let dst = port[j].app.local_addr().unwrap();
-                    let app = payload(seq, i as u64);
-                    assert_eq!(port[i].app.send_to(&app, dst).unwrap(), app.len());
-                    let mut packets = [PacketBuffer::new()];
-                    assert_eq!(
-                        port[i]
-                            .tun
-                            .recv_batch_timeout(&mut packets, Duration::from_secs(1))
-                            .unwrap(),
-                        1
-                    );
-                    let raw = std::mem::take(&mut packets[0]);
-                    assert_eq!(raw.len(), 68);
-                    assert_eq!((raw[0], raw[9]), (0x45, 17));
-                    assert_eq!(&raw[12..16], &HOSTS[i]);
-                    assert_eq!(&raw[16..20], &HOSTS[j]);
-                    assert_eq!(&raw[20..22], &src.port().to_be_bytes());
-                    assert_eq!(&raw[22..24], &dst.port().to_be_bytes());
-                    let header = OverlayHeader {
-                        class: TrafficClass::Realtime,
-                        fragmented: false,
-                        body_len: raw.len().try_into().unwrap(),
-                        flow_id: FlowId((i + 1) as u32),
-                        sequence: seq,
-                    };
-                    let frame = [header.encode().unwrap().as_slice(), raw.as_ref()].concat();
-                    assert!(frame.len() <= sessions[i].max_datagram_size().unwrap());
-                    sessions[i].send_datagram(frame.into()).await.unwrap();
-                    let wire = timeout(Duration::from_secs(1), sessions[j].read_datagram())
-                        .await
-                        .unwrap()
-                        .unwrap();
-                    let (h, no_frag, opened) = OverlayHeader::decode_packet(&wire).unwrap();
-                    assert_eq!((h, no_frag), (header, None));
-                    assert_eq!(opened, raw.as_ref());
-                    assert_eq!(
-                        port[j]
-                            .tun
-                            .send_batch(&[PacketBuffer::copy_from_slice(opened)])
-                            .unwrap(),
-                        1
-                    );
-                    let mut got = [0; 64];
-                    let (n, remote) = port[j].app.recv_from(&mut got).unwrap();
-                    assert_eq!(remote, src);
-                    assert_eq!(&got[..n], app.as_slice());
-                    seen.push(serde_json::json!({"seq":h.sequence,"flow":h.flow_id.0,"size":opened.len(),"ip_tx_sha256":hex::encode(Sha256::digest(&raw)),"ip_rx_sha256":hex::encode(Sha256::digest(opened)),"app_rx_sha256":hex::encode(Sha256::digest(&got[..n]))}));
-                }
+        if request.get("capture_count").is_some() {
+            let count = request["capture_count"].as_u64().unwrap();
+            assert!((3..=24).contains(&count));
+            for seq in 0..count {
+                assert_eq!(lines.next().unwrap().unwrap(), format!("send {seq}"));
+                let probe = send_ip(&port, &sessions, 0, seq).await;
+                say(
+                    serde_json::json!({"seq":seq,"size":probe.raw.len(),"connection":ids_h[0],"ip_sha256":hex::encode(Sha256::digest(&probe.raw))}),
+                );
+                assert_eq!(lines.next().unwrap().unwrap(), format!("receive {seq}"));
+                let mut row = receive_ip(&port, &sessions, 0, probe).await;
+                assert_eq!(watch.each_ref().map(|c| c.stable_id()), ids);
+                assert!(watch.iter().all(|q| q.close_reason().is_none()));
+                row["connection"] = serde_json::json!(ids_h[1]);
+                say(row);
             }
-            assert_eq!(watch.each_ref().map(|c| c.stable_id()), ids);
-            assert!(watch.iter().all(|q| q.close_reason().is_none()));
-            say(serde_json::json!({"connections":ids_h,"packets":seen}));
+        } else {
+            for phase in 0..3u64 {
+                assert_eq!(
+                    lines.next().unwrap().unwrap().parse::<u64>().unwrap(),
+                    phase
+                );
+                let mut seen = vec![];
+                for seq in phase * COUNT..(phase + 1) * COUNT {
+                    for i in 0..2 {
+                        let probe = send_ip(&port, &sessions, i, seq).await;
+                        seen.push(receive_ip(&port, &sessions, i, probe).await);
+                    }
+                }
+                assert_eq!(watch.each_ref().map(|c| c.stable_id()), ids);
+                assert!(watch.iter().all(|q| q.close_reason().is_none()));
+                say(serde_json::json!({"connections":ids_h,"packets":seen}));
+            }
         }
         drop(port);
         assert_eq!(names(), vec!["lo"]);
