@@ -547,6 +547,15 @@ async fn link_run<T>(
     run: impl AsyncFnOnce([PeerId; 2], [&Connection; 2]) -> io::Result<T>,
 ) -> io::Result<T> {
     let pair = quic::Pair::new();
+    // Complete the platform capacity check before Quinn's shared test builder unwraps listen().
+    let mut measured = if ledger.is_some() {
+        [
+            Some(udp::bind_endpoint(0, trial.buffered())?),
+            Some(udp::bind_endpoint(1, trial.buffered())?),
+        ]
+    } else {
+        [None, None]
+    };
     let eps = [0, 1].map(|i| {
         let configure = |cfg: &mut quinn::TransportConfig| {
             trial.configure_credit(i, cfg);
@@ -556,14 +565,23 @@ async fn link_run<T>(
         };
         match ledger {
             Some(l) => pair.endpoint_with(i, link::MTU, configure, |sc, addr| {
-                l.listen(i, sc, addr, trial.buffered())
+                assert_eq!(addr, std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+                l.listen(
+                    i,
+                    sc,
+                    measured[i].take().expect("already bound and checked"),
+                )
             }),
             None => pair.configured_endpoint(i, link::MTU, configure),
         }
     });
     let socket = UdpSocket::bind("127.0.0.1:0").await?;
     let handle = socket2::SockRef::from(&socket);
-    handle.set_recv_buffer_size(4 << 20)?;
+    if trial.buffered() {
+        udp::set_receive_capacity(&handle, udp::BUFFERED_RECV_CAPACITY)?;
+    } else {
+        handle.set_recv_buffer_size(4 << 20)?;
+    }
     println!("hop_receive_capacity={}", handle.recv_buffer_size()?);
     let dst = socket.local_addr()?;
     let ends = eps.each_ref().map(|ep| ep.local_addr().unwrap());
@@ -800,7 +818,11 @@ fn attempt(arm: Arm, trial: Trial) -> weak::Row {
         Ok(Err(_)) => Err("TIMEOUT"),
         Ok(Ok(Err(err))) => {
             println!("execution_error={err:?}");
-            Err("INVALID_IO")
+            if trace.is_empty() && err.kind() == io::ErrorKind::Unsupported {
+                Err("INVALID_PREREQUISITE")
+            } else {
+                Err("INVALID_IO")
+            }
         }
         Err(_) => Err("PANIC"),
     };

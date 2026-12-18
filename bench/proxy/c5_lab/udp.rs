@@ -154,18 +154,91 @@ pub(super) struct Ledger {
     rows: RefCell<Vec<[Snapshot; 2]>>,
 }
 
+pub(super) const BUFFERED_RECV_CAPACITY: usize = 4 << 20;
+
+pub(super) fn set_receive_capacity(handle: &socket2::SockRef<'_>, target: usize) -> io::Result<()> {
+    // Linux reports twice the requested value; measure the same readback on every OS.
+    let scale = if cfg!(target_os = "linux") { 2 } else { 1 };
+    if target == 0 || target > i32::MAX as usize || !target.is_multiple_of(scale) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid receive capacity",
+        ));
+    }
+    let requested = target / scale;
+    handle.set_recv_buffer_size(requested)?;
+    let actual = handle.recv_buffer_size()?;
+    if actual != target {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "non-comparable SO_RCVBUF: requested={requested} actual={actual} required={target}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn receive_capacity(i: usize, socket: &UdpSocket, buffered: bool) -> io::Result<()> {
     let handle = socket2::SockRef::from(socket);
     let capacity = handle.recv_buffer_size()?;
     println!("endpoint={i} pre_wrap_receive_capacity={capacity}");
     if buffered {
-        const TARGET: usize = 4 << 20;
-        handle.set_recv_buffer_size(TARGET)?;
-        let actual = handle.recv_buffer_size()?;
-        println!("endpoint={i} requested_rcvbuf={TARGET} actual_rcvbuf={actual}");
-        assert_eq!(actual, TARGET, "non-comparable receive capacity");
+        set_receive_capacity(&handle, BUFFERED_RECV_CAPACITY)
+            .map_err(|e| io::Error::new(e.kind(), format!("endpoint={i} {e}")))?;
+        println!("endpoint={i} actual_rcvbuf={BUFFERED_RECV_CAPACITY}");
     }
     Ok(())
+}
+
+pub(super) fn bind_endpoint(i: usize, buffered: bool) -> io::Result<UdpSocket> {
+    let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    receive_capacity(i, &socket, buffered)?;
+    Ok(socket)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_receive_capacity_normalizes_kernel_doubling() {
+    let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let handle = socket2::SockRef::from(&socket);
+    const SMALL: usize = 32 * 1024;
+    handle.set_recv_buffer_size(SMALL).unwrap();
+    let direct = handle.recv_buffer_size().unwrap();
+    set_receive_capacity(&handle, SMALL).unwrap();
+    let normalized = handle.recv_buffer_size().unwrap();
+    println!("linux_so_rcvbuf direct={direct} normalized={normalized} target={SMALL}");
+    assert_eq!(direct, SMALL * 2);
+    assert_eq!(normalized, SMALL);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_buffered_endpoint_reports_a_clamped_preflight() {
+    let socket = bind_endpoint(0, false).unwrap();
+    let handle = socket2::SockRef::from(&socket);
+    handle
+        .set_recv_buffer_size(BUFFERED_RECV_CAPACITY / 2)
+        .unwrap();
+    let actual = handle.recv_buffer_size().unwrap();
+    let result = bind_endpoint(1, true);
+    if actual == BUFFERED_RECV_CAPACITY {
+        assert_eq!(
+            socket2::SockRef::from(&result.unwrap())
+                .recv_buffer_size()
+                .unwrap(),
+            BUFFERED_RECV_CAPACITY,
+        );
+    } else {
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains(&format!("actual={actual}")));
+        assert!(
+            err.to_string()
+                .contains(&format!("required={BUFFERED_RECV_CAPACITY}"))
+        );
+        println!("expected invalid preflight: {err}");
+    }
 }
 
 #[cfg(windows)]
@@ -211,12 +284,9 @@ impl Ledger {
         &self,
         i: usize,
         config: ServerConfig,
-        addr: SocketAddr,
-        buffered: bool,
+        socket: UdpSocket,
     ) -> io::Result<Endpoint> {
-        assert_eq!(addr, SocketAddr::from(([127, 0, 0, 1], 0)));
-        let socket = UdpSocket::bind(addr)?;
-        receive_capacity(i, &socket, buffered)?;
+        assert!(socket.local_addr()?.ip().is_loopback());
         let runtime = quinn::default_runtime().ok_or_else(|| io::Error::other("no runtime"))?;
         let socket = Arc::new(Observed {
             socket: runtime.wrap_udp_socket(socket)?,
