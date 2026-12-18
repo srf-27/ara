@@ -21,6 +21,10 @@ exec timeout -k 2s 20s unshare --net --mount --propagation private -- sh -ec '
     echo "$output"
     echo "$output" | grep -q "^native_tun_lifecycle=PASS "
     test "$(ip -o link show | wc -l)" -eq 1
+    output=$("$1" --ignored --exact native_linux_tun_batch --nocapture) || { echo "$output"; exit 1; }
+    echo "$output"
+    test "$(echo "$output" | grep -c "^native_tun_batch ")" -eq 3
+    test "$(ip -o link show | wc -l)" -eq 1
     if test -n "$2"; then
         python3 "$3" "$2"
     fi

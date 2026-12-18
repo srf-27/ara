@@ -7,8 +7,11 @@ use ara_proto::PacketBuffer;
 use std::{
     env, fs,
     io::{self, ErrorKind},
+    net::UdpSocket,
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 fn require_lab_binding() -> io::Result<()> {
@@ -162,5 +165,153 @@ fn native_linux_tun_lifecycle() -> io::Result<()> {
         "native_tun_lifecycle=PASS queues_per_generation=2 generations=2 \
          single_queue_udp_round_trip=PASS linux_link_removal_recovery=PASS literal_device_eof=NOT_RUN physical_gate=NOT_RUN"
     );
+    Ok(())
+}
+
+const PAYLOAD: usize = 1400;
+const FLOWS: usize = 8;
+const WINDOW: usize = 32;
+const ROUNDS: usize = 128;
+
+fn echo(queue: LinuxQueue, done: &AtomicBool) -> io::Result<usize> {
+    queue.run(|port| {
+        let mut count = 0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            let mut packets = match port.read(Duration::from_millis(10)) {
+                Err(e) if e.kind() == ErrorKind::TimedOut => continue,
+                result => result?,
+            };
+            for packet in &mut packets {
+                assert_eq!(packet.len(), PAYLOAD + 28);
+                assert_eq!((packet[0], packet[9]), (0x45, 17));
+                assert_eq!(&packet[12..20], &[198, 18, 0, 1, 198, 18, 0, 2]);
+                assert_eq!(&packet[22..24], &9000u16.to_be_bytes());
+                let mut data = std::mem::take(packet).try_into_mut().unwrap();
+                data[12..20].rotate_left(4);
+                data[20..24].rotate_left(2);
+                data[26..28].fill(0);
+                *packet = data.freeze();
+            }
+            for batch in packets.chunks(64) {
+                let start = Instant::now();
+                loop {
+                    match port.try_write(batch) {
+                        Err(e)
+                            if e.kind() == ErrorKind::WouldBlock
+                                && start.elapsed() < Duration::from_secs(1) =>
+                        {
+                            thread::yield_now()
+                        }
+                        result => {
+                            result?;
+                            break;
+                        }
+                    }
+                }
+            }
+            count += packets.len();
+        }
+        Ok(count)
+    })
+}
+
+fn cpu_ticks() -> io::Result<u64> {
+    let stat = fs::read_to_string("/proc/self/stat")?;
+    let fields = stat.rsplit_once(')').unwrap().1.split_whitespace();
+    Ok(fields
+        .skip(11)
+        .take(2)
+        .map(|n| n.parse::<u64>().unwrap())
+        .sum())
+}
+
+fn traffic() -> io::Result<(Duration, u64)> {
+    let mut flows = Vec::new();
+    for _ in 0..FLOWS {
+        let s = UdpSocket::bind(("198.18.0.1", 0))?;
+        s.connect(("198.18.0.2", 9000))?;
+        s.set_read_timeout(Some(Duration::from_secs(1)))?;
+        s.set_write_timeout(Some(Duration::from_secs(1)))?;
+        flows.push(s);
+    }
+    let cpu = cpu_ticks()?;
+    let start = Instant::now();
+    for round in 0..ROUNDS {
+        for (flow, socket) in flows.iter().enumerate() {
+            let mut sent = [flow as u8; PAYLOAD];
+            for n in 0..WINDOW {
+                sent[..8].copy_from_slice(&((round * WINDOW + n) as u64).to_be_bytes());
+                assert_eq!(socket.send(&sent)?, PAYLOAD);
+            }
+        }
+        for (flow, socket) in flows.iter().enumerate() {
+            let mut seen = [false; WINDOW];
+            let mut buf = [0; PAYLOAD + 1];
+            for _ in 0..WINDOW {
+                assert_eq!(socket.recv(&mut buf)?, PAYLOAD);
+                let seq = u64::from_be_bytes(buf[..8].try_into().unwrap()) as usize;
+                assert_eq!(seq / WINDOW, round);
+                assert!(!std::mem::replace(&mut seen[seq % WINDOW], true));
+                assert!(buf[8..PAYLOAD].iter().all(|&b| b == flow as u8));
+            }
+        }
+    }
+    Ok((start.elapsed(), cpu_ticks()? - cpu))
+}
+
+#[test]
+#[ignore = "requires the private Linux TUN lifecycle lab"]
+fn native_linux_tun_batch() -> io::Result<()> {
+    require_lab_binding()?;
+    let ticks = Command::new("getconf").arg("CLK_TCK").output()?;
+    assert!(ticks.status.success());
+    let hz: f64 = std::str::from_utf8(&ticks.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    for (count, offload) in [(1, false), (2, false), (2, true)] {
+        let queues = LinuxQueue::open(count, offload)?;
+        let name = queues[0].name()?;
+        let actual = queues[0].offloads();
+        for queue in &queues {
+            assert_eq!(queue.name()?, name);
+            assert_eq!(queue.offloads(), actual);
+        }
+        assert!(
+            Command::new("ip")
+                .args(["addr", "add", "198.18.0.1/24", "dev", &name])
+                .status()?
+                .success()
+        );
+        let done = &AtomicBool::new(false);
+        let (time, cpu, counts) = thread::scope(|scope| -> io::Result<_> {
+            let workers: Vec<_> = queues
+                .into_iter()
+                .map(|q| scope.spawn(move || echo(q, done)))
+                .collect();
+            let result = traffic();
+            done.store(true, Ordering::Release);
+            let counts = workers
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<io::Result<Vec<_>>>()?;
+            let (time, cpu) = result?;
+            Ok((time, cpu, counts))
+        })?;
+        let frames = FLOWS * WINDOW * ROUNDS;
+        assert_eq!(counts.iter().sum::<usize>(), frames);
+        let bytes = frames * PAYLOAD;
+        let secs = time.as_secs_f64();
+        println!(
+            "native_tun_batch queues={count} requested={offload} actual={actual:?} per_queue={counts:?} verified={bytes} seconds={secs:.6} Mbps={:.3} process_cores={:.3} physical_gate=NOT_RUN",
+            bytes as f64 * 8e-6 / secs,
+            cpu as f64 / hz / secs
+        );
+    }
     Ok(())
 }
