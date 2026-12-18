@@ -13,6 +13,67 @@ TAG = b"C5_NATIVE_V1"
 IPS = ("198.18.42.1", "198.18.42.2")
 HERE = Path(__file__).resolve()
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C"}
+DEFAULT_SEED = 36053030
+LOSS_PREFIXES = ("loss15_", "loss25_", "burst20_")
+BASE_MODES = {
+    "raw", "split",
+    "zero_raw_cubic", "zero_split_cubic", "zero_raw_bbr", "zero_split_bbr", "zero_direct_cubic",
+    "loss15_raw_cubic", "loss15_split_cubic", "loss15_raw_bbr", "loss15_split_bbr",
+    "loss25_raw_cubic", "loss25_split_cubic", "loss25_raw_bbr", "loss25_split_bbr",
+    "burst20_raw_cubic", "burst20_split_cubic", "burst20_raw_bbr", "burst20_split_bbr",
+}
+DIAGNOSTIC_MODES = {
+    ("zero_raw_cubic", "--trace-queue"),
+    ("zero_raw_cubic", "--trace-pacing"),
+    ("zero_raw_cubic", "--trace-pacing-adaptive"),
+    ("zero_split_cubic", "--trace-pacing"),
+    ("zero_split_cubic", "--trace-pacing-send-window"),
+    ("zero_split_cubic", "--trace-pacing-adaptive"),
+    ("zero_raw_bbr", "--trace-pacing-adaptive"),
+    ("zero_split_bbr", "--trace-pacing"),
+    ("zero_split_bbr", "--trace-pacing-adaptive"),
+    ("zero_direct_cubic", "--trace-pacing"),
+    ("zero_direct_cubic", "--trace-pacing-window"),
+}
+
+
+def parse_seed(raw):
+    if not isinstance(raw, str) or not raw.isascii() or not raw.isdigit():
+        raise ValueError(f"invalid_seed: {raw!r}")
+    seed = int(raw, 10)
+    if not (0 < seed < (1 << 64) - 1):
+        raise ValueError(f"seed_out_of_range: {seed}")
+    return seed
+
+
+def parse_cli(argv):
+    if len(argv) < 3:
+        raise ValueError("usage")
+    binary, mode = argv[1], argv[2]
+    rest = list(argv[3:])
+    seed = DEFAULT_SEED
+    seen_seed = False
+    flags = []
+    i = 0
+    while i < len(rest):
+        if rest[i] == "--seed":
+            if seen_seed or i + 1 >= len(rest):
+                raise ValueError("invalid_seed_flag")
+            seed = parse_seed(rest[i + 1])
+            seen_seed = True
+            i += 2
+        else:
+            flags.append(rest[i])
+            i += 1
+    if not flags:
+        if mode not in BASE_MODES:
+            raise ValueError(f"unknown_mode: {mode}")
+        flag = None
+    elif len(flags) == 1 and (mode, flags[0]) in DIAGNOSTIC_MODES:
+        flag = flags[0]
+    else:
+        raise ValueError(f"invalid_flags: {flags!r}")
+    return binary, mode, flag, seed
 
 
 def require(ok, what):
@@ -73,7 +134,7 @@ def reconcile_zero(mode, output, rows0, rows1):
     require(len(rows0) == len(rows1) == 2, "missing_qdisc_direction")
     reason = None
     direct = mode == "zero_direct_cubic"
-    loss_mode = mode.startswith(("loss15_", "loss25_"))
+    loss_mode = mode.startswith(LOSS_PREFIXES)
     observed_drops = []
     for i, (before, after) in enumerate(zip(rows0, rows1, strict=True)):
         _, tx, tx_bytes, _, _, invalid = records[i]
@@ -144,15 +205,16 @@ def verify_pacing_trace(mode, tx_output, qdisc_output):
           "diagnostic_only=true gate=NOT_EVALUATED", flush=True)
 
 
-def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing=False, window_cap=False, send_window_cap=False, adaptive=False):
+def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing=False, window_cap=False, send_window_cap=False, adaptive=False, seed=DEFAULT_SEED):
     import fcntl
 
-    prepared = mode.startswith(("zero_", "loss15_", "loss25_"))
+    prepared = mode.startswith(("zero_", *LOSS_PREFIXES))
     profile = ("loss-15-80ms-100m" if mode.startswith("loss15_")
                else "loss-25-80ms-100m" if mode.startswith("loss25_")
+               else "burst-gemodel-20" if mode.startswith("burst20_")
                else "loss-0-80ms-100m")
     qdisc_output = ""
-    with setup.seeded_arm(legs, profile, 36053030) as qdisc, ExitStack() as descriptors, ExitStack() as diagnostic:
+    with setup.seeded_arm(legs, profile, seed) as qdisc, ExitStack() as descriptors, ExitStack() as diagnostic:
         bundles = [receive_udp(i, prefix, descriptors, prepared)
                    for i, (prefix, _) in enumerate(legs)]
         rows0 = qdisc.before()
@@ -179,7 +241,7 @@ def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing
                "/usr/bin/setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--no-new-privs",
                "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=-all", "--", binary,
                f"c5_lab::veth::{test}", "--ignored", "--exact", "--nocapture"]
-        print(f"C5_VETH_PHASE outer={net()} mode={mode} fixed_local_pair=true "
+        print(f"C5_VETH_PHASE outer={net()} mode={mode} seed={seed} fixed_local_pair=true "
               f"prepared_buffers={str(prepared).lower()} gate=NOT_EVALUATED", flush=True)
         if trace_queue or trace_pacing:
             for prefix, (dev, _) in legs:
@@ -243,7 +305,7 @@ def check_direct(output):
             "direct control missing workload or matching bilateral FIN evidence")
 
 
-def run(binary, mode, trace_queue=False, trace_pacing=False, window_cap=False, send_window_cap=False, adaptive=False):
+def run(binary, mode, trace_queue=False, trace_pacing=False, window_cap=False, send_window_cap=False, adaptive=False, seed=DEFAULT_SEED):
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(HERE.parents[2] / "harness"))
     import calibrate_c5_native as setup
@@ -252,13 +314,13 @@ def run(binary, mode, trace_queue=False, trace_pacing=False, window_cap=False, s
             "run only in a fresh, private setup namespace")
     with setup.private_veth() as (legs, _):
         if mode in {"raw", "split"}:
-            capture(setup, legs, binary, mode)
+            capture(setup, legs, binary, mode, seed=seed)
             print("C5_VETH_ZERO_SMOKE=PASS native_calibration=NOT_RUN gate=NOT_EVALUATED", flush=True)
             return
-        echo, echo_elapsed = capture(setup, legs, binary, "echo_" + mode.rsplit("_", 1)[1])
+        echo, echo_elapsed = capture(setup, legs, binary, "echo_" + mode.rsplit("_", 1)[1], seed=seed)
         rtt = re.search(r"^C5_VETH_ECHO rtt_ns=(\d+)$", echo, re.M)
         require(rtt, "missing valid canonical echo")
-        output, elapsed = capture(setup, legs, binary, mode, int(rtt[1]), trace_queue, trace_pacing, window_cap, send_window_cap, adaptive)
+        output, elapsed = capture(setup, legs, binary, mode, int(rtt[1]), trace_queue, trace_pacing, window_cap, send_window_cap, adaptive, seed=seed)
         require(echo_elapsed + elapsed <= 45_000_000_000, "echo and work exceeded original arm deadline")
         if mode == "zero_direct_cubic":
             check_direct(output)
@@ -271,55 +333,42 @@ def run(binary, mode, trace_queue=False, trace_pacing=False, window_cap=False, s
         require(start and end and "C5_NATIVE_CANDIDATE samples=251" in output, "no valid calibration candidate")
         ns, n = (int(end[i]) - int(start[i]) for i in (1, 2))
         require(ns >= 15_000_000_000, "invalid warm measurement window")
-        if mode.startswith(("loss15_", "loss25_")):
+        if mode.startswith(LOSS_PREFIXES):
             mbps = n * 8e-6 / (ns * 1e-9)
-            print(f"C5_VETH_LOSS_MEASURED mode={mode} bytes={n} ns={ns} mbps={mbps:.6f} "
+            print(f"C5_VETH_LOSS_MEASURED mode={mode} seed={seed} bytes={n} ns={ns} mbps={mbps:.6f} "
                   f"work_elapsed_ns={elapsed} echo_elapsed_ns={echo_elapsed} prepared=true gate=NOT_EVALUATED",
                   flush=True)
             return
         require(n * 8_000_000_000 >= 85_000_000 * ns,
                 "0% capacity screen below 85 Mbps or invalid window")
         status = "DIAGNOSTIC" if trace_queue or trace_pacing else "PASS"
-        print(f"C5_VETH_ZERO_CALIBRATION={status} mode={mode} bytes={n} ns={ns} "
+        print(f"C5_VETH_ZERO_CALIBRATION={status} mode={mode} seed={seed} bytes={n} ns={ns} "
               f"work_elapsed_ns={elapsed} echo_elapsed_ns={echo_elapsed} prepared=true gate=NOT_EVALUATED", flush=True)
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] in {"--socket", "--socket-prepared"} and sys.argv[2] in {"0", "1"}:
         udp_endpoint(int(sys.argv[2]), int(sys.argv[3]), sys.argv[1] == "--socket-prepared")
-    elif (len(sys.argv) == 3 and sys.argv[2] in {
-        "raw", "split",
-        "zero_raw_cubic", "zero_split_cubic", "zero_raw_bbr", "zero_split_bbr", "zero_direct_cubic",
-        "loss15_raw_cubic", "loss15_split_cubic", "loss15_raw_bbr", "loss15_split_bbr",
-        "loss25_raw_cubic", "loss25_split_cubic", "loss25_raw_bbr", "loss25_split_bbr",
-    }) or (len(sys.argv) == 4 and tuple(sys.argv[2:]) in {
-        ("zero_raw_cubic", "--trace-queue"),
-        ("zero_raw_cubic", "--trace-pacing"),
-        ("zero_raw_cubic", "--trace-pacing-adaptive"),
-        ("zero_split_cubic", "--trace-pacing"),
-        ("zero_split_cubic", "--trace-pacing-send-window"),
-        ("zero_split_cubic", "--trace-pacing-adaptive"),
-        ("zero_raw_bbr", "--trace-pacing-adaptive"),
-        ("zero_split_bbr", "--trace-pacing"),
-        ("zero_split_bbr", "--trace-pacing-adaptive"),
-        ("zero_direct_cubic", "--trace-pacing"),
-        ("zero_direct_cubic", "--trace-pacing-window"),
-    }):
-        mode = sys.argv[2]
-        window_cap = sys.argv[3:] == ["--trace-pacing-window"]
-        send_window_cap = sys.argv[3:] == ["--trace-pacing-send-window"]
-        adaptive = sys.argv[3:] == ["--trace-pacing-adaptive"]
+    else:
         try:
-            run(str(Path(sys.argv[1]).resolve(strict=True)), mode,
-                trace_queue=sys.argv[3:] == ["--trace-queue"],
-                trace_pacing=sys.argv[3:] == ["--trace-pacing"] or window_cap or send_window_cap or adaptive,
+            binary, mode, flag, seed = parse_cli(sys.argv)
+        except ValueError:
+            raise SystemExit(
+                "unshare --net --mount --propagation private -- python3 -I "
+                "kernel_veth.py BINARY raw|split|zero_raw_cubic|zero_split_cubic|zero_raw_bbr|zero_split_bbr|zero_direct_cubic|loss15_*|loss25_*|burst20_* [--seed N]"
+            ) from None
+        window_cap = flag == "--trace-pacing-window"
+        send_window_cap = flag == "--trace-pacing-send-window"
+        adaptive = flag == "--trace-pacing-adaptive"
+        try:
+            run(str(Path(binary).resolve(strict=True)), mode,
+                trace_queue=flag == "--trace-queue",
+                trace_pacing=flag == "--trace-pacing" or window_cap or send_window_cap or adaptive,
                 window_cap=window_cap,
                 send_window_cap=send_window_cap,
-                adaptive=adaptive)
+                adaptive=adaptive,
+                seed=seed)
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
             print(f"C5_VETH_RESULT=FAIL mode={mode} reason={json.dumps(str(exc))} gate=NOT_EVALUATED",
                   file=sys.stderr, flush=True)
             raise SystemExit(1) from exc
-    else:
-        raise SystemExit("unshare --net --mount --propagation private -- python3 -I "
-                         "kernel_veth.py BINARY raw|split|zero_raw_cubic|zero_split_cubic|zero_raw_bbr|zero_split_bbr|zero_direct_cubic|loss15_*|loss25_*")

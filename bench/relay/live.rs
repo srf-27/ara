@@ -306,20 +306,34 @@ async fn file(
         let mut tx = conn.open_uni().await.unwrap();
         tx.set_priority(-1).unwrap();
         let baseline = conn.rtt();
+        let single = arm == "single";
         if !arm.starts_with("file_") {
             let bdp = baseline.as_secs_f64() * f64::from(rate);
-            conn.set_send_window(((1.5 * bdp) as u64).clamp(32_768, 1_000_000));
+            let window = if single {
+                ((0.25 * bdp) as u64).clamp(32_768, 131_072)
+            } else {
+                ((1.5 * bdp) as u64).clamp(32_768, 1_000_000)
+            };
+            conn.set_send_window(window);
         }
         let reduced = DeviceBudget::new(rate / 10, 16_384);
         let drain = DeviceBudget::new(rate / 32, 16_384);
         let mut suppressed = false;
+        let mut prev_lost = conn.stats().path.lost_packets;
         let n = NonZeroU32::new(block.len() as u32).unwrap();
         while Instant::now() < start + END {
             if arm == "file_only" {
                 budget.admit_file_only(n).await;
             } else if arm != "file_reference" {
+                let stats = conn.stats().path;
                 let queue = conn.rtt().saturating_sub(baseline);
-                let slow = queue > Duration::from_millis(if suppressed { 5 } else { 15 });
+                let lost_now = stats.lost_packets > prev_lost;
+                prev_lost = stats.lost_packets;
+                let slow = if single {
+                    lost_now || queue > Duration::from_millis(if suppressed { 2 } else { 5 })
+                } else {
+                    queue > Duration::from_millis(if suppressed { 5 } else { 15 })
+                };
                 if slow != suppressed {
                     suppressed = slow;
                     println!(
@@ -328,7 +342,8 @@ async fn file(
                         u8::from(slow)
                     );
                 }
-                if queue > Duration::from_millis(40) {
+                let drain_ms = if single { 15 } else { 40 };
+                if queue > Duration::from_millis(drain_ms) || (single && lost_now) {
                     drain.admit_bulk(n).await;
                 } else if slow {
                     reduced.admit_bulk(n).await;

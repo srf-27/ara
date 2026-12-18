@@ -28,6 +28,7 @@ pub(super) fn floor(pct: u64) -> u64 {
     match pct {
         5 => 0, // Relative comparison only.
         15 => 40_000_000,
+        20 => 20_000_000,
         25 => 20_000_000,
         _ => unreachable!("unregistered screen"),
     }
