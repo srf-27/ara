@@ -113,7 +113,15 @@ async fn side(
         if split {
             wire::split(host, c, packets, meters.map(|m| &m.proxy)).await
         } else {
-            wire::raw(host, c, peer, packets, meters.map(|m| &m.raw)).await
+            wire::raw(
+                host,
+                c,
+                peer,
+                packets,
+                meters.map(|m| &m.raw),
+                meters.is_some_and(|m| m.adaptive),
+            )
+            .await
         }
     };
     let endpoint = async {

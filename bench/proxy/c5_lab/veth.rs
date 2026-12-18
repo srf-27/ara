@@ -125,6 +125,7 @@ enum Mode {
         bbr: bool,
         pacing: bool,
         send_window_cap: Option<u64>,
+        adaptive: bool,
     },
 }
 
@@ -205,6 +206,7 @@ async fn run(mode: Mode, sockets: [UdpSocket; 2], rtt: Duration) -> io::Result<(
             bbr,
             pacing,
             send_window_cap,
+            adaptive,
         } => {
             bdp::veth_zero(
                 split,
@@ -214,6 +216,7 @@ async fn run(mode: Mode, sockets: [UdpSocket; 2], rtt: Duration) -> io::Result<(
                 rtt,
                 pacing.then_some(&wire[0]),
                 send_window_cap,
+                adaptive,
             )
             .await
         }
@@ -295,6 +298,7 @@ macro_rules! zero {
                 bbr: $bbr,
                 pacing: false,
                 send_window_cap: None,
+                adaptive: false,
             });
         }
     };
@@ -339,6 +343,7 @@ fn zero_split_bbr_pacing() {
         bbr: true,
         pacing: true,
         send_window_cap: None,
+        adaptive: false,
     });
 }
 
@@ -350,6 +355,7 @@ fn zero_raw_cubic_pacing() {
         bbr: false,
         pacing: true,
         send_window_cap: None,
+        adaptive: false,
     });
 }
 
@@ -361,6 +367,7 @@ fn zero_split_cubic_pacing() {
         bbr: false,
         pacing: true,
         send_window_cap: None,
+        adaptive: false,
     });
 }
 
@@ -372,5 +379,26 @@ fn zero_split_cubic_send_window_pacing() {
         bbr: false,
         pacing: true,
         send_window_cap: Some(1_400_000),
+        adaptive: false,
     });
 }
+
+macro_rules! zero_adaptive {
+    ($test:ident,$split:expr,$bbr:expr) => {
+        #[test]
+        #[ignore = "Adaptive delta-RTT backpressure diagnostic, never a calibration member"]
+        fn $test() {
+            arm(Mode::Zero {
+                split: $split,
+                bbr: $bbr,
+                pacing: true,
+                send_window_cap: None,
+                adaptive: true,
+            });
+        }
+    };
+}
+zero_adaptive!(zero_raw_cubic_adaptive_pacing, false, false);
+zero_adaptive!(zero_split_cubic_adaptive_pacing, true, false);
+zero_adaptive!(zero_raw_bbr_adaptive_pacing, false, true);
+zero_adaptive!(zero_split_bbr_adaptive_pacing, true, true);

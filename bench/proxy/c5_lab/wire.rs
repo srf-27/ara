@@ -258,18 +258,90 @@ async fn submit_raw(
         .map_err(io::Error::other)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RawDelayBackpressure {
+    min_rtt_us: u64,
+    rate_bps: f64,
+    next_send: Option<Instant>,
+    last_adjust: Option<Instant>,
+}
+
+impl Default for RawDelayBackpressure {
+    fn default() -> Self {
+        Self {
+            min_rtt_us: 0,
+            // Conservative ramp start; grows geometrically with RTT feedback (no hardcoded BDP/link rate).
+            rate_bps: 16_000_000.0,
+            next_send: None,
+            last_adjust: None,
+        }
+    }
+}
+
+impl RawDelayBackpressure {
+    fn update_rate(&mut self, rtt_us: u64, now: Instant) {
+        if rtt_us == 0 {
+            return;
+        }
+        if let Some(prev) = self.last_adjust
+            && now.duration_since(prev) < Duration::from_millis(100)
+        {
+            return;
+        }
+        self.last_adjust = Some(now);
+        self.min_rtt_us = if self.min_rtt_us == 0 {
+            rtt_us
+        } else {
+            self.min_rtt_us.min(rtt_us)
+        };
+        let target_q = (self.min_rtt_us / 8).clamp(4_000, 12_000);
+        let target_rtt = self.min_rtt_us.saturating_add(target_q);
+        let half_target = self.min_rtt_us.saturating_add(target_q / 2);
+        let next = if rtt_us <= half_target {
+            self.rate_bps * 1.25
+        } else if rtt_us <= target_rtt {
+            self.rate_bps * 1.03
+        } else {
+            self.rate_bps * (target_rtt as f64 / rtt_us as f64)
+        };
+        self.rate_bps = next.clamp(4_000_000.0, 2_000_000_000.0);
+    }
+
+    fn pace(&mut self, bytes: usize, rtt_us: u64, now: Instant) -> Option<Duration> {
+        self.update_rate(rtt_us, now);
+        let interval = Duration::from_secs_f64((bytes as f64 * 8.0) / self.rate_bps);
+        let slot = match self.next_send {
+            Some(due) if due > now => due,
+            _ => now,
+        };
+        self.next_send = Some(slot + interval);
+        slot.checked_duration_since(now)
+            .filter(|&wait| wait >= Duration::from_micros(50))
+    }
+}
+
 pub(super) async fn raw(
     host: usize,
     c: &Connection,
     peer: PeerId,
     mut packets: Mail<IpPacket>,
     meter: Option<&Cell<RawCounts>>,
+    adaptive: bool,
 ) -> io::Result<()> {
     let send = async {
         let mut sequence = 0u64;
+        let mut backpressure = RawDelayBackpressure::default();
         while let Some(packet) = packets.rx.recv().await {
             let p = tcp::bypass(host, packet)?;
             sequence += 1;
+            if adaptive {
+                let rtt_us = c.stats().path.rtt.as_micros() as u64;
+                if let Some(wait) =
+                    backpressure.pace(OverlayHeader::LEN + p.payload.len(), rtt_us, Instant::now())
+                {
+                    tokio::time::sleep(wait).await;
+                }
+            }
             let mtu = c.stats().path.current_mtu;
             let reported = c.max_datagram_size();
             submit_raw(&p, sequence, mtu, reported, meter, async |wire| {
@@ -607,6 +679,36 @@ async fn raw_uses_live_packet_budget_and_only_retries_before_acceptance() {
         assert_eq!(delivered, result_ok.then(|| (7, ip.payload.clone())));
         assert!(table.empty());
     }
+}
+
+#[test]
+fn raw_delay_backpressure_ramps_and_pulls_back_without_hardcoded_rate() {
+    let mut bp = RawDelayBackpressure::default();
+    let t0 = Instant::now();
+    // Zero RTT sample keeps the conservative starting rate unchanged.
+    bp.update_rate(0, t0);
+    assert_eq!(bp.rate_bps, 16_000_000.0);
+    // Low queue RTT ramps up by +25% per 100 ms interval.
+    bp.update_rate(80_000, t0);
+    assert_eq!(bp.rate_bps, 20_000_000.0);
+    // Updates faster than 100 ms are ignored so RTT noise cannot spike the rate.
+    bp.update_rate(80_000, t0 + Duration::from_millis(50));
+    assert_eq!(bp.rate_bps, 20_000_000.0);
+    // Buffer zone (85 ms < rtt <= 90 ms) grows gently (+3%).
+    bp.update_rate(88_000, t0 + Duration::from_millis(100));
+    assert!((bp.rate_bps - 20_600_000.0).abs() < 1.0);
+    // Above target (90 ms) pulls back proportionally by target/rtt.
+    bp.update_rate(120_000, t0 + Duration::from_millis(200));
+    assert!((bp.rate_bps - 20_600_000.0 * (90_000.0 / 120_000.0)).abs() < 1.0);
+    // Per-packet pacing emits a bounded wait on consecutive frames.
+    assert!(
+        bp.pace(1_200, 80_000, t0 + Duration::from_millis(210))
+            .is_none()
+    );
+    assert!(
+        bp.pace(1_200, 80_000, t0 + Duration::from_millis(210))
+            .is_some()
+    );
 }
 
 #[path = "raw_floor.rs"]
