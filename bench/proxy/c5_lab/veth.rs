@@ -110,9 +110,18 @@ fn installed(prepared: bool) -> io::Result<([UdpSocket; 2], Duration)> {
 
 #[derive(Clone, Copy)]
 enum Mode {
-    Smoke { split: bool },
-    Echo { bbr: bool },
-    Zero { split: bool, bbr: bool },
+    Smoke {
+        split: bool,
+    },
+    Echo {
+        bbr: bool,
+    },
+    DirectCubic,
+    Zero {
+        split: bool,
+        bbr: bool,
+        pacing: bool,
+    },
 }
 
 async fn run(mode: Mode, sockets: [UdpSocket; 2], rtt: Duration) -> io::Result<()> {
@@ -121,6 +130,7 @@ async fn run(mode: Mode, sockets: [UdpSocket; 2], rtt: Duration) -> io::Result<(
         Mode::Echo { bbr } => (false, bbr),
         Mode::Zero { bbr, .. } => (true, bbr),
         Mode::Smoke { .. } => (false, true),
+        Mode::DirectCubic => (true, false),
     };
     let addrs = sockets.each_ref().map(|s| s.local_addr().unwrap());
     let wire = [NativeWire::new(addrs[1]), NativeWire::new(addrs[0])];
@@ -163,6 +173,7 @@ async fn run(mode: Mode, sockets: [UdpSocket; 2], rtt: Duration) -> io::Result<(
     }
     let out = match mode {
         Mode::Smoke { split } => bdp::kernel_exchange(split, peers, c).await,
+        Mode::DirectCubic => bdp::direct_quinn::measure(c, rtt).await,
         Mode::Echo { .. } => bdp::echo(peers, c).await.and_then(|rtt| {
             if !(Duration::from_millis(75)..=Duration::from_millis(90)).contains(&rtt) {
                 return Err(io::Error::other(format!(
@@ -172,7 +183,9 @@ async fn run(mode: Mode, sockets: [UdpSocket; 2], rtt: Duration) -> io::Result<(
             println!("C5_VETH_ECHO rtt_ns={}", rtt.as_nanos());
             Ok(())
         }),
-        Mode::Zero { split, bbr } => bdp::veth_zero(split, bbr, peers, c, rtt).await,
+        Mode::Zero { split, bbr, pacing } => {
+            bdp::veth_zero(split, bbr, peers, c, rtt, pacing.then_some(&wire[0])).await
+        }
     };
     bound.close();
     for ep in &endpoints {
@@ -195,10 +208,10 @@ async fn run(mode: Mode, sockets: [UdpSocket; 2], rtt: Duration) -> io::Result<(
 }
 
 fn arm(mode: Mode) {
-    let is_echo = matches!(mode, Mode::Echo { .. });
-    let prepared = matches!(mode, Mode::Zero { .. });
+    let use_inner_tcp = matches!(mode, Mode::Smoke { .. } | Mode::Zero { .. });
+    let prepared = matches!(mode, Mode::Zero { .. } | Mode::DirectCubic);
     let (sockets, rtt) = installed(prepared).expect("run using private kernel_veth.py");
-    if !is_echo {
+    if use_inner_tcp {
         kernel::install_endpoints().expect("native inner TCP fixture");
     }
     let limit = if prepared {
@@ -249,6 +262,7 @@ macro_rules! zero {
             arm(Mode::Zero {
                 split: $split,
                 bbr: $bbr,
+                pacing: false,
             });
         }
     };
@@ -257,3 +271,19 @@ zero!(zero_raw_cubic, false, false);
 zero!(zero_split_cubic, true, false);
 zero!(zero_raw_bbr, false, true);
 zero!(zero_split_bbr, true, true);
+
+#[test]
+#[ignore = "Direct Quinn CUBIC over the private veth, diagnostic only; never a calibration member"]
+fn zero_direct_cubic() {
+    arm(Mode::DirectCubic);
+}
+
+#[test]
+#[ignore = "Split BBR same-clock pacing attribution diagnostic, never a calibration member"]
+fn zero_split_bbr_pacing() {
+    arm(Mode::Zero {
+        split: true,
+        bbr: true,
+        pacing: true,
+    });
+}

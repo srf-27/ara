@@ -2,7 +2,11 @@
 
 `s2_2` 用 smoltcp 回环验证 TCP 分片和并发。每个分片最多容纳 64 个连接，常规矩阵覆盖 1、16、128、512、1,024 流。`single_set_128` 另测单个 SocketSet 的上限。`s2_2_yamux` 验证流上限、双向半关闭和阻塞读者的隔离。
 
-`s2_2_c5` 在本机 UDP 上用真实 Quinn、双向证书和 SESSION_BIND 连接两端。Raw 将 IP 包分片后发 DATAGRAM，Split 用两段 smoltcp TCP 和一条 QUIC 流。测试覆盖背压、正常 FIN、意外断路和逐字节核验。每组使用合成链路，未接入产品 TUN 和守护进程。
+`s2_2_c5` 使用真实 Quinn、双向证书和 SESSION_BIND。软件矩阵在本机 UDP 回环上运行，Raw 将 IP 包分片后发 DATAGRAM，Split 用两段 smoltcp TCP 和一条 QUIC 流。测试覆盖背压、正常 FIN、意外断路和逐字节核验。
+
+Linux 原生夹具另有[内核 TCP/TUN 与软件丢包配对](../../docs/benchmarks/reports/gate-2-linux-admission.md)和[双 veth/netem 校准](../../docs/benchmarks/reports/gate-2-veth.md)。后者的四个 0% 臂均有实际丢包，不能沿用回环 4/4 的结果启动原生有损矩阵。
+
+已有同钟 `C5_NATIVE_TX` 与 `C5_NATIVE_QDISC` 日志可用 `python -B bench/harness/analyze_c5_pacing.py --drop-only` 从标准输入复算。Linux 分开采集队长、出队和丢包计数，不能把三者的和当作原子入队计数。旧的 `C5_NATIVE_QUEUE` 相对时间日志不能用于此分析。
 
 [本轮结果](../../WORKPLAN-CHECKLIST.md)保留无效组合和未达标样本。
 

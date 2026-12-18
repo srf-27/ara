@@ -1,4 +1,7 @@
 //! C5 lab: zero-injection calibration and separately gated weak-link screen only.
+#[cfg(target_os = "linux")]
+#[path = "direct_quinn.rs"]
+pub(super) mod direct_quinn;
 #[path = "stream.rs"]
 mod stream;
 #[path = "udp.rs"]
@@ -35,6 +38,11 @@ const COLD: usize = 100;
 const WARM: usize = 150;
 const FLOOR_BPS: u64 = 85_000_000;
 const ARM_LIMIT: Duration = Duration::from_secs(45);
+
+fn apply_screen_send_window(c: &Connection, cwnd: u64) {
+    // Bound unsent stream data by the actual path, including during slow start.
+    c.set_send_window((2 * cwnd).clamp(CHUNK as u64, (4 * BDP) as u64));
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trial {
@@ -400,10 +408,73 @@ fn verdict(
     }
 }
 
+#[cfg(target_os = "linux")]
+struct PacingTrace<'a> {
+    wire: &'a udp::NativeWire,
+    ticks: Vec<PacingTick>,
+}
+
+#[cfg(target_os = "linux")]
+struct PacingTick {
+    clock_ns: u64,
+    packets: u64,
+    payload: u64,
+    rate: Option<u64>,
+    cwnd: u64,
+    rtt_us: u128,
+}
+
+#[cfg(target_os = "linux")]
+impl PacingTrace<'_> {
+    fn sample(&mut self, c: &Connection, tick: usize) {
+        assert_eq!(self.ticks.len(), tick);
+        let mut t = std::mem::MaybeUninit::<nix::libc::timespec>::uninit();
+        // SAFETY: clock_gettime initializes the supplied timespec on success.
+        assert_eq!(
+            unsafe { nix::libc::clock_gettime(nix::libc::CLOCK_MONOTONIC, t.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: the call returned success.
+        let t = unsafe { t.assume_init() };
+        let sec = u64::try_from(t.tv_sec).unwrap();
+        let ns = u64::try_from(t.tv_nsec).unwrap();
+        assert!(ns < 1_000_000_000);
+        let clock_ns = sec
+            .checked_mul(1_000_000_000)
+            .and_then(|s| s.checked_add(ns))
+            .unwrap();
+        let (packets, payload) = self.wire.reported_offered();
+        let rate = c.congestion_state().metrics().pacing_rate;
+        let path = c.stats().path;
+        self.ticks.push(PacingTick {
+            clock_ns,
+            packets,
+            payload,
+            rate,
+            cwnd: path.cwnd,
+            rtt_us: path.rtt.as_micros(),
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PacingTrace<'_> {
+    fn drop(&mut self) {
+        // Keep formatting and log I/O outside the observed window, even on timeout.
+        for (tick, t) in self.ticks.iter().enumerate() {
+            let rate = t.rate.map_or_else(|| "none".to_owned(), |r| r.to_string());
+            println!(
+                "C5_NATIVE_TX mono_ns={} tick={tick} side=0 udp_packets={} udp_bytes={} pacing_bps={rate} cwnd_bytes={} srtt_us={}",
+                t.clock_ns, t.packets, t.payload, t.cwnd, t.rtt_us
+            );
+        }
+    }
+}
+
 enum LedgerSource<'a> {
     Software(Option<&'a udp::Ledger>),
     #[cfg(target_os = "linux")]
-    VethPending,
+    VethPending(Option<&'a udp::NativeWire>),
 }
 
 async fn measure(
@@ -415,10 +486,18 @@ async fn measure(
     evidence: LedgerSource<'_>,
     trial: Trial,
 ) -> io::Result<&'static str> {
+    #[cfg(target_os = "linux")]
+    let mut pacing = match &evidence {
+        LedgerSource::VethPending(Some(wire)) => Some(PacingTrace {
+            wire,
+            ticks: Vec::with_capacity(1 + COLD + WARM),
+        }),
+        _ => None,
+    };
     let (ledger, external_ledger) = match evidence {
         LedgerSource::Software(l) => (l, false),
         #[cfg(target_os = "linux")]
-        LedgerSource::VethPending => (None, true),
+        LedgerSource::VethPending(_) => (None, true),
     };
     let loss = trial.network().1 > 0;
     let mut sides = [Side::new(), Side::new()];
@@ -459,13 +538,17 @@ async fn measure(
                 side.host
                     .write_limit
                     .set((cwnd + CHUNK as u64).min(HOST as u64) as usize);
-                // Bound unsent stream data by the actual path, including during slow start.
-                c[i].set_send_window((2 * cwnd).clamp(CHUNK as u64, (4 * BDP) as u64));
+                apply_screen_send_window(c[i], cwnd);
             }
         }
         row
     };
     trace.push(snapshot());
+    #[cfg(target_os = "linux")]
+    if let Some(t) = &mut pacing {
+        t.sample(c[0], 0);
+    }
+
     for ticks in [COLD, WARM] {
         let start = trace.last().unwrap().at;
         for i in 1..=ticks {
@@ -478,6 +561,10 @@ async fn measure(
             let row = snapshot();
             on_time &= row.at >= due && row.at < due + step;
             trace.push(row);
+            #[cfg(target_os = "linux")]
+            if let Some(t) = &mut pacing {
+                t.sample(c[0], trace.len() - 1);
+            }
         }
     }
     work.stop.set(true);
@@ -866,6 +953,7 @@ pub(super) async fn veth_zero(
     peers: [PeerId; 2],
     c: [&Connection; 2],
     rtt: Duration,
+    pacing: Option<&udp::NativeWire>,
 ) -> io::Result<()> {
     struct Trace(Vec<Sample>);
     impl Drop for Trace {
@@ -896,7 +984,7 @@ pub(super) async fn veth_zero(
         c,
         rtt,
         &mut trace.0,
-        LedgerSource::VethPending,
+        LedgerSource::VethPending(pacing),
         trial,
     )
     .await;
