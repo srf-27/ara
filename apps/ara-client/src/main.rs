@@ -35,6 +35,9 @@ struct Observe {
     /// End the observation, including any recovery, within this total time.
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=3600))]
     timeout_secs: u64,
+    /// Restore only the fixed private route 198.19.0.0/24 in the isolated TUN lab.
+    #[arg(long)]
+    repair_lab_route: bool,
 }
 
 fn observe(args: Observe) -> io::Result<()> {
@@ -46,14 +49,26 @@ fn observe(args: Observe) -> io::Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
+        use ara_client::native_tun::Event;
+        use ara_platform::linux_route::LAB_ROUTE;
         use std::{io::Write, time::Duration};
         let mut out = io::stdout().lock();
         let result = ara_client::native_tun::observe(
             args.address,
             args.packets.get(),
             Duration::from_secs(args.timeout_secs),
-            |generation| {
-                writeln!(out, "tun_ready generation={}", generation.0)?;
+            args.repair_lab_route,
+            |event| {
+                match event {
+                    Event::Ready(generation) => {
+                        writeln!(out, "tun_ready generation={}", generation.0)?
+                    }
+                    Event::LabRouteRestored(generation) => writeln!(
+                        out,
+                        "tun_route_restored generation={} route={LAB_ROUTE}",
+                        generation.0
+                    )?,
+                }
                 out.flush()
             },
         )?;
