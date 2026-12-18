@@ -336,6 +336,10 @@ loss_arm!(loss25_raw_cubic, false, false, 25);
 loss_arm!(loss25_split_cubic, true, false, 25);
 loss_arm!(loss25_raw_bbr, false, true, 25);
 loss_arm!(loss25_split_bbr, true, true, 25);
+loss_arm!(burst20_raw_cubic, false, false, 20);
+loss_arm!(burst20_split_cubic, true, false, 20);
+loss_arm!(burst20_raw_bbr, false, true, 20);
+loss_arm!(burst20_split_bbr, true, true, 20);
 
 #[test]
 #[ignore = "Direct Quinn CUBIC over the private veth, diagnostic only; never a calibration member"]

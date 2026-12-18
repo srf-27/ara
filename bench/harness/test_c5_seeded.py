@@ -68,16 +68,18 @@ class SeededQdiscTests(unittest.TestCase):
         output_conserved = ("C5_VETH_UDP side=0 sent_packets=2 sent_bytes=20 recv_packets=1 "
                             "recv_bytes=10 invalid=0\n"
                             "C5_VETH_UDP side=1 sent_packets=1 sent_bytes=10 recv_packets=1 recv_bytes=10 invalid=0")
-        with redirect_stdout(io.StringIO()):
-            reconcile("loss15_split_bbr", output_conserved, rows(), after)
+        for loss_arm in ("loss15_split_bbr", "loss25_split_bbr", "burst20_split_bbr"):
+            with redirect_stdout(io.StringIO()):
+                reconcile(loss_arm, output_conserved, rows(), after)
         rev_drop = rows(packets=1, bytes=52)
         rev_drop[1]["drops"] = 1
         output_rev_drop = ("C5_VETH_UDP side=0 sent_packets=1 sent_bytes=10 recv_packets=1 "
                            "recv_bytes=10 invalid=0\n"
                            "C5_VETH_UDP side=1 sent_packets=2 sent_bytes=20 recv_packets=1 recv_bytes=10 invalid=0")
-        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(
-                RuntimeError, "configured_zero_loss_but_qdisc_dropped"):
-            reconcile("loss15_split_bbr", output_rev_drop, rows(), rev_drop)
+        for loss_arm in ("loss15_split_bbr", "burst20_split_bbr"):
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(
+                    RuntimeError, "configured_zero_loss_but_qdisc_dropped"):
+                reconcile(loss_arm, output_rev_drop, rows(), rev_drop)
 
     def test_direct_diagnostic_requires_both_ends_and_matching_bytes(self):
         script = Path(__file__).resolve().parents[1] / "proxy/c5_lab/kernel_veth.py"
@@ -228,6 +230,35 @@ class SeededQdiscTests(unittest.TestCase):
                 verify(mode, tx_only, qdisc_text)
             self.assertIn(f"C5_NATIVE_PACING_VERIFIED mode={mode} tx_ticks=251 windows=250",
                           out.getvalue())
+
+    def test_burst_profile_and_cli_seed_parsing(self):
+        fwd, rev = q.loss_profiles("burst-gemodel-20")
+        self.assertEqual((fwd["delay_ms"], fwd["rate_mbit"], fwd["loss_pct"], fwd["jitter_ms"]),
+                         (40, 100, 0.0, 10))
+        self.assertIsNotNone(fwd["burst_gemodel"])
+        self.assertEqual((rev["delay_ms"], rev["rate_mbit"], rev["loss_pct"], rev["jitter_ms"],
+                          rev["burst_gemodel"]), (40, 100, 0, 0, None))
+        script = Path(__file__).resolve().parents[1] / "proxy/c5_lab/kernel_veth.py"
+        mod = runpy.run_path(str(script))
+        parse_cli = mod["parse_cli"]
+        self.assertEqual(parse_cli(["kernel_veth.py", "/bin/x", "loss15_split_bbr"]),
+                         ("/bin/x", "loss15_split_bbr", None, 36053030))
+        self.assertEqual(parse_cli(["kernel_veth.py", "/bin/x", "burst20_split_bbr", "--seed", "36053031"]),
+                         ("/bin/x", "burst20_split_bbr", None, 36053031))
+        self.assertEqual(parse_cli(["kernel_veth.py", "/bin/x", "zero_split_bbr", "--trace-pacing-adaptive", "--seed", "36053032"]),
+                         ("/bin/x", "zero_split_bbr", "--trace-pacing-adaptive", 36053032))
+        for bad_argv in (
+            ["kernel_veth.py", "/bin/x", "burst20_split_bbr", "--seed"],
+            ["kernel_veth.py", "/bin/x", "burst20_split_bbr", "--seed", "0"],
+            ["kernel_veth.py", "/bin/x", "burst20_split_bbr", "--seed", "-1"],
+            ["kernel_veth.py", "/bin/x", "burst20_split_bbr", "--seed", str((1 << 64) - 1)],
+            ["kernel_veth.py", "/bin/x", "burst20_split_bbr", "--seed", "abc"],
+            ["kernel_veth.py", "/bin/x", "burst20_split_bbr", "--seed", "1", "--seed", "2"],
+            ["kernel_veth.py", "/bin/x", "unknown_mode"],
+            ["kernel_veth.py", "/bin/x", "burst20_split_bbr", "--trace-pacing"],
+        ):
+            with self.subTest(argv=bad_argv), self.assertRaises(ValueError):
+                parse_cli(bad_argv)
 
 
 if __name__ == "__main__":
