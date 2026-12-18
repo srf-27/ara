@@ -110,6 +110,7 @@ def apply_qdiscs(legs, stack, forward, reverse):
 
 
 ZERO_MATCH = "loss-0-80ms-100m"
+QUEUE_LIMIT = 1000
 COUNTERS = ("packets", "bytes", "drops", "overlimits", "requeues")
 QUEUE = ("qlen", "backlog")
 
@@ -177,7 +178,7 @@ def _verify_options(opts, profile, seed):
         expect["loss-random"] = dict(loss=profile["loss_pct"] / 100, correlation=0)
     limit = opts.get("limit")
     extras = {"limit", "ecn", "gap"}
-    require(type(limit) is int and limit > 0 and opts.get("ecn", False) is False
+    require(type(limit) is int and limit == QUEUE_LIMIT and opts.get("ecn", False) is False
             and opts.get("gap", 0) == 0 and {k: v for k, v in opts.items() if k not in extras} == expect,
             "kernel qdisc seed/options readback differs from the selected profile")
 
@@ -233,7 +234,7 @@ def seeded_arm(legs, profile_id, seed):
     _require_clean(legs)
     with ExitStack() as cleanup:
         for (prefix, (dev, _)), p, per_leg_seed in zip(legs, profiles, seeds, strict=True):
-            cmd = [*run_matrix.build_tc_command(dev, p), "seed", str(per_leg_seed)]
+            cmd = [*run_matrix.build_tc_command(dev, p), "limit", str(QUEUE_LIMIT), "seed", str(per_leg_seed)]
             print(f"qdisc seeded profile={profile_id} argv={json.dumps(cmd)}", flush=True)
             command(*prefix, *cmd)
             cleanup.callback(command, *prefix, "bash", str(run_matrix.NETEM_SCRIPT), "clear", "--iface", dev)

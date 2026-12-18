@@ -27,6 +27,26 @@ WSL2 Linux 6.6.87.2、i9-13900H，固定 Rust 1.95.0。两只外层 UDP socket �
 
 `docs/benchmarks/raw/g2-veth-netlink-diagnostic-20261218-095252.log`，SHA-256 `9d3f745dd17ce9199b4423b8709d5b9e5e75e23945e7b2315813cd6a9a56c7f5`。为避免把 body 的错误短路成泛失败，后续先核独立 qdisc；离线重放上述文件以及初始四份均归类为配置零损失但 qdisc 确实丢包。逐份模拟少收到一个包时，必须归类为守恒失败。
 
+## Split BBR 单次同钟归因（不计校准）
+
+同一 0% 拓扑、实际 4 MiB 和原阈值，使用 Linux CLOCK_MONOTONIC 记录 251 个发送样本与 17,321 组 qdisc 查询起止。100–250 tick 的 15.001226 秒暖窗中，进程报告提供 187,569 个 UDP 包、236,910,581 B UDP payload，含 L2/L3/L4 的平均提供速率约 **130.543 Mbps**，100ms 窗中 91/150 超过链路 100 Mbps。BBR 的采样目标为 **523.892–777.643 Mbps**（中位 **622.114**），每个暖窗的报告 UDP 平均速率都低于其两个边界所记录的目标；这不是“发送器突破一个较低的正确控制器目标”的证据。连续窗内 qdisc 仍反复饱和：88/150 个窗采样到 qlen=1000，104/150 个窗有完全落在窗内的查询确认新增丢包。整臂前向 312,021 reported offered = 204,627 qdisc 发出 + 107,394 qdisc 丢；目的端实收 204,627，反向无掉包。实际业务 79.629247 Mbps，仍低于 85 Mbps。
+
+**区间推断边界：** 累计 drops 和 dequeued 分别单调，但组合 `dequeued+drops+qlen` 有 6 次各减少 1，不能视为原子入队计数；严格全字段解析拒绝该合成量。以上窗结论仅以独立单调 drops、实际 qlen、发送器报告和其目标复算，未修改原始轨迹，也不证明某个估算步骤为何高估或排除亚窗突发。仅把目前报告的更高 target 接入 pacer，并非本次证据支持的修复。
+
+原始 `docs/benchmarks/raw/g2-veth-splitbbr-pacing-20261218-095821.log`，SHA-256 `4475e9b3752b2bb09bc85ce3ecfb23f4b08efb098fee5a2eb03b310f87495547`；release 可执行文件 SHA-256 `1992b17b102bce4853f3b2e4408c9a4a462c6acfa3132d7acb9277c0da84aa40`。显式复跑模式为 `kernel_veth.py "$BIN" zero_split_bbr --trace-pacing`（仍须用下文私有 namespace 外壳），不作为校准成员。
+
+## 锁定 Quinn 的可独立重现问题
+
+无网络 Rust 1.95 反例直接编译本地锁定的 `quinn-proto 0.11.19` 的 `bw_estimation.rs` 与 `min_max.rs`，不替换实现、不修改依赖缓存。给同一真实估算器一次 500,000 B/s 样本，再提供 41 轮可归属到实际发送事件、间隔 100 ms 的 10,000 B/s 样本。直接向真实 MinMax 逐轮送入同样有效低样本时，第 11 轮（年龄为 10）仍保留高值，第 12、42 轮正确降到 10,000；锁定估算器的非应用限速轨迹第 42 轮仍为 500,000。应用限速克隆保留高值，正常更高样本 2,000,000 能抬升，同时间戳 ACK 不抬升。可弃实验源码和 stdout 位于本机 `target/codex/c5-bbr-window-controls-q6kuuk90/counterexample.{rs,log}`，SHA-256 `3aa87266dc9202d0bb3afbb942e5355b4f29a9e974b3b6e22f0e99ef62b2df18` / `cc74a357583fbdd72272555e7db25b98b318a79f6fd24d060cbaf6dc047ffc5a`。
+
+[Quinn #3017](https://github.com/quinn-rs/quinn/issues/3017) 记录了相同现象。[#3102](https://github.com/quinn-rs/quinn/pull/3102) 的候选提交 `5b3c6213fcb79441e1e74cfd120db14c6d841e47` 同时调整 ACK 批量速率采样、窗口衰减与 Startup 拥塞窗口。[原生隔离 A/B](gate-2-quinn-ab.md)中候选仍丢 14,951 包，吞吐 76.006254 Mbps，未采用。
+
+上游候选只改 BBR 的 `bw_estimation.rs` 与 `mod.rs`。隔离副本的原始前置与候选后置 Git blob 均对上官方补丁，补丁 SHA-256 `8506d405a111422a5260ac78ed1e27611e7a09ce4c604d764d5a8ef8d8050e8c`。用 Rust 1.95 直接离线编译其中估算器/MinMax，官方用例加独立同输入对照共 **10/10**：1 MB/s 时 ACK 每 1/2/3 个包分组，旧估算分别 1.0/0.5/0.333 MB/s，候选均 1.0；持续降到 0.5 MB/s 后候选各自降到 0.5，旧值各自不动。低速应用限速期间候选保持先前估计，恢复并持续真实降速后收敛；空闲重启首个双包 ACK，旧 929 B/s、候选 19,801 B/s；模拟每十包丢一个，旧 500,000、候选 900,000 B/s。
+
+还直接编译了两个完整 BBR 模块，以锁版实际 Controller/RttEstimator 正文和锁版 rand/rand_pcg 产物作链接，只有发送/ACK 驱动为测试垫片，不是整个 Quinn crate：锁版 **2/2**、候选 **8/8** Rust 测试通过。额外的 12 秒应用限速模拟两者确认 397,000 B，峰值拥塞窗口旧 637,000 B、候选 479,000 B；探索性“降到旧的一半以下”假设不成立。结果仅代表离线行为，不代表能在原生链路消除真实丢包或通过 85 Mbps 资格。
+
+原始隔离输出位于本机 `target/codex/c5-quinn-3102-y4f99hbw/`：`paired_estimator.log` SHA-256 `a903f9c0bee28222e15caa4f3ab3c4f8074ebcf54197350606970b0c1bcfff13`；`locked_controller.log` / `candidate_controller.log` SHA-256 `16c3c42845c8157c232c8e54a22dc386cb75f0b858ca8512becd54114ed79c3f` / `c7c77952fa4ba1480349c35fe3fc482f0edddfea9eece67e23c444b294f4c4eb`。
+
 ## 复跑与校验
 
 Linux release：`cargo +1.95.0 test --release --offline --locked -p ara-proxy --test s2_2_c5 --no-run`。使用此 Cargo 输出的绝对 `$BIN`，在独立具备命名空间能力的测试机顺序运行：

@@ -4,7 +4,7 @@
 
 ## 来源与判定
 
-- Windows release，`s2_2_c5::c5_lab::bdp::weak::buffered_screen`，日志标签 `C5_WEAK_BDP_RXBUF`。本次来自本地尚未合入的 bench WIP，不是用已提交源码完成的验收。台架使用实际 Quinn、双向认证和 smoltcp，但数据经同机 UDP 回环，未经过原生 TUN、独立主机或系统 netem。日志结尾为 `all_pass=false native=BLOCKED`。
+- Windows release，`s2_2_c5::c5_lab::bdp::weak::buffered_screen`，日志标签 `C5_WEAK_BDP_RXBUF`。测量时使用未提交的工作区源码。矩阵代码和报告随后在 `00648e3` 一并合入，原始结果不代表该提交的复跑。台架使用实际 Quinn、双向认证和 smoltcp，数据经同机 UDP 回环，未经过原生 TUN、独立主机或系统 netem。日志结尾为 `all_pass=false native=BLOCKED`。后续原生校准见[双 veth 报告](gate-2-veth.md)。
 - [注入源码](../../../bench/transport/loss_link.rs)按方向模拟 100 Mbps 和单程 40 ms，以 `(seed, direction, index / group)` 散列决定丢包。`group=1` 是逐数据报独立丢包模型，`group=4` 是固定四包一组的相关丢包，**不是 Gilbert–Elliott**。同方向 FIFO，无可控乱序注入；Gilbert–Elliott 和受控乱序本次均未运行。[系统 netem 的 Gilbert–Elliott 配置](../../../bench/harness/profiles.json)不是这份数据。
 - [采样](../../../bench/proxy/c5_lab/bdp.rs)要求 RTT 75–90 ms、路由与账本核对、10 秒预热后至少 15 秒的有效窗口、完整采样与排空，总时限 45 秒。0% 四臂均须 ≥85 Mbps。按同一 `group / seed / loss_pct` 比较，[判定](../../../bench/proxy/c5_lab/weak.rs)要求 Split 在 15% 时 ≥40 Mbps、25% 时 ≥20 Mbps，且严格快于对应 Raw；5% 只要求更快。任一臂无效时配对记为 `INVALID`，不补零。
 

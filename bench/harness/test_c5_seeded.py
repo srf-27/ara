@@ -1,8 +1,10 @@
 """Offline tests of the seeded C5 qdisc lifecycle, no socket or tc operations."""
 import io
 import json
+import runpy
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 import calibrate_c5_native as q
@@ -37,10 +39,42 @@ class SeededQdiscTests(unittest.TestCase):
     def test_readback_rejects_seed_loss_or_extra_shaping(self):
         clean, _ = q.loss_profiles(q.ZERO_MATCH)
         q._verify_options(opts(), clean, 21)
-        for bad in (opts(22), opts() | {"loss-random": {"loss": 0.15, "correlation": 0}},
+        for bad in (opts(22), opts() | {"limit": 4096},
+                    opts() | {"loss-random": {"loss": 0.15, "correlation": 0}},
                     opts() | {"duplicate": 0.01}):
             with self.assertRaisesRegex(RuntimeError, "seed/options readback"):
                 q._verify_options(bad, clean, 21)
+
+    def test_forward_drops_do_not_hide_missing_return_packets(self):
+        script = Path(__file__).resolve().parents[1] / "proxy/c5_lab/kernel_veth.py"
+        reconcile = runpy.run_path(str(script))["reconcile_zero"]
+        after = rows(packets=1, bytes=52)
+        after[0]["drops"] = 1
+        for received, reason in ((1, "configured_zero_loss_but_qdisc_dropped"),
+                                 (0, "udp_qdisc_conservation_failed")):
+            output = (f"C5_VETH_UDP side=0 sent_packets=2 sent_bytes=20 recv_packets={received} "
+                      f"recv_bytes={received * 10} invalid=0\n"
+                      "C5_VETH_UDP side=1 sent_packets=1 sent_bytes=10 recv_packets=1 recv_bytes=10 invalid=0")
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, reason):
+                reconcile("zero_raw_cubic", output, rows(), after)
+            with redirect_stdout(io.StringIO()) as log:
+                if received:
+                    reconcile("zero_direct_cubic", output, rows(), after)
+                    self.assertIn("zero_loss_compatible=false", log.getvalue())
+                else:
+                    with self.assertRaisesRegex(RuntimeError, reason):
+                        reconcile("zero_direct_cubic", output, rows(), after)
+
+    def test_direct_diagnostic_requires_both_ends_and_matching_bytes(self):
+        script = Path(__file__).resolve().parents[1] / "proxy/c5_lab/kernel_veth.py"
+        check = runpy.run_path(str(script))["check_direct"]
+        body = "C5_DIRECT_BODY samples=251 echo_ns=80000000 windows=true warm_ns=15000000000\n"
+        client = "C5_DIRECT_CLIENT forward_sent=50 reply_verified=10 both_fin=true\n"
+        server = "C5_DIRECT_SERVER forward_verified=50 reply_sent=10 both_fin=true\n"
+        check(body + client + server)
+        for wrong in (client, server.replace("50", "51"), server.replace("10", "11")):
+            with self.assertRaisesRegex(RuntimeError, "bilateral FIN"):
+                check(body + client + wrong)
 
     def arm(self):
         return q._SeededArm([], q.loss_profiles(q.ZERO_MATCH), (21, 22))
@@ -82,7 +116,7 @@ class SeededQdiscTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "seed unsupported"):
                     with q.seeded_arm(legs, q.PROFILE, 21):
                         self.fail("second install was refused")
-            self.assertEqual(tc.call_args_list[0].args[-2:], ("seed", "21"))
+            self.assertEqual(tc.call_args_list[0].args[-4:], ("limit", "1000", "seed", "21"))
             self.assertEqual(tc.call_args_list[1].args[-2:], ("seed", "22"))
             self.assertEqual(tc.call_args_list[2].args[-3:], ("clear", "--iface", q.CLIENT[0]))
 
