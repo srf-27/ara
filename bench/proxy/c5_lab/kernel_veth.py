@@ -139,7 +139,7 @@ def verify_pacing_trace(mode, tx_output, qdisc_output):
           "diagnostic_only=true gate=NOT_EVALUATED", flush=True)
 
 
-def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing=False):
+def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing=False, window_cap=False):
     import fcntl
 
     prepared = mode.startswith("zero_")
@@ -159,7 +159,9 @@ def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing
         fcntl.fcntl(proof, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK
                     | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE)
         test = f"{mode}_smoke" if mode in {"raw", "split"} else mode
-        if trace_pacing:
+        if window_cap:
+            test += "_window_pacing"
+        elif trace_pacing:
             test += "_pacing"
         cmd = ["/usr/bin/time", "-f", "C5_VETH_RESOURCE user_s=%U sys_s=%S elapsed_s=%e rss_kib=%M",
                "/usr/bin/setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--no-new-privs",
@@ -229,7 +231,7 @@ def check_direct(output):
             "direct control missing workload or matching bilateral FIN evidence")
 
 
-def run(binary, mode, trace_queue=False, trace_pacing=False):
+def run(binary, mode, trace_queue=False, trace_pacing=False, window_cap=False):
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(HERE.parents[2] / "harness"))
     import calibrate_c5_native as setup
@@ -244,7 +246,7 @@ def run(binary, mode, trace_queue=False, trace_pacing=False):
         echo, echo_elapsed = capture(setup, legs, binary, "echo_" + mode.rsplit("_", 1)[1])
         rtt = re.search(r"^C5_VETH_ECHO rtt_ns=(\d+)$", echo, re.M)
         require(rtt, "missing valid canonical echo")
-        output, elapsed = capture(setup, legs, binary, mode, int(rtt[1]), trace_queue, trace_pacing)
+        output, elapsed = capture(setup, legs, binary, mode, int(rtt[1]), trace_queue, trace_pacing, window_cap)
         require(echo_elapsed + elapsed <= 45_000_000_000, "echo and work exceeded original arm deadline")
         if mode == "zero_direct_cubic":
             check_direct(output)
@@ -272,12 +274,15 @@ if __name__ == "__main__":
         ("zero_raw_cubic", "--trace-queue"),
         ("zero_split_bbr", "--trace-pacing"),
         ("zero_direct_cubic", "--trace-pacing"),
+        ("zero_direct_cubic", "--trace-pacing-window"),
     }):
         mode = sys.argv[2]
+        window_cap = sys.argv[3:] == ["--trace-pacing-window"]
         try:
             run(str(Path(sys.argv[1]).resolve(strict=True)), mode,
                 trace_queue=sys.argv[3:] == ["--trace-queue"],
-                trace_pacing=sys.argv[3:] == ["--trace-pacing"])
+                trace_pacing=sys.argv[3:] == ["--trace-pacing"] or window_cap,
+                window_cap=window_cap)
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
             print(f"C5_VETH_RESULT=FAIL mode={mode} reason={json.dumps(str(exc))} gate=NOT_EVALUATED",
                   file=sys.stderr, flush=True)
