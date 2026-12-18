@@ -6,7 +6,7 @@ mod resume;
 #[path = "quinn_file_smoke/striped.rs"]
 mod striped;
 use ara_core::{PeerSessionHandle, StreamPurpose};
-use ara_identity::{BindContext, DeviceKey, SnapshotVerifier};
+use ara_identity::{AuthenticatedPeer, BindContext, DeviceKey, SnapshotVerifier};
 use ara_proto::{
     ErrorCode, Message, PathId, PeerId, SessionId,
     control::{Member, NetworkSnapshot, SignedSnapshot},
@@ -244,20 +244,11 @@ async fn bind(
     Arc::new(bound)
 }
 
-fn file_handle(bound: Arc<BoundQuinnSession>, trust: Arc<SnapshotVerifier>) -> PeerSessionHandle {
-    PeerSessionHandle::from_file_quinn(
-        bound,
-        std::num::NonZeroUsize::new(2).unwrap(),
-        move |peer| {
-            let current = trust.current(now())?;
-            current
-                .members
-                .iter()
-                .any(|m| m.peer_id.as_ref() == peer.peer_id().0 && m.allow_files)
-                .then_some(())
-                .ok_or(ErrorCode::Forbidden)
-        },
-    )
+fn file_handle(
+    bound: Arc<BoundQuinnSession>,
+    policy: impl Fn(&AuthenticatedPeer) -> Result<(), ErrorCode> + Send + Sync + 'static,
+) -> PeerSessionHandle {
+    PeerSessionHandle::from_file_quinn(bound, std::num::NonZeroUsize::new(2).unwrap(), policy)
 }
 
 async fn send(tx: &mut (impl AsyncWrite + Unpin), id: u64, body: File) {
@@ -566,6 +557,8 @@ async fn receive(dir: PathBuf, link: Link) {
     resume::receive(&rebound, &inbox, &trust, false).await;
     if link.bridge.is_none() {
         striped::receive(&rebound, &inbox, &trust).await;
+        let trust = resume::receive_authorized(&rebound, &dir, &inbox, trust).await;
+        resume::receive_with_live_sender(&rebound, &dir, &inbox, trust).await;
     }
     assert!(matches!(
         rebound.closed().await,
@@ -606,7 +599,19 @@ async fn sender(run: &mut Run, nonce: u128, authority: DeviceKey, link: Link) {
         }
     }
     let server = peer(dir, "server.id");
-    for (name, version, grant) in [("denied", 1, false), ("allowed", 2, true)] {
+    for (name, version, grant) in [
+        ("older", 1, true),
+        ("denied", 2, false),
+        ("allowed", 3, true),
+        ("revoked", 4, false),
+        ("restored", 5, true),
+        ("recipient-revoked", 6, true),
+        ("recipient-restored", 7, true),
+        ("recipient-revoked-after-fin", 8, true),
+    ] {
+        if link.bridge.is_some() && !matches!(name, "denied" | "allowed") {
+            continue;
+        }
         let snapshot = NetworkSnapshot {
             network_id: vec![1; 16].into(),
             version,
@@ -617,7 +622,11 @@ async fn sender(run: &mut Run, nonce: u128, authority: DeviceKey, link: Link) {
                 .map(|(i, id)| Member {
                     peer_id: id.0.to_vec().into(),
                     virtual_ip: vec![10, 0, 0, i as u8 + 1].into(),
-                    allow_files: i == 1 || grant,
+                    allow_files: if i == 1 {
+                        !name.starts_with("recipient-revoked")
+                    } else {
+                        grant
+                    },
                 })
                 .collect(),
         };
@@ -659,7 +668,8 @@ async fn sender(run: &mut Run, nonce: u128, authority: DeviceKey, link: Link) {
     let recipient = bound.peer().peer_id();
     let source = dir.join("outbox");
     fs::create_dir(&source).unwrap();
-    let handle = file_handle(bound, trust.clone());
+    let policy = trust.clone();
+    let handle = file_handle(bound, move |peer| policy.authorize_file(peer, now()));
     assert_eq!(handle.snapshot().peer_id, recipient);
     let mut events = handle.subscribe();
     assert_eq!(
@@ -748,12 +758,20 @@ async fn sender(run: &mut Run, nonce: u128, authority: DeviceKey, link: Link) {
         .unwrap();
     assert_ne!(connection.stable_id(), next.connection().stable_id());
     let next_connection = next.connection().clone();
+    let mut trust = SnapshotVerifier::new(authority.peer_id(), [1; 16], 0).unwrap();
+    apply(dir, &mut trust, "allowed");
     let bound = bind(dir, &key, next, &trust, false).await;
     assert_eq!(bound.peer().peer_id(), recipient);
-    let handle = file_handle(bound, trust);
+    let trust = Arc::new(std::sync::RwLock::new(trust));
+    let policy = trust.clone();
+    let handle = file_handle(bound.clone(), move |peer| {
+        policy.read().unwrap().authorize_file(peer, now())
+    });
     resume::finish_source(&handle, &source).await;
     if link.bridge.is_none() {
         striped::transmit(&handle, &source).await;
+        resume::send_authorized(&handle, &source).await;
+        resume::send_with_live_policy(bound, dir, &source, trust).await;
     }
     next_connection.close(0u32.into(), b"done");
     endpoint.wait_idle().await;

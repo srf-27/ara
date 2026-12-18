@@ -5,7 +5,10 @@ pub use chunk_dispatch::{ChunkDispatch, DEFAULT_CHUNK_LANES, MAX_CHUNK_LANES};
 mod receiver;
 pub use receiver::receive_to_staging;
 mod resumable;
-pub use resumable::{ResumeStats, receive_resumable, send_resumable};
+pub use resumable::{
+    BoundFileSender, ResumeSource, ResumeStats, ResumeTarget, receive_bound_resumable,
+    receive_resumable, send_resumable,
+};
 
 use ara_core::{PeerSessionHandle, StreamPurpose};
 use ara_proto::{
