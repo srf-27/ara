@@ -10,6 +10,9 @@
 //! The opt-in `--prearranged-profile` serves a single preconfigured peer on IPv4 localhost.
 //! It is not a production ingress: `/healthz` reports liveness, but `/readyz`
 //! returns 503 outside isolated development, even when the store is healthy.
+//! `GET /v1/session/ready` is a separate, non-cacheable diagnostic for a bound,
+//! registered peer whose current C1 floor and API share the same PostgreSQL store.
+//! It checks primary/read-only status without writing; it does not attest to HA.
 //! For disposable, network-isolated fixtures only, set `ARA_CONTROL_MODE=isolated-development`.
 //! Bind published ports to host loopback. Never supply real credentials to that mode.
 //! Database, signing seed and MAC secrets come from the environment, not CLI flags.

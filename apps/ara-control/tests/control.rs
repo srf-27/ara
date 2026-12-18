@@ -1802,6 +1802,20 @@ async fn readiness_requires_verified_transport_or_explicit_isolation() {
                 .unwrap();
             assert_eq!(app.clone().oneshot(probe).await.unwrap().status(), status);
         }
+        let session_probe = Request::get("/v1/session/ready")
+            .header("x-forwarded-client-cert", "untrusted")
+            .header("x-ara-peer-id", "untrusted")
+            .header(header::AUTHORIZATION, "Bearer untrusted")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(session_probe).await.unwrap().status(),
+            if isolated {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::UNAUTHORIZED
+            }
+        );
     }
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
