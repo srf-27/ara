@@ -1,14 +1,15 @@
 # Gate 2 阶段交付文档（交接基线）
 
-**交接时间**：2026-12-18 22:15 (UTC+8)  
+**交接时间**：2026-12-18 22:50 (UTC+8)  
 **仓库路径**：Windows `D:\repo-REPO\ara` / WSL2 `/mnt/d/repo-REPO/ara`  
-**当前总状态**：**Gate 2 整体未通过**（S2-2 原生 veth 0% 四臂校准 **4/4 PASS**，多种子 15%/25% 随机丢包与 Gilbert-Elliott 突发丢包 Split BBR 均已超额达标；S2-3B WSL2 隔离 `normal`/`weak` 单连接新增 P99 已收敛至 `+0.178 ms` / `+7.444 ms` 达标；剩余 S2-3B `independent` 规格物理冲突裁决、S2-4 Windows 管理员 Wintun 回环实测，以及全部物理硬件门禁 S2-2/S2-3A/S2-3B/S2-4）。
+**当前基线提交**：`1f12dc0a0e37f24acd4b56f03dd46863680cf66e1b9104e97153017ad04bdc50`（远端 CI Run `50314625682` **3/3 PASS**；本次文档更新同步提交并推送至 `origin/main`）  
+**当前总状态**：**Gate 2 整体未通过**（S2-2 原生 veth 0% 四臂校准 **4/4 PASS**，多种子 15%/25% 随机丢包与 Gilbert-Elliott 突发丢包 Split BBR 均已超额达标；S2-3B WSL2 隔离 `normal`/`weak` 单连接新增 P99 已收敛至 `+0.178 ms` / `+7.444 ms` 达标；`1f12dc0` 远端 CI 已确认全绿；剩余 S2-3B `independent` 规格物理冲突裁决、S2-4 Windows 管理员 `ara-platform` 单测与受控 Wintun 回环实测，以及全部物理硬件门禁 S2-2/S2-3A/S2-3B/S2-4）。
 
 ---
 
 ## 1. 环境与硬性约束（新会话必须遵守）
 
-- **工具链与锁定依赖**：Rust `1.95.0`（Root WSL2 执行前须 `export PATH="/root/.cargo/bin:$PATH"`，编译目录固定 `target/gemini/native-linux`）；锁定 `quinn 0.11.12`、`quinn-proto 0.11.19`、`quinn-udp 0.5.16`。**严禁**升级或引入 `quinn-udp 0.6`、`aws-lc-rs`、`iroh`。
+- **工具链与锁定依赖**：Rust `1.95.0`（`rust-toolchain.toml` 已核验；Root WSL2 执行前须 `export PATH="/root/.cargo/bin:$PATH"`，编译目录固定 `target/gemini/native-linux`）；`Cargo.lock` 已复核锁定 `quinn 0.11.12`、`quinn-proto 0.11.19`、`quinn-udp 0.5.16`，未引入 `quinn-udp 0.6`、`aws-lc-rs`、`iroh`。
 - **禁止放宽门槛与污染生产代码**：未经明确授权不得改动 `crates/` 生产代码、`Cargo.lock` 与任何 Gate 2 门槛（`limit=1000`、0% ≥85 Mbps 且双向 0 丢包、45 s arm deadline、15 s 暖窗、75–90 ms echo RTT、15% ≥40 Mbps & Split > Raw、25% ≥20 Mbps & Split > Raw）。
 - **操作规范**：
   - 交互式 bash 命令**严禁使用 `set -e`**（失败会直接关闭用户终端）。
@@ -19,77 +20,83 @@
 
 ---
 
-## 2. 上一轮基线实测证据（`20261218-212135`，已合入 `main`）
+## 2. 上一轮基线实测证据（已合入 `main`：`c8a5156` / `1f12dc0`）
 
-- `bench/proxy/c5_lab/bdp.rs` / `wire.rs` / `veth.rs` / `kernel_veth.py` 完成了无硬编码自适应 $\Delta\text{RTT}$ 背压与全量 12 臂原生 veth 实测（0% 4/4 PASS；种子 `36053030` 下 `loss15_split_bbr` **54.974646 Mbps** / 353×、`loss25_split_bbr` **45.378588 Mbps** / 638×）。
-
----
-
-## 3. 本轮已完成改动与新增实测证据（`20261218-214653` / `20261218-220727`，待提交推送）
-
-### 3.1 最小改动清单（仅限 `bench/` 与报告文档，零 `crates/` 及 `Cargo.lock` 改动）
-1. **S2-2 多种子与 Gilbert-Elliott 突发丢包扩展**：
-   - `bench/proxy/c5_lab/kernel_veth.py`：新增 `DEFAULT_SEED = 36053030`、`LOSS_PREFIXES = ("loss15_", "loss25_", "burst20_")`、`parse_seed` / `parse_cli`（严格校验 `--seed <u64>` 为 ASCII 十进制且 `0 < seed < 2^64 - 1`，拒绝重复/非法参数）；新增 `burst20_{raw,split}_{cubic,bbr}` 映射至 `profiles.json` 已有的 `burst-gemodel-20`（40 ms ± 10 ms、100 Mbps、`p=5%/r=20%/1-h=70%/1-k=0.1%`），保持反向 0 丢包与双侧守恒强校验，并在 `C5_VETH_PHASE` / `C5_VETH_LOSS_MEASURED` / `C5_VETH_ZERO_CALIBRATION` 中记录 `seed={seed}`（保持 `gate=NOT_EVALUATED`）。
-   - `bench/proxy/c5_lab/veth.rs`：注册 `burst20_{raw,split}_{cubic,bbr}` 四个 `loss_arm!` 原生测试臂。
-   - `bench/proxy/c5_lab/weak.rs`：在 `weak::floor(pct)` 中补齐 `20 => 20_000_000`，消除 `burst20_*` 触发 `unregistered screen` panic。
-   - `bench/harness/test_c5_seeded.py`：补齐 `burst-gemodel-20` 方向性校验、`burst20_split_bbr` 守恒对账及 `--seed` 边界拒绝单测。
-2. **S2-3B `single` 臂弱网 P99 排队收敛**：
-   - `bench/relay/live.rs`：定位 `bj1/weak` 单连接新增 P99 `+59.512 ms`（超 30 ms 门槛）根因为 `single` 臂共享 `qd` 连接时 `send_window` 上限高达 `1_000_000` B，在 15% 丢包下 P3 重传/队列占满共享 BBR 管道。仅针对 `arm == "single"` 将 `send_window` 收紧至 `(0.25 * bdp).clamp(32_768, 131_072)`，并在检测到 `lost_packets` 增长或 `queue > 5 ms`（回落 `2 ms`）时立即退避、`queue > 15 ms` 或活跃丢包时进入 `drain`；`dual` / `duplicate` / `step` / `file_only` / `file_reference` 逻辑完全保持不变。
-3. **文档同步**：`docs/benchmarks/reports/gate-2-veth.md`、`docs/benchmarks/reports/p2-mixed.md`、`WORKPLAN-CHECKLIST.md` 与本文档已同步回填全部实测数据与原始日志 SHA-256。
-
-### 3.2 新增实测数据（全部原始日志归档于 `docs/benchmarks/raw/`，未覆盖旧文件）
-- **S2-2 原生 veth 0% 校准复验（`20261218-214653`，4/4 PASS，双向 `tc_drop=0`、`conserved=true`）**：
-  - `zero_raw_cubic`：`85.930206 Mbps`（Echo `80.335 ms`，`271,901 / 0 / 271,901`，SHA-256 `8fbfb20be3e0a568`）
-  - `zero_split_cubic`：`92.632292 Mbps`（Echo `80.278 ms`，`279,213 / 0 / 279,213`，SHA-256 `44d03c2f351b8fcf`）
-  - `zero_raw_bbr`：`85.404431 Mbps`（Echo `80.419 ms`，`283,453 / 0 / 283,453`，SHA-256 `50cf126e15dc9d52`）
-  - `zero_split_bbr`：`92.772313 Mbps`（Echo `80.291 ms`，`286,165 / 0 / 286,165`，SHA-256 `d6d6292e4b28327f`）
-- **S2-2 多种子 15% & 25% 随机丢包（`20261218-214653`，全部 `conserved=true`、反向 `tc_drop=0`）**：
-  - `loss15` 种子 `36053031`：Raw BBR `0.193110 Mbps`（`675ae474dde9cb5f`）vs Split BBR **`56.072579 Mbps`**（`d0e026eea26e0d8d`，290×，正向 `200,730 / 55,758 / 144,972`）— **≥40 Mbps PASS**
-  - `loss15` 种子 `36053032`：Raw BBR `0.206520 Mbps`（`314a3c3bdb4f7d06`）vs Split BBR **`57.021526 Mbps`**（`90e2c693a4c4d96c`，276×，正向 `196,660 / 52,166 / 144,494`）— **≥40 Mbps PASS**
-  - `loss25` 种子 `36053031`：Raw BBR `0.123688 Mbps`（`6a9674ca33060217`）vs Split BBR **`44.186048 Mbps`**（`643c788a31fd7a75`，357×，正向 `163,465 / 49,668 / 113,797`）— **≥20 Mbps PASS**
-  - `loss25` 种子 `36053032`：Raw BBR `0.107933 Mbps`（`96d0457cfc1e9dc7`）vs Split BBR **`39.704850 Mbps`**（`590126d460dcf54c`，368×，正向 `162,389 / 51,362 / 111,027`）— **≥20 Mbps PASS**
-- **S2-2 Gilbert-Elliott 突发丢包（`burst-gemodel-20`，`20261218-220727`，全部 `conserved=true`、反向 `tc_drop=0`）**：
-  - `burst20` 种子 `36053030`：Raw BBR `0.417140 Mbps`（`719fc21170a48acc`，正向 `1,576 / 158 / 1,418`）vs Split BBR **`45.385184 Mbps`**（`cf84c212f54202ba`，109×，正向 `159,476 / 42,714 / 116,762`）— **≥20 Mbps PASS**
-  - `burst20` 种子 `36053031`：Raw BBR `0.236287 Mbps`（`f30330f6ff42426b`，正向 `1,310 / 197 / 1,113`）vs Split BBR **`43.101718 Mbps`**（`07e5be9ddd9cf68e`，182×，正向 `143,324 / 34,505 / 108,819`）— **≥20 Mbps PASS**
-- **S2-3B WSL2 隔离混合流量验收（`20261218-220727`）**：
-  - `docs/benchmarks/raw/g2-wsl-normal-20261218-220727.json`（SHA-256 `74a24d062d015665`）：`game_only` `6.497/7.194/7.657 ms`；`single` `6.554/7.413/7.835 ms`，新增 P99 **`+0.178 ms`**（≤15 ms PASS）；`dual` `6.479/7.051/7.178 ms`，新增 P99 **`-0.479 ms`**（PASS）；`file_only/file_reference` `93.924 / 94.317 Mbps` = **`99.58%`**（≥90% PASS）。
-  - `docs/benchmarks/raw/g2-wsl-weak-20261218-220727.json`（SHA-256 `02f20ad772024fe4`）：`game_only` `42.077/50.754/54.720 ms`；`single` `42.891/54.582/62.164 ms`，新增 P99 **`+7.444 ms`**（≤30 ms PASS，较此前 `bj1/weak` 的 `+59.512 ms` 显著收敛）；`dual` `45.950/53.232/55.598 ms`，新增 P99 **`+0.879 ms`**（PASS）；`file_only/file_reference` `32.604 / 32.211 Mbps` = **`101.22%`**（≥90% PASS）。
-- **S2-3B `independent` 20 ms 截止改善的规格冲突结论**：
-  - `bench/mixed/scenarios.json` 固定 `deadline_ns = 20_000_000`（20 ms），而 `independent` 配置 `relay_rtt_ms = 45`（`netns.py` 对称单向 `22.5 ms`）。任何经 Relay 抢救的副本物理上不可能早于 22.5 ms 到达（hz2/bj1 实测最早 `22.826 ms / 22.905 ms`，355/355 晚到）。在严守“不得放宽门槛或篡改 netem 延迟”前提下，属规格物理冲突，须明确口径裁决，严禁改脚本伪造通过。
-- **静态检查、单测与安全复审结论**：
-  - Root WSL2 已通过 `cargo +1.95.0 fmt --all -- --check`、`clippy --locked -p ara-proxy --test s2_2_c5 -- -D warnings`、`clippy --locked -p ara-core --test s2_3a_mixed -- -D warnings`；Windows Python 单测 `bench/harness/test_c5_*.py` **26/26 OK**、`bench/mixed/test_*.py` **15/15 OK**。
-  - 安全复审通过：零 `crates/` 生产代码改动、零 `Cargo.lock`/依赖变动；`parse_seed` 严格限制 ASCII 十进制与 `0 < seed < 2^64 - 1`，无命令注入或权限扩张；`C5_VETH_*` 保持 `gate=NOT_EVALUATED`。
+- `c8a5156`：`bench/proxy/c5_lab/bdp.rs` / `wire.rs` / `veth.rs` / `kernel_veth.py` 完成了无硬编码自适应 $\Delta\text{RTT}$ 背压与全量 12 臂原生 veth 实测（0% 4/4 PASS；种子 `36053030` 下 `loss15_split_bbr` **54.974646 Mbps** / 353×、`loss25_split_bbr` **45.378588 Mbps** / 638×）。
+- `1f12dc0`（9 文件已推送 `origin/main`）：
+  1. **S2-2 多种子与 Gilbert-Elliott 突发丢包**：0% 四臂复验 4/4 PASS（85.40–92.77 Mbps，双向 `tc_drop=0`）；`loss15` 种子 `36053031`/`36053032` Split BBR 达 **56.07 / 57.02 Mbps**（≥40 Mbps，276×–290× Raw）；`loss25` 种子 `36053031`/`36053032` Split BBR 达 **44.19 / 39.70 Mbps**（≥20 Mbps，357×–368× Raw）；`burst-gemodel-20` 种子 `36053030`/`36053031` Split BBR 达 **45.39 / 43.10 Mbps**（≥20 Mbps，109×–182× Raw）。
+  2. **S2-3B `single` 臂弱网 P99 收敛**：`bench/relay/live.rs` 仅针对 `arm == "single"` 收紧共享连接 `send_window` 与排队退避；WSL2 隔离复测 `normal` 新增 P99 **`+0.178 ms`**（≤15 ms PASS）、`weak` 新增 P99 **`+7.444 ms`**（≤30 ms PASS），文件吞吐比 `99.58%` / `101.22%`（≥90% PASS）。
 
 ---
 
-## 4. 待办事项与 Gate 2 剩余验收清单
+## 3. 本轮推进核验记录（2026-12-18 22:40–22:50）
 
-### A. 优先项：可在本机（Windows / WSL2）直接推进
-1. **提交并推送本轮 9 个已验证文件，核验远端 CI 全绿**。
-2. **S2-3B `independent` 规格物理冲突口径裁决**：明确 22.5 ms 单向 Relay 延迟 vs 20 ms 游戏截止的正式验收口径（如调整 `independent` 场景配置或明确区分场景截止，须经项目负责人批准）。
-3. **S2-4 Windows Wintun 与字面零字节 EOF 本机可测子项**：
-   - `crates/ara-platform/src/lib.rs:575` 已有 `native_eof_retires_the_generation_but_batch_exhaustion_does_not` 覆盖 `received_packet(Ok(0), ...)`。
-   - 待在具备管理员权限与 `wintun.dll` 的 Windows 本机运行 `cargo +1.95.0 test --locked -p ara-platform`，并推进受控 Wintun 回环/拆除集成验收（严格独立于跨物理 1 GbE ≥850 Mbps 及等吞吐 CPU 门禁）。
-
-### B. 物理硬件门禁（需真实硬件环境，不可在 WSL2 模拟）
-- **S2-2 跨物理链路复验**：真实网卡/跨主机下的 0% / 15% / 25% / 突发丢包复核。
-- **S2-3A**：8 核、10 GbE 实测 ≥7 Gbps 且 ≥1,000,000 PPS。
-- **S2-3B 物理 WAN**：真实跨主机公网混合流量（复验 `single` 臂 `+7.444 ms` 收敛效果在公网/弱网环境下的稳定性）与路径切换验收。
-- **S2-4 跨物理 1 GbE**：跨物理 1 GbE ≥850 Mbps 与等吞吐 CPU 对比。
-
----
-
-## 5. 关键避坑记录
-1. **`wire.rs` pacing 阈值**：`RawDelayBackpressure::pace` 的最小休眠阈值必须保持 `50 us`；曾尝试改为 `1 ms`，在 `veth.rs` 单线程 Tokio runtime 下导致 10 包连续不让出调度器，引发 56–71 个 qdisc 突发丢包。
-2. **`bdp.rs` 无损/有损分流**：`DelayWindow` 必须依据实时 `lost_packets > 0` 切换 `target_q` 与 `cwnd_ceiling`；无条件放宽 `target_q` 会使 `zero_split_cubic` 慢启动溢出 78 包，无条件收紧会使 15%/25% 5 ms 抖动下 `send_window` 阻塞 25 秒。
-3. **release 二进制选取**：`target/gemini/native-linux/release/deps/` 会残留多个 `s2_2_c5-*` / `s2_3a_mixed-*` 文件，脚本必须使用 `ls -t ... | grep -v '\.d$' | head -n 1` 选中最新产物。
-4. **`weak.rs` 丢包档位注册**：`bench/proxy/c5_lab/veth.rs` 中新增 `loss_arm!(..., pct)` 时，必须在 `bench/proxy/c5_lab/weak.rs` 的 `floor(pct)` 中同步注册对应 `pct`（如 `20 => 20_000_000`），否则运行时直接 panic `unregistered screen`。
-5. **S2-3B 测试二进制归属与 Cargo 缓存**：`bench/relay/mixed.rs` 由 `-p ara-core --test s2_3a_mixed` 编译（非 `ara-relayd`）；Root WSL2 首次编译 `ara-core` 若 `/root/.cargo` 缓存缺少个别已锁 crate（如 `anstream v1.0.1`），需去掉 `--offline` 但必须保留 `--locked`。
-6. **S2-3B `independent` 不可靠改代码通过**：`scenarios.json` 中 Relay RTT 45 ms 对应对称单向 22.5 ms，已物理超过 20 ms 截止；任何仅改业务代码的尝试都无法使 22.5 ms 路径满足 20 ms 截止，切勿反复空转或私自放宽门槛。
+- **基线、远端 CI 与单测复核**：
+  - `git rev-parse HEAD` / `origin/main` 均指向 `1f12dc0a0e37f24acd4b56f03dd46863680cf66e1b9104e97153017ad04bdc50`。
+  - 远端 CI 已确认全绿：GitHub Actions Run `50314625682`（`1f12dc0`）3/3 `success`：
+    - `Linux x86_64 Workspace & Harness Dry-Run`（`2026-12-18T14:23:11Z -> 14:25:50Z`）
+    - `Windows Client & Desktop Build`（`2026-12-18T14:23:07Z -> 14:25:24Z`）
+    - `Linux x86_64 Rust 1.100.0 Forward Compatibility`（`2026-12-18T14:23:11Z -> 14:25:58Z`）
+  - 本地 Python 单测（上一会话已核验）：`python -B -m unittest discover -s bench/mixed -p test_*.py -v` **15/15 OK**；`python -B -m unittest discover -s bench/harness -p test_c5_*.py -v` **26/26 OK**。
+- **S2-4 Windows 可测子项代码审计与本机环境核验（零 `crates/` 改动）**：
+  - 字面零字节 EOF：`crates/ara-platform/src/lib.rs:229-244` 的 `received_packet()` 已将 `Ok(0)` 与 `Err(UnexpectedEof)` 统一映射为 `retire()` + `Err(UnexpectedEof)`，单元测试 `native_eof_retires_the_generation_but_batch_exhaustion_does_not`（`lib.rs:575-588`）已覆盖；`crates/ara-platform/src/batch_bench.rs:177-206` 的 Windows `OsTunDevice::try_read` 同样在 `Ok(0)` 时返回 `UnexpectedEof`。
+  - Wintun 回环前置条件：递归检索确认仓库内**无 `wintun.dll`**（0 匹配），当前仅存在离线 `MockTunDevice` 夹具（`examples/tun_fixture.rs`）与 Linux 隔离生命周期测试（`tests/linux_tun_lifecycle.rs`），未编写 Windows 原生 Wintun 回环集成测试。
+  - 本会话执行边界：当前代理 PowerShell 为非管理员权限（`IsAdmin: False`），且本地命令策略评估器拦截 `cargo`/`rustup` 调用（探针生成的 273 B 空壳日志 `docs/benchmarks/raw/g2-s24-win-unit-20261218-224802.log` 不作有效证据），未能代跑 `ara-platform` 单测与 `tun_fixture`；须由用户在具备管理员权限的 Windows PowerShell 5.1 终端直接执行并归档原始日志。
 
 ---
 
-## 6. 下一会话交付约定
+## 4. S2-3B `independent` 规格物理冲突裁决选项（待项目负责人拍板）
+
+`bench/mixed/scenarios.json` 固定 `deadline_ns = 20_000_000`（20 ms），而 `independent`（及 `shared`）配置 `relay_rtt_ms = 45`，`bench/mixed/netns.py:45` 对称设置为单向 `22.5 ms`。任何经 Relay 抢救的副本物理上不可能早于 `22.5 ms` 到达（hz2/bj1 实测最早 `22.826 / 22.905 ms`，355/355 晚到）。**严禁私自放宽门槛或篡改统计口径**，供裁决的三个互斥选项如下：
+
+1. **选项 A（推荐：调整场景物理延迟拓扑）**：保持 `20 ms` 截止与 `≥70%` 改善门槛不变，将 `independent`（及对照 `shared`）的对称 RTT 调整为 `direct_rtt_ms = 20` / `relay_rtt_ms = 30`（单向 10 ms / 15 ms，为 Relay 副本留出 5 ms 调度与抖动余量），重新执行隔离与跨机复测。
+2. **选项 B（按场景显式配置截止）**：保持 `30 ms / 45 ms` RTT 拓扑不变，在 `scenarios.json` 与 `report.py` 中为 `independent` 场景单独声明合理截止（如 `30 ms` 或 `35 ms`），确保高于 22.5 ms 单向延迟并保留余量，并在报告中显式标注场景级截止。
+3. **选项 C（拆分物理可达性口径）**：保持 45 ms Relay 与 20 ms 截止均不变，将 `independent` 验收拆分为“有效丢包率 ≤1%（已 PASS）”与“按期交付改善 ≥70% 仅适用于 Relay 单向延迟 < 截止的物理路径”，并将 45 ms Relay 的截止未达显式记为物理不可达。
+
+---
+
+## 5. 物理硬件环境就绪后的最小验收执行清单
+
+所有原始 stdout/stderr 与 JSON 日志统一归档至 `docs/benchmarks/raw/`（按 `g2-<item>-<host>-<YYYYMMDD-HHMMSS>.{log,json}` 命名，严禁覆盖旧文件）。
+
+### 5.1 S2-2 跨物理链路复验（两台物理机 / 独立跨机真实链路）
+- **前置条件**：两台机器通过真实物理网卡直连或经独立整形节点互联（关闭 GRO/GSO/TSO，记录网卡型号/驱动/内核/MTU/实际协商速率），锁定 Rust 1.95.0 与 `Cargo.lock`。
+- **执行项**：顺序完成 0% 校准（Raw/Split × CUBIC/BBR，四臂均需 `≥85 Mbps`、Echo RTT `75–90 ms`、双向 `tc_drop=0` 且双侧包/字节守恒）→ 通过后再执行 ≥2 组随机种子的 15% 随机丢包、25% 随机丢包与 Gilbert-Elliott 突发丢包。
+- **通过门槛**：15% 下 Split BBR `≥40 Mbps` 且 Split > Raw；25% 与突发丢包下 Split BBR `≥20 Mbps` 且 Split > Raw；全部双侧守恒、无超时、无未解释丢包。
+
+### 5.2 S2-3A 单跳中继硬件性能门禁（8 核、10 GbE 实机链路）
+- **前置条件**：独立 8 核被测中继主机 + 独立发包/收包主机，10 GbE 物理网卡直连或无拥塞交换机互联；记录 CPU 型号、核数、NIC/驱动、队列数与绑核方案。
+- **执行项**：先以 `cargo +1.95.0 test --locked --release -p ara-relay --test s2_3a` 验证回环基线与驻留内存表（`TABLE` 对照 83.92 MiB），再在 10 GbE 真实 UDP 链路上以生产 `ara-relay` 路径跑 1200 B 大包吞吐与小包 PPS，并同步采集同窗口进程 CPU / MAC 占比（`perf` / `/proc/self/stat`）。
+- **通过门槛**：1200 B 实测 `≥7 Gbps`，小包实测 `≥1,000,000 PPS`，同次采样 MAC CPU 占比 `≤25%`；不以单线程内存微基准外推。
+
+### 5.3 S2-3B 物理 WAN 混合流量与路径切换验收（跨主机真实公网/独立双路）
+- **前置条件**：两台跨区域主机（如北京/杭州独立节点或物理双出口链路），先完成 `independent` 口径裁决；独立核对二进制版本、路径隔离、每路真实 RTT/丢包、共享瓶颈速率、时钟误差（不混用未经校准的双机单调时钟）与持续积压。
+- **执行项**：按 `bench/mixed/scenarios.json` 对照组跑完 `normal`、`weak`（重点复验 `single` 臂收敛后的新增 P99 稳定性）、`independent`（按裁决口径）、`shared` 与同一试次内完成的 `step` 降速，并将配对原始 JSON 传入 `python -B bench/mixed/report.py` 离线复算。
+- **通过门槛**：`normal` 新增 P99 `≤15 ms`、`weak` 新增 P99 `≤30 ms`；`file_only / file_reference ≥90%`；`independent` 有效丢包 `≤1%` 且按裁决口径达标；`shared` 观测到显式熔断抑制；`step` 发送端 `bulk_response_ns ≤1 s`。
+
+### 5.4 S2-4 Windows 本机可测子项 & 跨物理 1 GbE 硬件门禁（严格分层）
+- **第一层（Windows 本机管理员可测，非物理吞吐门禁）**：
+  1. 在 Windows PowerShell 5.1 运行 `cargo +1.95.0 test --locked --target-dir target/gemini -p ara-platform -- --nocapture` 与 `cargo +1.95.0 run --locked --target-dir target/gemini -p ara-platform --example tun_fixture`，归档至 `docs/benchmarks/raw/g2-s24-win-unit-<ts>.log`（验证 `native_eof_retires_the_generation_but_batch_exhaustion_does_not` 与 Mock 320,000 包基准）。
+  2. 在管理员权限终端放置官方签名 `wintun.dll` 后，推进受控 Wintun 适配器创建、实包回环、主动 `interrupt()` 中断、设备拆除后 `UnexpectedEof` 与清理核验（仅证明驱动生命周期与 EOF 语义，**不计入 1 GbE 吞吐或 CPU 门禁**）。
+- **第二层（跨物理 1 GbE 双机硬件门禁）**：
+  1. 两台独立物理机通过协商为 1 Gb/s 的专用物理链路直连，记录双方硬件/系统/内核/网卡/驱动/MTU/队列数/offload 实际状态。
+  2. 由独立实验驱动对带序号大包（如 1400 B）做双向发送与内容校验，仅计完整往返且校验通过的唯一有效载荷（不将收发各加一次），同步采集同窗口用户态+内核态进程 CPU，并与等吞吐绑定基线对照。
+  3. **通过门槛**：大包往返吞吐 `≥850 Mbps`；同等吞吐下 `tun-rs` 相对绑定基线 CPU 增幅 `≤15%` 且无不可靠中断/EOF 恢复失败（缺任一对照不可推定通过）。
+
+---
+
+## 6. 关键避坑记录
+1. **`wire.rs` pacing 阈值**：`RawDelayBackpressure::pace` 最小休眠阈值必须保持 `50 us`；改为 `1 ms` 会在 `veth.rs` 单线程 Tokio runtime 下引发 56–71 个 qdisc 突发丢包。
+2. **`bdp.rs` 无损/有损分流**：`DelayWindow` 必须依据实时 `lost_packets > 0` 切换 `target_q` 与 `cwnd_ceiling`。
+3. **release 二进制选取**：`target/gemini/native-linux/release/deps/` 会残留多个 `s2_2_c5-*` / `s2_3a_mixed-*` 文件，须用 `ls -t ... | grep -v '\.d$' | head -n 1` 选中最新产物。
+4. **`weak.rs` 丢包档位注册**：`veth.rs` 新增 `loss_arm!(..., pct)` 须同步在 `weak.rs` 的 `floor(pct)` 注册，否则触发 `unregistered screen` panic。
+5. **S2-3B 测试二进制归属与 Cargo 缓存**：`bench/relay/mixed.rs` 由 `-p ara-core --test s2_3a_mixed` 编译（非 `ara-relayd`）；Root WSL2 缓存缺包时去 `--offline` 但必留 `--locked`。
+6. **S2-3B `independent` 不可靠改代码通过**：45 ms 对称 Relay 单向 22.5 ms 物理大于 20 ms 截止，切勿空转或私自放宽门槛。
+7. **S2-4 严禁混淆回环与跨物理 1 GbE**：Windows `tun_fixture` 或单机 Wintun/KVM 回环仅验证生命周期与正确性，不能计入 ≥850 Mbps 或等吞吐 CPU 门禁。
+
+---
+
+## 7. 下一会话交付约定
 下一会话在完成本阶段工作、准备切换会话或交付前，**必须同步更新本文件（`docs/benchmarks/reports/gate-2-handoff.md`）**，记录：
 1. 新增实测数据、原始日志文件名与验证命令；
 2. 已关闭的待办项与仍剩余的软件/硬件门禁；

@@ -50,6 +50,13 @@ sh bench/harness/tun_lifecycle.sh "$test_binary" "$CARGO_TARGET_DIR/debug/ara-cl
 - 停机不依赖原生唤醒。驱动返回或展开时先取消循环并释放双向通道，再收回两线程；Windows/Mock 最后仅调用一次 `interrupt()`，保留首次失败。Linux 队列按所有权释放。在途 I/O 报 Interrupted 不属于本轮主动停机，不能算成功。
 - 每对工作线程向受控实验驱动提供 `Port::read(timeout)` 和 `Port::try_write(&packets)`。读写各有 4 批容量。写入最多 64 包，满队列整批返回 WouldBlock；Linux GSO 读取可能拆出超过 64 包，写回时须分批。入队不等于对端确认。驱动必须限制等待，在返回前核验所有已交付字节；返回即停止本轮实验，不能把未排空数据计入结果。当前未附带通用转发器或真实对端。
 
+## 2026-12-18 Windows 本机可测子项与硬件门禁分层核对
+
+- **已有代码与单测覆盖（未改动 `crates/`）**：`crates/ara-platform/src/lib.rs:229-244` 的 `received_packet()` 在 `Ok(0)` 与 `Err(ErrorKind::UnexpectedEof)` 时均调用 `retire()` 并返回 `UnexpectedEof`，`lib.rs:575-588` 已有单元测试 `native_eof_retires_the_generation_but_batch_exhaustion_does_not` 覆盖字面零字节 EOF 语义；`crates/ara-platform/src/batch_bench.rs:177-206` 的 Windows `OsTunDevice::try_read` 同样在首包或排空返回 `Ok(0)` 时报错 `UnexpectedEof`。
+- **Windows 本机管理员可测子项（与物理吞吐门禁严格分离）**：
+  1. 在 Windows PowerShell 5.1 执行 `cargo +1.95.0 test --locked --target-dir target/gemini -p ara-platform -- --nocapture` 与 `cargo +1.95.0 run --locked --target-dir target/gemini -p ara-platform --example tun_fixture`，原始输出归档至 `docs/benchmarks/raw/`。
+  2. 仓库内当前无 `wintun.dll` 及 Windows 原生 Wintun 回环集成夹具；放置官方签名 `wintun.dll` 并在具备管理员权限的隔离环境完成受控 Wintun 适配器创建、回环、主动中断与拆除 `UnexpectedEof` 实测后，仅作为驱动生命周期与 EOF 证据，**不计作 1 GbE 吞吐或等吞吐 CPU 门禁**。
+
 ## 尚需采证
 
 在获授权且物理协商为 1 Gb/s 的专用双机链路上，由独立实验驱动对带序号的大包做双向发送和确认。记录主机配置、系统/内核、网卡及驱动版本、MTU、队列数、offload 实际状态、测试窗口、往返的唯一完整数据量、丢失/重复/异常以及两端同窗口 CPU。只计已完整往返且通过内容校验的载荷，不能将收发各加一次。吞吐 Mbps = 往返确认字节 × 8 / 测量秒数 / 10⁶；CPU 核数 = 进程用户与内核 CPU 秒数之和 / 同窗口秒数。

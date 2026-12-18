@@ -2,7 +2,7 @@
 
 截至 2026-12-18，Gate 1 的契约和 Mock 集成已落地。**Gate 2 未通过**。Linux 客户端已有[隔离 TUN 诊断](docs/benchmarks/reports/p2-tun.md)、固定实验路由恢复和[只读快照查询](docs/contracts/contract-07-ipc.md)。中继已有[固定对端回环 UDP 入口](apps/ara-relayd/README.md)。完整 Daemon 和公网监听仍待交付。
 
-历史基线 [64ab47e 的 CI](https://github.com/srf-27/ara/actions/runs/50205363994) 三项通过。下列本机诊断与硬件门禁分别记录。
+当前基线 `1f12dc0` 的远端 CI（GitHub Actions Run `50314625682`）三项通过（Linux Workspace & Harness Dry-Run、Windows Client & Desktop Build、Linux Rust 1.100.0 Forward Compatibility）；历史基线 [64ab47e 的 CI](https://github.com/srf-27/ara/actions/runs/50205363994) 亦为三项通过。下列本机诊断与硬件门禁分别记录。
 
 ## 已交付
 
@@ -17,8 +17,8 @@
 | --- | --- | --- |
 | S2-2 | [TCP 台架](bench/proxy/README.md)、[历史软件矩阵](docs/benchmarks/reports/gate-2.md)与[原生 veth/netem 报告](docs/benchmarks/reports/gate-2-veth.md)。接入无硬编码自适应 $\Delta\text{RTT}$ 背压后，**原生 veth 0% 校准稳定达 4/4 PASS**（双向 0 丢包、85.40–92.82 Mbps）；完成 3 组随机种子（`36053030`/`36053031`/`36053032`）15%/25% 与 2 组种子（`36053030`/`36053031`）Gilbert-Elliott 突发丢包（`burst-gemodel-20`）原生 veth 实测：Split BBR 在 15% 达 **54.97 / 56.07 / 57.02 Mbps**（≥40 Mbps，276×–353× Raw）、25% 达 **45.38 / 44.19 / 39.70 Mbps**（≥20 Mbps，357×–638× Raw）、突发丢包达 **45.39 / 43.10 Mbps**（≥20 Mbps，109×–182× Raw），全部双侧守恒、反向 0 丢包。 | 跨物理链路复验；硬件门禁（S2-3A / S2-3B / S2-4）仍未验。 |
 | S2-3A | 固定绑定的单跳 Relay 已由真实进程完成三套接字回环；源与目的地址族不匹配时在报告就绪前拒绝启动。 | 8 核、10 GbE 上 ≥7 Gbps 和 ≥100 万 PPS。 |
-| S2-3B | [Linux KVM 与 WSL2 隔离复算](docs/benchmarks/reports/p2-mixed.md)：修复 `single` 臂共享连接 `send_window` 与排队退避后，WSL2 隔离复测 `normal`（+0.178 ms ≤15 ms）与 `weak`（**+7.444 ms ≤30 ms**）单/双连接及文件吞吐比（99.58% / 101.22% ≥90%）均 PASS；`independent` 臂最终有效丢包降至 1/360（≤1% PASS），但因 Relay 单向 22.5 ms 延迟物理大于 20 ms 截止，截止未达改善仍仅 17.86% / −33.80%（未达 70%）。另一次[私有命名空间切换诊断](bench/relay/README.md)中，直连和认证中继各收到 180/180 包。 | `independent` 22.5 ms vs 20 ms 口径裁决与物理 WAN 验收仍待完成。 |
-| S2-4 | [Linux TUN 原生隔离实测](docs/benchmarks/reports/p2-tun.md)：两代设备重开成功；WSL2 和两台 Linux VM 各自的内核往返校验每样本 32,768 包。对照要求实际 offload 与请求一致且每队列均处理过包。 | Wintun、跨物理 1 GbE ≥850 Mbps、等吞吐 CPU 及字面零字节 EOF 未验。 |
+| S2-3B | [Linux KVM 与 WSL2 隔离复算](docs/benchmarks/reports/p2-mixed.md)：修复 `single` 臂共享连接 `send_window` 与排队退避后，WSL2 隔离复测 `normal`（+0.178 ms ≤15 ms）与 `weak`（**+7.444 ms ≤30 ms**）单/双连接及文件吞吐比（99.58% / 101.22% ≥90%）均 PASS；`independent` 臂最终有效丢包降至 1/360（≤1% PASS），但因 Relay 单向 22.5 ms 延迟物理大于 20 ms 截止，截止未达改善仍仅 17.86% / −33.80%（未达 70%）。另一次[私有命名空间切换诊断](bench/relay/README.md)中，直连和认证中继各收到 180/180 包。 | `independent` 22.5 ms vs 20 ms 三选一口径裁决（见[交接基线](docs/benchmarks/reports/gate-2-handoff.md)）与物理 WAN 验收仍待完成。 |
+| S2-4 | [Linux TUN 原生隔离实测](docs/benchmarks/reports/p2-tun.md)：两代设备重开成功；WSL2 和两台 Linux VM 各自的内核往返校验每样本 32,768 包。对照要求实际 offload 与请求一致且每队列均处理过包。`crates/ara-platform/src/lib.rs` 已覆盖 `Ok(0)` 字面零字节 EOF 单元测试。 | 本机管理员下 `ara-platform` 单测与受控 Wintun 回环/拆除（需 `wintun.dll`），以及跨物理 1 GbE ≥850 Mbps 与等吞吐 CPU 硬件门禁仍未验。 |
 
 ### 历史：2026-12-17 弱网复测（非最新矩阵）
 
