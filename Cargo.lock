@@ -190,9 +190,12 @@ dependencies = [
 name = "ara-desktop"
 version = "0.1.0"
 dependencies = [
+ "ara-client",
  "ara-proto",
  "bytes",
+ "libc",
  "prost",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tokio",

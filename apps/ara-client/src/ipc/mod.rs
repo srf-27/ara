@@ -39,7 +39,7 @@ fn caller_uid() -> io::Result<u32> {
     Ok(uid)
 }
 
-fn pin(pid: i32) -> io::Result<OwnedFd> {
+fn open_pidfd(pid: i32) -> io::Result<OwnedFd> {
     if pid <= 0 {
         return Err(deny("a positive trusted daemon PID is required"));
     }
@@ -86,12 +86,38 @@ async fn socket_identity(path: &Path, uid: u32) -> io::Result<(u64, u64)> {
     Ok((m.dev(), m.ino()))
 }
 
-/// Query one snapshot from a running same-UID daemon whose PID came from a
+/// A lifetime-pinned same-UID daemon. The expected PID must come directly from a
 /// trusted launcher, not from the socket or a writable PID file.
+pub struct SnapshotClient {
+    expected_pid: i32,
+    uid: u32,
+    daemon: OwnedFd,
+}
+
+impl SnapshotClient {
+    /// Establish identity once at startup. A replacement process requires a new
+    /// trusted launch; queries on this client never reopen the pidfd.
+    pub fn pin(expected_pid: i32) -> io::Result<Self> {
+        let uid = caller_uid()?;
+        let daemon = open_pidfd(expected_pid)?;
+        require_live(&daemon)?;
+        Ok(Self {
+            expected_pid,
+            uid,
+            daemon,
+        })
+    }
+
+    pub async fn snapshot(&self) -> io::Result<Snapshot> {
+        timeout(TIMEOUT, query(self))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Ara snapshot deadline elapsed"))?
+    }
+}
+
+/// One-shot CLI helper. Long-lived callers keep a SnapshotClient from startup.
 pub async fn get_snapshot(expected_pid: i32) -> io::Result<Snapshot> {
-    timeout(TIMEOUT, query(expected_pid))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Ara snapshot deadline elapsed"))?
+    SnapshotClient::pin(expected_pid)?.snapshot().await
 }
 
 fn request_id() -> io::Result<u64> {
@@ -111,10 +137,12 @@ fn request_id() -> io::Result<u64> {
     Ok(u64::from_ne_bytes(bytes).max(1))
 }
 
-async fn query(expected_pid: i32) -> io::Result<Snapshot> {
+async fn query(client: &SnapshotClient) -> io::Result<Snapshot> {
+    require_live(&client.daemon)?;
     let uid = caller_uid()?;
-    let daemon = pin(expected_pid)?;
-    require_live(&daemon)?;
+    if uid != client.uid {
+        return Err(deny("caller UID changed after pinning the daemon"));
+    }
     let run = Path::new("/run");
     let ara = run.join("ara");
     let user = ara.join(uid.to_string());
@@ -126,14 +154,14 @@ async fn query(expected_pid: i32) -> io::Result<Snapshot> {
     let mut stream = UnixStream::connect(&path).await?;
     let peer = stream.peer_cred()?;
     if peer.uid() != uid
-        || peer.pid() != Some(expected_pid)
+        || peer.pid() != Some(client.expected_pid)
         || socket_identity(&path, uid).await? != inode
     {
         return Err(deny(
             "Ara control socket does not belong to the trusted daemon",
         ));
     }
-    require_live(&daemon)?;
+    require_live(&client.daemon)?;
     let request_id = request_id()?;
     let request = Envelope {
         version: u32::from(VERSION),
@@ -157,7 +185,7 @@ async fn query(expected_pid: i32) -> io::Result<Snapshot> {
     if id != request_id {
         return Err(invalid("Ara snapshot response ID mismatch"));
     }
-    require_live(&daemon)?;
+    require_live(&client.daemon)?;
     match response {
         Body::Snapshot(snapshot) => Ok(snapshot),
         Body::Error(code) => {

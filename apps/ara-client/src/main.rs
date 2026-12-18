@@ -2,6 +2,9 @@ use clap::{Args, Parser, Subcommand};
 use ipnet::Ipv4Net;
 use std::{io, num::NonZeroU32, process::ExitCode};
 
+#[cfg(target_os = "linux")]
+mod snapshot_service;
+
 #[derive(Parser)]
 #[command(version, about = "Ara client tools")]
 struct Cli {
@@ -17,6 +20,13 @@ enum Command {
         /// Live PID supplied by your trusted daemon launcher or supervisor.
         #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
         daemon_pid: i32,
+    },
+    /// Serve only the real idle state to the trusted native parent over Linux C7.
+    #[cfg(target_os = "linux")]
+    SnapshotServe {
+        /// Inherited connected end of a Unix socketpair created by the live parent.
+        #[arg(long, value_parser = clap::value_parser!(i32).range(3..))]
+        supervisor_fd: i32,
     },
     /// Inspect a private Linux TUN without changing the host network.
     Tun {
@@ -118,6 +128,8 @@ fn main() -> ExitCode {
     let result = match Cli::parse().command {
         #[cfg(target_os = "linux")]
         Command::Snapshot { daemon_pid } => snapshot(daemon_pid),
+        #[cfg(target_os = "linux")]
+        Command::SnapshotServe { supervisor_fd } => snapshot_service::run(supervisor_fd),
         Command::Tun {
             command: TunCommand::Observe(args),
         } => observe(args),
