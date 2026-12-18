@@ -1,0 +1,201 @@
+"""Run one 0%-loss C5 smoke over real private veth/netem, not an acceptance arm."""
+from contextlib import ExitStack
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+
+TAG = b"C5_NATIVE_V1"
+IPS = ("198.18.42.1", "198.18.42.2")
+HERE = Path(__file__).resolve()
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C"}
+
+
+def require(ok, what):
+    if not ok:
+        raise RuntimeError(what)
+
+
+def net():
+    return os.stat("/proc/self/ns/net").st_ino
+
+
+def udp_endpoint(i, outer, prepared):
+    require(net() != outer and net() != os.stat("/proc/1/ns/net").st_ino,
+            "UDP fixture helper must run in its own isolated veth namespace")
+    require(set(n for _, n in socket.if_nameindex()) == {"lo", ("arac5l", "arac5r")[i]},
+            "unexpected veth helper interfaces")
+    with socket.socket(fileno=0) as chan, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        fd = os.open("/proc/self/ns/net", os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            udp.bind((IPS[i], 0))
+            udp.setblocking(False)
+            if prepared:
+                udp.setsockopt(socket.SOL_SOCKET, 33, 2 << 20)  # SO_RCVBUFFORCE on one private socket
+                require(udp.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) == 4 << 20,
+                        "exact prepared receive capacity required")
+            cookie = int.from_bytes(udp.getsockopt(socket.SOL_SOCKET, 71, 8), sys.byteorder)
+            socket.send_fds(chan, [f"{net()} {cookie} {os.fstat(udp.fileno()).st_ino}".encode()],
+                            [udp.fileno(), fd])
+        finally:
+            os.close(fd)
+
+
+def receive_udp(i, prefix, stack, prepared):
+    caller, helper = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with caller, helper:
+        caller.settimeout(4)
+        result = subprocess.run([*prefix, "/usr/bin/python3", "-I", str(HERE),
+                                 "--socket-prepared" if prepared else "--socket", str(i), str(net())],
+                                stdin=helper, env=ENV, timeout=4, check=False)
+        require(result.returncode == 0, "bringing up a private UDP socket failed")
+        ident, fds, flags, _ = socket.recv_fds(caller, 128, 2)
+        for fd in fds:
+            stack.callback(os.close, fd)
+        require(len(fds) == 2 and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC), "invalid endpoint receipt")
+        words = ident.decode().split()
+        require(len(words) == 3, "invalid private UDP socket metadata")
+        ns, cookie, ino = map(int, words)
+        require(ns == os.fstat(fds[1]).st_ino and ino == os.fstat(fds[0]).st_ino and cookie > 0,
+                "endpoints binding to signed receipt differ")
+        return words, fds
+
+
+def reconcile_zero(mode, output, rows0, rows1):
+    records = [tuple(map(int, m)) for m in re.findall(
+        r"^C5_VETH_UDP side=(\d+) sent_packets=(\d+) sent_bytes=(\d+) "
+        r"recv_packets=(\d+) recv_bytes=(\d+) invalid=(\d+)$", output, re.M)]
+    require([r[0] for r in records] == [0, 1], "missing_udp_endpoint_observations")
+    require(len(rows0) == len(rows1) == 2, "missing_qdisc_direction")
+    reason = None
+    for i, (before, after) in enumerate(zip(rows0, rows1, strict=True)):
+        _, tx, tx_bytes, _, _, invalid = records[i]
+        _, _, _, rx, rx_bytes, _ = records[1 - i]
+        packets, wire, drops = (after[k] - before[k] for k in ("packets", "bytes", "drops"))
+        settled = not (after["qlen"] or after["backlog"])
+        conserved = (tx > 0 and tx == packets + drops and rx == packets and tx_bytes >= rx_bytes
+                     and wire == rx_bytes + 42 * packets and (drops or tx_bytes == rx_bytes))
+        if invalid or not settled or not conserved or before["options"] != after["options"]:
+            verdict = "udp_qdisc_conservation_failed"
+        elif drops:
+            verdict = "configured_zero_loss_but_qdisc_dropped"
+        else:
+            verdict = "VALID"
+        print(f"C5_VETH_LEDGER phase={mode} direction={i} udp_send={tx} tc_delivered={packets} "
+              f"tc_drop={drops} udp_receive={rx} tx_payload_bytes={tx_bytes} wire_bytes={wire} "
+              f"rx_payload_bytes={rx_bytes} invalid={invalid} qlen={after['qlen']} "
+              f"backlog={after['backlog']} conserved={str(bool(conserved)).lower()} verdict={verdict}",
+              flush=True)
+        if verdict != "VALID":
+            reason = verdict if reason is None else reason
+    require(reason is None, reason)
+
+
+def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False):
+    prepared = mode.startswith("zero_")
+    with setup.seeded_arm(legs, "loss-0-80ms-100m", 36053030) as qdisc, ExitStack() as descriptors, ExitStack() as diagnostic:
+        bundles = [receive_udp(i, prefix, descriptors, prepared)
+                   for i, (prefix, _) in enumerate(legs)]
+        rows0 = qdisc.before()
+        proof = os.memfd_create("ara-c5-namespace", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        descriptors.callback(os.close, proof)
+        words = [TAG.decode(), str(os.stat("/proc/1/ns/net").st_ino), str(net())]
+        words += [w for meta, _ in bundles for w in meta]
+        words.append(str(rtt_ns))
+        os.write(proof, " ".join(words).encode())
+        os.lseek(proof, 0, os.SEEK_SET)
+        os.fchmod(proof, 0o444)
+        fcntl.fcntl(proof, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK
+                    | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE)
+        test = f"{mode}_smoke" if mode in {"raw", "split"} else mode
+        cmd = ["/usr/bin/time", "-f", "C5_VETH_RESOURCE user_s=%U sys_s=%S elapsed_s=%e rss_kib=%M",
+               "/usr/bin/setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--no-new-privs",
+               "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=-all", "--", binary,
+               f"c5_lab::veth::{test}", "--ignored", "--exact", "--nocapture"]
+        print(f"C5_VETH_PHASE outer={net()} mode={mode} fixed_local_pair=true "
+              f"prepared_buffers={str(prepared).lower()} gate=NOT_EVALUATED", flush=True)
+        if trace_queue:
+            for prefix, (dev, _) in legs:
+                features = setup.command(*prefix, "ethtool", "-k", dev)
+                print(f"C5_NATIVE_OFFLOAD dev={dev}\n{features}", flush=True)
+                for flag in ("tcp-segmentation-offload", "generic-segmentation-offload", "generic-receive-offload"):
+                    require(re.search(rf"^{flag}: off(?: |$)", features, re.M),
+                            f"offload unexpectedly active: {dev} {flag}")
+            sampler = subprocess.Popen([*legs[0][0], "/usr/bin/python3", "-I",
+                                        str(HERE.with_name("queue_c5_native.py")), str(net())], env=ENV)
+            def stop_sampler():
+                if sampler.poll() is None:
+                    sampler.terminate()
+                status = sampler.wait(timeout=3)
+                require(status == -15, f"unexpected queue sampler exit {status}")
+            diagnostic.callback(stop_sampler)
+        issuer, receipt = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with issuer, receipt:
+            socket.send_fds(issuer, [TAG], [proof, *(fd for _, fds in bundles for fd in fds)])
+            descriptors.close()
+            try:
+                result = subprocess.run(cmd, env=ENV, stdin=receipt, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, encoding="utf-8",
+                                        timeout=52 if prepared else 30)
+            except subprocess.TimeoutExpired as exc:
+                if exc.stdout:
+                    print(exc.stdout.decode(errors="replace"), end="", flush=True)
+                setup.snapshot(legs, "watchdog-timeout")
+                raise
+        print(result.stdout, end="", flush=True)
+        rows1 = qdisc.after()
+        reconcile_zero(mode, result.stdout, rows0, rows1)
+        require(result.returncode == 0, "workload_body_invalid")
+        elapsed = re.search(r"^C5_NATIVE_END elapsed_ns=(\d+)", result.stdout, re.M)
+        require(elapsed, "missing native arm elapsed")
+        return result.stdout, int(elapsed[1])
+
+
+def run(binary, mode, trace_queue=False):
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(HERE.parents[2] / "harness"))
+    import calibrate_c5_native as setup
+
+    require(os.geteuid() == 0 and net() != os.stat("/proc/1/ns/net").st_ino,
+            "run only in a fresh, private setup namespace")
+    with setup.private_veth() as (legs, _):
+        if mode in {"raw", "split"}:
+            capture(setup, legs, binary, mode)
+            print("C5_VETH_ZERO_SMOKE=PASS native_calibration=NOT_RUN gate=NOT_EVALUATED", flush=True)
+            return
+        echo, echo_elapsed = capture(setup, legs, binary, "echo_" + mode.rsplit("_", 1)[1])
+        rtt = re.search(r"^C5_VETH_ECHO rtt_ns=(\d+)$", echo, re.M)
+        require(rtt, "missing valid canonical echo")
+        output, elapsed = capture(setup, legs, binary, mode, int(rtt[1]), trace_queue)
+        require(echo_elapsed + elapsed <= 45_000_000_000, "echo and work exceeded original arm deadline")
+        start = re.search(r"^C5_VETH_WINDOW tick=100 t_ns=(\d+) submitted=\d+ verified=(\d+)$", output, re.M)
+        end = re.search(r"^C5_VETH_WINDOW tick=250 t_ns=(\d+) submitted=\d+ verified=(\d+)$", output, re.M)
+        require(start and end and "C5_NATIVE_CANDIDATE samples=251" in output, "no valid calibration candidate")
+        ns, n = (int(end[i]) - int(start[i]) for i in (1, 2))
+        require(ns >= 15_000_000_000 and n * 8_000_000_000 >= 85_000_000 * ns,
+                "0% capacity screen below 85 Mbps or invalid window")
+        status = "DIAGNOSTIC" if trace_queue else "PASS"
+        print(f"C5_VETH_ZERO_CALIBRATION={status} mode={mode} bytes={n} ns={ns} "
+              f"work_elapsed_ns={elapsed} echo_elapsed_ns={echo_elapsed} prepared=true gate=NOT_EVALUATED", flush=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] in {"--socket", "--socket-prepared"} and sys.argv[2] in {"0", "1"}:
+        udp_endpoint(int(sys.argv[2]), int(sys.argv[3]), sys.argv[1] == "--socket-prepared")
+    elif (len(sys.argv) == 3 and sys.argv[2] in {
+        "raw", "split", "zero_raw_cubic", "zero_split_cubic", "zero_raw_bbr", "zero_split_bbr",
+    }) or (len(sys.argv) == 4 and sys.argv[2:] == ["zero_raw_cubic", "--trace-queue"]):
+        mode = sys.argv[2]
+        try:
+            run(str(Path(sys.argv[1]).resolve(strict=True)), mode, trace_queue=len(sys.argv) == 4)
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"C5_VETH_RESULT=FAIL mode={mode} reason={json.dumps(str(exc))} gate=NOT_EVALUATED",
+                  file=sys.stderr, flush=True)
+            raise SystemExit(1) from exc
+    else:
+        raise SystemExit("unshare --net --mount --propagation private -- python3 -I "
+                         "kernel_veth.py BINARY raw|split|zero_raw_cubic|zero_split_cubic|zero_raw_bbr|zero_split_bbr")

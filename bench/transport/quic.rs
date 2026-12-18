@@ -104,8 +104,42 @@ impl Pair {
         generation: u64,
         epochs: [u64; 2],
     ) -> Bound {
+        let [c, s] = connect(&eps[client], &eps[1 - client], to).await.unwrap();
+        for conn in [&c, &s] {
+            assert!(conn.connection().remote_address().ip().is_loopback());
+        }
+        self.bind_connected(c, s, client, generation, epochs).await
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code, reason = "used only by the C5 kernel fixture")]
+    pub async fn bind_private_veth(&self, eps: &[Endpoint; 2]) -> Bound {
+        let addrs = eps.each_ref().map(|ep| ep.local_addr().unwrap());
+        assert_eq!(
+            addrs.map(|a| a.ip()),
+            [
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 42, 1)),
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 42, 2))
+            ]
+        );
+        assert!(addrs.iter().all(|a| a.port() != 0));
+        // The C5 launcher proved both endpoints belong to its isolated veth before creating
+        // these Endpoint objects. Never use the loopback helper to permit arbitrary destinations.
+        let [c, s] = connect_at(&eps[0], &eps[1], addrs[1]).await.unwrap();
+        assert_eq!(c.connection().remote_address(), addrs[1]);
+        assert_eq!(s.connection().remote_address(), addrs[0]);
+        self.bind_connected(c, s, 0, 1, [1, 1]).await
+    }
+
+    async fn bind_connected(
+        &self,
+        c: QuinnSession,
+        s: QuinnSession,
+        client: usize,
+        generation: u64,
+        epochs: [u64; 2],
+    ) -> Bound {
         let server = 1 - client;
-        let [c, s] = connect(&eps[client], &eps[server], to).await.unwrap();
         let context = self.context(client, generation, epochs);
         assert!(matches!(
             self.sides[client].bind(
@@ -128,8 +162,8 @@ impl Pair {
             Err(ErrorCode::Unauthenticated)
         ));
 
-        let at_client = bind_side(c, &self.sides[client], context, &self.trust, || 1);
-        let at_server = bind_side(s, &self.sides[server], context, &self.trust, || 1);
+        let at_client = exchange_binding(c, &self.sides[client], context, &self.trust, || 1);
+        let at_server = exchange_binding(s, &self.sides[server], context, &self.trust, || 1);
         let (c, s) = tokio::join!(at_client, at_server);
         Bound {
             context,
@@ -139,6 +173,10 @@ impl Pair {
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "used by the standalone C5 and transport fixture roles"
+)]
 pub(crate) fn bind_side(
     session: QuinnSession,
     local: &bootstrap::Local,
@@ -146,8 +184,18 @@ pub(crate) fn bind_side(
     trust: &SnapshotVerifier,
     now: fn() -> u64,
 ) -> impl Future<Output = QuinnSession> {
-    // Prepare both exporters before Pair polls either half.
     assert!(session.connection().remote_address().ip().is_loopback());
+    exchange_binding(session, local, context, trust, now)
+}
+
+fn exchange_binding(
+    session: QuinnSession,
+    local: &bootstrap::Local,
+    context: BindContext,
+    trust: &SnapshotVerifier,
+    now: fn() -> u64,
+) -> impl Future<Output = QuinnSession> {
+    // Prepare both exporters before Pair polls either half.
     let binding = local.bind(&session, context).unwrap();
     async move {
         let conn = session.connection();
@@ -350,6 +398,14 @@ async fn connect(
     to: SocketAddr,
 ) -> Result<[QuinnSession; 2], ConnectionError> {
     assert!(to.ip().is_loopback());
+    connect_at(dial, listen, to).await
+}
+
+async fn connect_at(
+    dial: &Endpoint,
+    listen: &Endpoint,
+    to: SocketAddr,
+) -> Result<[QuinnSession; 2], ConnectionError> {
     let connecting = dial.connect(to, "peer.ara").unwrap();
     let incoming = listen.accept().await.unwrap().accept()?;
     let (c, s) = tokio::try_join!(

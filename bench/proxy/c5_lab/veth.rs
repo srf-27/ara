@@ -1,0 +1,259 @@
+//! Linux C5 native underlay smoke; the two UDP sockets retain their own veth netns.
+use super::{bdp, bdp::udp::NativeWire, kernel};
+use crate::{link, quic};
+use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::{
+    fs::{self, File},
+    io,
+    net::{Ipv4Addr, UdpSocket},
+    os::{
+        fd::{AsFd, AsRawFd, OwnedFd},
+        unix::fs::MetadataExt,
+    },
+    sync::Arc,
+    time::Duration,
+};
+
+fn reject(why: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, why)
+}
+
+fn installed(prepared: bool) -> io::Result<([UdpSocket; 2], Duration)> {
+    kernel::check_process()?;
+    let channel = Socket::from(io::stdin().as_fd().try_clone_to_owned()?);
+    if channel.domain()? != Domain::UNIX
+        || channel.r#type()? != Type::SEQPACKET
+        || getsockopt(&channel, PeerCredentials)?.uid() != 0
+    {
+        return Err(reject("untrusted veth issuer"));
+    }
+    channel.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let (tag, fds) = kernel::bundle(channel.as_raw_fd(), 5)?;
+    if tag != "C5_NATIVE_V1" {
+        return Err(reject("wrong veth receipt tag"));
+    }
+    let [proof, left, left_ns, right, right_ns]: [OwnedFd; 5] = fds
+        .try_into()
+        .map_err(|_| reject("bad veth receipt count"))?;
+    let proof = kernel::read_proof(File::from(proof))?;
+    let w = proof.split_ascii_whitespace().collect::<Vec<_>>();
+    let read = |i: usize| w[i].parse::<u64>().map_err(io::Error::other);
+    let outer = fs::metadata("/proc/self/ns/net")?.ino();
+    if w.len() != 10
+        || w[0] != "C5_NATIVE_V1"
+        || read(1)? == 0
+        || read(1)? == outer
+        || read(2)? != outer
+        || fs::metadata("/proc/1/ns/net").is_ok_and(|m| m.ino() != read(1).unwrap_or(0))
+    {
+        return Err(reject("veth outer namespace proof mismatch"));
+    }
+    let base = read(1)?;
+    let echo = Duration::from_nanos(read(9)?);
+    let lns = read(3)?;
+    let rns = read(6)?;
+    let lc = read(4)?;
+    let rc = read(7)?;
+    if lns == rns
+        || lc == rc
+        || [lns, rns].iter().any(|x| [0, base, outer].contains(x))
+        || [lc, rc].contains(&kernel::cookie(&channel)?)
+    {
+        return Err(reject(
+            "veth endpoints did not inherit independent namespaces",
+        ));
+    }
+    let mut sockets = Vec::new();
+    for (i, (endpoint, ns, claimed_net, claimed_cookie, claimed_ino)) in [
+        (left, left_ns, lns, lc, read(5)?),
+        (right, right_ns, rns, rc, read(8)?),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let identity = fs::read_link(format!("/proc/self/fd/{}", ns.as_raw_fd()))?;
+        let endpoint_ino = fs::metadata(format!("/proc/self/fd/{}", endpoint.as_raw_fd()))?.ino();
+        let endpoint = Socket::from(endpoint);
+        let addr = endpoint
+            .local_addr()?
+            .as_socket()
+            .ok_or_else(|| reject("not an IP socket"))?;
+        if identity.to_string_lossy() != format!("net:[{claimed_net}]")
+            || File::from(ns).metadata()?.ino() != claimed_net
+            || endpoint_ino != claimed_ino
+            || kernel::cookie(&endpoint)? != claimed_cookie
+            || endpoint.domain()? != Domain::IPV4
+            || endpoint.r#type()? != Type::DGRAM
+            || endpoint.protocol()? != Some(Protocol::UDP)
+            || !endpoint.nonblocking()?
+            || endpoint.peer_addr().is_ok()
+            || addr.ip() != Ipv4Addr::new(198, 18, 42, i as u8 + 1)
+            || addr.port() == 0
+        {
+            return Err(reject("wrong native UDP descriptor role/address/namespace"));
+        }
+        if prepared && endpoint.recv_buffer_size()? != bdp::kernel_buffer_size() {
+            return Err(reject("prepared veth socket does not have exactly 4 MiB"));
+        }
+        println!(
+            "C5_VETH_FD side={i} ns={claimed_net} cookie={claimed_cookie} inode={endpoint_ino} addr={addr} actual_rcvbuf={}",
+            endpoint.recv_buffer_size()?
+        );
+        sockets.push(UdpSocket::from(endpoint));
+    }
+    let sockets: [UdpSocket; 2] = sockets
+        .try_into()
+        .map_err(|_| reject("unexpected endpoints"))?;
+    Ok((sockets, echo))
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Smoke { split: bool },
+    Echo { bbr: bool },
+    Zero { split: bool, bbr: bool },
+}
+
+async fn run(mode: Mode, sockets: [UdpSocket; 2], rtt: Duration) -> io::Result<()> {
+    let start = std::time::Instant::now();
+    let (buffered, bbr) = match mode {
+        Mode::Echo { bbr } => (false, bbr),
+        Mode::Zero { bbr, .. } => (true, bbr),
+        Mode::Smoke { .. } => (false, true),
+    };
+    let addrs = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    let wire = [NativeWire::new(addrs[1]), NativeWire::new(addrs[0])];
+    let pair = quic::Pair::new();
+    let mut eps = sockets.into_iter().enumerate().map(|(i, socket)| {
+        pair.endpoint_with(
+            i,
+            link::MTU,
+            |cfg| {
+                cfg.enable_segmentation_offload(false);
+                if bbr {
+                    cfg.congestion_controller_factory(Arc::new(
+                        quinn::congestion::BbrConfig::default(),
+                    ));
+                }
+                if buffered {
+                    bdp::veth_credit(cfg);
+                }
+            },
+            |sc, loopback| {
+                assert_eq!(loopback, "127.0.0.1:0".parse().unwrap());
+                wire[i].listen(socket, sc)
+            },
+        )
+    });
+    let endpoints = [eps.next().unwrap(), eps.next().unwrap()];
+    let bound = pair.bind_private_veth(&endpoints).await;
+    let c = bound
+        .sessions
+        .each_ref()
+        .map(|session| session.connection());
+    let peers = [bound.context.server, bound.context.client];
+    for conn in c {
+        let cc = conn.congestion_state().into_any();
+        assert!(if bbr {
+            cc.is::<quinn::congestion::Bbr>()
+        } else {
+            cc.is::<quinn::congestion::Cubic>()
+        });
+    }
+    let out = match mode {
+        Mode::Smoke { split } => bdp::kernel_exchange(split, peers, c).await,
+        Mode::Echo { .. } => bdp::echo(peers, c).await.and_then(|rtt| {
+            if !(Duration::from_millis(75)..=Duration::from_millis(90)).contains(&rtt) {
+                return Err(io::Error::other(format!(
+                    "canonical echo outside 75–90 ms: {rtt:?}"
+                )));
+            }
+            println!("C5_VETH_ECHO rtt_ns={}", rtt.as_nanos());
+            Ok(())
+        }),
+        Mode::Zero { split, bbr } => bdp::veth_zero(split, bbr, peers, c, rtt).await,
+    };
+    bound.close();
+    for ep in &endpoints {
+        ep.wait_idle().await;
+    }
+    // Allow delivery of terminal packets while both endpoint drivers own their UDP wrappers.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    for (i, stats) in wire.iter().enumerate() {
+        stats.report(i)?;
+    }
+    let elapsed = start.elapsed();
+    println!(
+        "C5_NATIVE_END elapsed_ns={} no_software_hop=true gate=NOT_EVALUATED",
+        elapsed.as_nanos()
+    );
+    if buffered && elapsed > Duration::from_secs(45) {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    out
+}
+
+fn arm(mode: Mode) {
+    let is_echo = matches!(mode, Mode::Echo { .. });
+    let prepared = matches!(mode, Mode::Zero { .. });
+    let (sockets, rtt) = installed(prepared).expect("run using private kernel_veth.py");
+    if !is_echo {
+        kernel::install_endpoints().expect("native inner TCP fixture");
+    }
+    let limit = if prepared {
+        Duration::from_secs(45)
+    } else {
+        Duration::from_secs(25)
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(limit, run(mode, sockets, rtt))
+                .await
+                .expect("veth arm deadline")
+                .expect("veth arm failed");
+        });
+}
+
+#[test]
+#[ignore = "actual Linux netem/veth underlay, 0% low-load integrity only"]
+fn raw_smoke() {
+    arm(Mode::Smoke { split: false });
+}
+
+#[test]
+#[ignore = "actual Linux netem/veth underlay, 0% low-load integrity only"]
+fn split_smoke() {
+    arm(Mode::Smoke { split: true });
+}
+
+#[test]
+#[ignore = "private netem control-plane echo only"]
+fn echo_cubic() {
+    arm(Mode::Echo { bbr: false });
+}
+#[test]
+#[ignore = "private netem BBR control-plane echo only"]
+fn echo_bbr() {
+    arm(Mode::Echo { bbr: true });
+}
+
+macro_rules! zero {
+    ($test:ident,$split:expr,$bbr:expr) => {
+        #[test]
+        #[ignore = "0%-loss calibration with explicitly preprovisioned private sockets"]
+        fn $test() {
+            arm(Mode::Zero {
+                split: $split,
+                bbr: $bbr,
+            });
+        }
+    };
+}
+zero!(zero_raw_cubic, false, false);
+zero!(zero_split_cubic, true, false);
+zero!(zero_raw_bbr, false, true);
+zero!(zero_split_bbr, true, true);
