@@ -188,3 +188,10 @@ class OfflineTests(unittest.TestCase):
             else:
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertEqual(proc.stdout, "")
+
+    def test_duplicate_profiles_have_physically_reachable_relay_one_way_delay(self):
+        deadline_ms = r.DEADLINE / MS
+        for name in ("independent", "shared"):
+            spec = r.MANIFEST["profiles"][name]
+            self.assertLess(spec["direct_rtt_ms"] / 2, deadline_ms)
+            self.assertLess(spec["relay_rtt_ms"] / 2, deadline_ms)

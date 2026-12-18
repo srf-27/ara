@@ -42,7 +42,9 @@ async def compare(binary, profile, child, relay, ns_refs):
         for prefix in ([], ns):
             execute(*prefix, "ip", "link", "set", "lo", "up")
     ips = [[f"198.18.{path}.{side+1}" for path in range(2)] for side in range(2)]
-    delays = [15, 22.5] if profile in ("independent", "shared") else [40 if profile == "weak" else 5]*2
+    spec = MANIFEST["profiles"].get(profile, {})
+    delays = ([spec["direct_rtt_ms"] / 2, spec["relay_rtt_ms"] / 2]
+              if "direct_rtt_ms" in spec else [40 if profile == "weak" else 5] * 2)
     for path, delay in enumerate(delays):
         left, right = f"g2a{path}", f"g2b{path}"
         execute("ip", "link", "add", left, "type", "veth", "peer", "name", right)

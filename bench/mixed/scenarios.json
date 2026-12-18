@@ -14,12 +14,12 @@
       "arms": ["game_only", "single", "dual", "file_reference", "file_only"]
     },
     "independent": {
-      "direct_rtt_ms": 30, "relay_rtt_ms": 45,
+      "direct_rtt_ms": 20, "relay_rtt_ms": 30,
       "forward_loss_bp": [2000, 100], "correlation": "independent",
       "arms": ["dual", "duplicate"]
     },
     "shared": {
-      "direct_rtt_ms": 30, "relay_rtt_ms": 45,
+      "direct_rtt_ms": 20, "relay_rtt_ms": 30,
       "forward_loss_bp": [2000, 2000], "correlation": "shared 200 ms forward outage scheduled each second",
       "arms": ["dual", "duplicate"]
     },
