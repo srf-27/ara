@@ -11,6 +11,7 @@ New-Item -ItemType Directory -Force docs/benchmarks/raw | Out-Null
 cargo +1.95.0 test --locked -p ara-relay -p ara-core *>> $log
 cargo +1.95.0 test --locked --release -p ara-relay --test s2_3a relay::measure::resident_table -- --ignored --exact --nocapture *>> $log
 cargo +1.95.0 test --locked --release -p ara-relay --test s2_3a relay::measure::hot_path -- --ignored --exact --nocapture *>> $log
+cargo +1.95.0 test --locked --release -p ara-relay --test s2_3a relay::measure::published_forward -- --ignored --exact --nocapture --test-threads=1 *>> $log
 cargo +1.95.0 test --locked --release -p ara-core --test s2_3a_mixed compare_layouts -- --ignored --exact --nocapture *>> $log
 ```
 
@@ -18,6 +19,7 @@ cargo +1.95.0 test --locked --release -p ara-core --test s2_3a_mixed compare_lay
 
 同一二进制对照 `hmac-uncached` 和 `hmac-sha256-128`，前者每包初始化出站 HMAC，后者使用生产 `RelaySigner`。下述表容量和热路径是基准夹具的配置，生产 `Relay::new` 每个固定绑定集合最多 1024 条。实测单跳走生产 `Relay::forward`，只把已验签、通过防重放和额度检查的帧送往预绑定目的端。
 
+- `PUBLISHED_FORWARD` 直接调用发布库 `ara_relay::Relay::forward`，不是下述 `Relay<M>` 对照夹具或单独认证档。固定两个回环地址绑定，不创建 Socket。64、128、256、512、1200 和 1400 B 六档（每帧含 28 B RelayHeader，不含 UDP/IP 头），每档 3 轮、每轮每向 2048 帧，计入查路、原地验签/防重放、真实字节额度判定与重签；预生成和接收端验证不计时。逐包核对出向地址、句柄、连续计数和完整内容，任何意外丢弃均判失败。只记录单线程内存路径，不是 UDP、10GbE 或正式门禁结果。
 - `MICRO`：帧长含 RelayHeader 28 B，不含 UDP/IP；另列净载荷。预签名不计时。每轮 128 个 Allocation、1024 条 Route 顺序轮用，32,768 个不同计数器/路由组合，5 轮按纳秒取中位样本。热路径含头解码、查表、来源和双端到期检查、入站认证、128 位防重放、源端 governor 字节额度、出站计数和独立密钥重签、原地换头。合法数据即使随后被限额拒绝，入站计数也不可复用。C1 逐跳 HMAC 直接用 ReplayWindow / sign_relay；BLAKE3 实验组只替换认证实现，同样认证 12 B 前缀与全部载荷，截左 16 B，恒时比较，另测同样的窗口边界。无协商或回退。
 - `cycles_pkt` 在 Windows 取 QueryThreadCycleTime 增量，不用 MHz 换算；不支持时标记 NOT_MEASURED。单线程未绑核，`single_worker_Mpps = 1000/ns_pkt`，不是多核心或网卡吞吐。`auth_replay_sign_ns` 为另一次预解码、预解析路由引用的认证+重放+重签计时。`paired_ratio_pct` 可能超过 100%，不是同次 CPU 采样占比，不能判断 MAC 门槛。
 - `TABLE` 在独立进程加载 100,000 项 Vec 和 500,000 项有向 HashMap，报告实测进程驻留基线、加载后值和差额。Windows 为 WorkingSetSize，Linux 为 VmRSS；结构值字节数不含哈希表余量、分配器和间接存储。只用 C1 窗口值对照 83.92 MiB。
