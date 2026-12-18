@@ -392,6 +392,90 @@ async fn resume_validates_source_and_peer_and_repairs_only_corrupt_suffix() {
 }
 
 #[tokio::test]
+async fn resumable_sender_waits_for_credit_after_pause_and_honors_cancel() {
+    use ara_proto::file::{ChunkRange, HaveRanges};
+    use tokio::{
+        io::duplex,
+        time::{Duration, timeout},
+    };
+
+    for cancel in [false, true] {
+        let data = b"credit pause before payload";
+        let pinned = offer(data);
+        let (_source, mut source) = stage().await;
+        source.write_all(data).await.unwrap();
+        source.flush().await.unwrap();
+        let (local, remote) = duplex(256);
+        let sender = async {
+            let (mut rx, mut tx) = tokio::io::split(local);
+            ara_transfer::send_resumable(&mut rx, &mut tx, 1, &pinned, &mut source).await
+        };
+        let fake_peer = async {
+            let (mut rx, mut tx) = tokio::io::split(remote);
+            assert_eq!(
+                read_file_frame(&mut rx).await.unwrap().unwrap().body,
+                Some(File::Offer(pinned.clone()))
+            );
+            tx.write_all(&wire([File::Accept(())]).await).await.unwrap();
+            assert!(matches!(
+                read_file_frame(&mut rx).await.unwrap().unwrap().body,
+                Some(File::ManifestPage(page)) if page.first_chunk == 0
+            ));
+            // A zero grant and then a smaller absolute grant do not authorize a whole final block.
+            tx.write_all(&wire([File::FileCredit(0), File::FileCredit(pinned.size - 1)]).await)
+                .await
+                .unwrap();
+            let mut byte = [0];
+            use tokio::io::AsyncReadExt;
+            assert!(
+                timeout(Duration::from_millis(20), rx.read(&mut byte))
+                    .await
+                    .is_err(),
+                "paused sender sent bytes or closed before a sufficient grant"
+            );
+            if cancel {
+                tx.write_all(&wire([File::Cancel(ErrorCode::Forbidden as i32)]).await)
+                    .await
+                    .unwrap();
+                return;
+            }
+            tx.write_all(&wire([File::FileCredit(pinned.size)]).await)
+                .await
+                .unwrap();
+            assert_eq!(
+                read_file_frame(&mut rx).await.unwrap().unwrap().body,
+                Some(block(0, data))
+            );
+            tx.write_all(
+                &wire([File::HaveRanges(HaveRanges {
+                    persisted: vec![ChunkRange {
+                        start: 0,
+                        end_exclusive: 1,
+                    }],
+                })])
+                .await,
+            )
+            .await
+            .unwrap();
+            assert_eq!(read_file_frame(&mut rx).await.unwrap(), None);
+            tx.write_all(&wire([File::Complete(())]).await)
+                .await
+                .unwrap();
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(sender, fake_peer)
+        })
+        .await
+        .unwrap();
+        if cancel {
+            assert_eq!(result, Err(ErrorCode::Forbidden));
+        } else {
+            assert_eq!(result.unwrap().transferred, pinned.size);
+        }
+    }
+}
+
+#[tokio::test]
 async fn empty_resume_has_zero_payload_and_requires_matching_full_hash() {
     use ara_proto::PeerId;
     let (_a, mut source) = stage().await;
