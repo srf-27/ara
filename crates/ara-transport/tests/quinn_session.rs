@@ -20,6 +20,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
 async fn loopback_quinn_binds_both_roles_to_the_same_exporter() {
+    exercise_bound_path(false).await;
+}
+
+#[tokio::test]
+async fn session_bind_makes_progress_with_small_stream_credit() {
+    exercise_bound_path(true).await;
+}
+
+async fn exercise_bound_path(small_credit: bool) {
     let client = DeviceKey::generate().unwrap();
     let server = DeviceKey::generate().unwrap();
     let (cc, ck) = client.tls_identity().unwrap();
@@ -47,20 +56,24 @@ async fn loopback_quinn_binds_both_roles_to_the_same_exporter() {
         .with_single_cert(vec![sc], sk)
         .unwrap();
     let addr = "127.0.0.1:0".parse().unwrap();
-    let listener = Endpoint::server(
-        quinn::ServerConfig::with_crypto(Arc::new(
-            QuicServerConfig::try_from(server_config).unwrap(),
-        )),
-        addr,
-    )
-    .unwrap();
+    let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
+        QuicServerConfig::try_from(server_config).unwrap(),
+    ));
+    let mut client_config =
+        quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_config).unwrap()));
+    if small_credit {
+        let mut transport = quinn::TransportConfig::default();
+        transport
+            .stream_receive_window(32u32.into())
+            .send_window(32);
+        let transport = Arc::new(transport);
+        server_config.transport_config(transport.clone());
+        client_config.transport_config(transport);
+    }
+    let listener = Endpoint::server(server_config, addr).unwrap();
     let dialer = Endpoint::client(addr).unwrap();
     let dial = dialer
-        .connect_with(
-            quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_config).unwrap())),
-            listener.local_addr().unwrap(),
-            "peer.ara",
-        )
+        .connect_with(client_config, listener.local_addr().unwrap(), "peer.ara")
         .unwrap();
     let (c, s) = tokio::time::timeout(Duration::from_secs(5), async {
         let accept = listener.accept().await.unwrap().accept().unwrap();
