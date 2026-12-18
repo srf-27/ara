@@ -1,4 +1,7 @@
 //! Reliable file subcase of S4-1 (not the IP-packet or multi-region gate).
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "ip.rs"]
+mod ip;
 use super::*;
 use ara_control::{FileGrantRequest, RedactedRoomCode, Store, model::CreateRoomRequest};
 use ara_core::PeerSessionHandle;
@@ -60,6 +63,9 @@ struct LabControl {
 }
 impl LabControl {
     async fn new() -> Self {
+        Self::with_subnet(None).await
+    }
+    async fn with_subnet(subnet_cidr: Option<String>) -> Self {
         let (url, pg) = lab_db().await;
         let authority = DeviceKey::from_seed(&[1; 32]);
         let server = DeviceKey::from_seed(&[2; 32]);
@@ -114,7 +120,7 @@ impl LabControl {
                 user.peer_id(),
                 CreateRoomRequest {
                     room_name: "continuity".into(),
-                    subnet_cidr: None,
+                    subnet_cidr,
                     snapshot_ttl_secs: None,
                     offline_grace_secs: None,
                     room_code_ttl_secs: None,
