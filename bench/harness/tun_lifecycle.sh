@@ -26,6 +26,8 @@ exec timeout -k 2s 20s unshare --net --mount --propagation private -- sh -ec '
     test "$(echo "$output" | grep -c "^native_tun_batch .* comparison=VALID physical_gate=NOT_RUN$")" -eq 3
     test "$(ip -o link show | wc -l)" -eq 1
     if test -n "$2"; then
+        "$1" --ignored --exact native_linux_lab_route_refuses_exact_existing_row --nocapture
+        test "$(ip -o link show | wc -l)" -eq 1
         python3 "$3" "$2"
     fi
 ' sh "$1" "${2:-}" "$(dirname "$0")/tun_observe.py"
