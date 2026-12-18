@@ -70,3 +70,24 @@ done
 | `zero_split_bbr.log` | `1ce856b0a73d95187d08cc5c4b5d44b56ed5ea6ec0c766c84839aebc66e1ef37` |
 
 Linux 测量二进制 SHA-256 `056edeaccc909fad40d708e234625e362d7d5c6fb57f29571509ef8735e6736f`；测量前后宿主链路/路由指纹相同。正式 15%/25% 随机、突发、物理链路均未执行。
+
+## 后续单变量归因与自适应 $\Delta\text{RTT}$ 背压诊断（不计校准）
+
+在不改动生产代码（`crates/`）、`Cargo.lock`、原四臂定义与 Gate 2 门槛的前提下，按阶梯继续做了两组诊断（均 `diagnostic_only=true`、`gate=NOT_EVALUATED`，全部双侧守恒、反向 0 丢包）：
+
+1. **Raw/Split CUBIC 同钟归因与仅限 `send_window`（`20261218-195826`）**：
+   - `zero_raw_cubic --trace-pacing`（`g2-veth-rawcubic-pacing-20261218-195826.log`）：87.892663 Mbps，前向丢 115 包（冷启动 tick 0–48 零丢包；全部 115 丢包集中在 tick 49–51 与 104–106 两次稳态锯齿波峰，首丢前出现 500 ms `srtt` 从 95.94 ms 单调升至 119.80 ms、`qlen` 升至 1000）。
+   - `zero_split_cubic --trace-pacing`（`g2-veth-splitcubic-pacing-20261218-195826.log`）：94.276096 Mbps，前向丢 2,084 包（慢启动过冲 ~2,072 + 暖窗锯齿 12，与直连 Quinn CUBIC 一致）。
+   - `zero_split_cubic --trace-pacing-send-window`（`g2-veth-splitcubic-sendwin-pacing-20261218-195826.log`，仅收紧发送侧 `send_window` 至 1.4 MB）：93.406707 Mbps，前向丢包由 2,084 降至 9（-99.57%，慢启动 0 丢包，残余 9 丢包位于稳态波峰 `qlen=999`）。
+2. **四臂无硬编码自适应 $\Delta\text{RTT}$ 背压诊断（`--trace-pacing-adaptive`）**：
+   - Split 路径每 100 ms 依据实时 `min_rtt` 与 `cwnd` 闭环调节 `send_window`（`DelayWindow`，无硬编码 BDP/带宽/RTT）；Raw 路径以 `RawDelayBackpressure` v2 做无突发自适应速率整形（保守 16 Mbps 起点，每 100 ms 按 `min_rtt` 反馈调节 `rate_bps`，逐包平滑发包）。
+   - **四臂全部 0 丢包且 ≥85 Mbps**（`route=true`、`windows=true`、`conserved=true`、`C5_NATIVE_PACING_VERIFIED`、`C5_VETH_ZERO_CALIBRATION=DIAGNOSTIC`）：
+
+| 诊断臂 | 15 秒业务 Mbps | 最终核验 B | 前向 UDP 发 / qdisc 丢 / 对端实收 | 原始日志（本地 gitignored） |
+| --- | ---: | ---: | ---: | --- |
+| `zero_split_cubic` | **92.772034** | 278,888,448 | 283,318 / **0** / 283,318 | `g2-veth-zero_split_cubic-adaptive-20261218-201715.log` |
+| `zero_split_bbr` | **92.834056** | 281,714,688 | 283,685 / **0** / 283,685 | `g2-veth-zero_split_bbr-adaptive-20261218-201715.log` |
+| `zero_raw_cubic` | **85.478906** | 239,198,208 | 259,198 / **0** / 259,198 | `g2-veth-zero_raw_cubic-adaptive-v2-20261218-202542.log` |
+| `zero_raw_bbr` | **85.708948** | 250,183,680 | 279,797 / **0** / 279,797 | `g2-veth-zero_raw_bbr-adaptive-v2-20261218-202542.log` |
+
+上述结果为独立诊断分支证据，原四臂校准结论仍为 0/4；仅在明确决定将自适应背压机制合入原链路并复跑原四臂达成 4/4 后，方可进入 15%/25% 有损矩阵。

@@ -209,6 +209,11 @@ class SeededQdiscTests(unittest.TestCase):
                           out.getvalue())
             with self.subTest(mode=mode), self.assertRaisesRegex(RuntimeError, "missing_qdisc_samples"):
                 verify(mode, tx_only, qdisc_text.replace(qdisc_rows[9], ""))
+        for mode in ("zero_raw_bbr", "zero_split_bbr"):
+            with redirect_stdout(io.StringIO()) as out:
+                verify(mode, tx_only, qdisc_text)
+            self.assertIn(f"C5_NATIVE_PACING_VERIFIED mode={mode} tx_ticks=251 windows=250",
+                          out.getvalue())
 
 
 if __name__ == "__main__":
