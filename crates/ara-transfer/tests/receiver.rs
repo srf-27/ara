@@ -357,3 +357,158 @@ async fn empty_resume_has_zero_payload_and_requires_matching_full_hash() {
         (Ok(zero), Ok(zero))
     );
 }
+
+/// The killed receiver owns both open handles. The parent reopens only its local
+/// fixture and supplies the same synthetic peer ID. This tests C6, not TLS.
+#[tokio::test]
+async fn resumes_after_receiver_process_kill() {
+    use ara_proto::{
+        PeerId,
+        file::{ChunkRange, HaveRanges, ManifestPage},
+    };
+    use ara_transfer::{ResumeStats, receive_resumable};
+    use std::{
+        env,
+        path::Path,
+        process::{Child, Command},
+        time::Duration,
+    };
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
+
+    const CHILD: &str = "ARA_TEST_RESUME_KILL";
+    const TAIL: usize = 19;
+    const ID: u64 = 1;
+    let peer = PeerId([0x62; 32]);
+    let n = CHUNK_SIZE as usize;
+    let data: Vec<_> = (0..n + TAIL).map(|i| (i ^ (i >> 11)) as u8).collect();
+    let pinned = offer(&data);
+    let root = |pid: u32, port: u16| env::temp_dir().join(format!("ara-kill-resume-{pid}-{port}"));
+    async fn open(path: &Path, fresh: bool) -> fs::File {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(fresh)
+            .open(path)
+            .await
+            .unwrap()
+    }
+    // A fresh OS process, with neither handles nor state inherited from the original receiver.
+    if let Ok(args) = env::var(CHILD) {
+        let (pid, port) = args.split_once(':').unwrap();
+        let port = port.parse::<u16>().unwrap();
+        let dir = root(pid.parse().unwrap(), port);
+        let mut part = open(&dir.join("stage"), true).await;
+        let mut binding = open(&dir.join("binding"), true).await;
+        let stream = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let (mut rx, mut tx) = stream.into_split();
+        // No clean disconnect is requested. The parent must kill us after HaveRanges.
+        let r =
+            receive_resumable(&mut rx, &mut tx, ID, peer, &pinned, &mut part, &mut binding).await;
+        panic!("child receiver unexpectedly returned: {r:?}");
+    }
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            for name in ["stage", "binding"] {
+                let _ = std::fs::remove_file(self.0.join(name));
+            }
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+    struct Reap(Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let pid = std::process::id();
+    let dir = root(pid, port);
+    std::fs::create_dir(&dir).unwrap();
+    let fixture = Fixture(dir);
+    let mut child = Reap(
+        Command::new(env::current_exe().unwrap())
+            .args(["--exact", "resumes_after_receiver_process_kill"])
+            .env(CHILD, format!("{pid}:{port}"))
+            .spawn()
+            .unwrap(),
+    );
+    timeout(Duration::from_secs(15), async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let next = |body| FileMessage {
+            transfer_id: ID,
+            body: Some(body),
+        };
+        assert_eq!(
+            read_file_frame(&mut stream).await.unwrap(),
+            Some(next(File::Accept(())))
+        );
+        let manifest = File::ManifestPage(ManifestPage {
+            first_chunk: 0,
+            hashes: Bytes::copy_from_slice(&Sha256::digest(&data[..n])),
+        });
+        write_file_frame(&mut stream, &next(manifest))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_file_frame(&mut stream).await.unwrap(),
+            Some(next(File::FileCredit(n as u64)))
+        );
+        for (i, b) in data[..n].chunks(BLOCK_SIZE as usize).enumerate() {
+            write_file_frame(
+                &mut stream,
+                &next(block(i as u64 * u64::from(BLOCK_SIZE), b)),
+            )
+            .await
+            .unwrap();
+        }
+        let ack = File::HaveRanges(HaveRanges {
+            persisted: vec![ChunkRange {
+                start: 0,
+                end_exclusive: 1,
+            }],
+        });
+        assert_eq!(read_file_frame(&mut stream).await.unwrap(), Some(next(ack)));
+        assert!(child.0.try_wait().unwrap().is_none());
+        child.0.kill().unwrap();
+        assert!(!child.0.wait().unwrap().success());
+    })
+    .await
+    .expect("receiver must acknowledge its first durable chunk before it is killed");
+
+    let mut part = open(&fixture.0.join("stage"), false).await;
+    let mut binding = open(&fixture.0.join("binding"), false).await;
+    assert_eq!(part.metadata().await.unwrap().len(), n as u64);
+    let (_src, mut source) = stage().await;
+    source.write_all(&data).await.unwrap();
+    source.flush().await.unwrap();
+    let stats = ResumeStats {
+        reused: n as u64,
+        transferred: TAIL as u64,
+    };
+    assert_eq!(
+        timeout(
+            Duration::from_secs(15),
+            resume_exchange(peer, &pinned, &mut source, &mut part, &mut binding)
+        )
+        .await
+        .unwrap(),
+        (Ok(stats), Ok(stats))
+    );
+    assert_eq!(fs::read(fixture.0.join("stage")).await.unwrap(), data);
+    println!(
+        "killed receiver pid={} recovery pid={pid} reused={} transferred={TAIL}",
+        child.0.id(),
+        stats.reused
+    );
+}
