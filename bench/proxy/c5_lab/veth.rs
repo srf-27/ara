@@ -123,6 +123,7 @@ enum Mode {
     Zero {
         split: bool,
         bbr: bool,
+        pct: u64,
         pacing: bool,
         send_window_cap: Option<u64>,
         adaptive: bool,
@@ -204,13 +205,15 @@ async fn run(mode: Mode, sockets: [UdpSocket; 2], rtt: Duration) -> io::Result<(
         Mode::Zero {
             split,
             bbr,
+            pct,
             pacing,
             send_window_cap,
             adaptive,
         } => {
-            bdp::veth_zero(
+            bdp::veth_arm(
                 split,
                 bbr,
+                pct,
                 peers,
                 c,
                 rtt,
@@ -296,9 +299,10 @@ macro_rules! zero {
             arm(Mode::Zero {
                 split: $split,
                 bbr: $bbr,
+                pct: 0,
                 pacing: false,
                 send_window_cap: None,
-                adaptive: false,
+                adaptive: true,
             });
         }
     };
@@ -307,6 +311,31 @@ zero!(zero_raw_cubic, false, false);
 zero!(zero_split_cubic, true, false);
 zero!(zero_raw_bbr, false, true);
 zero!(zero_split_bbr, true, true);
+
+macro_rules! loss_arm {
+    ($test:ident,$split:expr,$bbr:expr,$pct:expr) => {
+        #[test]
+        #[ignore = "seeded native veth loss arm; only run after 0% calibration reaches 4/4"]
+        fn $test() {
+            arm(Mode::Zero {
+                split: $split,
+                bbr: $bbr,
+                pct: $pct,
+                pacing: false,
+                send_window_cap: None,
+                adaptive: true,
+            });
+        }
+    };
+}
+loss_arm!(loss15_raw_cubic, false, false, 15);
+loss_arm!(loss15_split_cubic, true, false, 15);
+loss_arm!(loss15_raw_bbr, false, true, 15);
+loss_arm!(loss15_split_bbr, true, true, 15);
+loss_arm!(loss25_raw_cubic, false, false, 25);
+loss_arm!(loss25_split_cubic, true, false, 25);
+loss_arm!(loss25_raw_bbr, false, true, 25);
+loss_arm!(loss25_split_bbr, true, true, 25);
 
 #[test]
 #[ignore = "Direct Quinn CUBIC over the private veth, diagnostic only; never a calibration member"]
@@ -341,6 +370,7 @@ fn zero_split_bbr_pacing() {
     arm(Mode::Zero {
         split: true,
         bbr: true,
+        pct: 0,
         pacing: true,
         send_window_cap: None,
         adaptive: false,
@@ -353,6 +383,7 @@ fn zero_raw_cubic_pacing() {
     arm(Mode::Zero {
         split: false,
         bbr: false,
+        pct: 0,
         pacing: true,
         send_window_cap: None,
         adaptive: false,
@@ -365,6 +396,7 @@ fn zero_split_cubic_pacing() {
     arm(Mode::Zero {
         split: true,
         bbr: false,
+        pct: 0,
         pacing: true,
         send_window_cap: None,
         adaptive: false,
@@ -377,6 +409,7 @@ fn zero_split_cubic_send_window_pacing() {
     arm(Mode::Zero {
         split: true,
         bbr: false,
+        pct: 0,
         pacing: true,
         send_window_cap: Some(1_400_000),
         adaptive: false,
@@ -391,6 +424,7 @@ macro_rules! zero_adaptive {
             arm(Mode::Zero {
                 split: $split,
                 bbr: $bbr,
+                pct: 0,
                 pacing: true,
                 send_window_cap: None,
                 adaptive: true,
