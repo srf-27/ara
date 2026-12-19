@@ -14,12 +14,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Read one C7 snapshot from an already running trusted Linux daemon.
+    /// Read one C7 snapshot from an already running trusted daemon.
     #[cfg(target_os = "linux")]
     Snapshot {
         /// Live PID supplied by your trusted daemon launcher or supervisor.
         #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
         daemon_pid: i32,
+    },
+    /// Read one C7 snapshot from an already running trusted Windows daemon.
+    #[cfg(windows)]
+    Snapshot {
+        /// Live PID supplied by your trusted daemon launcher or supervisor.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        daemon_pid: u32,
     },
     /// Serve only the real idle state to the trusted native parent over Linux C7.
     #[cfg(target_os = "linux")]
@@ -107,6 +114,19 @@ fn observe(args: Observe) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn snapshot(daemon_pid: i32) -> io::Result<()> {
+    snapshot_with_pid(daemon_pid)
+}
+
+#[cfg(windows)]
+fn snapshot(daemon_pid: u32) -> io::Result<()> {
+    snapshot_with_pid(daemon_pid)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn snapshot_with_pid(
+    #[cfg(target_os = "linux")] daemon_pid: i32,
+    #[cfg(windows)] daemon_pid: u32,
+) -> io::Result<()> {
     use std::io::Write;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -126,7 +146,7 @@ fn snapshot(daemon_pid: i32) -> io::Result<()> {
 
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         Command::Snapshot { daemon_pid } => snapshot(daemon_pid),
         #[cfg(target_os = "linux")]
         Command::SnapshotServe { supervisor_fd } => snapshot_service::run(supervisor_fd),
