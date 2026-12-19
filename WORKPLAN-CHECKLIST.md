@@ -28,7 +28,7 @@
 | S2-4 | 外部阻塞 | Linux TUN 隔离实测、Windows Wintun 两代生命周期 PASS；云主机 120 Mbps 预演；`OsTunDevice` 接收热路径优化 | 物理 1 GbE ≥850 Mbps，等吞吐 CPU 增幅 ≤15% | [p2-tun](docs/benchmarks/reports/p2-tun.md)、[handoff §4.3](docs/benchmarks/reports/gate-2-handoff.md) |
 | S3-1 ~ S3-4 | 未开始（仅回环原型） | 本机认证 QUIC 承载 Linux 隔离 TUN ↔ Mock 对端 IPv4/UDP | 跨主机 Direct/Relay、NAT、完整 PeerSession、双路径调度与去重、按 SYN 分流、熔断与 TCP 443 回退 | [contract-03](docs/contracts/contract-03-session.md) |
 | S4-1 | 局部验证 | 见 §4 | 生产多入口、首次入网、跨域数据面故障连续性、三物理域端到端 | [three-domain-acceptance](deploy/control/three-domain-acceptance.md) |
-| S4-2 / S4-3 | 未开始 | — | 中继分配、地址验证、转发限额、跨区双中继、TCP 桥接 | — |
+| S4-2 / S4-3 | 进行中 | `ara-relay` Allocation(120 s)、无状态地址验证、Route(60 s)、`governor` 限流与 256 MiB 待发硬预算/慢目标隔离 | `ara-relayd` 控制面分配协议接入、跨区双中继（R1→R2）、TCP 443 字节桥、实机压测 | `crates/ara-relay/tests/s4_2_relay.rs` |
 | S5-1 | 局部验证 | 见 §4 | 通用路由表、Windows、睡眠、换网、≤5 s 恢复 | [contract-04](docs/contracts/contract-04-platform.md) |
 | S5-2 | 局部验证 | 见 §4 | 生产条带协商、条带崩溃恢复、C7 端到端授权签发、无 GUI CLI、广域性能 | [contract-06](docs/contracts/contract-06-transfer.md) |
 | S6-1 | 已验收（Mock） | 桌面 Mock 界面、构建、交互测试 | 硬件 DPI、原生拖拽另验 | [apps/ara-desktop](apps/ara-desktop/README.md) |
@@ -72,6 +72,7 @@
 ## 4. 并行工作（局部验证）
 
 - **S4-1 控制面**：三物理域 Patroni 主库崩溃与分区自动升主，找回 573 笔已确认写入。本机证据：预配 C1/TLS 对端、持久高水位拒绝等版本重启；控制进程或容器停启期间，QUIC 文件流和 TUN/UDP 不中断（[local-continuity](deploy/control/local-continuity.md)、[fresh-control-floor](deploy/control/fresh-control-floor.md)）；双入口跟随同一已提交签名快照（需迁移 0004）。非开发模式 `/readyz` 仍返回 503。**不是**三物理域端到端验收。
+- **S4-2 中继引擎**：`crates/ara-relay` 已落地 `RelayEngine`（无状态 HMAC-SHA256-128 地址挑战、120 s Allocation、60 s Route、未验证地址零转发、`governor` 按 IP 控制限流、28 B keyed BLAKE3-128 防重放转发）与 `EgressScheduler`（256 MiB 全局待发硬预算 + 单目标隔离防阻塞）；尚未接入 `ara-relayd` 网络分配协议，也未做多核实机压测。
 - **S5-1 路由恢复**：恢复协调器与事件水位已合入。Linux 隔离固定路由删除后恢复用时 99.27 ms，不覆盖第三方路由。Windows IP Helper 只做了读表，未证明 Wintun 归属。
 - **S5-2 文件传输**：Windows ↔ 同机 WSL2 断点续传（零授信等待、只补 19 B）、强杀重开、8 流夹具、C6 入站绑定 C1 身份与撤权均已验证。不包括断电和跨物理机。复测方法见 [bench/transfer/wsl_smoke.ps1](bench/transfer/wsl_smoke.ps1)。
 - **S6-2**：Linux UDS 与 Windows Named Pipe（`\\.\pipe\ara-control-<USER_SID>`）只读 `GetSnapshot` IPC 客户端、前台只读快照服务（`ara-client snapshot-serve`）、Tauri `--daemon-pid` / `--start-readonly-daemon` 启动与子进程回收已验证；只覆盖未入网状态，仍缺生产 Daemon 与入网后真实 UI。
