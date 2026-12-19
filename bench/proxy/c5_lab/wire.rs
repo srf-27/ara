@@ -262,7 +262,9 @@ async fn submit_raw(
 struct RawDelayBackpressure {
     min_rtt_us: u64,
     rate_bps: f64,
-    next_send: Option<Instant>,
+    probed_queue: bool,
+    credit_bytes: f64,
+    last_pace: Option<Instant>,
     last_adjust: Option<Instant>,
 }
 
@@ -272,13 +274,20 @@ impl Default for RawDelayBackpressure {
             min_rtt_us: 0,
             // Conservative ramp start; grows geometrically with RTT feedback (no hardcoded BDP/link rate).
             rate_bps: 16_000_000.0,
-            next_send: None,
+            probed_queue: false,
+            credit_bytes: 0.0,
+            last_pace: None,
             last_adjust: None,
         }
     }
 }
 
 impl RawDelayBackpressure {
+    // Cap accumulated credit to ~13 MTU frames (1.3 ms at 100 Mbps): recovers 1 ms KVM/Tokio
+    // timer wheel overshoot without allowing large qdisc bursts into netem limit=1000.
+    const MAX_BURST_BYTES: f64 = 16_384.0;
+    const MIN_SLEEP: Duration = Duration::from_micros(50);
+
     fn update_rate(&mut self, rtt_us: u64, now: Instant) {
         if rtt_us == 0 {
             return;
@@ -298,10 +307,14 @@ impl RawDelayBackpressure {
         let target_rtt = self.min_rtt_us.saturating_add(target_q);
         let half_target = self.min_rtt_us.saturating_add(target_q / 2);
         let next = if rtt_us <= half_target {
-            self.rate_bps * 1.25
+            // Fast startup ramp before first queue signal; gentle +5% probing in steady state
+            // so we do not periodically overshoot +25% into netem limit=1000.
+            let gain = if self.probed_queue { 1.05 } else { 1.25 };
+            self.rate_bps * gain
         } else if rtt_us <= target_rtt {
             self.rate_bps * 1.015
         } else {
+            self.probed_queue = true;
             self.rate_bps * (target_rtt as f64 / rtt_us as f64)
         };
         self.rate_bps = next.clamp(4_000_000.0, 2_000_000_000.0);
@@ -309,14 +322,22 @@ impl RawDelayBackpressure {
 
     fn pace(&mut self, bytes: usize, rtt_us: u64, now: Instant) -> Option<Duration> {
         self.update_rate(rtt_us, now);
-        let interval = Duration::from_secs_f64((bytes as f64 * 8.0) / self.rate_bps);
-        let slot = match self.next_send {
-            Some(due) if due > now => due,
-            _ => now,
-        };
-        self.next_send = Some(slot + interval);
-        slot.checked_duration_since(now)
-            .filter(|&wait| wait >= Duration::from_micros(50))
+        let rate_bytes_per_sec = self.rate_bps / 8.0;
+        if let Some(prev) = self.last_pace {
+            let elapsed = now.saturating_duration_since(prev).as_secs_f64();
+            self.credit_bytes =
+                (self.credit_bytes + elapsed * rate_bytes_per_sec).min(Self::MAX_BURST_BYTES);
+        } else {
+            self.credit_bytes = bytes as f64;
+        }
+        self.last_pace = Some(now);
+        self.credit_bytes -= bytes as f64;
+        if self.credit_bytes < 0.0 {
+            let wait = Duration::from_secs_f64((-self.credit_bytes) / rate_bytes_per_sec);
+            (wait >= Self::MIN_SLEEP).then_some(wait)
+        } else {
+            None
+        }
     }
 }
 
@@ -704,6 +725,49 @@ fn raw_delay_backpressure_ramps_and_pulls_back_without_hardcoded_rate() {
     let t_pace = t0 + Duration::from_millis(210);
     assert!(bp.pace(1_200, 80_000, t_pace).is_none());
     assert!(bp.pace(1_200, 80_000, t_pace).is_some());
+    // After observing queuing once, steady-state probing uses gentle +5% instead of +25%.
+    let rate_before = bp.rate_bps;
+    bp.update_rate(80_000, t0 + Duration::from_millis(300));
+    assert!((bp.rate_bps - rate_before * 1.05).abs() < 1.0);
+}
+
+#[test]
+fn raw_delay_backpressure_recovers_timer_overshoot_with_bounded_burst() {
+    let mut bp = RawDelayBackpressure {
+        min_rtt_us: 80_000,
+        rate_bps: 100_000_000.0,
+        probed_queue: true,
+        ..RawDelayBackpressure::default()
+    };
+    let t0 = Instant::now();
+    let mut now = t0;
+    let mut sent_bytes = 0usize;
+    let packet = 1_200usize;
+    // Simulate a 1.2 ms timer wheel overshoot on every sleep over 200 ms.
+    while now.duration_since(t0) < Duration::from_millis(200) {
+        if let Some(wait) = bp.pace(packet, 80_000, now) {
+            assert!(wait >= RawDelayBackpressure::MIN_SLEEP);
+            now += wait.max(Duration::from_micros(1_200));
+        }
+        sent_bytes += packet;
+    }
+    let elapsed_s = now.duration_since(t0).as_secs_f64();
+    let achieved_mbps = (sent_bytes as f64 * 8.0) / elapsed_s / 1e6;
+    assert!(
+        achieved_mbps >= 95.0,
+        "1.2 ms timer overshoot should not starve 100 Mbps pacing, got {achieved_mbps:.2} Mbps"
+    );
+
+    // Long idle credit must stay capped at MAX_BURST_BYTES so resuming cannot flood netem.
+    let after_idle = now + Duration::from_secs(2);
+    let mut burst_bytes = 0usize;
+    while bp.pace(packet, 80_000, after_idle).is_none() {
+        burst_bytes += packet;
+    }
+    assert!(
+        burst_bytes <= RawDelayBackpressure::MAX_BURST_BYTES as usize + packet,
+        "idle burst exceeded cap: {burst_bytes}"
+    );
 }
 
 #[path = "raw_floor.rs"]
