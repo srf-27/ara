@@ -1,9 +1,9 @@
 # Gate 2 阶段交付文档（交接基线）
 
-**交接时间**：2026-12-19 08:08 (UTC+8)  
+**交接时间**：2026-12-19 08:43 (UTC+8)  
 **仓库路径**：Windows `D:\repo-REPO\ara` / WSL2 `/mnt/d/repo-REPO/ara`  
-**当前基线提交**：`b6a18e8` 已推送 `origin/main` 且远端 CI Run `50324755792` **3/3 PASS**（本次文档一致性复审更新随后续提交同步）  
-**当前总状态**：**Gate 2 整体未通过（本机软件、WSL2 隔离与 Windows Wintun 生命周期及文档一致性复审全部 PASS；仅剩跨主机 WAN 与专用物理硬件门禁）**——S2-2 原生 veth 0%/15%/25%/burst 全绿；S2-3B WSL2 隔离 `normal`/`weak`/`independent`/`shared`（选项 A 零放宽门槛）与 KVM `step` 全绿；S2-4 Windows 本机 `ara-platform` 单测、`tun_fixture` 与受控 Wintun 2 代生命周期/实包回环/主动中断全部 PASS；剩余跨主机与物理硬件门禁 S2-2/S2-3A/S2-3B/S2-4。
+**当前基线提交**：`c76dbdd` 已推送 `origin/main` 且远端 CI Run `50415893232` **3/3 PASS**（本次阿里云 KVM `bj1`/`sh1` 10/10 复测归档随后续提交同步）  
+**当前总状态**：**Gate 2 整体未通过（本机软件、WSL2 隔离、两台阿里云 Linux KVM 10/10 与 Windows Wintun 生命周期全部 PASS；仅剩跨主机物理 WAN 与专用物理硬件门禁）**——S2-2 原生 veth 0%/15%/25%/burst 全绿；S2-3B WSL2 与两台阿里云 KVM（`bj1`/`sh1`）全部 5 场景 **10/10 PASS**；S2-4 Windows 单测、`tun_fixture` 与受控 Wintun 2 代生命周期全绿；剩余跨主机物理 WAN（S2-3B / S2-2）与专用硬件门禁（S2-3A 8C/10GbE、S2-4 双机物理 1GbE）。
 
 ---
 
@@ -44,13 +44,14 @@
 
 ---
 
-## 4. S2-3B `independent` 规格物理冲突已裁决并闭环（选项 A，零放宽门槛）
+## 4. S2-3B 选项 A 与两台阿里云 KVM（`bj1`/`sh1`）10/10 全绿闭环
 
-已按**选项 A**完成拓扑校准与 WSL2 隔离复测（`deadline_ns = 20 ms` 与 `≥70%` 改善门槛均未放宽）：
-- `bench/mixed/scenarios.json` 将 `independent` 与对照 `shared` 对称 RTT 调整为 `20 ms / 30 ms`（单向 `10 ms / 15 ms`），`bench/mixed/netns.py` 改为直接读取 `scenarios.json` 延迟，`bench/mixed/test_report.py` 新增物理可达性回归单测（`16/16 OK`）。
-- WSL2 隔离复测原始日志 `docs/benchmarks/raw/g2-wsl-{independent,shared}-20261218-230118.{json,log}` 及 `-report.json`：
-  - `independent`（SHA-256 `7b500bdad9ce9924`）：截止未达 `70 → 3`（**改善 95.71% ≥70% PASS**），有效丢包 `3/360 = 0.83%`（≤1% **PASS**），副本臂 P50/P95/P99 `12.059 / 16.396 / 16.774 ms`，`late = 0`。
-  - `shared`（SHA-256 `62a7a44af7f1b4ac`）：显式熔断抑制 **`180/360` PASS**，副本开销 `29,880 B`。
+已按**选项 A**完成拓扑校准，并在 WSL2 与两台独立阿里云 Linux 4 KVM（`bj1`: `101.200.174.132`，`sh1`: `114.55.224.84`，均为 2 vCPU Intel Xeon Platinum / `6.6.102-5.3.1.alnx4.x86_64`，静态 `x86_64-unknown-linux-musl` 二进制）完成全量复测（`deadline_ns = 20 ms` 与 `≥70%` 改善门槛零放宽）：
+- WSL2（`20261218-230118`）：`independent` 70→3（**95.71% PASS**，有效丢包 `0.83%`）；`shared` 熔断抑制 **180/360 PASS**。
+- 两台阿里云 KVM（`20261219-083527`，原始文件 `g2-{bj1,sh1}-{normal,weak,independent,shared,step}-20261219-083527.*`）：
+  - `bj1`：`normal` −0.225/−0.176 ms（文件 99.99%）、`weak` **+0.630/+0.191 ms**（文件 116.00%）、`independent` 70→1（**98.57% PASS**，有效丢包 **0.28%**，`late=0`）、`shared` 熔断 **180/360 PASS**、`step` **56.873 ms PASS**。
+  - `sh1`：`normal` −0.381/−0.578 ms（文件 99.43%）、`weak` **−0.140/+0.743 ms**（文件 98.05%）、`independent` 65→2（**96.92% PASS**，有效丢包 **0.56%**，`late=0`）、`shared` 熔断 **180/360 PASS**、`step` **52.937 ms PASS**。
+- 同期两城公网双向基线（`g2-vps-env-20261219-081532.log`）：`bj1 ↔ sh1` 10/10、0% 丢包、平均 RTT **`39.295 / 39.329 ms`**（mdev 0.116 / 0.040 ms）。
 
 ---
 
