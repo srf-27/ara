@@ -264,6 +264,7 @@ struct RawDelayBackpressure {
     rate_bps: f64,
     probed_queue: bool,
     credit_bytes: f64,
+    window_bytes: u64,
     last_pace: Option<Instant>,
     last_adjust: Option<Instant>,
 }
@@ -276,6 +277,7 @@ impl Default for RawDelayBackpressure {
             rate_bps: 16_000_000.0,
             probed_queue: false,
             credit_bytes: 0.0,
+            window_bytes: 0,
             last_pace: None,
             last_adjust: None,
         }
@@ -283,20 +285,31 @@ impl Default for RawDelayBackpressure {
 }
 
 impl RawDelayBackpressure {
-    // Cap accumulated credit to ~13 MTU frames (1.3 ms at 100 Mbps): recovers 1 ms KVM/Tokio
-    // timer wheel overshoot without allowing large qdisc bursts into netem limit=1000.
-    const MAX_BURST_BYTES: f64 = 16_384.0;
+    // Cap accumulated credit to ~20 MTU frames (2.0 ms at 100 Mbps, 2% of netem limit=1000):
+    // recovers 1-2 ms KVM/Tokio timer wheel overshoot without risking qdisc tail drops.
+    const MAX_BURST_BYTES: f64 = 24_576.0;
     const MIN_SLEEP: Duration = Duration::from_micros(50);
 
     fn update_rate(&mut self, rtt_us: u64, now: Instant) {
         if rtt_us == 0 {
             return;
         }
-        if let Some(prev) = self.last_adjust
-            && now.duration_since(prev) < Duration::from_millis(100)
-        {
-            return;
-        }
+        let elapsed_s = match self.last_adjust {
+            Some(prev) => {
+                let dt = now.duration_since(prev);
+                if dt < Duration::from_millis(100) {
+                    return;
+                }
+                Some(dt.as_secs_f64())
+            }
+            None => None,
+        };
+        // Anchor rate growth and pullback to actual paced throughput so an app/cwnd-limited
+        // inner TCP slow start cannot run rate_bps up to 2 Gbps before any queue forms.
+        let observed_bps = elapsed_s.and_then(|dt| {
+            (self.window_bytes > 0 && dt > 0.0).then_some((self.window_bytes as f64 * 8.0) / dt)
+        });
+        self.window_bytes = 0;
         self.last_adjust = Some(now);
         self.min_rtt_us = if self.min_rtt_us == 0 {
             rtt_us
@@ -309,18 +322,41 @@ impl RawDelayBackpressure {
         let next = if rtt_us <= half_target {
             // Fast startup ramp before first queue signal; gentle +5% probing in steady state
             // so we do not periodically overshoot +25% into netem limit=1000.
+            // Keep the anti-runaway ceiling at 1.25x observed_bps (not 1.05x) so steady-state
+            // timer/TCP jitter (~5%) cannot trap rate_bps below link capacity when queue is empty.
             let gain = if self.probed_queue { 1.05 } else { 1.25 };
-            self.rate_bps * gain
+            let grown = self.rate_bps * gain;
+            match observed_bps {
+                Some(obs) => grown.min((obs * 1.25).max(16_000_000.0)),
+                None => grown,
+            }
         } else if rtt_us <= target_rtt {
-            self.rate_bps * 1.015
+            let grown = self.rate_bps * 1.015;
+            match observed_bps {
+                Some(obs) => grown.min((obs * 1.25).max(16_000_000.0)),
+                None => grown,
+            }
         } else {
             self.probed_queue = true;
-            self.rate_bps * (target_rtt as f64 / rtt_us as f64)
+            let base = match observed_bps {
+                Some(obs) => self.rate_bps.min(obs.max(4_000_000.0)),
+                None => self.rate_bps,
+            };
+            let ratio = target_rtt as f64 / rtt_us as f64;
+            // Mild queue excess (target_q..2*target_q) trims gently so raw mode stays above 85 Mbps
+            // (~87.3 Mbps wire ceiling) while draining; larger excursions keep full proportional pullback.
+            let factor = if rtt_us <= target_rtt.saturating_add(target_q) {
+                ratio.max(0.975)
+            } else {
+                ratio
+            };
+            base * factor
         };
         self.rate_bps = next.clamp(4_000_000.0, 2_000_000_000.0);
     }
 
     fn pace(&mut self, bytes: usize, rtt_us: u64, now: Instant) -> Option<Duration> {
+        self.window_bytes = self.window_bytes.saturating_add(bytes as u64);
         self.update_rate(rtt_us, now);
         let rate_bytes_per_sec = self.rate_bps / 8.0;
         if let Some(prev) = self.last_pace {
@@ -767,6 +803,32 @@ fn raw_delay_backpressure_recovers_timer_overshoot_with_bounded_burst() {
     assert!(
         burst_bytes <= RawDelayBackpressure::MAX_BURST_BYTES as usize + packet,
         "idle burst exceeded cap: {burst_bytes}"
+    );
+}
+
+#[test]
+fn raw_delay_backpressure_does_not_run_away_when_app_limited() {
+    let mut bp = RawDelayBackpressure::default();
+    let t0 = Instant::now();
+    // Simulate 4 seconds of app/cwnd-limited sending at ~20 Mbps (250 KB per 100 ms).
+    for step in 0..40u64 {
+        let now = t0 + Duration::from_millis(step * 100);
+        bp.pace(250_000, 80_000, now);
+    }
+    assert!(
+        bp.rate_bps <= 30_000_000.0,
+        "app-limited startup must not run rate_bps away, got {:.2} Mbps",
+        bp.rate_bps / 1e6
+    );
+
+    // When queuing appears at ~100 Mbps (1.25 MB per 100 ms) with RTT=100 ms (> 90 ms target),
+    // pullback must anchor to observed throughput and drop below 95 Mbps in one tick.
+    bp.rate_bps = 150_000_000.0;
+    bp.pace(1_250_000, 100_000, t0 + Duration::from_millis(4_100));
+    assert!(
+        bp.rate_bps <= 95_000_000.0,
+        "pullback should anchor to observed rate, got {:.2} Mbps",
+        bp.rate_bps / 1e6
     );
 }
 
