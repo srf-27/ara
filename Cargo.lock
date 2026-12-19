@@ -209,12 +209,14 @@ name = "ara-identity"
 version = "0.1.0"
 dependencies = [
  "ara-proto",
+ "blake3",
  "bytes",
  "ed25519-dalek",
  "hmac",
  "rcgen",
  "rustls",
  "sha2",
+ "subtle",
 ]
 
 [[package]]

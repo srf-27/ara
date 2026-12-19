@@ -1,5 +1,6 @@
 use ara_identity::{
-    RelaySigner, ReplayWindow, hmac_sha256_128, sign_relay, verify_hmac_sha256_128,
+    RelaySigner, ReplayWindow, blake3_keyed_128, hmac_sha256_128, sign_relay,
+    verify_blake3_keyed_128, verify_hmac_sha256_128,
 };
 use ara_proto::ErrorCode;
 
@@ -34,6 +35,32 @@ fn rfc4231_case_5_and_wrong_tag_lengths() {
 }
 
 #[test]
+fn blake3_keyed_128_and_wrong_tag_lengths() {
+    let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+    let data: &[&[u8]] = &[b"Test With Truncation"];
+    let tag = blake3_keyed_128(&key, data);
+    verify_blake3_keyed_128(&key, data, &tag).unwrap();
+    for len in 0..16 {
+        assert_eq!(
+            verify_blake3_keyed_128(&key, data, &tag[..len]),
+            Err(ErrorCode::InvalidLength)
+        );
+    }
+    assert_eq!(
+        verify_blake3_keyed_128(&key, data, &[0; 17]),
+        Err(ErrorCode::InvalidLength)
+    );
+    assert_eq!(
+        verify_blake3_keyed_128(&key, data, &[0; 32]),
+        Err(ErrorCode::InvalidLength)
+    );
+    assert_eq!(
+        verify_blake3_keyed_128(&key, &[b"modified"], &tag),
+        Err(ErrorCode::Unauthenticated)
+    );
+}
+
+#[test]
 fn relay_mac_covers_prefix_and_payload_before_window_changes() {
     let key = std::array::from_fn(|i| i as u8);
     let payload = [0xde, 0xad, 0xbe, 0xef];
@@ -44,14 +71,14 @@ fn relay_mac_covers_prefix_and_payload_before_window_changes() {
         let signed = signer.sign(counter, &payload);
         assert_eq!(
             signed.auth_tag,
-            hmac_sha256_128(&key, &[&signed.prefix(), &payload])
+            blake3_keyed_128(&key, &[&signed.prefix(), &payload])
         );
     }
     assert_eq!(
         header.auth_tag,
         [
-            0xd8, 0xfa, 0xd0, 0xc3, 0xe2, 0xd9, 0x76, 0xc7, 0xa1, 0x67, 0xb8, 0x83, 0x50, 0xbd,
-            0x1e, 0x7e
+            0x8b, 0xd5, 0xcd, 0xe5, 0x9d, 0x86, 0x26, 0xf6, 0xae, 0x19, 0x31, 0x30, 0x87, 0x74,
+            0x92, 0x18
         ]
     );
     let mut window = ReplayWindow::new(route, key);
