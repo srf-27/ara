@@ -7,6 +7,7 @@ use ara_proto::PacketBuffer;
 use ipnet::IpNet;
 use std::time::{Duration, Instant};
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     io::{self, ErrorKind},
     net::Ipv4Addr,
@@ -15,6 +16,10 @@ use std::{
         atomic::{AtomicU16, Ordering},
     },
 };
+
+thread_local! {
+    static RECV_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 use tokio::sync::broadcast;
 use tun_rs::{DeviceBuilder, InterruptEvent, Layer, SyncDevice};
 
@@ -213,7 +218,12 @@ impl OsTunDevice {
         {
             self.inner.try_recv(scratch)
         }
-        #[cfg(not(target_os = "windows"))]
+        // open() sets O_NONBLOCK on Unix, so a direct recv() avoids a redundant poll() per drained packet.
+        #[cfg(unix)]
+        {
+            self.inner.recv(scratch)
+        }
+        #[cfg(not(any(target_os = "windows", unix)))]
         {
             match self
                 .inner
@@ -288,30 +298,39 @@ impl OsTunDevice {
             return Err(ErrorKind::Interrupted.into());
         }
 
-        let mut scratch = vec![0u8; usize::from(u16::MAX)];
-        let first_len = self.finish_read(self.inner.recv_intr_timeout(
-            &mut scratch,
-            &self.interrupt,
-            timeout,
-        ))?;
-        // The drain budget excludes the interruptible wait for the first packet.
-        let start = Instant::now();
-        packets[0] = PacketBuffer::copy_from_slice(&scratch[..first_len]);
-        let mut count = 1;
-
-        while count < packets.len() && batch_bench::may_drain(count, start.elapsed()) {
-            if self.interrupt.is_trigger() {
-                break;
+        RECV_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            if scratch.len() < usize::from(u16::MAX) {
+                scratch.resize(usize::from(u16::MAX), 0);
             }
-            match self.finish_read(self.try_recv_nonblocking(&mut scratch)) {
-                Err(_) => break,
-                Ok(len) => {
-                    packets[count] = PacketBuffer::copy_from_slice(&scratch[..len]);
-                    count += 1;
+            // Fast path: grab an already-queued packet with a single non-blocking read before polling.
+            let first_raw = match self.try_recv_nonblocking(&mut scratch) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    self.inner
+                        .recv_intr_timeout(&mut scratch, &self.interrupt, timeout)
+                }
+                other => other,
+            };
+            let first_len = self.finish_read(first_raw)?;
+            // The drain budget excludes the interruptible wait for the first packet.
+            let start = Instant::now();
+            packets[0] = PacketBuffer::copy_from_slice(&scratch[..first_len]);
+            let mut count = 1;
+
+            while count < packets.len() && batch_bench::may_drain(count, start.elapsed()) {
+                if self.interrupt.is_trigger() {
+                    break;
+                }
+                match self.finish_read(self.try_recv_nonblocking(&mut scratch)) {
+                    Err(_) => break,
+                    Ok(len) => {
+                        packets[count] = PacketBuffer::copy_from_slice(&scratch[..len]);
+                        count += 1;
+                    }
                 }
             }
-        }
-        Ok(count)
+            Ok(count)
+        })
     }
 }
 

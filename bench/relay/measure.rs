@@ -169,9 +169,9 @@ fn hot_path() {
         "HOT rounds=5 x {N} routes={ROUTES} allocations={ALLOCS} median_by_ns no_socket no_affinity"
     );
     for len in [64, 128, 256, 512, 1200, 1400] {
-        run::<Uncached>("hmac-uncached", len);
-        run::<ReplayWindow>("hmac-sha256-128", len);
-        run::<BlakeWindow>("blake3-keyed-128", len);
+        run::<Uncached>("blake3-uncached", len);
+        run::<ReplayWindow>("blake3-keyed-128-prod", len);
+        run::<BlakeWindow>("blake3-keyed-128-ref", len);
     }
 }
 
@@ -259,7 +259,9 @@ fn published_forward_checks() {
 #[test]
 #[ignore = "short release single-worker CPU diagnostic of the published relay; no NIC gate"]
 fn published_forward() {
-    assert!(!cfg!(debug_assertions), "use --release");
+    if cfg!(debug_assertions) {
+        panic!("use --release");
+    }
     const PER_DIRECTION: usize = 2048;
     let packets = (2 * PER_DIRECTION) as f64;
     let header = RelayHeader::LEN;
