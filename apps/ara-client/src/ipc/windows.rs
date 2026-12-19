@@ -1,0 +1,794 @@
+//! Read-only Windows Named Pipe client and server for Contract 7 GetSnapshot.
+//! Enforces PIPE_REJECT_REMOTE_CLIENTS, a protected current-user-only DACL,
+//! SECURITY_IDENTIFICATION QoS, and kernel PID + Token SID verification.
+use ara_proto::{
+    ErrorCode, VERSION,
+    ipc::{Body, Command, Envelope, MAX_REQUEST_LEN, MAX_RESPONSE_LEN, Request, Snapshot},
+};
+use prost::Message;
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    ffi::c_void,
+    io,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
+    ptr,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions},
+    time::{sleep, timeout},
+};
+
+const TIMEOUT: Duration = Duration::from_secs(3);
+const REQUEST_IDS_PER_LAUNCH: usize = 4096;
+const PIPE_PREFIX: &str = r"\\.\pipe\ara-";
+
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const TOKEN_QUERY: u32 = 0x0008;
+const TOKEN_USER_CLASS: u32 = 1;
+const TOKEN_INTEGRITY_LEVEL_CLASS: u32 = 25;
+const TOKEN_APPCONTAINER_SID_CLASS: u32 = 31;
+const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+const ERROR_PIPE_BUSY: i32 = 231;
+const WAIT_TIMEOUT: u32 = 0x0000_0102;
+const SDDL_REVISION_1: u32 = 1;
+const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+#[repr(C)]
+struct SidAndAttributes {
+    sid: *mut c_void,
+    attributes: u32,
+}
+
+#[repr(C)]
+struct TokenUser {
+    user: SidAndAttributes,
+}
+
+#[repr(C)]
+struct SecurityAttributes {
+    length: u32,
+    security_descriptor: *mut c_void,
+    inherit_handle: i32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> RawHandle;
+    fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> RawHandle;
+    fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
+    fn GetNamedPipeClientProcessId(pipe: RawHandle, client_process_id: *mut u32) -> i32;
+    fn GetNamedPipeServerProcessId(pipe: RawHandle, server_process_id: *mut u32) -> i32;
+    fn LocalFree(mem: *mut c_void) -> *mut c_void;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn OpenProcessToken(
+        process_handle: RawHandle,
+        desired_access: u32,
+        token_handle: *mut RawHandle,
+    ) -> i32;
+    fn GetTokenInformation(
+        token_handle: RawHandle,
+        token_information_class: u32,
+        token_information: *mut c_void,
+        token_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+    fn EqualSid(sid1: *const c_void, sid2: *const c_void) -> i32;
+    fn ConvertSidToStringSidW(sid: *const c_void, string_sid: *mut *mut u16) -> i32;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_security_descriptor: *const u16,
+        string_sd_revision: u32,
+        security_descriptor: *mut *mut c_void,
+        security_descriptor_size: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, buffer_len: u32, flags: u32)
+    -> i32;
+}
+
+struct LocalAllocGuard(*mut c_void);
+
+impl Drop for LocalAllocGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: pointer was allocated by Win32 LocalAlloc (Convert* APIs).
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+}
+
+struct UserSidBuffer {
+    // Word-aligned storage so casting to TokenUser is always properly aligned.
+    storage: Vec<usize>,
+}
+
+impl UserSidBuffer {
+    fn sid_ptr(&self) -> *const c_void {
+        // SAFETY: storage was populated by GetTokenInformation(TokenUser).
+        let token_user = unsafe { &*(self.storage.as_ptr().cast::<TokenUser>()) };
+        token_user.user.sid.cast_const()
+    }
+
+    fn equals(&self, other: &Self) -> bool {
+        // SAFETY: both pointers reference valid SIDs owned by live UserSidBuffers.
+        unsafe { EqualSid(self.sid_ptr(), other.sid_ptr()) != 0 }
+    }
+
+    fn to_sddl_string(&self) -> io::Result<String> {
+        let mut wide_ptr: *mut u16 = ptr::null_mut();
+        // SAFETY: sid_ptr is valid; wide_ptr receives a LocalAlloc UTF-16 NUL-terminated string.
+        if unsafe { ConvertSidToStringSidW(self.sid_ptr(), &mut wide_ptr) } == 0
+            || wide_ptr.is_null()
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let _guard = LocalAllocGuard(wide_ptr.cast());
+        let mut len = 0usize;
+        // SAFETY: ConvertSidToStringSidW guarantees NUL termination.
+        while unsafe { *wide_ptr.add(len) } != 0 {
+            len += 1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(wide_ptr, len) };
+        String::from_utf16(slice).map_err(|_| invalid("non-UTF16 Windows user SID"))
+    }
+}
+
+fn deny(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, reason)
+}
+
+fn invalid(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+fn validate_pipe_name(pipe_name: &str) -> io::Result<()> {
+    if !pipe_name.starts_with(PIPE_PREFIX)
+        || pipe_name.len() <= PIPE_PREFIX.len()
+        || pipe_name[PIPE_PREFIX.len()..]
+            .bytes()
+            .any(|b| !matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_'))
+    {
+        return Err(deny("untrusted Ara Windows named pipe path"));
+    }
+    Ok(())
+}
+
+fn process_user_sid(process: RawHandle) -> io::Result<UserSidBuffer> {
+    let mut raw_token: RawHandle = ptr::null_mut();
+    // SAFETY: process is a valid handle with PROCESS_QUERY_LIMITED_INFORMATION.
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw_token) } == 0 || raw_token.is_null()
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: OpenProcessToken returned a fresh owned handle.
+    let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
+
+    let mut needed = 0u32;
+    // SAFETY: probing required buffer size with null buffer and zero length.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TOKEN_USER_CLASS,
+            ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    if ok != 0 || needed < std::mem::size_of::<TokenUser>() as u32 {
+        return Err(invalid("unexpected TokenUser buffer size"));
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER) {
+        return Err(err);
+    }
+
+    let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut storage = vec![0usize; words];
+    let byte_len = (words * std::mem::size_of::<usize>()) as u32;
+    let mut actual = 0u32;
+    // SAFETY: storage is aligned for TokenUser and has at least `needed` bytes.
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TOKEN_USER_CLASS,
+            storage.as_mut_ptr().cast(),
+            byte_len,
+            &mut actual,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let buf = UserSidBuffer { storage };
+    if buf.sid_ptr().is_null() {
+        return Err(invalid("missing Windows user SID in process token"));
+    }
+    Ok(buf)
+}
+
+fn current_user_sid() -> io::Result<UserSidBuffer> {
+    // SAFETY: GetCurrentProcess returns the current process pseudo-handle.
+    process_user_sid(unsafe { GetCurrentProcess() })
+}
+
+fn current_integrity_sid_string() -> io::Result<String> {
+    let mut raw_token: RawHandle = ptr::null_mut();
+    // SAFETY: GetCurrentProcess returns the current process pseudo-handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0
+        || raw_token.is_null()
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: OpenProcessToken returned a fresh owned handle.
+    let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
+
+    let mut needed = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TOKEN_INTEGRITY_LEVEL_CLASS,
+            ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    if ok != 0 || needed < std::mem::size_of::<TokenUser>() as u32 {
+        return Err(invalid("unexpected TokenIntegrityLevel buffer size"));
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER) {
+        return Err(err);
+    }
+
+    let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut storage = vec![0usize; words];
+    let byte_len = (words * std::mem::size_of::<usize>()) as u32;
+    let mut actual = 0u32;
+    // TOKEN_MANDATORY_LABEL has the exact same layout as TokenUser (one SID_AND_ATTRIBUTES).
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TOKEN_INTEGRITY_LEVEL_CLASS,
+            storage.as_mut_ptr().cast(),
+            byte_len,
+            &mut actual,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let buf = UserSidBuffer { storage };
+    if buf.sid_ptr().is_null() {
+        return Err(invalid("missing Windows integrity level SID"));
+    }
+    buf.to_sddl_string()
+}
+
+fn current_appcontainer_sid_string() -> io::Result<Option<String>> {
+    let mut raw_token: RawHandle = ptr::null_mut();
+    // SAFETY: GetCurrentProcess returns the current process pseudo-handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0
+        || raw_token.is_null()
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: OpenProcessToken returned a fresh owned handle.
+    let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
+
+    let mut needed = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TOKEN_APPCONTAINER_SID_CLASS,
+            ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    if ok != 0 || needed < std::mem::size_of::<*mut c_void>() as u32 {
+        return Ok(None);
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER) {
+        return Err(err);
+    }
+
+    let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut storage = vec![0usize; words];
+    let byte_len = (words * std::mem::size_of::<usize>()) as u32;
+    let mut actual = 0u32;
+    // TOKEN_APPCONTAINER_INFORMATION is a single PSID field at offset 0.
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TOKEN_APPCONTAINER_SID_CLASS,
+            storage.as_mut_ptr().cast(),
+            byte_len,
+            &mut actual,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let sid_ptr = unsafe { *(storage.as_ptr().cast::<*const c_void>()) };
+    if sid_ptr.is_null() {
+        return Ok(None);
+    }
+    let mut wide_ptr: *mut u16 = ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(sid_ptr, &mut wide_ptr) } == 0 || wide_ptr.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let _guard = LocalAllocGuard(wide_ptr.cast());
+    let mut len = 0usize;
+    while unsafe { *wide_ptr.add(len) } != 0 {
+        len += 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(wide_ptr, len) };
+    let sid = String::from_utf16(slice).map_err(|_| invalid("non-UTF16 AppContainer SID"))?;
+    Ok(Some(sid))
+}
+
+fn open_pinned_process(pid: u32) -> io::Result<OwnedHandle> {
+    if pid == 0 {
+        return Err(deny("a positive trusted Windows PID is required"));
+    }
+    // SAFETY: OpenProcess returns a fresh owned handle or null on failure.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+fn require_live(process: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: process is an owned handle opened with SYNCHRONIZE.
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } {
+        WAIT_TIMEOUT => Ok(()),
+        0 => Err(deny("trusted process is no longer live")),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+fn require_same_user_process(
+    process: &OwnedHandle,
+    expected_sid: &UserSidBuffer,
+) -> io::Result<()> {
+    require_live(process)?;
+    let peer_sid = process_user_sid(process.as_raw_handle())?;
+    if !peer_sid.equals(expected_sid) {
+        return Err(deny("peer process token SID does not match current user"));
+    }
+    Ok(())
+}
+
+/// Returns the per-user local Windows Named Pipe path bound to the caller's token SID.
+pub fn pipe_name_for_current_user() -> io::Result<String> {
+    let sid = current_user_sid()?.to_sddl_string()?;
+    let path = format!(r"\\.\pipe\ara-control-{sid}");
+    validate_pipe_name(&path)?;
+    Ok(path)
+}
+
+fn request_id() -> io::Result<u64> {
+    let mut bytes = [0u8; 8];
+    // SAFETY: buffer is writable for bytes.len(); system-preferred RNG needs no handle.
+    let status = unsafe {
+        BCryptGenRandom(
+            ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::other(format!(
+            "BCryptGenRandom failed with NTSTATUS 0x{:08x}",
+            status as u32
+        )));
+    }
+    Ok(u64::from_ne_bytes(bytes).max(1))
+}
+
+fn create_user_only_pipe_instance(
+    pipe_name: &str,
+    user_sid: &str,
+    appcontainer_sid: Option<&str>,
+    integrity_sid: &str,
+    first: bool,
+) -> io::Result<NamedPipeServer> {
+    validate_pipe_name(pipe_name)?;
+    // Protected DACL: inherit nothing, grant GENERIC_ALL exclusively to the current user SID
+    // (plus the server's own AppContainer package SID when running inside an AppContainer).
+    // Mandatory Label matches the server's own integrity level (NO_WRITE_UP).
+    let sddl = match appcontainer_sid {
+        Some(pkg_sid) => {
+            format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;{pkg_sid})S:(ML;;NW;;;{integrity_sid})")
+        }
+        None => format!("D:P(A;;GA;;;{user_sid})S:(ML;;NW;;;{integrity_sid})"),
+    };
+    let mut sddl_wide: Vec<u16> = sddl.encode_utf16().collect();
+    sddl_wide.push(0);
+
+    let mut sd: *mut c_void = ptr::null_mut();
+    // SAFETY: sddl_wide is NUL-terminated UTF-16; sd receives a LocalAlloc descriptor.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            ptr::null_mut(),
+        )
+    } == 0
+        || sd.is_null()
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let _sd_guard = LocalAllocGuard(sd);
+
+    let mut sa = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        security_descriptor: sd,
+        inherit_handle: 0,
+    };
+
+    let mut opts = ServerOptions::new();
+    opts.first_pipe_instance(first)
+        .reject_remote_clients(true)
+        .in_buffer_size((MAX_REQUEST_LEN + 4) as u32)
+        .out_buffer_size((MAX_RESPONSE_LEN + 4) as u32);
+
+    // SAFETY: sa points to a valid SecurityAttributes and live SECURITY_DESCRIPTOR for the call.
+    unsafe {
+        opts.create_with_security_attributes_raw(
+            pipe_name,
+            (&mut sa as *mut SecurityAttributes).cast(),
+        )
+    }
+}
+
+fn verify_server_pid(pipe: &NamedPipeClient, expected_pid: u32) -> io::Result<()> {
+    let mut server_pid = 0u32;
+    // SAFETY: pipe is a valid connected NamedPipeClient handle.
+    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server_pid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if server_pid != expected_pid {
+        return Err(deny(
+            "Ara named pipe server PID does not match the trusted daemon",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_client_peer(
+    pipe: &NamedPipeServer,
+    expected_sid: &UserSidBuffer,
+    allowed_client: Option<(u32, &OwnedHandle)>,
+) -> io::Result<u32> {
+    let mut client_pid = 0u32;
+    // SAFETY: pipe is a valid connected NamedPipeServer handle.
+    if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut client_pid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if client_pid == 0 {
+        return Err(deny("named pipe client PID is missing"));
+    }
+    if let Some((expected_pid, pinned_client)) = allowed_client {
+        if client_pid != expected_pid {
+            return Err(deny("named pipe client PID is not authorized"));
+        }
+        require_live(pinned_client)?;
+    }
+    let client_proc = open_pinned_process(client_pid)?;
+    require_same_user_process(&client_proc, expected_sid)?;
+    Ok(client_pid)
+}
+
+/// A lifetime-pinned same-user Windows daemon. The expected PID must come from a
+/// trusted launcher, not from the pipe or a user-writable file.
+pub struct SnapshotClient {
+    expected_pid: u32,
+    pipe_name: String,
+    user_sid: UserSidBuffer,
+    daemon: OwnedHandle,
+}
+
+impl SnapshotClient {
+    /// Pin the target daemon process on the standard per-user Windows named pipe.
+    pub fn pin(expected_pid: u32) -> io::Result<Self> {
+        let pipe_name = pipe_name_for_current_user()?;
+        Self::pin_on_pipe(expected_pid, pipe_name)
+    }
+
+    /// Pin the target daemon process on an explicit validated `\\.\pipe\ara-*` path.
+    pub fn pin_on_pipe(expected_pid: u32, pipe_name: String) -> io::Result<Self> {
+        validate_pipe_name(&pipe_name)?;
+        let user_sid = current_user_sid()?;
+        let daemon = open_pinned_process(expected_pid)?;
+        require_same_user_process(&daemon, &user_sid)?;
+        Ok(Self {
+            expected_pid,
+            pipe_name,
+            user_sid,
+            daemon,
+        })
+    }
+
+    pub async fn snapshot(&self) -> io::Result<Snapshot> {
+        timeout(TIMEOUT, query(self))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Ara snapshot deadline elapsed"))?
+    }
+}
+
+/// One-shot CLI helper. Long-lived callers keep a SnapshotClient from startup.
+pub async fn get_snapshot(expected_pid: u32) -> io::Result<Snapshot> {
+    SnapshotClient::pin(expected_pid)?.snapshot().await
+}
+
+async fn connect_verified(client: &SnapshotClient) -> io::Result<NamedPipeClient> {
+    require_same_user_process(&client.daemon, &client.user_sid)?;
+    let pipe = loop {
+        match ClientOptions::new()
+            .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+            .open(&client.pipe_name)
+        {
+            Ok(pipe) => break pipe,
+            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                require_live(&client.daemon)?;
+                sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    verify_server_pid(&pipe, client.expected_pid)?;
+    require_live(&client.daemon)?;
+    Ok(pipe)
+}
+
+async fn send_command(
+    client: &SnapshotClient,
+    request_id: u64,
+    command: Command,
+) -> io::Result<(u64, Body)> {
+    let mut pipe = connect_verified(client).await?;
+    let request = Envelope {
+        version: u32::from(VERSION),
+        request_id,
+        body: Some(Body::Request(Request {
+            command: Some(command),
+        })),
+    }
+    .encode_to_vec();
+    pipe.write_u32(request.len() as u32).await?;
+    pipe.write_all(&request).await?;
+    pipe.flush().await?;
+
+    let size = pipe.read_u32().await? as usize;
+    if !(1..=MAX_RESPONSE_LEN).contains(&size) {
+        return Err(invalid("invalid Ara snapshot response length"));
+    }
+    let mut frame = vec![0; size];
+    pipe.read_exact(&mut frame).await?;
+    let (id, response) =
+        Envelope::decode_response(&frame).map_err(|_| invalid("invalid Ara snapshot response"))?;
+    if id != request_id {
+        return Err(invalid("Ara snapshot response ID mismatch"));
+    }
+    require_live(&client.daemon)?;
+    Ok((id, response))
+}
+
+async fn query(client: &SnapshotClient) -> io::Result<Snapshot> {
+    let id = request_id()?;
+    let (_, response) = send_command(client, id, Command::GetSnapshot(())).await?;
+    match response {
+        Body::Snapshot(snapshot) => Ok(snapshot),
+        Body::Error(code) => {
+            let code = ErrorCode::try_from(code).map_err(|_| invalid("unknown Ara error"))?;
+            Err(io::Error::other(format!(
+                "Ara daemon rejected GetSnapshot: {code:?}"
+            )))
+        }
+        _ => Err(invalid("unexpected response to GetSnapshot")),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RequestRecord {
+    Snapshot(u64),
+    Denied,
+}
+
+/// Bounded per-launch C7 read-only snapshot state (up to 4096 distinct request IDs).
+#[derive(Default)]
+pub struct IdleSnapshotState {
+    issued: u64,
+    requests: HashMap<u64, RequestRecord>,
+}
+
+impl IdleSnapshotState {
+    pub fn handle(&mut self, id: u64, command: Command) -> Body {
+        let get_snapshot = matches!(command, Command::GetSnapshot(()));
+        let full = self.requests.len() >= REQUEST_IDS_PER_LAUNCH;
+        let record = match self.requests.entry(id) {
+            Entry::Occupied(prior) => *prior.get(),
+            // Fail closed rather than evict an old ID and accept it as fresh.
+            Entry::Vacant(_) if full => return Body::Error(ErrorCode::Busy as i32),
+            Entry::Vacant(next) => {
+                let record = if get_snapshot {
+                    self.issued += 1;
+                    RequestRecord::Snapshot(self.issued)
+                } else {
+                    RequestRecord::Denied
+                };
+                next.insert(record);
+                record
+            }
+        };
+        match (record, get_snapshot) {
+            (RequestRecord::Snapshot(sequence), true) => Body::Snapshot(Snapshot {
+                sequence,
+                ..Snapshot::default()
+            }),
+            (RequestRecord::Denied, false) => Body::Error(ErrorCode::Forbidden as i32),
+            _ => Body::Error(ErrorCode::Replay as i32),
+        }
+    }
+}
+
+/// Local-only Windows Named Pipe server serving C7 GetSnapshot with exact DACL and peer checks.
+pub struct ReadonlyPipeServer {
+    pipe_name: String,
+    user_sid: UserSidBuffer,
+    user_sid_string: String,
+    appcontainer_sid_string: Option<String>,
+    integrity_sid_string: String,
+    allowed_client: Option<(u32, OwnedHandle)>,
+    next_instance: Option<NamedPipeServer>,
+    state: IdleSnapshotState,
+}
+
+impl ReadonlyPipeServer {
+    /// Bind exclusively (`first_pipe_instance = true`) on a validated `\\.\pipe\ara-*` path.
+    pub fn bind(pipe_name: String, allowed_client_pid: Option<u32>) -> io::Result<Self> {
+        validate_pipe_name(&pipe_name)?;
+        let user_sid = current_user_sid()?;
+        let user_sid_string = user_sid.to_sddl_string()?;
+        let appcontainer_sid_string = current_appcontainer_sid_string()?;
+        let integrity_sid_string = current_integrity_sid_string()?;
+        let allowed_client = match allowed_client_pid {
+            Some(pid) => {
+                let handle = open_pinned_process(pid)?;
+                require_same_user_process(&handle, &user_sid)?;
+                Some((pid, handle))
+            }
+            None => None,
+        };
+        let first = create_user_only_pipe_instance(
+            &pipe_name,
+            &user_sid_string,
+            appcontainer_sid_string.as_deref(),
+            &integrity_sid_string,
+            true,
+        )?;
+        Ok(Self {
+            pipe_name,
+            user_sid,
+            user_sid_string,
+            appcontainer_sid_string,
+            integrity_sid_string,
+            allowed_client,
+            next_instance: Some(first),
+            state: IdleSnapshotState::default(),
+        })
+    }
+
+    pub fn pipe_name(&self) -> &str {
+        &self.pipe_name
+    }
+
+    /// Expose the raw handle of the active listening instance for security inspection in tests.
+    pub fn listener_raw_handle(&self) -> Option<RawHandle> {
+        self.next_instance.as_ref().map(AsRawHandle::as_raw_handle)
+    }
+
+    /// Accept and handle one connection, immediately creating the next listening instance.
+    pub async fn accept_one(&mut self) -> io::Result<()> {
+        let mut connected = self
+            .next_instance
+            .take()
+            .ok_or_else(|| io::Error::other("pipe server has no active instance"))?;
+        connected.connect().await?;
+        // Keep the pipe name continuously available while serving this client.
+        self.next_instance = Some(create_user_only_pipe_instance(
+            &self.pipe_name,
+            &self.user_sid_string,
+            self.appcontainer_sid_string.as_deref(),
+            &self.integrity_sid_string,
+            false,
+        )?);
+
+        let allowed = self
+            .allowed_client
+            .as_ref()
+            .map(|(pid, handle)| (*pid, handle));
+        if verify_client_peer(&connected, &self.user_sid, allowed).is_ok() {
+            let _ = timeout(TIMEOUT, one_request(&mut connected, &mut self.state)).await;
+        }
+        let _ = connected.disconnect();
+        Ok(())
+    }
+}
+
+async fn one_request(pipe: &mut NamedPipeServer, state: &mut IdleSnapshotState) -> io::Result<()> {
+    let size = pipe.read_u32().await? as usize;
+    if !(1..=MAX_REQUEST_LEN).contains(&size) {
+        return Err(invalid("invalid Ara request length"));
+    }
+    let mut frame = vec![0; size];
+    pipe.read_exact(&mut frame).await?;
+    let (request_id, command) = Envelope::decode_request(&frame)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let response = Envelope {
+        version: u32::from(VERSION),
+        request_id,
+        body: Some(state.handle(request_id, command)),
+    }
+    .encode_to_vec();
+    pipe.write_u32(response.len() as u32).await?;
+    pipe.write_all(&response).await?;
+    pipe.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_remote_or_non_ara_pipe_paths() {
+        assert!(validate_pipe_name(r"\\.\pipe\ara-control-S-1-5-21-1").is_ok());
+        for bad in [
+            r"\\192.168.1.10\pipe\ara-control",
+            r"\\.\pipe\other-service",
+            r"\\.\pipe\ara-",
+            r"\\.\pipe\ara-..\escape",
+            r"\\.\pipe\ara-has space",
+        ] {
+            assert!(validate_pipe_name(bad).is_err(), "must reject {bad}");
+        }
+    }
+
+    #[test]
+    fn full_request_window_keeps_retries_and_rejects_new_ids() {
+        let mut state = IdleSnapshotState::default();
+        let first = state.handle(1, Command::GetSnapshot(()));
+        for id in 2..=REQUEST_IDS_PER_LAUNCH as u64 {
+            assert!(matches!(
+                state.handle(id, Command::GetSnapshot(())),
+                Body::Snapshot(s) if s.sequence == id
+            ));
+        }
+        assert_eq!(
+            state.handle(u64::MAX, Command::GetSnapshot(())),
+            Body::Error(ErrorCode::Busy as i32)
+        );
+        assert_eq!(state.handle(1, Command::GetSnapshot(())), first);
+        assert_eq!(
+            state.handle(1, Command::LeaveRoom(())),
+            Body::Error(ErrorCode::Replay as i32)
+        );
+    }
+}
