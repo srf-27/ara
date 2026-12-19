@@ -74,7 +74,7 @@
 - **S4-1 控制面**：三物理域 Patroni 主库崩溃与分区自动升主，找回 573 笔已确认写入。本机证据：预配 C1/TLS 对端、持久高水位拒绝等版本重启；控制进程或容器停启期间，QUIC 文件流和 TUN/UDP 不中断（[local-continuity](deploy/control/local-continuity.md)、[fresh-control-floor](deploy/control/fresh-control-floor.md)）；双入口跟随同一已提交签名快照（需迁移 0004）。非开发模式 `/readyz` 仍返回 503。**不是**三物理域端到端验收。
 - **S5-1 路由恢复**：恢复协调器与事件水位已合入。Linux 隔离固定路由删除后恢复用时 99.27 ms，不覆盖第三方路由。Windows IP Helper 只做了读表，未证明 Wintun 归属。
 - **S5-2 文件传输**：Windows ↔ 同机 WSL2 断点续传（零授信等待、只补 19 B）、强杀重开、8 流夹具、C6 入站绑定 C1 身份与撤权均已验证。不包括断电和跨物理机。复测方法见 [bench/transfer/wsl_smoke.ps1](bench/transfer/wsl_smoke.ps1)。
-- **S6-2**：Linux UDS 与 Windows Named Pipe（`\\.\pipe\ara-daemon`）只读 `GetSnapshot` IPC 客户端、超时与字节上限校验及 Tauri 未入网启动已验证；仍缺生产 Daemon 与入网后真实 UI。
+- **S6-2**：Linux UDS 与 Windows Named Pipe（`\\.\pipe\ara-control-<USER_SID>`）只读 `GetSnapshot` IPC 客户端、前台只读快照服务（`ara-client snapshot-serve`）、Tauri `--daemon-pid` / `--start-readonly-daemon` 启动与子进程回收已验证；只覆盖未入网状态，仍缺生产 Daemon 与入网后真实 UI。
 
 ## 5. 仍有效的决策与已否决方案
 

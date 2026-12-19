@@ -1,4 +1,4 @@
-//! The Linux webview can request only a read-only summary from a startup-pinned daemon.
+//! The Linux/Windows webview can request only a read-only summary from a startup-pinned daemon.
 use ara_client::ipc::SnapshotClient;
 use ara_desktop::dto;
 use ara_proto::ipc::Snapshot;
@@ -6,9 +6,18 @@ use serde_json::{Value, json};
 use std::{ffi::OsString, sync::Mutex};
 use tokio::sync::Semaphore;
 
+#[cfg(target_os = "linux")]
 #[path = "snapshot_launcher.rs"]
 mod launcher;
+#[cfg(windows)]
+#[path = "snapshot_launcher_windows.rs"]
+mod launcher;
 use launcher::OwnedService;
+
+#[cfg(target_os = "linux")]
+type DaemonPid = i32;
+#[cfg(windows)]
+type DaemonPid = u32;
 
 const OFFLINE: &str = "snapshot_unavailable";
 
@@ -21,7 +30,7 @@ pub(crate) struct SnapshotState {
 #[derive(Debug, PartialEq, Eq)]
 enum Launch {
     Offline,
-    Existing(i32),
+    Existing(DaemonPid),
     StartReadOnly,
 }
 
@@ -31,7 +40,7 @@ fn launch_requested(mut args: impl Iterator<Item = OsString>) -> Launch {
         Some("--start-readonly-daemon") if args.next().is_none() => Launch::StartReadOnly,
         Some("--daemon-pid") => match args
             .next()
-            .and_then(|arg| arg.to_str()?.parse::<i32>().ok())
+            .and_then(|arg| arg.to_str()?.parse::<DaemonPid>().ok())
         {
             Some(pid) if pid > 0 && args.next().is_none() => Launch::Existing(pid),
             _ => Launch::Offline,

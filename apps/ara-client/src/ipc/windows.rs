@@ -33,6 +33,7 @@ const TOKEN_APPCONTAINER_SID_CLASS: u32 = 31;
 const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
 const ERROR_PIPE_BUSY: i32 = 231;
 const WAIT_TIMEOUT: u32 = 0x0000_0102;
+const INFINITE: u32 = 0xFFFF_FFFF;
 const SDDL_REVISION_1: u32 = 1;
 const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
 const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
@@ -538,6 +539,22 @@ pub async fn get_snapshot(expected_pid: u32) -> io::Result<Snapshot> {
     SnapshotClient::pin(expected_pid)?.snapshot().await
 }
 
+/// Pin a live same-user Windows process and resolve once it exits.
+pub fn watch_process_exit(pid: u32) -> io::Result<tokio::sync::oneshot::Receiver<()>> {
+    let user_sid = current_user_sid()?;
+    let handle = open_pinned_process(pid)?;
+    require_same_user_process(&handle, &user_sid)?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("ara-parent-watch".into())
+        .spawn(move || {
+            // SAFETY: handle is an OwnedHandle opened with SYNCHRONIZE access.
+            let _ = unsafe { WaitForSingleObject(handle.as_raw_handle(), INFINITE) };
+            let _ = tx.send(());
+        })?;
+    Ok(rx)
+}
+
 async fn connect_verified(client: &SnapshotClient) -> io::Result<NamedPipeClient> {
     require_same_user_process(&client.daemon, &client.user_sid)?;
     let pipe = loop {
@@ -727,8 +744,12 @@ impl ReadonlyPipeServer {
             .map(|(pid, handle)| (*pid, handle));
         if verify_client_peer(&connected, &self.user_sid, allowed).is_ok() {
             let _ = timeout(TIMEOUT, one_request(&mut connected, &mut self.state)).await;
+            // Drop `connected` without `DisconnectNamedPipe`: `DisconnectNamedPipe` discards
+            // unread response bytes in the kernel pipe buffer, whereas closing the per-connection
+            // handle preserves buffered bytes until the client reads them.
+        } else {
+            let _ = connected.disconnect();
         }
-        let _ = connected.disconnect();
         Ok(())
     }
 }
