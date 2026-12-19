@@ -1,9 +1,9 @@
 # Gate 2 阶段交付文档（交接基线）
 
-**交接时间**：2026-12-19 08:43 (UTC+8)  
+**交接时间**：2026-12-19 10:12 (UTC+8)  
 **仓库路径**：Windows `D:\repo-REPO\ara` / WSL2 `/mnt/d/repo-REPO/ara`  
-**当前基线提交**：`c76dbdd` 已推送 `origin/main` 且远端 CI Run `50415893232` **3/3 PASS**（本次阿里云 KVM `bj1`/`sh1` 10/10 复测归档随后续提交同步）  
-**当前总状态**：**Gate 2 整体未通过（本机软件、WSL2 隔离、两台阿里云 Linux KVM 10/10 与 Windows Wintun 生命周期全部 PASS；仅剩跨主机物理 WAN 与专用物理硬件门禁）**——S2-2 原生 veth 0%/15%/25%/burst 全绿；S2-3B WSL2 与两台阿里云 KVM（`bj1`/`sh1`）全部 5 场景 **10/10 PASS**；S2-4 Windows 单测、`tun_fixture` 与受控 Wintun 2 代生命周期全绿；剩余跨主机物理 WAN（S2-3B / S2-2）与专用硬件门禁（S2-3A 8C/10GbE、S2-4 双机物理 1GbE）。
+**当前基线提交**：`78b9e86`（紧接 `85f74b6`）已推送 `origin/main` 且远端 CI 全绿（本次跨机公网 WAN 实测代码 `bench/relay/wan.rs`、`bench/proxy/c5_lab/wan.rs` 与归档文档待提交）  
+**当前总状态**：**Gate 2 整体未通过（软件、WSL2、两台阿里云 KVM 10/10、Windows Wintun 生命周期与跨机公网 S2-3B / S2-2 高丢包矩阵全部完成；仅剩专用物理硬件门禁与 S2-2 80 ms 跨机 Raw 0% 校准分析）**——S2-3B 在阿里云跨机公网（`bj1 ↔ sh1`, UDP `51820`）`dual` ΔP99 `+4.295 ms`、100 Mbps 同口径 `file_only/file_reference = 100.01%`、`step` `79.58 ms` 全绿；S2-2 跨机公网裸链路 4 臂 `176–197 Mbps`，80 ms/100 Mbps 整形下 Split BBR 在 0%/15%/25%/burst20 达 `93.47 / 57.15 / 49.76 / 48.69 Mbps`（全部远超门禁且 100% 字节守恒），仅 `raw_*`（57.71–63.11 Mbps）与 `split_cubic`（82.97 Mbps）在 80 ms/100 Mbps 整形下低于 85 Mbps；专用物理硬件门禁（S2-3A 8 核 10 GbE、S2-4 双机物理 1 GbE）仍未验。
 
 ---
 
@@ -52,6 +52,26 @@
   - `bj1`：`normal` −0.225/−0.176 ms（文件 99.99%）、`weak` **+0.630/+0.191 ms**（文件 116.00%）、`independent` 70→1（**98.57% PASS**，有效丢包 **0.28%**，`late=0`）、`shared` 熔断 **180/360 PASS**、`step` **56.873 ms PASS**。
   - `sh1`：`normal` −0.381/−0.578 ms（文件 99.43%）、`weak` **−0.140/+0.743 ms**（文件 98.05%）、`independent` 65→2（**96.92% PASS**，有效丢包 **0.56%**，`late=0`）、`shared` 熔断 **180/360 PASS**、`step` **52.937 ms PASS**。
 - 同期两城公网双向基线（`g2-vps-env-20261219-081532.log`）：`bj1 ↔ sh1` 10/10、0% 丢包、平均 RTT **`39.295 / 39.329 ms`**（mdev 0.116 / 0.040 ms）；两台主机安全组均已确认放行 **UDP `51820`** 用于后续跨主机公网 WAN 实测。
+
+### 4.1 阿里云双机跨公网 WAN 实测归档（`bj1 → sh1:51820`，2026-12-19 09:42–10:06）
+
+- **测试夹具与零生产代码改动**：新增 `bench/relay/wan.rs`（`mixed::wan::{server,client}`）与 `bench/proxy/c5_lab/wan.rs`（`c5_lab::wan::{server,client}`），单 UDP `51820` 复用、真实 mTLS + `SnapshotVerifier` + `QuinnSession::authorize`，全部延迟与吞吐仅采信同机单调时钟（零跨机时钟混算），零修改 `crates/*/src/` 与 `Cargo.lock`。原始日志归档于 `docs/benchmarks/raw/g2-wan-*-20261219-094253*.log` 与 `g2-wan-*-20261219-095512*.log`。
+- **S2-3B 跨机公网结果（全面 PASS）**：
+  - `game_only`：P1 `360/360` 零丢包，Sched Echo RTT P50/P95/P99 = `31.686 / 32.546 / 33.499 ms`；
+  - `single`：P1 `360/360`，Sched P99 = `30.311 ms`，P3 吞吐 `26.81 Mbps`；
+  - `dual`：P1 `360/360`，Sched P99 = `37.794 ms`（相对 `game_only` ΔP99 = **`+4.295 ms ≤ 15 ms` PASS**，`sched-wire` P99 开销仅 `+1.841 ms`），P3 吞吐 **`86.81 Mbps`**（`single` 的 3.24×）；
+  - `file_only / file_reference`（`bj1` UDP `51820` 施加 `rate 100mbit` 同口径）：`93.8082 / 93.8018 Mbps` = **`100.01% ≥ 90%` PASS**（100% 字节守恒）；裸公网未整形时 `file_reference` 实测 `223.06 Mbps`；
+  - `step`（`100 → 10 Mbps` 阶跃）：`bulk_response_ns` = **`79.58 ms ≤ 1 s` PASS**，`suppressed_transitions = 2`，逐秒吞吐 `[86.97, 86.90, 43.58, 7.47, 8.78, 8.72]` Mbps。
+- **S2-2 跨机公网结果（裸链路 ~200 Mbps；80 ms 弱网 Split BBR 全绿，80 ms Raw 0% 校准如实记录限制）**：
+  - **裸公网 0%（Echo RTT `35.22 ms`）**：服务端 15 s 暖窗 `raw_cubic` **177.93 Mbps**、`raw_bbr` **176.40 Mbps**、`split_cubic` **181.86 Mbps**、`split_bbr` **197.01 Mbps**（均超 85 Mbps 2 倍以上）；
+  - **80 ms / 100 Mbps 0% 校准（双端 UDP `51820` `delay 22ms rate 100mbit`，Echo RTT `75.1–83.7 ms`，双向 `tc_drop = 0`，4/4 两端 0 报错且字节 100% 守恒）**：`split_bbr` **`93.47 Mbps`（≥ 85 Mbps PASS）**；`split_cubic` `82.97 Mbps`、`raw_cubic` `63.11 Mbps`、`raw_bbr` `57.71 Mbps`（80 ms 高 BDP 下 `smoltcp` 窗口受限，未达 85 Mbps，如实记录不放宽门槛）；
+  - **80 ms / 100 Mbps 高丢包矩阵（`bj1` 实测 `tc` 丢包确认）**：
+    - `loss15`（15% 随机丢包，`±5 ms`）：`split_bbr` **`57.15 Mbps`**（≥ 40 Mbps PASS，`170.58 MB` 100% 守恒，`reply_verified=true`）；`raw_bbr` 66.1 s 超时崩塌；
+    - `loss25`（25% 随机丢包，`±10 ms`）：`split_bbr` **`49.76 Mbps`**（≥ 20 Mbps PASS，`157.63 MB` 100% 守恒，`reply_verified=true`）；`raw_bbr` 73.9 s 超时崩塌；
+    - `burst20`（Gilbert-Elliott `5%/20%/70%/0.1%`）：`split_bbr` **`48.69 Mbps`**（≥ 20 Mbps PASS，`159.88 MB` 100% 守恒，`reply_verified=true`）；`raw_bbr` 67.1 s 超时崩塌。
+- **跨机避坑记录补充**：
+  - `Start-RemoteBg` 远端拉起后台进程须用 `echo $b64 | base64 -d | sh`（仅对内层 `setsid $Cmd > log 2>&1 < /dev/null &` 重定向，严禁对 `sh` 本身加 `</dev/null`）；清理远端进程须用 `pkill -9 -x`（严禁 `pkill -f` 误杀自身 `ssh` shell）；
+  - `c5_lab::wan::server` 在 `raw` 模式下被动关闭无 `TimeWait`，须通过 `timeout(15s, conn.closed())` 等待客户端完成 10 s `TimeWait` 后再关闭 QUIC 连接。
 
 ---
 

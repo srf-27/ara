@@ -30,13 +30,13 @@ use tokio::{
 };
 
 const MODEL_BPS: u64 = 100_000_000;
-const BDP: usize = (MODEL_BPS * 80 / 8_000) as usize;
-const HOST: usize = (2 * BDP).next_power_of_two();
+pub(super) const BDP: usize = (MODEL_BPS * 80 / 8_000) as usize;
+pub(super) const HOST: usize = (2 * BDP).next_power_of_two();
 const PROXY: usize = 16 * 1024;
-const STEP_MS: u64 = 100;
-const COLD: usize = 100;
-const WARM: usize = 150;
-const FLOOR_BPS: u64 = 85_000_000;
+pub(super) const STEP_MS: u64 = 100;
+pub(super) const COLD: usize = 100;
+pub(super) const WARM: usize = 150;
+pub(super) const FLOOR_BPS: u64 = 85_000_000;
 const ARM_LIMIT: Duration = Duration::from_secs(45);
 
 fn capped_send_window(cwnd: u64, cap: u64) -> u64 {
@@ -54,14 +54,14 @@ fn apply_capped_send_window(c: &Connection, cwnd: u64, cap: u64) {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct DelayWindow {
+pub(super) struct DelayWindow {
     min_rtt_us: u64,
     window: u64,
     cap: u64,
 }
 
 impl DelayWindow {
-    fn new(cap: u64) -> Self {
+    pub(super) fn new(cap: u64) -> Self {
         let floor = CHUNK as u64;
         let cap = cap.max(floor);
         Self {
@@ -71,7 +71,7 @@ impl DelayWindow {
         }
     }
 
-    fn update(&mut self, cwnd: u64, rtt_us: u64, lost_packets: u64) -> u64 {
+    pub(super) fn update(&mut self, cwnd: u64, rtt_us: u64, lost_packets: u64) -> u64 {
         let floor = CHUNK as u64;
         // When the path observes packet loss, unacked stream bytes stay pinned in send_window
         // across retransmission RTTs while cwnd tracks only wire in-flight packets.
@@ -240,7 +240,7 @@ pub(super) struct Side {
 }
 
 impl Side {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let meter = |ring| Meter {
             ring,
             write_limit: Cell::new(ring),
@@ -265,7 +265,7 @@ struct Work {
 }
 
 // Keep both source halves in the same three-way poll rotation as the sink.
-fn bulk_source(
+pub(super) fn bulk_source(
     app: &mut Mail<Bytes>,
     submitted: &Cell<u64>,
     stop: &Cell<bool>,
@@ -293,7 +293,7 @@ fn bulk_source(
     (write, verify(&mut app.rx, REPLY, 1 << 63, None))
 }
 
-async fn bulk_sink(
+pub(super) async fn bulk_sink(
     app: &mut Mail<Bytes>,
     verified: &Cell<u64>,
     final_count: impl FnOnce() -> Option<u64>,
@@ -1031,7 +1031,6 @@ pub(super) async fn kernel_exchange(
 }
 
 // Reuse the original measurement window, byte verifier, Raw/Split routing, and threshold.
-#[cfg(target_os = "linux")]
 pub(super) fn veth_credit(cfg: &mut quinn::TransportConfig) {
     Trial::Screen {
         seed: 36053030,
