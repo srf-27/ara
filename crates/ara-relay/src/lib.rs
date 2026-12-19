@@ -1,6 +1,8 @@
 //! Bounded single-hop forwarding of authenticated UDP datagrams.
 pub mod allocation;
 pub mod egress;
+pub mod region_pair;
+pub mod tcp_bridge;
 
 use ara_identity::{RelaySigner, ReplayWindow};
 use ara_proto::{ErrorCode, RelayHeader};
