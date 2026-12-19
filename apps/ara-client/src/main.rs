@@ -4,6 +4,8 @@ use std::{io, num::NonZeroU32, process::ExitCode};
 
 #[cfg(target_os = "linux")]
 mod snapshot_service;
+#[cfg(windows)]
+mod snapshot_service_windows;
 
 #[derive(Parser)]
 #[command(version, about = "Ara client tools")]
@@ -34,6 +36,13 @@ enum Command {
         /// Inherited connected end of a Unix socketpair created by the live parent.
         #[arg(long, value_parser = clap::value_parser!(i32).range(3..))]
         supervisor_fd: i32,
+    },
+    /// Serve only the real idle state to the trusted native parent over Windows C7.
+    #[cfg(windows)]
+    SnapshotServe {
+        /// Live same-user parent PID supplied by the trusted native desktop launcher.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        parent_pid: u32,
     },
     /// Inspect a private Linux TUN without changing the host network.
     Tun {
@@ -150,6 +159,8 @@ fn main() -> ExitCode {
         Command::Snapshot { daemon_pid } => snapshot(daemon_pid),
         #[cfg(target_os = "linux")]
         Command::SnapshotServe { supervisor_fd } => snapshot_service::run(supervisor_fd),
+        #[cfg(windows)]
+        Command::SnapshotServe { parent_pid } => snapshot_service_windows::run(parent_pid),
         Command::Tun {
             command: TunCommand::Observe(args),
         } => observe(args),
