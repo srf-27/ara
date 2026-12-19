@@ -1,4 +1,7 @@
 //! Bounded single-hop forwarding of authenticated UDP datagrams.
+pub mod allocation;
+pub mod egress;
+
 use ara_identity::{RelaySigner, ReplayWindow};
 use ara_proto::{ErrorCode, RelayHeader};
 use std::{
@@ -28,7 +31,7 @@ struct Route {
     expires: Instant,
 }
 
-struct ByteBudget {
+pub(crate) struct ByteBudget {
     rate: u64,
     credit: u64,
     at: Instant,
@@ -39,7 +42,7 @@ impl ByteBudget {
     // Rate fits u32 and refill is capped at one burst, so even two full bursts fit u64.
     const SCALE: u64 = 1_000_000_000;
 
-    fn new(rate: NonZeroU32, at: Instant) -> Self {
+    pub(crate) fn new(rate: NonZeroU32, at: Instant) -> Self {
         let rate = u64::from(rate.get());
         Self {
             rate,
@@ -48,7 +51,7 @@ impl ByteBudget {
         }
     }
 
-    fn take(&mut self, bytes: u32, now: Instant) -> bool {
+    pub(crate) fn take(&mut self, bytes: u32, now: Instant) -> bool {
         let elapsed = now
             .saturating_duration_since(self.at)
             .min(Duration::from_secs(1));
