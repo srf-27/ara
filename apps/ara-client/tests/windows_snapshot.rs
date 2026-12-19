@@ -270,7 +270,7 @@ fn pipe_security_descriptor_is_protected_current_user_only_dacl() {
         "expected protected DACL, got: {sddl}"
     );
     assert!(
-        sddl.contains(user_sid),
+        sddl_matches_current_user_trustee(sddl, user_sid),
         "DACL must grant access to current user SID {user_sid}, got: {sddl}"
     );
     for forbidden in [
@@ -288,6 +288,60 @@ fn pipe_security_descriptor_is_protected_current_user_only_dacl() {
             "DACL must not contain broad trustee {forbidden}: {sddl}"
         );
     }
+}
+
+fn sddl_well_known_alias(user_sid: &str) -> Option<&'static str> {
+    // ConvertSecurityDescriptorToStringSecurityDescriptorW abbreviates well-known user SIDs
+    // (such as the GitHub Actions windows-latest built-in Administrator RID -500 -> "LA").
+    if user_sid.starts_with("S-1-5-21-") && user_sid.ends_with("-500") {
+        Some("LA")
+    } else if user_sid == "S-1-5-18" {
+        Some("SY")
+    } else if user_sid == "S-1-5-19" {
+        Some("LS")
+    } else if user_sid == "S-1-5-20" {
+        Some("NS")
+    } else {
+        None
+    }
+}
+
+fn sddl_matches_current_user_trustee(sddl: &str, user_sid: &str) -> bool {
+    let exact = format!(";;;{user_sid})");
+    if sddl.contains(&exact) {
+        return true;
+    }
+    if let Some(alias) = sddl_well_known_alias(user_sid) {
+        let aliased = format!(";;;{alias})");
+        return sddl.contains(&aliased);
+    }
+    false
+}
+
+#[test]
+fn sddl_trustee_matcher_handles_builtin_admin_alias_without_weakening_other_sids() {
+    let admin_sid = "S-1-5-21-1326781838-1725453237-3268527573-500";
+    let regular_sid = "S-1-5-21-1326781838-1725453237-3268527573-1001";
+    assert!(sddl_matches_current_user_trustee(
+        "D:P(A;;FA;;;LA)",
+        admin_sid
+    ));
+    assert!(sddl_matches_current_user_trustee(
+        &format!("D:P(A;;FA;;;{admin_sid})"),
+        admin_sid
+    ));
+    assert!(!sddl_matches_current_user_trustee(
+        "D:P(A;;FA;;;LA)",
+        regular_sid
+    ));
+    assert!(sddl_matches_current_user_trustee(
+        &format!("D:P(A;;FA;;;{regular_sid})"),
+        regular_sid
+    ));
+    assert!(!sddl_matches_current_user_trustee(
+        "D:P(A;;FA;;;WD)",
+        admin_sid
+    ));
 }
 
 #[test]
