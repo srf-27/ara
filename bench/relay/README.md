@@ -17,7 +17,7 @@ cargo +1.95.0 test --locked --release -p ara-core --test s2_3a_mixed compare_lay
 
 ## 中继口径
 
-[measure.rs](measure.rs) 当前对照 `blake3-uncached`、`blake3-keyed-128-prod` 和 `blake3-keyed-128-ref`，均为 keyed BLAKE3。旧 HMAC 结果只属于旧版。`Relay::new` 的固定绑定集合最多 1024 条，动态分配容量须另测。基准表规模不能推算任一生产入口容量。
+[measure.rs](measure.rs) 当前对照 `blake3-uncached`、`blake3-keyed-128-prod` 和 `blake3-keyed-128-ref`，均为 keyed BLAKE3。旧 HMAC 结果只属于旧版。`Relay::new` 的固定绑定集合最多 1024 条，`RelayEngine` 的动态容量须另测。基准表规模不能推算任一生产入口容量。
 
 - `PUBLISHED_FORWARD` 直接调用发布库 `ara_relay::Relay::forward`，不是下述 `Relay<M>` 对照夹具或单独认证档。固定两个回环地址绑定，不创建 Socket。64、128、256、512、1200 和 1400 B 六档（每帧含 28 B RelayHeader，不含 UDP/IP 头），每档 3 轮、每轮每向 2048 帧，计入查路、原地验签/防重放、真实字节额度判定与重签；预生成和接收端验证不计时。逐包核对出向地址、句柄、连续计数和完整内容，任何意外丢弃均判失败。只记录单线程内存路径，不是 UDP、10GbE 或正式门禁结果。
 - `MICRO` 帧长含 28 B 头。预签名不计时。每轮 128 个 Allocation、1024 条 Route，32,768 个不同计数器/路由组合，5 轮取中位样本。热路径含解码、查表、来源和到期检查、认证、128 位防重放、字节限额、出站计数与重签。合法帧被限额拒绝后也不得复用计数。三组都覆盖 12 B 前缀和全部载荷，截左 16 B。
