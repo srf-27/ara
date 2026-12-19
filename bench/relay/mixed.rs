@@ -6,6 +6,8 @@ mod live;
 mod quic;
 #[path = "schedule.rs"]
 pub mod schedule;
+#[path = "wan.rs"]
+mod wan;
 
 use ara_proto::{FlowId, OverlayHeader, TrafficClass};
 use bytes::Bytes;
