@@ -31,6 +31,15 @@ This foreground instance reports only its own disconnected state: no room, peer 
 
 The caller must be non-root and the controlled runtime directories must already exist as described above. The service does not provision them or replace any existing socket; it fails closed on a path conflict. Graceful shutdown only reclaims a path still matching its recorded socket inode. A killed process may leave a stale entry for the operator to inspect; never treat an occupied path as permission to remove it.
 
+## Windows CLI & Named Pipe: read-only snapshot
+
+On Windows, `ara-client snapshot --daemon-pid PID` and `ara_client::ipc::{SnapshotClient, ReadonlyPipeServer}` provide the per-user read-only `GetSnapshot` endpoint over local Named Pipes:
+
+- **Pipe path & exclusive bind**: The default per-user pipe path is `\\.\pipe\ara-control-<USER_SID>`, derived from the caller's actual process token (`TokenUser`), never from environment variables. Paths outside `\\.\pipe\ara-*` are rejected. The server binds with `first_pipe_instance(true)` (fail-closed against pre-squatting) and `PIPE_REJECT_REMOTE_CLIENTS` (rejecting all remote SMB connections).
+- **Exact DACL & integrity label**: The server installs a protected DACL granting `GENERIC_ALL` exclusively to the current user SID (plus the server's own AppContainer package SID when running inside an AppContainer; never `Everyone`, `Authenticated Users`, `Anonymous`, or `ALL APPLICATION PACKAGES`), paired with a `NO_WRITE_UP` Mandatory Label matching the server's own token integrity level.
+- **Mutual kernel identity checks**: `SnapshotClient::pin(PID)` opens and retains an `OwnedHandle` (`PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE`) to the target process to prevent PID reuse, verifies the process is live and its `TokenUser` SID matches the caller via `EqualSid`, opens the pipe with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` QoS, and verifies `GetNamedPipeServerProcessId` before writing. The server verifies `GetNamedPipeClientProcessId`, optional pinned client PID, liveness, and `EqualSid` before reading any request.
+- **Scope**: Bounded by a 3-second deadline, canonical 4 B big-endian length-prefixed Prost framing, and up to 4096 distinct request IDs per launch without eviction (`Busy` when full, `Replay` on ID reuse with a different command, `Forbidden` for non-`GetSnapshot` commands). This covers only read-only `GetSnapshot` and the Windows CLI; full daemon lifecycle, Windows file handle handoff, and Windows Tauri launcher integration remain separate work.
+
 ## Envelope
 
 字段 1 为 `version: uint32 = 1`，字段 2 为非零 `request_id: uint64`，其余恰好一个 Body。响应回显请求 ID。重试同一操作保持 ID 和正文不变。服务端按认证用户和请求 ID 去重，同一 ID 的不同请求应拒绝。

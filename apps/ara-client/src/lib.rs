@@ -3,7 +3,7 @@
 #[cfg(target_os = "linux")]
 pub mod native_tun;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod ipc;
 
 use ara_core::PeerSessionHandle;
