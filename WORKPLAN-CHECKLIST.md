@@ -2,7 +2,7 @@
 
 截至 2026-12-18，Gate 1 的契约和 Mock 集成已落地。**Gate 2 未通过**。Linux 客户端已有[隔离 TUN 诊断](docs/benchmarks/reports/p2-tun.md)、固定实验路由恢复和[只读快照查询](docs/contracts/contract-07-ipc.md)。中继已有[固定对端回环 UDP 入口](apps/ara-relayd/README.md)。完整 Daemon 和公网监听仍待交付。
 
-当前基线 `1f12dc0` 的远端 CI（GitHub Actions Run `50314625682`）三项通过（Linux Workspace & Harness Dry-Run、Windows Client & Desktop Build、Linux Rust 1.100.0 Forward Compatibility）；历史基线 [64ab47e 的 CI](https://github.com/srf-27/ara/actions/runs/50205363994) 亦为三项通过。下列本机诊断与硬件门禁分别记录。
+当前基线 `b6a18e8` 的远端 CI（GitHub Actions Run `50324755792`）三项通过（`7dc3c59` Run `50322234107`、`1e51672` Run `50320162188`、`1f12dc0` Run `50314625682` 与历史基线 [64ab47e 的 CI](https://github.com/srf-27/ara/actions/runs/50205363994) 亦均全绿）。下列本机诊断与硬件门禁分别记录。
 
 ## 已交付
 

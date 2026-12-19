@@ -1,9 +1,9 @@
 # Gate 2 阶段交付文档（交接基线）
 
-**交接时间**：2026-12-18 23:15 (UTC+8)  
+**交接时间**：2026-12-19 08:08 (UTC+8)  
 **仓库路径**：Windows `D:\repo-REPO\ara` / WSL2 `/mnt/d/repo-REPO/ara`  
-**当前基线提交**：`7dc3c59` 远端 CI Run `50322234107` **PASS**（本地新增受控 Wintun 生命周期集成测试与实测归档提交，待 `git push origin main`）  
-**当前总状态**：**Gate 2 整体未通过（本机软件、WSL2 隔离与 Windows Wintun 生命周期全部 PASS；仅剩跨机与物理硬件门禁）**——S2-2 原生 veth 0%/15%/25%/burst 全绿；S2-3B WSL2 隔离 `normal`/`weak`/`independent`/`shared`（选项 A 零放宽门槛）与 KVM `step` 全绿；S2-4 Windows 本机 `ara-platform` 单测、`tun_fixture` 与受控 Wintun 2 代生命周期/实包回环/主动中断全部 PASS；剩余跨机与物理硬件门禁 S2-2/S2-3A/S2-3B/S2-4。
+**当前基线提交**：`b6a18e8` 已推送 `origin/main` 且远端 CI Run `50324755792` **3/3 PASS**（本次文档一致性复审更新随后续提交同步）  
+**当前总状态**：**Gate 2 整体未通过（本机软件、WSL2 隔离与 Windows Wintun 生命周期及文档一致性复审全部 PASS；仅剩跨主机 WAN 与专用物理硬件门禁）**——S2-2 原生 veth 0%/15%/25%/burst 全绿；S2-3B WSL2 隔离 `normal`/`weak`/`independent`/`shared`（选项 A 零放宽门槛）与 KVM `step` 全绿；S2-4 Windows 本机 `ara-platform` 单测、`tun_fixture` 与受控 Wintun 2 代生命周期/实包回环/主动中断全部 PASS；剩余跨主机与物理硬件门禁 S2-2/S2-3A/S2-3B/S2-4。
 
 ---
 
