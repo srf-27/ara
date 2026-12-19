@@ -148,6 +148,13 @@ impl RelayEngine {
         self.routes.len()
     }
 
+    /// Look up the verified socket address and expiry of a live or recorded allocation.
+    pub fn allocation_info(&self, allocation_id: u64) -> Option<(SocketAddr, Instant)> {
+        self.allocations
+            .get(&allocation_id)
+            .map(|a| (a.verified_addr, a.expires_at))
+    }
+
     fn compute_token(
         &self,
         peer: PeerId,
