@@ -29,11 +29,11 @@
 
 分片要求 `index < count`、`len > 0`、`offset + len <= total_len`，拒绝溢出。首片从 0 起，末片恰好结束于总长，前后各片至少保留 1 B。解码完整包时，两个声明长度都要与实际字节数匹配。跨片的索引一致性、无重叠、无空洞与重组预算由 Core 验证，整包去重在重组后进行。
 
-Relay 数据报按 28 B 切出头，剩余字节全部参与认证。每条有向路由使用独立的 32 B 逐跳密钥。`sign_relay` 对 `route_handle_be || counter_be || payload` 做 HMAC-SHA256，取最左 16 B。`verify_hmac_sha256_128` 先要求标签恰为 16 B，再调用 `verify_truncated_left`。
+Relay 数据报按 28 B 切出头，剩余字节全部参与认证。每条有向路由使用独立的 32 B 逐跳密钥。`sign_relay` 对 `route_handle_be || counter_be || payload` 做 keyed BLAKE3（`blake3::Hasher::new_keyed`），取最左 16 B。`verify_blake3_keyed_128` 先要求标签恰为 16 B，再做常时间比对（`SESSION_BIND` 握手确认仍保持 `HMAC-SHA256-128` 与 `verify_hmac_sha256_128`）。
 
-同一路由重复发送时可使用 `RelaySigner` 缓存出站密钥的初始化状态。每帧复制状态，输出与 `sign_relay` 逐字节一致。计数器仍由路由维护，换钥或更换句柄时重新创建签名器。
+同一路由重复发送时可使用 `RelaySigner` 持有出站句柄与 32 B 密钥。输出与 `sign_relay` 逐字节一致。计数器仍由路由维护，换钥或更换句柄时重新创建签名器。
 
-`ReplayWindow` 为每条入站路由保存初始化后的 HMAC 状态。每包复制该状态，独立计算标签。`verify` 先匹配路由、验证 MAC，再更新 128 位窗口。最高计数为 H 时，只接收一次 [H−127, H] 内的非负值及任意更大值。首包可为 0，大跳清除旧位。计数禁止绕回，耗尽前必须换密钥和窗口。不可在原密钥下重置窗口。转发下一跳重算头与标签。
+`ReplayWindow` 为每条入站路由保存路由句柄、32 B 密钥与 128 位滑动窗口。`verify` 先匹配路由、验证 MAC，再更新 128 位窗口。最高计数为 H 时，只接收一次 [H−127, H] 内的非负值及任意更大值。首包可为 0，大跳清除旧位。计数禁止绕回，耗尽前必须换密钥和窗口。不可在原密钥下重置窗口。转发下一跳重算头与标签。
 
 ## 控制与文件消息
 
@@ -86,6 +86,6 @@ server_confirmation = HMAC-SHA256(K, ASCII("server"))[0..16]
 | --- | --- |
 | P1 分片，body 264 B | `01 81 0108 01020304 05060708090a0b0c` |
 | 原长 1280，末片偏移 1024，长 256 | `0500 0400 0100 01 02` |
-| Relay，密钥依次为 00 至 1f，payload 为 deadbeef | `0102030405060708 090a0b0c d8fad0c3e2d976c7a167b88350bd1e7e` |
+| Relay（keyed BLAKE3-128），密钥依次为 00 至 1f，payload 为 deadbeef | `0102030405060708 090a0b0c 8bd5cde59d8626f6ae19313087749218` |
 | [RFC 4231 用例 5](https://www.rfc-editor.org/rfc/rfc4231.html#section-4.6)，20 个 0c，ASCII `Test With Truncation` | `a3b6167473100ee06e0c796c2955552b` |
 | Probe 150 / 任务 1 FileCredit 65536，均不含长度前缀 | `109601` / `080130808004` |

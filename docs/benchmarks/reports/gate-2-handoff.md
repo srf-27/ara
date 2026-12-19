@@ -73,6 +73,40 @@
   - `Start-RemoteBg` 远端拉起后台进程须用 `echo $b64 | base64 -d | sh`（仅对内层 `setsid $Cmd > log 2>&1 < /dev/null &` 重定向，严禁对 `sh` 本身加 `</dev/null`）；清理远端进程须用 `pkill -9 -x`（严禁 `pkill -f` 误杀自身 `ssh` shell）；
   - `c5_lab::wan::server` 在 `raw` 模式下被动关闭无 `TimeWait`，须通过 `timeout(15s, conn.closed())` 等待客户端完成 10 s `TimeWait` 后再关闭 QUIC 连接。
 
+### 4.2 S2-3A 云主机 Linux 服务器基线与生产 MAC 升级优化（`bj1`/`sh1`，2026-12-19，`hardware_gate=NOT_EVALUATED`）
+
+- **原始日志**：
+  - 优化前（`hmac-sha256-128`）：`docs/benchmarks/raw/g2-s23a-bj1-20261219-102411.log`、`docs/benchmarks/raw/g2-s23a-sh1-20261219-102411.log`；
+  - 优化后（生产 `blake3-keyed-128`）：`docs/benchmarks/raw/g2-s23a-bj1-20261219-105815.log`、`docs/benchmarks/raw/g2-s23a-sh1-20261219-105815.log`（静态 `x86_64-unknown-linux-musl` `ara-relay --test s2_3a --release`，双节点均为 2 vCPU Intel Xeon Platinum，具备 `aes`/`pclmulqdq`/`avx2`/`avx512*`，**无 `sha_ni`**）。
+- **生产优化内容（零新增 crate，复用 `Cargo.lock` 既有 `blake3 = "=1.8.2"` / `subtle = "=2.6.1"`）**：
+  - 将 `crates/ara-identity/src/mac.rs` 的逐跳 `RelaySigner`、`ReplayWindow`、`sign_relay` 升级为 `blake3_keyed_128`（128 位左截断 + 常时间比对），同步更新 `docs/contracts/contract-01-wire.md`、`crates/ara-identity/tests/mac.rs` 与 `crates/ara-proto/tests/wire.rs` 黄金向量（`8bd5cde59d8626f6ae19313087749218`）；`SESSION_BIND` 握手确认仍保持 `HMAC-SHA256-128`。
+- **优化前后实测对比（`resident_table` / `hot_path` / `published_forward`，单核中位数，`in_memory=true`）**：
+  - **500k 路由驻留内存（`resident_table`）**：`window_value_B` `176 B → 64 B`（-63.6%），`route_value_B` `448 B → 128 B`（-71.4%），`windows_only_MiB` `83.923 → 30.518 MiB`；真实 Linux `VmRSS` 增量由 `380.492 / 380.160 MiB` 降至 **`156.449 / 156.449 MiB`**（**-58.9%**，单机省 224 MiB）。
+  - **1200 B 生产 `published_forward`**：
+    - 优化前：`bj1` `13,962.85 ns/pkt`（**0.688 Gbps/核**）、`sh1` `13,919.76 ns/pkt`（**0.690 Gbps/核**，8 核零 I/O 理论上限 ~5.52 Gbps < 7 Gbps）；
+    - 优化后：`bj1` **`2,752.60 ns/pkt`**（`0.3633 Mpps` ≈ **`3.488 Gbps/核`**，**5.07×**）、`sh1` **`2,761.76 ns/pkt`**（`0.3621 Mpps` ≈ **`3.476 Gbps/核`**，**5.04×**）；8 核理论零 I/O 上限由 5.52 Gbps 提升至 **`~27.8–27.9 Gbps`**（约 7 Gbps 门槛的 4×）。
+  - **64 B 生产 `published_forward`**：
+    - 优化前：`bj1` `0.583 Mpps/核`、`sh1` `0.592 Mpps/核`；
+    - 优化后：`bj1` **`2.167 Mpps/核`**（`461.47 ns/pkt`，**3.72×**）、`sh1` **`2.168 Mpps/核`**（`461.34 ns/pkt`，**3.66×**），单核已超 8 核 1 Mpps 门槛 2.16×。
+  - **生产 `hot_path`（`blake3-keyed-128-prod`）**：1200 B 实测 `bj1` `2,878.88 ns/pkt`（`3.335 Gbps/核`）、`sh1` `2,803.78 ns/pkt`（`3.424 Gbps/核`），与参考 `blake3-keyed-128-ref`（`2,884.13 / 2,798.62 ns/pkt`）持平。
+
+### 4.3 S2-4 云主机跨网 TUN-to-TUN 预演与 `OsTunDevice` 接收热路径优化（`bj1 ↔ sh1:51820`，2026-12-19，`physical_gate=NOT_EVALUATED`）
+
+- **测试套件与原始日志**：新增 `crates/ara-platform/tests/linux_tun_cross_host.rs`（`clippy -D warnings` 0 警告）及一键脚本 `docs/benchmarks/raw/run_vps_s24.ps1`（接入物理 1 GbE 双机时传 `-TargetMbps 950 -EnvLabel physical_1gbe` 即可原样复用）。
+  - 优化前：`docs/benchmarks/raw/g2-s24-cloud_wan_precheck-{baseline,tun}-20261219-103711.{client,server}.log`；
+  - 优化后：`docs/benchmarks/raw/g2-s24-cloud_wan_precheck-{baseline,tun}-20261219-110010.{client,server}.log`。
+- **生产优化内容（`crates/ara-platform/src/lib.rs`）**：
+  - `OsTunDevice::recv_batch_wait` 改用 `thread_local!` 复用 64 KiB `RECV_SCRATCH`，消除每次调用的堆分配与清零；
+  - Unix 已启用 `O_NONBLOCK`，`try_recv_nonblocking` 改为直接 `self.inner.recv(scratch)`，消除排空循环每包一次多余 `poll()` 系统调用，并在首包读取前增加非阻塞快速路径（仅 `WouldBlock` 时回退 `recv_intr_timeout`），完整保留 `interrupt()`、`UnexpectedEof` 与 `EBADFD` 语义。
+- **120 Mbps 等吞吐优化前后实测对比（1400 B L3 IPv4 帧，仅计唯一往返校验载荷）**：
+  - **`bj1` 客户端（`s24_tun_client`）**：
+    - 优化前：`119.959 Mbps`、`corrupted=0`、P50 RTT `31.622 ms`、进程 CPU `49.17%`（`user 0.790 / sys 3.340 s`，相对 UDP 基线 `13.81%` 增幅 `+35.36%`）；
+    - 优化后：`119.874 Mbps`、`corrupted=0`、`interrupt_ok=true`、P50 RTT **`28.947 ms`**、进程 CPU **`38.81%`**（`user 0.700 / sys 2.560 s`，总 CPU **-21.1%**，`sys` **-23.4%**；相对同轮 UDP 基线 `15.59%` 增幅降至 **`+23.22%`**，TUN 增量开销 **-34.3%**）。
+  - **`sh1` 服务端（`s24_tun_server`）**：
+    - 优化前：进程 CPU `43.66%`（`user 0.660 / sys 3.010 s`，相对 UDP 基线 `12.50%` 增幅 `+31.16%`）；
+    - 优化后：`87,467 rx / 87,465 echoed`、`corrupted=0`、`interrupt_ok=true`、进程 CPU **`30.60%`**（`user 0.480 / sys 2.090 s`，总 CPU **-29.9%**，`sys` **-30.6%**；相对同轮 UDP 基线 `12.26%` 增幅降至 **`+18.34%`**，TUN 增量开销 **-41.1%**）。
+- **物理 1 GbE 门禁说明**：当前云主机带宽受限于公网配额（120 Mbps），`physical_gate=NOT_EVALUATED` 保持不变；未来具备两台物理 1 GbE 主机时，直接复用 `run_vps_s24.ps1 -TargetMbps 950 -EnvLabel physical_1gbe` 验证 ≥ 850 Mbps 与等吞吐 CPU ≤ +15%。
+
 ---
 
 ## 5. 物理硬件环境就绪后的最小验收执行清单
