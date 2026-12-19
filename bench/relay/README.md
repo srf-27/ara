@@ -1,6 +1,6 @@
 # S2-3A · 单跳转发与混跑夹具
 
-只有 `ara-relay`、`ara-core` 集成测试引用本目录。常规测试只使用回环，包含 16 帧 UDP 转发、篡改及重放拒绝。显式启动的 Linux `relay::hop::paired` 和 `mixed::live::paired` 通过可信标准输入接收测试地址及一次性绑定材料，使用临时 UDP 端口。旧 `bench/mixed/live.py` 独立 CLI 会拒绝启动。只通过 `bench/mixed/netns.py` 的固定私有拓扑运行：启动器在降权前传入 PID 1 与实验的只读 net/mnt namespace 引用；子进程核对实际 namespace、固定 veth、地址和路由后才绑定。本夹具不支持跨主机实验，不开启生产服务。离线统计和验收口径见[报告](../../docs/benchmarks/reports/s2-3b.md)。
+常规回环用例覆盖 UDP 转发、篡改及重放拒绝。Linux `relay::hop::paired` 和 `mixed::live::paired` 由 `bench/mixed/netns.py` 在固定私有拓扑启动，核对 namespace、veth、地址与路由。switch 必须使用认证中继，其余场景需另查是否传入中继和双向转发计数。[WAN 夹具](wan.rs)单独测跨机回声，不能证明两条独立路径。见[事件口径](../../docs/benchmarks/reports/s2-3b.md)。
 
 单独复跑切换诊断：`sudo unshare --net --mount -- python3 -B bench/mixed/netns.py <s2_3a_mixed测试二进制> switch <s2_3a测试二进制>`。固定 1 Mbps 设备预算，要求实际认证中继；JSON 记录两路唯一收发、旧路关闭与新路首包，以及双端独立 QUIC 连接校验。不计入 S2-3B 正式门禁。
 
