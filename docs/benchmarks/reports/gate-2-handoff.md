@@ -1,9 +1,8 @@
 # Gate 2 阶段交付文档（交接基线）
 
-**交接时间**：2026-12-19 10:12 (UTC+8)  
-**仓库路径**：Windows `D:\repo-REPO\ara` / WSL2 `/mnt/d/repo-REPO/ara`  
-**当前基线提交**：`78b9e86`（紧接 `85f74b6`）已推送 `origin/main` 且远端 CI 全绿（本次跨机公网 WAN 实测代码 `bench/relay/wan.rs`、`bench/proxy/c5_lab/wan.rs` 与归档文档待提交）  
-**当前总状态**：**Gate 2 整体未通过（软件、WSL2、两台阿里云 KVM 10/10、Windows Wintun 生命周期与跨机公网 S2-3B / S2-2 高丢包矩阵全部完成；仅剩专用物理硬件门禁与 S2-2 80 ms 跨机 Raw 0% 校准分析）**——S2-3B 在阿里云跨机公网（`bj1 ↔ sh1`, UDP `51820`）`dual` ΔP99 `+4.295 ms`、100 Mbps 同口径 `file_only/file_reference = 100.01%`、`step` `79.58 ms` 全绿；S2-2 跨机公网裸链路 4 臂 `176–197 Mbps`，80 ms/100 Mbps 整形下 Split BBR 在 0%/15%/25%/burst20 达 `93.47 / 57.15 / 49.76 / 48.69 Mbps`（全部远超门禁且 100% 字节守恒），仅 `raw_*`（57.71–63.11 Mbps）与 `split_cubic`（82.97 Mbps）在 80 ms/100 Mbps 整形下低于 85 Mbps；专用物理硬件门禁（S2-3A 8 核 10 GbE、S2-4 双机物理 1 GbE）仍未验。
+- **交接时间**：2026-12-19 (UTC+8)
+- **仓库路径**：Windows `D:\repo-REPO\ara` / WSL2 `/mnt/d/repo-REPO/ara`
+- **当前总状态**：**Gate 2 整体未通过（软件、WSL2、两台阿里云 KVM 10/10、Windows Wintun 生命周期、跨机公网 S2-3B / S2-2 高丢包矩阵、S2-2 80 ms 跨机 0% 根因诊断与正式台架代码收敛已完成；仍剩 S2-2 跨机 0% 正式台架宿主机复验与专用物理硬件门禁）**——S2-3B 在阿里云跨机公网（`bj1 ↔ sh1`, UDP `51820`）`dual` ΔP99 `+4.295 ms`、100 Mbps 同口径 `file_only/file_reference = 100.01%`、`step` `79.58 ms` 全绿；S2-2 跨机公网裸链路 4 臂 `176–197 Mbps`，80 ms/100 Mbps 整形下 Split BBR 在 0%/15%/25%/burst20 达 `93.47 / 57.15 / 49.76 / 48.69 Mbps`（全部远超门禁且 100% 字节守恒）；针对 80 ms 0% 校准中 `raw_*`（57.71–63.11 Mbps）与 `split_cubic`（82.97 Mbps）未达 85 Mbps，独立诊断（`§4.1.1`，`DIAGNOSTIC_ONLY`）已**证伪 `smoltcp` 窗口受限**并坐实三处台架根因，正式台架收敛（`§4.1.2`）已完成代码落地与本地单元测试（待宿主机 WSL2/跨机复验），正式门槛零放宽；专用物理硬件门禁（S2-3A 8 核 10 GbE、S2-4 双机物理 1 GbE、S2-2 物理网卡复验）仍未验。
 
 ---
 
@@ -64,7 +63,7 @@
   - `step`（`100 → 10 Mbps` 阶跃）：`bulk_response_ns` = **`79.58 ms ≤ 1 s` PASS**，`suppressed_transitions = 2`，逐秒吞吐 `[86.97, 86.90, 43.58, 7.47, 8.78, 8.72]` Mbps。
 - **S2-2 跨机公网结果（裸链路 ~200 Mbps；80 ms 弱网 Split BBR 全绿，80 ms Raw 0% 校准如实记录限制）**：
   - **裸公网 0%（Echo RTT `35.22 ms`）**：服务端 15 s 暖窗 `raw_cubic` **177.93 Mbps**、`raw_bbr` **176.40 Mbps**、`split_cubic` **181.86 Mbps**、`split_bbr` **197.01 Mbps**（均超 85 Mbps 2 倍以上）；
-  - **80 ms / 100 Mbps 0% 校准（双端 UDP `51820` `delay 22ms rate 100mbit`，Echo RTT `75.1–83.7 ms`，双向 `tc_drop = 0`，4/4 两端 0 报错且字节 100% 守恒）**：`split_bbr` **`93.47 Mbps`（≥ 85 Mbps PASS）**；`split_cubic` `82.97 Mbps`、`raw_cubic` `63.11 Mbps`、`raw_bbr` `57.71 Mbps`（80 ms 高 BDP 下 `smoltcp` 窗口受限，未达 85 Mbps，如实记录不放宽门槛）；
+  - **80 ms / 100 Mbps 0% 校准（双端 UDP `51820` `delay 22ms rate 100mbit`，Echo RTT `75.1–83.7 ms`，双向 `tc_drop = 0`，4/4 两端 0 报错且字节 100% 守恒）**：`split_bbr` **`93.47 Mbps`（≥ 85 Mbps PASS）**；`split_cubic` `82.97 Mbps`、`raw_cubic` `63.11 Mbps`、`raw_bbr` `57.71 Mbps`（未达 85 Mbps，正式校准未通过；经 `§4.1.1` 单变量诊断已证伪 `smoltcp` 窗口受限并定位为三处台架问题，不放宽门槛）；
   - **80 ms / 100 Mbps 高丢包矩阵（`bj1` 实测 `tc` 丢包确认）**：
     - `loss15`（15% 随机丢包，`±5 ms`）：`split_bbr` **`57.15 Mbps`**（≥ 40 Mbps PASS，`170.58 MB` 100% 守恒，`reply_verified=true`）；`raw_bbr` 66.1 s 超时崩塌；
     - `loss25`（25% 随机丢包，`±10 ms`）：`split_bbr` **`49.76 Mbps`**（≥ 20 Mbps PASS，`157.63 MB` 100% 守恒，`reply_verified=true`）；`raw_bbr` 73.9 s 超时崩塌；
@@ -72,6 +71,24 @@
 - **跨机避坑记录补充**：
   - `Start-RemoteBg` 远端拉起后台进程须用 `echo $b64 | base64 -d | sh`（仅对内层 `setsid $Cmd > log 2>&1 < /dev/null &` 重定向，严禁对 `sh` 本身加 `</dev/null`）；清理远端进程须用 `pkill -9 -x`（严禁 `pkill -f` 误杀自身 `ssh` shell）；
   - `c5_lab::wan::server` 在 `raw` 模式下被动关闭无 `TimeWait`，须通过 `timeout(15s, conn.closed())` 等待客户端完成 10 s `TimeWait` 后再关闭 QUIC 连接。
+
+#### 4.1.1 S2-2 跨机 80 ms 0% 校准根因诊断（`DIAGNOSTIC_ONLY`，`gate=NOT_EVALUATED`，2026-12-19 12:12）
+
+- **实验配置与原始日志**：在 `bench/proxy/c5_lab/wan.rs` 增加默认关闭的 opt-in 诊断环境变量（`ARA_WAN_DIAG_GO_FILE`、`ARA_WAN_DIAG_ADAPTIVE`、`ARA_WAN_DIAG_TRACE`；未设置时原行为不变，零改动 `crates/*/src/` 与 `Cargo.lock`），通过本地未入库脚本 `docs/benchmarks/raw/run_s22_diag.ps1` 在 `bj1 → sh1` 执行 8 组单变量对比（`clippy -D warnings` 与 WSL2 `x86_64-unknown-linux-musl` 构建通过），原始日志归档于 `docs/benchmarks/raw/g2-wan-diag-*-20261219-121215.*.log`（每臂独立重置 `tc`）。
+- **核心结论（`smoltcp` 窗口受限已 100% 证伪）**：在完全相同的 `bj1 → sh1` 80 ms / 100 Mbps 0% 环境下，D2（`limit=4096`、`adaptive=0`、`go_file`）实测 **`raw_cubic` `88.69 Mbps`**、**`raw_bbr` `88.69 Mbps`**，双向 `tc_drop = 0`、`lost_packets = 0`、`host_tx_high = 2,097,152 B`；配合 D1 `split_cubic` `93.05 Mbps` 与 `split_bbr` `93.52 Mbps`，四臂全部超过 85 Mbps。
+- **三项台架根因**：
+  1. **根因 A — 客户端 `sleep(300ms)` 握手竞态**：原台架盲等 300 ms 导致客户端在 `sh1` 绑定 UDP `51820` 前抢发 3 个 QUIC Initial 丢包（`lost_packets - bj1_tc_dropped == 3`），把 CUBIC 首轮踢出慢启动。D1 加入 `ARA_WAN_DIAG_GO_FILE` 屏障后，8 组全部满足 `lost_packets == bj1_tc_dropped`；`limit=4096` 下 `split_cubic` 从 `82.97 Mbps` 升至 **`93.05 Mbps`**（`lost=0`，冷启动 10 s 吞吐从 `~9.8 Mbps` 恢复到 `~83.5 Mbps`）。
+  2. **根因 B — `RawDelayBackpressure::pace`（`adaptive=true`）在 2 vCPU KVM 上过度反压**：同为 `limit=4096`、`go_file`、`lost=0`，D1（`adaptive=1`）下 `raw_cubic` 的 `host_wait_ns[2]`（`tcp.rs:341` 中 `smoltcp` 有待发 IP 包但 `ip.tx` 被背压阻塞的累计耗时）高达 **`23.19 s`**（占 25 s 传输窗 93%），`warm` 仅 **`56.56 Mbps`**；D2 仅改 `adaptive=0`，`host_wait_ns[2]` 骤降至 **`0.51 s`**，`raw_cubic` 跃升至 **`88.69 Mbps`**（+32.13 Mbps），`raw_bbr` 亦跃升至 **`88.69 Mbps`**（`host_wait_ns[2] = 0.10 s`）。
+  3. **根因 C — `netem limit 1000` 在跨机全速慢启动突发下发生出口队列尾丢包**：D3（`limit=1000`、`go_file`）在 `sh1 tc_drop = 0` 的同时，`bj1` 出口出现真实 `netem` 尾丢包——`split_cubic` 在 `tick=10`（首秒内）即丢 `146` 包（`warm` 仍恢复到 `93.48 Mbps`）；`raw_cubic` 丢 `454` 包（`adaptive=1`，`67.48 Mbps`，`wait_ns[2] = 18.89 s`）与 `479` 包（`adaptive=0`，`81.94 Mbps`，`wait_ns[2] = 0.74 s`）；`raw_bbr`（`adaptive=0`）Startup 突发撞击 `limit=1000` 丢 `8852` 包导致内层 TCP 退避跌至 `5.88 Mbps`。
+- **附带环境观测**：`wan.rs` 申请的 4 MiB UDP socket 缓冲被两机内核默认 `rmem_max`/`wmem_max` 静默截断为 **`425,984 B`（≈416 KiB，约 0.4× BDP）**；该值未阻挡 D2 在 `limit=4096` 跑出 `88.69 Mbps`，但属于跨机台架已知环境约束。
+
+#### 4.1.2 S2-2 跨机 0% 正式台架收敛（台架代码与本地单元测试完成，待宿主机复验）
+
+- **改动范围（零生产代码修改、零依赖变更、正式门槛不变）**：仅更新 `bench/proxy/c5_lab/wire.rs` 与 `bench/proxy/c5_lab/wan.rs`，保持 `netem limit=1000`、45 s deadline、15 s 暖窗与 `50 µs` 最小休眠阈值不变：
+  1. **消除 2 vCPU KVM 定时超睡饿死与周期过冲（`wire.rs`）**：将 `RawDelayBackpressure::pace` 改为有界令牌桶（`MAX_BURST_BYTES = 16,384 B`，约 13 个 MTU 帧 / 1.3 ms@100 Mbps，保留 `MIN_SLEEP = 50 µs`），避免 Tokio 1 ms 定时器超睡丢弃已等待时间片；同时在 `update_rate` 中记录首次队列信号 `probed_queue`，稳态探测改为 `+5%`（初始启动仍保持 `+25%`），避免周期性 `+25%` 过冲撞击 `netem limit=1000`。
+  2. **转正握手同步屏障、补齐 `tick=0` 窗口收敛与 Linux `SO_*BUFFORCE`（`wan.rs`）**：将就绪屏障转正为 `ARA_WAN_GO_FILE`（兼容 `ARA_WAN_DIAG_GO_FILE`）；在服务端与客户端主循环前补齐与 `bdp.rs` 对齐的 `tick=0` `write_limit`/`send_window` 初始化，抑制首秒慢启动突发；Linux 下优先通过 `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE`（`2 MiB`→内核双倍 `4 MiB`）绕过默认 `212992 B` 截断，无权限时自动回退至 `socket2` 常规设置（不修改宿主机 sysctl）。
+- **本地验证（Windows 本机，`bench/` 台架层）**：`cargo +1.95.0 fmt -p ara-proxy -- --check`、`cargo +1.95.0 clippy --locked --target-dir target/antigravity -p ara-proxy --test s2_2_c5 -- -D warnings` 与 `cargo +1.95.0 test --locked --target-dir target/antigravity -p ara-proxy --test s2_2_c5` 全量非忽略测试 **64/64 PASS**（含新增 `raw_delay_backpressure_recovers_timer_overshoot_with_bounded_burst`）。
+- **待宿主机复验（本沙盒无法调用 WSL2 与 SSH）**：需在宿主机终端重新编译 `x86_64-unknown-linux-musl` 的 `s2_2_c5` 测试二进制，先在 WSL2 复验 `veth.rs` 0% 四臂零回归，再在 `bj1 → sh1` 按正式口径（`limit=1000`、`ARA_WAN_GO_FILE`、默认 `adaptive=true`）重跑 0% 四臂校准并归档原始日志。
 
 ### 4.2 S2-3A 云主机 Linux 服务器基线与生产 MAC 升级优化（`bj1`/`sh1`，2026-12-19，`hardware_gate=NOT_EVALUATED`）
 
@@ -147,6 +164,7 @@
 5. **S2-3B 测试二进制归属与 Cargo 缓存**：`bench/relay/mixed.rs` 由 `-p ara-core --test s2_3a_mixed` 编译（非 `ara-relayd`）；Root WSL2 缓存缺包时去 `--offline` 但必留 `--locked`。
 6. **S2-3B `independent` 不可靠改代码通过**：45 ms 对称 Relay 单向 22.5 ms 物理大于 20 ms 截止，切勿空转或私自放宽门槛。
 7. **S2-4 严禁混淆回环与跨物理 1 GbE**：Windows `tun_fixture` 或单机 Wintun/KVM 回环仅验证生命周期与正确性，不能计入 ≥850 Mbps 或等吞吐 CPU 门禁。
+8. **跨机 `wan.rs` 握手屏障与 PowerShell 5.1 → WSL2 传参**：`wan.rs` 客户端若仅用 `sleep(300ms)` 会在服务端绑定 UDP 端口前丢失 3 个 Initial 包（踢出 CUBIC 慢启动），须以 `WAN_S22_LISTENING` + 就绪文件同步；PowerShell 5.1 调用 `wsl` 构建时严禁用 `sh -c "..."`（易拆参静默跳过）或管道喂 `sh -s`（会追加 `\r\n`），须落盘纯 LF 无 BOM 脚本执行并校验产物时间戳。
 
 ---
 

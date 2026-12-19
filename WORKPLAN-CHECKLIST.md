@@ -12,7 +12,7 @@
 - **未通过**：**Gate 2**。所有子项均未在规定硬件上完成正式验收。
 - **核心阻塞**：
   1. 缺专用物理硬件：S2-3A 8 核 10 GbE、S2-4 双机物理 1 GbE、S2-2 物理网卡 80 ms 链路。
-  2. S2-2 跨机 80 ms/100 Mbps 0% 校准只有 Split BBR ≥85 Mbps，Raw CUBIC/Raw BBR/Split CUBIC 为 63.11/57.71/82.97 Mbps。门槛要求四臂全部 ≥85 Mbps，因此 S2-2 正式校准**未通过**。疑因 smoltcp 窗口受限，根因未确认。
+  2. S2-2 跨机 80 ms/100 Mbps 0% 校准目前仅有 Split BBR ≥85 Mbps（Raw CUBIC/Raw BBR/Split CUBIC 为 63.11/57.71/82.97 Mbps），正式校准**仍未通过**。独立诊断（`DIAGNOSTIC_ONLY`，见 [handoff §4.1.1](docs/benchmarks/reports/gate-2-handoff.md)）已**证伪 smoltcp 窗口受限**并定位三处台架根因；对应的正式台架收敛（`wire.rs` 有界令牌桶 + 稳态温和探测，`wan.rs` `ARA_WAN_GO_FILE` 屏障 + `tick=0` 窗口收敛 + Linux `SO_*BUFFORCE`，见 [handoff §4.1.2](docs/benchmarks/reports/gate-2-handoff.md)）已完成代码落地与本地单元测试，**待宿主机复验 WSL2 `veth` 与 `bj1 → sh1` 正式 0% 四臂**。正式门槛与生产代码均未改动。
 - **下一步**：见 §3「下一步」。
 
 ## 2. 阶段总览
@@ -32,7 +32,7 @@
 | S5-1 | 局部验证 | 见 §4 | 通用路由表、Windows、睡眠、换网、≤5 s 恢复 | [contract-04](docs/contracts/contract-04-platform.md) |
 | S5-2 | 局部验证 | 见 §4 | 生产条带协商、条带崩溃恢复、C7 端到端授权签发、无 GUI CLI、广域性能 | [contract-06](docs/contracts/contract-06-transfer.md) |
 | S6-1 | 已验收（Mock） | 桌面 Mock 界面、构建、交互测试 | 硬件 DPI、原生拖拽另验 | [apps/ara-desktop](apps/ara-desktop/README.md) |
-| S6-2 / S6-3 | 进行中 | Linux 只读 GetSnapshot 客户端与 Tauri 未入网启动 | 生产 Daemon、Windows 命名管道、入网后真实 UI、拖拽、通知、大列表、恢复 | [contract-07](docs/contracts/contract-07-ipc.md) |
+| S6-2 / S6-3 | 进行中 | Linux/Windows 命名管道只读 GetSnapshot 客户端与 Tauri 未入网启动 | 生产 Daemon、入网后真实 UI、拖拽、通知、大列表、恢复 | [contract-07](docs/contracts/contract-07-ipc.md) |
 | S7-1 / S7-2 | 未开始 | — | 边界设备与应用互通、多路径回退、桌面与 CLI 集成、故障恢复、候选版本 | — |
 | S8-1 / S8-2 | 未开始 | — | 安全与协议验证、视觉与可访问性、容量与长稳、安装卸载、72 h 实测、发布签名 | — |
 
@@ -45,7 +45,8 @@
   - 原生 veth/netem（单机仿真）：0% 四臂 4/4 PASS（85.40–92.82 Mbps）；15%/25%/burst20 多种子 Split BBR 全部达标且远高于 Raw。依赖自适应 ΔRTT 背压（`bench/proxy/c5_lab/bdp.rs`，属台架，不在生产 crate）。
   - 阿里云 `bj1 → sh1` 跨机公网 + `tc` 整形（单种子）：Split BBR 0%/15%/25%/burst20 = 93.47/57.15/49.76/48.69 Mbps，字节守恒；Raw BBR 有损时超时崩塌。
   - 1,024 流矩阵与 yamux 三项为回环测试（[bench/proxy/README.md](bench/proxy/README.md)、`crates/ara-transport/tests/s2_2_yamux.rs`）。
-- **缺口**：跨机 0% 只有 Split BBR 达标（见 §1）；跨机有损矩阵只有单种子；没有物理网卡直连结果。
+  - 跨机 80 ms 0% 根因诊断与正式台架收敛（见 [handoff §4.1.1–4.1.2](docs/benchmarks/reports/gate-2-handoff.md)）：已证伪 `smoltcp` 窗口受限并定位三处台架根因；已在 `bench/proxy/c5_lab/{wire,wan}.rs` 落地有界令牌桶（保留 `50 µs` 阈值）、稳态 `+5%` 探测、`ARA_WAN_GO_FILE` 屏障、`tick=0` 窗口初始化与 Linux `SO_*BUFFORCE`，本地 `s2_2_c5` 单元测试 64/64 PASS。
+- **缺口**：新台架尚未在 WSL2 `veth` 与 `bj1 → sh1` 跨机 0% 正式复验；跨机有损矩阵只有单种子；没有物理网卡直连结果。
 - **历史**：2026-12-17 Windows 回环矩阵 15%/25% 均未达标，[gate-2.md](docs/benchmarks/reports/gate-2.md) 保留为历史，不代表当前结果。
 
 ### S2-3A 单跳 Relay
@@ -64,7 +65,7 @@
 
 ### 下一步（按价值与可执行性）
 
-1. **S2-2 跨机 0% 校准根因诊断**（无需新硬件）：用独立诊断实验确认 Raw/Split CUBIC 在 80 ms BDP 下受 smoltcp 窗口限制还是受台架限制。正式门槛不变。
+1. **S2-2 跨机 0% 正式台架复验**（宿主机终端，无需新硬件，正式门槛不变）：在 WSL2 编译最新 `s2_2_c5`（`x86_64-unknown-linux-musl`），先复验 `veth.rs` 0% 四臂零回归，再在 `bj1 → sh1` 按 `limit=1000` + `ARA_WAN_GO_FILE` + 默认 `adaptive=true` 重跑 0% 四臂正式校准并归档原始日志。
 2. S2-2 跨机有损矩阵补第二个种子；S2-3B 在 bj1/sh1 跨机补全 5 场景。
 3. 物理硬件到位后执行 handoff §5 清单（S2-3A、S2-4、S2-2 物理复验）。
 
@@ -73,7 +74,7 @@
 - **S4-1 控制面**：三物理域 Patroni 主库崩溃与分区自动升主，找回 573 笔已确认写入。本机证据：预配 C1/TLS 对端、持久高水位拒绝等版本重启；控制进程或容器停启期间，QUIC 文件流和 TUN/UDP 不中断（[local-continuity](deploy/control/local-continuity.md)、[fresh-control-floor](deploy/control/fresh-control-floor.md)）；双入口跟随同一已提交签名快照（需迁移 0004）。非开发模式 `/readyz` 仍返回 503。**不是**三物理域端到端验收。
 - **S5-1 路由恢复**：恢复协调器与事件水位已合入。Linux 隔离固定路由删除后恢复用时 99.27 ms，不覆盖第三方路由。Windows IP Helper 只做了读表，未证明 Wintun 归属。
 - **S5-2 文件传输**：Windows ↔ 同机 WSL2 断点续传（零授信等待、只补 19 B）、强杀重开、8 流夹具、C6 入站绑定 C1 身份与撤权均已验证。不包括断电和跨物理机。复测方法见 [bench/transfer/wsl_smoke.ps1](bench/transfer/wsl_smoke.ps1)。
-- **S6-2**：Linux Tauri 只读快照查询与子进程回收已验证；只覆盖未入网状态。
+- **S6-2**：Linux UDS 与 Windows Named Pipe（`\\.\pipe\ara-daemon`）只读 `GetSnapshot` IPC 客户端、超时与字节上限校验及 Tauri 未入网启动已验证；仍缺生产 Daemon 与入网后真实 UI。
 
 ## 5. 仍有效的决策与已否决方案
 

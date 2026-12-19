@@ -149,13 +149,91 @@ fn build_trust(seed: &[u8; 32], ids: [PeerId; 2]) -> SnapshotVerifier {
     trust
 }
 
-fn make_endpoint(me: &Local, peer: &PublicPeer, bind_addr: SocketAddr, bbr: bool) -> Endpoint {
+fn env_flag_enabled(key: &str, default: bool) -> bool {
+    match env::var(key).ok().as_deref() {
+        Some("0" | "false" | "FALSE") => false,
+        Some("1" | "true" | "TRUE") => true,
+        _ => default,
+    }
+}
+
+fn go_file_path() -> Option<String> {
+    env::var("ARA_WAN_GO_FILE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            env::var("ARA_WAN_DIAG_GO_FILE")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+}
+
+async fn wait_go_file(path: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !std::path::Path::new(path).exists() {
+        assert!(Instant::now() < deadline, "timed out waiting for {path}");
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn configure_udp_buffers(socket: &UdpSocket) -> (usize, usize) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // Linux doubles SO_*BUFFORCE values, so 2 MiB requests a 4 MiB kernel buffer even when
+        // default rmem_max/wmem_max is 212992 (no host sysctl mutation required under CAP_NET_ADMIN).
+        let force_bytes: nix::libc::c_int = 2 << 20;
+        for opt in [nix::libc::SO_RCVBUFFORCE, nix::libc::SO_SNDBUFFORCE] {
+            // SAFETY: socket fd is valid and force_bytes lives for the duration of setsockopt.
+            let _ = unsafe {
+                nix::libc::setsockopt(
+                    socket.as_raw_fd(),
+                    nix::libc::SOL_SOCKET,
+                    opt,
+                    (&force_bytes as *const nix::libc::c_int).cast(),
+                    size_of::<nix::libc::c_int>() as nix::libc::socklen_t,
+                )
+            };
+        }
+    }
+    let sock_ref = socket2::SockRef::from(socket);
+    if sock_ref.recv_buffer_size().unwrap_or(0) < (4 << 20) {
+        let _ = sock_ref.set_recv_buffer_size(4 << 20);
+    }
+    if sock_ref.send_buffer_size().unwrap_or(0) < (4 << 20) {
+        let _ = sock_ref.set_send_buffer_size(4 << 20);
+    }
+    (
+        sock_ref.recv_buffer_size().unwrap_or(0),
+        sock_ref.send_buffer_size().unwrap_or(0),
+    )
+}
+
+fn apply_window_control(
+    conn: &Connection,
+    side_meter: &bdp::Side,
+    delay: &mut bdp::DelayWindow,
+) -> (quinn::PathStats, u64) {
+    let stats = conn.stats().path;
+    side_meter
+        .host
+        .write_limit
+        .set((stats.cwnd + CHUNK as u64).min(bdp::HOST as u64) as usize);
+    let send_win = delay.update(stats.cwnd, stats.rtt.as_micros() as u64, stats.lost_packets);
+    conn.set_send_window(send_win);
+    (stats, send_win)
+}
+
+fn make_endpoint(
+    me: &Local,
+    peer: &PublicPeer,
+    bind_addr: SocketAddr,
+    bbr: bool,
+) -> (Endpoint, usize, usize) {
     let socket = UdpSocket::bind(bind_addr).expect("bind UDP socket");
-    let sock_ref = socket2::SockRef::from(&socket);
-    let _ = sock_ref.set_recv_buffer_size(4 << 20);
-    let _ = sock_ref.set_send_buffer_size(4 << 20);
+    let (actual_rcvbuf, actual_sndbuf) = configure_udp_buffers(&socket);
     socket.set_nonblocking(true).expect("set nonblocking");
-    me.endpoint(
+    let ep = me.endpoint(
         peer,
         link::MTU,
         |cfg| {
@@ -173,7 +251,8 @@ fn make_endpoint(me: &Local, peer: &PublicPeer, bind_addr: SocketAddr, bbr: bool
                 Arc::new(quinn::TokioRuntime),
             )
         },
-    )
+    );
+    (ep, actual_rcvbuf, actual_sndbuf)
 }
 
 async fn establish(
@@ -271,6 +350,8 @@ async fn server() {
     let cold = parse_ticks("ARA_WAN_COLD_TICKS", bdp::COLD);
     let warm = parse_ticks("ARA_WAN_WARM_TICKS", bdp::WARM);
     let expect_loss = env::var("ARA_WAN_LOSS").ok().as_deref() == Some("1");
+    let adaptive = env_flag_enabled("ARA_WAN_DIAG_ADAPTIVE", true);
+    let diag_trace = env_flag_enabled("ARA_WAN_DIAG_TRACE", false);
 
     let me = Local::new();
     write_pin_atomic(&self_pin, me.public());
@@ -280,7 +361,7 @@ async fn server() {
     let peer = wait_peer_pin(&peer_pin).await;
     let ids = [peer.id, me.public().id];
     let trust = build_trust(&seed, ids);
-    let ep = make_endpoint(&me, &peer, listen, bbr);
+    let (ep, actual_rcvbuf, actual_sndbuf) = make_endpoint(&me, &peer, listen, bbr);
     println!(
         "WAN_S22_LISTENING addr={} mode={mode_name}",
         ep.local_addr().unwrap()
@@ -305,7 +386,7 @@ async fn server() {
         unreachable!()
     };
     let mut side_meter = bdp::Side::new();
-    side_meter.adaptive = true;
+    side_meter.adaptive = adaptive;
     if expect_loss && !split {
         side_meter.raw.set(RawCounts::for_loss());
     }
@@ -322,6 +403,7 @@ async fn server() {
     let step = Duration::from_millis(bdp::STEP_MS);
     let send_cap = (4 * bdp::BDP) as u64;
     let mut delay = bdp::DelayWindow::new(send_cap);
+    let _ = apply_window_control(&conn, &side_meter, &mut delay);
     let mut first_at: Option<Instant> = None;
     let mut warm_start: Option<(Instant, u64)> = None;
     let mut warm_end: Option<(Instant, u64)> = None;
@@ -339,16 +421,7 @@ async fn server() {
             _ = sleep_until(next_tick.into()) => {
                 let now = Instant::now();
                 let v = verified.get();
-                let stats = conn.stats().path;
-                side_meter
-                    .host
-                    .write_limit
-                    .set((stats.cwnd + CHUNK as u64).min(bdp::HOST as u64) as usize);
-                conn.set_send_window(delay.update(
-                    stats.cwnd,
-                    stats.rtt.as_micros() as u64,
-                    stats.lost_packets,
-                ));
+                let _ = apply_window_control(&conn, &side_meter, &mut delay);
                 if v > 0 {
                     let t0 = *first_at.get_or_insert(now);
                     let elapsed = now.saturating_duration_since(t0);
@@ -383,6 +456,13 @@ async fn server() {
         stats.udp_rx.bytes,
         bdp::FLOOR_BPS as f64 / 1e6
     );
+    if diag_trace {
+        let host = side_meter.host.counts.get();
+        println!(
+            "WAN_S22_DIAG_SUMMARY role=server diagnostic_only=true adaptive={adaptive} rcvbuf={actual_rcvbuf} sndbuf={actual_sndbuf} host_tx_high={} host_rx_high={} host_wait_ns={:?}",
+            host.tx_high, host.rx_high, host.wait_ns
+        );
+    }
     let _ = std::io::stdout().flush();
 
     let _ = timeout(Duration::from_secs(15), conn.closed()).await;
@@ -408,6 +488,10 @@ async fn client() {
     let cold = parse_ticks("ARA_WAN_COLD_TICKS", bdp::COLD);
     let warm = parse_ticks("ARA_WAN_WARM_TICKS", bdp::WARM);
     let expect_loss = env::var("ARA_WAN_LOSS").ok().as_deref() == Some("1");
+    let adaptive = env_flag_enabled("ARA_WAN_DIAG_ADAPTIVE", true);
+    let diag_trace = env_flag_enabled("ARA_WAN_DIAG_TRACE", false);
+    let go_file = go_file_path();
+    let used_go_file = go_file.is_some();
 
     let me = Local::new();
     write_pin_atomic(&self_pin, me.public());
@@ -417,9 +501,14 @@ async fn client() {
     let peer = wait_peer_pin(&peer_pin).await;
     let ids = [me.public().id, peer.id];
     let trust = build_trust(&seed, ids);
-    let ep = make_endpoint(&me, &peer, "0.0.0.0:0".parse().unwrap(), bbr);
+    let (ep, actual_rcvbuf, actual_sndbuf) =
+        make_endpoint(&me, &peer, "0.0.0.0:0".parse().unwrap(), bbr);
 
-    sleep(Duration::from_millis(300)).await;
+    if let Some(path) = go_file {
+        wait_go_file(&path).await;
+    } else {
+        sleep(Duration::from_millis(300)).await;
+    }
     let start_all = Instant::now();
     let conn = establish(0, &ep, Some(remote), &me, ids, &trust, bbr).await;
     let echo_rtt = echo_client(&conn).await.expect("echo client failed");
@@ -439,7 +528,7 @@ async fn client() {
         unreachable!()
     };
     let mut side_meter = bdp::Side::new();
-    side_meter.adaptive = true;
+    side_meter.adaptive = adaptive;
     if expect_loss && !split {
         side_meter.raw.set(RawCounts::for_loss());
     }
@@ -459,7 +548,12 @@ async fn client() {
     let step = Duration::from_millis(bdp::STEP_MS);
     let send_cap = (4 * bdp::BDP) as u64;
     let mut delay = bdp::DelayWindow::new(send_cap);
+    // Match bdp.rs tick=0 window tightening before bulk traffic starts so slow-start does not
+    // burst against netem limit=1000 during the initial 100 ms interval.
+    let _ = apply_window_control(&conn, &side_meter, &mut delay);
     let mut on_time = true;
+    let mut diag_ticks = Vec::new();
+    let mut total_tick = 0usize;
 
     for ticks in [cold, warm] {
         let seg_start = Instant::now();
@@ -475,16 +569,21 @@ async fn client() {
             }
             let now = Instant::now();
             on_time &= now >= due && now < due + step;
-            let stats = conn.stats().path;
-            side_meter
-                .host
-                .write_limit
-                .set((stats.cwnd + CHUNK as u64).min(bdp::HOST as u64) as usize);
-            conn.set_send_window(delay.update(
-                stats.cwnd,
-                stats.rtt.as_micros() as u64,
-                stats.lost_packets,
-            ));
+            total_tick += 1;
+            let (stats, send_win) = apply_window_control(&conn, &side_meter, &mut delay);
+            if diag_trace && total_tick.is_multiple_of(10) {
+                let host = side_meter.host.counts.get();
+                diag_ticks.push((
+                    total_tick,
+                    submitted.get(),
+                    stats.cwnd,
+                    stats.rtt.as_micros() as u64,
+                    stats.lost_packets,
+                    send_win,
+                    host.tx_high,
+                    host.rx_high,
+                ));
+            }
         }
     }
     stop.set(true);
@@ -492,6 +591,13 @@ async fn client() {
 
     let stats = conn.stats();
     let elapsed_ms = start_all.elapsed().as_secs_f64() * 1e3;
+    if diag_trace {
+        for (tick, sub, cwnd, rtt_us, lost, send_win, tx_high, rx_high) in diag_ticks {
+            println!(
+                "WAN_S22_DIAG_TICK diagnostic_only=true tick={tick} submitted={sub} cwnd={cwnd} srtt_us={rtt_us} lost={lost} send_win={send_win} tx_high={tx_high} rx_high={rx_high}"
+            );
+        }
+    }
     println!(
         "WAN_S22_CLIENT_JSON {{\"mode\":\"{mode_name}\",\"split\":{split},\"bbr\":{bbr},\"echo_rtt_ms\":{:.3},\"submitted_bytes\":{},\"reply_verified\":true,\"on_time\":{on_time},\"elapsed_ms\":{elapsed_ms:.1},\"lost_packets\":{},\"cwnd\":{},\"srtt_us\":{},\"udp_tx_bytes\":{},\"udp_rx_bytes\":{},\"clock_domain\":\"client_monotonic\",\"gate\":\"NOT_EVALUATED\"}}",
         echo_rtt.as_secs_f64() * 1e3,
@@ -502,6 +608,13 @@ async fn client() {
         stats.udp_tx.bytes,
         stats.udp_rx.bytes
     );
+    if diag_trace {
+        let host = side_meter.host.counts.get();
+        println!(
+            "WAN_S22_DIAG_SUMMARY role=client diagnostic_only=true adaptive={adaptive} go_file={used_go_file} rcvbuf={actual_rcvbuf} sndbuf={actual_sndbuf} host_tx_high={} host_rx_high={} host_wait_ns={:?}",
+            host.tx_high, host.rx_high, host.wait_ns
+        );
+    }
     let _ = std::io::stdout().flush();
 
     conn.close(0u32.into(), b"done");
