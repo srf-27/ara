@@ -7,6 +7,25 @@ import subprocess
 import sys
 
 
+def require_private_tmpfs(path, source):
+    # Stacked mounts share a pathname. Only the mount reached by opening it counts.
+    fd = os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
+        mount_id, = [line.split()[1] for line in info if line.startswith("mnt_id:")]
+        for line in Path("/proc/self/mountinfo").read_text().splitlines():
+            fields, filesystem = line.split(" - ", 1)
+            parts = fields.split()
+            if parts[0] == mount_id:
+                if (parts[3:5] == ["/", path] and filesystem.split()[:2] == ["tmpfs", source]
+                        and not any(f.startswith(("shared:", "master:")) for f in parts[6:])):
+                    return
+                raise RuntimeError(f"unexpected active mount for {path}: {line}")
+        raise RuntimeError(f"no mount record for {path}")
+    finally:
+        os.close(fd)
+
+
 def run_tests(messages):
     if not os.getuid():
         raise RuntimeError("snapshot tests must run unprivileged")
@@ -37,5 +56,7 @@ def run_tests(messages):
 
 
 if __name__ == "__main__":
+    require_private_tmpfs("/run", "ara-snapshot-test")
+    require_private_tmpfs("/opt", "ara-test-install")
     with open(sys.argv[1], encoding="utf-8") as build:
         run_tests(build)
