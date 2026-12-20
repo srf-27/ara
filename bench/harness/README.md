@@ -1,11 +1,11 @@
 # Ara Weak-Network Benchmark Harness
 
-Reproducible weak-network simulation harness for Gate 2+ benchmarks (`loss`, `jitter`, `rate-limit`, and Gilbert-Elliott `burst-loss`).
+This harness configures selected network conditions. Its output is evidence for the [acceptance matrix](../../docs/architecture/acceptance.md). It cannot certify an entire stage or the physical topology.
 
 ## Files
-- `profiles.json`: Declarative weak-network profile matrix (`delay_ms` one-way egress delay + `target_rtt_ms = 2 * delay_ms`, aligned with Workplan Gate 2 targets).
-- `netem_apply.sh`: Safe Linux `tc qdisc add ... handle a4a0: netem` wrapper supporting `apply`, `clear`, `show`, and `--dry-run` (verifies default `0:` root qdisc before `apply`, and verifies `netem` + `a4a0:` handle ownership before `clear` so foreign shaping rules are never overwritten or deleted).
-- `run_matrix.py`: Matrix validator, canonical `tc` command builder, executor, and immutable raw JSON/log archiver (requires explicit `--iface` for live runs, blocks loopback loss/burst profiles up front, rejects `delay_ms == 0` with `jitter_ms > 0`, and streams live workload stdout/stderr directly to disk).
+- `profiles.json` lists individual network profiles. The symmetric RTT calculation applies to the dual-veth layout below. The native 25% profile specifies 10 ms forward jitter. The legacy burst profile has 20% bad-state occupancy and 14.08% expected loss. Additional formal combinations require separate evidence.
+- `netem_apply.sh` checks the default root qdisc before application and the netem type and handle before cleanup. Use isolated interfaces whose ownership is independently established. A matching handle alone does not prove ownership.
+- `run_matrix.py` validates profiles, builds `tc` commands and writes per-run JSON and workload logs. Keep the original records and digests separately. A unique directory name cannot prevent later edits.
 - `test_harness.py`: Standard-library `unittest` regression suite covering root qdisc overwrite refusal, `apply`/`clear` failure guards, live `--iface` / loopback safety preflight, bounded binary-safe workload log streaming, zero-delay jitter rejection, path traversal rejection, `tc` single-source parity, and same-second archive collision safety.
 
 ## Dry-Run & Regression Verification (Windows & Linux)
@@ -53,8 +53,8 @@ sudo ip netns del ara-ns-client
 sudo ip netns del ara-ns-server
 ```
 
-### 2. Single-Egress Fallback Topology
-If an environment only allows shaping a single `veth` egress interface (return leg unshaped `0ms`), you MUST double the single-sided delay to `2 * delay_ms` (`= target_rtt_ms`, e.g., `--delay-ms 80` for `loss-15-80ms-100m`).
+### 2. Single-egress diagnostics
+Adding the full delay to one direction can reproduce a nominal RTT on a local link with negligible native delay. It changes one-way propagation and queueing. Measure native delay first. These runs cannot certify a two-direction or deadline-sensitive profile.
 - **Never** run live packet-loss or burst-loss benchmarks on `lo` (loopback): every request and reply traverses `lo`'s single root qdisc twice, doubling delay *and* compounding `loss_pct` across forward data and return ACKs. `netem_apply.sh apply` rejects live loss or burst loss on `lo` before any `tc` call, but still supports `--dry-run`. `run_matrix.py` enforces this in live mode by requiring an explicit `--iface <dev>` and rejecting the entire selected matrix before any `tc` or workload call if `--iface lo` is combined with any `loss_pct > 0` or `burst_gemodel` profile.
 
 ### 3. Mandatory Pre-Benchmark RTT & Loss Calibration
@@ -64,13 +64,13 @@ Before recording Gate 2 throughput/latency numbers, calibrate actual unloaded RT
 # Verify mean RTT matches target_rtt_ms within +/- 3ms (e.g., ~80ms for loss-15-80ms-100m)
 sudo ip netns exec ara-ns-client ping -c 40 -i 0.05 10.200.0.2
 ```
-Record the `rtt min/avg/max/mdev` output alongside the benchmark archive; reject runs where baseline `avg` deviates from `target_rtt_ms` by more than `±3 ms` (or `±5%` on high-jitter profiles).
+Archive unloaded RTT min/mean/max/deviation and loss. For this veth calibration the mean must be within 3 ms of target, or 5% for high jitter. Also apply the [S2-2 timing and traffic requirements](../../docs/architecture/acceptance.md). A successful ping alone cannot qualify a transport run.
 
 ## Windows Developer Reproduction Guide
 
-Windows lacks native `tc/netem`. Use **Option A (WSL2 `netns`)** for full Gate 2 fidelity (including normal-distribution jitter and Gilbert-Elliott burst loss), or **Option B (Clumsy / WinDivert)** for native Windows `.exe` smoke tests.
+WSL2 with `netns` can exercise the Linux shaping profiles. Native Windows smoke runs use a different injection path. Neither can replace the physical-host matrix or the 52-row software comparison.
 
-### Option A: WSL2 Isolated `netns` + `tc/netem` (Full Fidelity, Recommended)
+### Option A. WSL2 isolated `netns` and `tc/netem`
 1. **Verify WSL2 kernel `sch_netem` support** (from Windows PowerShell):
    ```powershell
    wsl -e bash -lc "sudo modprobe sch_netem && tc -V"
@@ -78,8 +78,8 @@ Windows lacks native `tc/netem`. Use **Option A (WSL2 `netns`)** for full Gate 2
 2. **Run Linux-to-Linux matrix inside WSL2** using the exact Dual-End `netns` + `veth` procedure above (keeps WSL2's shared `eth0` untouched).
 3. **Cross-OS `Windows Host <-> WSL2` path testing**:
    - Query WSL2 VM IP: `wsl hostname -I` (e.g., `172.24.x.y`).
-   - Run server/peer inside WSL2 bound to `0.0.0.0:<port>` and run `ara-client.exe` on Windows targeting `172.24.x.y:<port>`.
-   - Shape only inside a dedicated WSL2 test distribution (first check `bash bench/harness/netem_apply.sh show --iface eth0` confirms default `0:` root qdisc); if shaping only WSL2 `eth0` egress (server -> Windows return leg), either apply full `target_rtt_ms` on WSL2 `eth0` or pair with Clumsy outbound `delay_ms` on Windows, then verify `ping -n 30 172.24.x.y` averages `target_rtt_ms ± 3ms` and always run `clear` immediately after.
+   - Run an explicitly selected fixture on an isolated test address. Verify the actual route and endpoint ownership.
+   - Keep the shared WSL2 interface unchanged. Single-egress Windows-to-WSL2 measurements are diagnostic only.
 
 ### Option B: Native Windows Host via Clumsy `0.3` (WinDivert)
 When testing two native Windows processes or Windows-outbound traffic with [Clumsy 0.3](https://jagt.github.io/clumsy/):
@@ -93,7 +93,7 @@ When testing two native Windows processes or Windows-outbound traffic with [Clum
    | `delay_ms` / `target_rtt_ms` | **Lag** | Enable `Inbound` + `Outbound` with `Time = delay_ms` (e.g., `40 ms` each way -> `80 ms` RTT), **or** `Outbound` only with `Time = target_rtt_ms` (`80 ms`) |
    | `loss_pct` | **Drop** | Enable **`Outbound` only** (uncheck `Inbound`), `Chance = loss_pct` (e.g., `15.0%`, prevents `27.75%` bidirectional compounding) |
    | `rate_mbit` | **Bandwidth** | Enable `Inbound` + `Outbound`, `Limit = rate_mbit * 125 KB/s` (`100 Mbps -> 12500 KB/s`, `50 Mbps -> 6250 KB/s`, `10 Mbps -> 1250 KB/s`) |
-   | `jitter_ms` / `burst_gemodel` | *(Unsupported)* | Clumsy lacks Gaussian jitter and 4-state Gilbert-Elliott `gemodel`; use **Option A (WSL2 `tc/netem`)** for `jitter-heavy-50m` and `burst-gemodel-20` |
+   | `jitter_ms` / `burst_gemodel` | Unsupported here | Use Linux `tc/netem` for the configured jitter and two-state Gilbert–Elliott profiles |
 3. **Calibration on Windows (UDP Echo RTT Probe — Never Use ICMP `ping`)**:
    - Because the WinDivert filters above match **`udp` only**, ICMP `ping` packets do not match the filter and **must not** be used as calibration evidence for Windows Clumsy runs.
    - Use a UDP Echo RTT probe (for example, a small Python `socket.SOCK_DGRAM` echo responder + 30-sample RTT probe) whose target IP, UDP port, and both request/response directions match the active filter:
@@ -105,7 +105,7 @@ When testing two native Windows processes or Windows-outbound traffic with [Clum
      3. Only after UDP RTT calibration passes, enable `Drop` (`Outbound` only) and start the workload.
 
 ## Archive Layout
-Each run writes an immutable, uniquely named directory under `bench/harness/results/<run_id>/` (`exist_ok=False`, gitignored):
+Each run creates a separate, gitignored directory under `bench/harness/results/<run_id>/` with `exist_ok=False`.
 ```text
 <run_id>/
 ├── manifest.json

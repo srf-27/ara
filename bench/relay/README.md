@@ -25,7 +25,9 @@ cargo +1.95.0 test --locked --release -p ara-core --test s2_3a_mixed compare_lay
 - `TABLE` 在独立进程加载 100,000 项 Vec 和 500,000 项有向 HashMap，报告 WorkingSetSize 或 VmRSS 差额。结构字节数不含哈希表余量、分配器和间接存储。该夹具未测生产路由表持有同等状态时的转发性能。
 - 单包回环验证真实 UDP 收发；微基准没有套接字。8C/10GbE 1200 B ≥7 Gbps、小包 ≥1 Mpps、MAC CPU ≤25% 都须独立实机链路及同次采样，不能外推。
 
-## 混跑接口供 S2-3B 引用
+## 混跑夹具的证明范围
+
+以下回环负载用于检查接口与记账。`mixed::live` 的 single 和 dual 还使用不同发送窗口与退避。须另做相同参数的隔离对照并报告并发文件吞吐。两类夹具均不能代替[完整混跑与自动熔断验收](../../docs/architecture/acceptance.md)。
 
 在 `crates/ara-core/tests` 下按 `s2_3a_mixed.rs` 的路径引用 `mixed.rs`，由 Tokio 调用 `mixed::run(Config { layout: Layout::Dual, ..Config::default() }).await -> Report`。只用于可信的有界测试；参数越界或整个试次超过 30 秒断言失败。不要把本模块编入生产代码。
 

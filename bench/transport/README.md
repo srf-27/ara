@@ -57,4 +57,4 @@ authenticate after closure. The limits are hot P95 ≤ 500 ms, hot P99 ≤ 1 s,
 cold P95 ≤ 3 s, and zero incorrect binds, inherited state, duplicate deliveries
 or stale mappings. This excludes automatic outage detection. It is not a physical
 network handover, native multi-host measurement, production relay, or Gate 2
-approval for the other experiments.
+approval for the other experiments. The [current S2-1 requirements](../../docs/architecture/acceptance.md) also require fault-to-delivery timing and black-hole recovery with an initially unknown limit.

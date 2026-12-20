@@ -1,6 +1,6 @@
 # Ara
 
-Ara 面向弱网组网和点对点文件传输。当前仓库含 Rust 库、实验台架、局部服务原型和 Tauri 2 桌面。生产链路尚未验收。GPUI 是下一版桌面目标，以下构建步骤适用于当前代码。
+Ara 面向弱网组网和点对点文件传输。当前仓库含 Rust 库、实验台架、局部服务原型和 Tauri 2 桌面。生产链路尚未验收。下一版桌面目标为 [CPUI](https://cpui.io/zh-cn/guides/design/)，以下构建步骤适用于当前代码。
 
 [双泳道进度](WORKPLAN-CHECKLIST.md) · [系统设计](docs/architecture/design.md) · [接口契约](docs/contracts/) · [验收标准](docs/architecture/acceptance.md) · [桌面迁移](docs/architecture/desktop-design-system.md)
 
