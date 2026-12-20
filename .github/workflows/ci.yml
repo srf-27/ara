@@ -37,6 +37,7 @@ jobs:
             librsvg2-dev \
             libayatana-appindicator3-dev \
             libxdo-dev \
+            xvfb xauth dbus-daemon at-spi2-core python3-pyatspi python3-xlib fonts-wqy-zenhei \
             patchelf
 
       - name: Setup pnpm
@@ -78,17 +79,21 @@ jobs:
       - name: Test workspace (x86_64-unknown-linux-gnu)
         run: cargo +1.95.0 test --workspace --target x86_64-unknown-linux-gnu --locked
 
-      - name: Exercise Linux C7 CLI and foreground service with a private /run
+      - name: Exercise Linux C7 CLI, service and desktop in private namespaces
         run: |
           cargo +1.95.0 test --locked --target x86_64-unknown-linux-gnu -p ara-client \
             --test linux_snapshot --test linux_snapshot_service --no-run \
             --message-format=json-render-diagnostics > "$RUNNER_TEMP/snapshot-build.json"
           sudo unshare --mount --net --pid --fork --kill-child --mount-proc --propagation private bash -euc '
             mount -t tmpfs -o mode=755,nosuid,nodev,noexec,size=16m ara-snapshot-test /run
+            mount -t tmpfs -o mode=755,nosuid,nodev,size=2g ara-test-install /opt
             install -d -m 0755 /run/ara
             install -d -m 0700 -o "$1" -g "$2" "/run/ara/$1"
-            exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs -- /usr/bin/python3 "$3" "$4"
-          ' _ "$(id -u)" "$(id -g)" bench/harness/linux_snapshot.py "$RUNNER_TEMP/snapshot-build.json"
+            install -d -m 0755 -o "$1" -g "$2" /opt/ara
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs -- \
+              env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME=/opt/ara \
+              bash bench/harness/linux_snapshot.sh "$3" "$4"
+          ' _ "$(id -u)" "$(id -g)" "$RUNNER_TEMP/snapshot-build.json" target/x86_64-unknown-linux-gnu/debug
 
       - name: Check netem_apply.sh syntax
         run: bash -n bench/harness/netem_apply.sh
