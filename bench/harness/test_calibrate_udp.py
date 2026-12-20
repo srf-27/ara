@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import calibrate_udp as udp
 
@@ -25,5 +26,7 @@ class CalibrationTests(unittest.TestCase):
             a.connect(b.getsockname())
             b.connect(a.getsockname())
             self.assertGreater(udp.echo(a, b, b"exact packet"), 0)
+            with patch("time.monotonic_ns", return_value=0):
+                self.assertGreater(udp.echo(b, a, b"coarse system tick"), 0)
         with self.assertRaises(ValueError):
             udp.verify([1, 1], [1, 1])

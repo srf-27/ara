@@ -28,14 +28,15 @@ def endpoint(address, port):
 
 
 def echo(sender, responder, packet):
-    start = time.monotonic_ns()
+    # On Windows before Python 3.13, monotonic_ns can tick only every 15.625 ms.
+    start = time.perf_counter_ns()
     sender.send(packet)
     received = responder.recv(len(packet) + 1)
     if received != packet:
         raise ValueError("wrong request")
     responder.send(received)
     reply = sender.recv(len(packet) + 1)
-    elapsed = time.monotonic_ns() - start
+    elapsed = time.perf_counter_ns() - start
     if reply != packet:
         raise ValueError("wrong reply")
     return elapsed
@@ -113,6 +114,8 @@ if __name__ == "__main__":
     mode.add_argument("--linux-veth", action="store_true")
     mode.add_argument("--loopback", type=int, metavar="PORT")
     args = parser.parse_args()
+    print(json.dumps({"clock": "perf_counter_ns", **vars(time.get_clock_info("perf_counter"))}),
+          flush=True)
     if args.linux_veth:
         linux_veth()
     else:
