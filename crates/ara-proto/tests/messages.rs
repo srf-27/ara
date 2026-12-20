@@ -133,6 +133,21 @@ fn control_and_file_bounds() {
     );
 }
 
+fn check_ipc_frame(encoded: &[u8], golden: &str) {
+    let expected: Vec<_> = golden
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect();
+    assert_eq!(golden.len(), expected.len() * 2);
+    assert_eq!(&expected[..4], &(encoded.len() as u32).to_be_bytes());
+    assert_eq!(&expected[4..], encoded);
+    for end in 0..encoded.len() {
+        assert!(Envelope::decode_request(&encoded[..end]).is_err());
+        assert!(Envelope::decode_response(&encoded[..end]).is_err());
+    }
+}
+
 #[test]
 fn all_sixteen_commands_roundtrip_losslessly() {
     let commands = [
@@ -162,24 +177,71 @@ fn all_sixteen_commands_roundtrip_losslessly() {
         Command::RepairNetwork(()),
         Command::ExportDiagnostics(()),
     ];
+    let golden = [
+        "00000011080110ffffffffffffffffff011a025200",
+        "00000011080110ffffffffffffffffff011a025802",
+        "0000001a080110ffffffffffffffffff011a0b60ffffffffffffffffff01",
+        "00000011080110ffffffffffffffffff011a026a00",
+        "00000014080110ffffffffffffffffff011a057203417261",
+        "00000017080110ffffffffffffffffff011a087a06303132333435",
+        "00000012080110ffffffffffffffffff011a03820100",
+        "00000046080110ffffffffffffffffff011a378a01340a200101010101010101010101010101010101010101010101010101010101010101121002020202020202020202020202020202",
+        "0000002f080110ffffffffffffffffff011a2092011d08ffffffffffffffffff01121003030303030303030303030303030303",
+        "00000012080110ffffffffffffffffff011a03980101",
+        "00000012080110ffffffffffffffffff011a03a00101",
+        "00000012080110ffffffffffffffffff011a03a80101",
+        "00000012080110ffffffffffffffffff011a03b00101",
+        "0000001d080110ffffffffffffffffff011a0eba010b20ffffffffffffffffff01",
+        "00000012080110ffffffffffffffffff011a03c20100",
+        "00000012080110ffffffffffffffffff011a03ca0100",
+    ];
     assert_eq!(commands.len(), 16);
-    for command in commands {
+    assert_eq!(golden.len(), commands.len());
+    for (command, expected) in commands.into_iter().zip(golden) {
         let frame = request(command.clone(), u64::MAX);
+        check_ipc_frame(&frame, expected);
         assert_eq!(Envelope::decode_request(&frame), Ok((u64::MAX, command)));
         assert!(Envelope::decode_response(&frame).is_err());
     }
-    let body = Body::Snapshot(Snapshot {
-        sequence: u64::MAX,
-        ..Default::default()
-    });
-    let frame = Envelope {
-        version: 1,
-        request_id: 1,
-        body: Some(body.clone()),
+    check_ipc_frame(
+        &request(Command::GetSnapshot(()), 1),
+        "00000008080110011a025200",
+    );
+}
+
+#[test]
+fn ipc_response_golden_frames() {
+    let bodies = [
+        Body::Success(()),
+        Body::Error(ErrorCode::Forbidden as i32),
+        Body::Snapshot(Snapshot {
+            sequence: u64::MAX,
+            ..Default::default()
+        }),
+        Body::RoomCode("012345".into()),
+        Body::TransferId(u64::MAX),
+        Body::DiagnosticsGrant(Bytes::from_static(&[4; 16])),
+    ];
+    let golden = [
+        "00000006080110012200",
+        "00000006080110012805",
+        "0000001108011001320b08ffffffffffffffffff01",
+        "0000000c080110013a06303132333435",
+        "0000000f0801100140ffffffffffffffffff01",
+        "00000016080110014a1004040404040404040404040404040404",
+    ];
+    assert_eq!(golden.len(), bodies.len());
+    for (body, expected) in bodies.into_iter().zip(golden) {
+        let frame = Envelope {
+            version: 1,
+            request_id: 1,
+            body: Some(body.clone()),
+        }
+        .encode_to_vec();
+        check_ipc_frame(&frame, expected);
+        assert_eq!(Envelope::decode_response(&frame), Ok((1, body)));
+        assert!(Envelope::decode_request(&frame).is_err());
     }
-    .encode_to_vec();
-    assert_eq!(Envelope::decode_response(&frame), Ok((1, body)));
-    assert!(Envelope::decode_request(&frame).is_err());
 }
 
 #[test]
