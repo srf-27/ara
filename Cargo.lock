@@ -119,6 +119,7 @@ dependencies = [
  "ara-proxy",
  "ara-transfer",
  "ara-transport",
+ "blake3",
  "bytes",
  "clap",
  "governor",

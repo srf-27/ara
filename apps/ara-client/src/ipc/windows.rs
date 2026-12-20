@@ -1,13 +1,13 @@
 //! Read-only Windows Named Pipe client and server for Contract 7 GetSnapshot.
 //! Enforces PIPE_REJECT_REMOTE_CLIENTS, a protected current-user-only DACL,
 //! SECURITY_IDENTIFICATION QoS, and kernel PID + Token SID verification.
+use super::IdleSnapshotState;
 use ara_proto::{
     ErrorCode, VERSION,
     ipc::{Body, Command, Envelope, MAX_REQUEST_LEN, MAX_RESPONSE_LEN, Request, Snapshot},
 };
 use prost::Message;
 use std::{
-    collections::{HashMap, hash_map::Entry},
     ffi::c_void,
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
@@ -31,7 +31,6 @@ use windows_sys::Win32::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(3);
-const REQUEST_IDS_PER_LAUNCH: usize = 4096;
 const PIPE_PREFIX: &str = r"\\.\pipe\ara-";
 
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -668,49 +667,6 @@ async fn query(client: &SnapshotClient) -> io::Result<Snapshot> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum RequestRecord {
-    Snapshot(u64),
-    Denied,
-}
-
-/// Bounded per-launch C7 read-only snapshot state (up to 4096 distinct request IDs).
-#[derive(Default)]
-pub struct IdleSnapshotState {
-    issued: u64,
-    requests: HashMap<u64, RequestRecord>,
-}
-
-impl IdleSnapshotState {
-    pub fn handle(&mut self, id: u64, command: Command) -> Body {
-        let get_snapshot = matches!(command, Command::GetSnapshot(()));
-        let full = self.requests.len() >= REQUEST_IDS_PER_LAUNCH;
-        let record = match self.requests.entry(id) {
-            Entry::Occupied(prior) => *prior.get(),
-            // Fail closed rather than evict an old ID and accept it as fresh.
-            Entry::Vacant(_) if full => return Body::Error(ErrorCode::Busy as i32),
-            Entry::Vacant(next) => {
-                let record = if get_snapshot {
-                    self.issued += 1;
-                    RequestRecord::Snapshot(self.issued)
-                } else {
-                    RequestRecord::Denied
-                };
-                next.insert(record);
-                record
-            }
-        };
-        match (record, get_snapshot) {
-            (RequestRecord::Snapshot(sequence), true) => Body::Snapshot(Snapshot {
-                sequence,
-                ..Snapshot::default()
-            }),
-            (RequestRecord::Denied, false) => Body::Error(ErrorCode::Forbidden as i32),
-            _ => Body::Error(ErrorCode::Replay as i32),
-        }
-    }
-}
-
 /// Local-only Windows Named Pipe server serving C7 GetSnapshot with exact DACL and peer checks.
 pub struct ReadonlyPipeServer {
     pipe_name: String,
@@ -863,7 +819,7 @@ mod tests {
     fn full_request_window_keeps_retries_and_rejects_new_ids() {
         let mut state = IdleSnapshotState::default();
         let first = state.handle(1, Command::GetSnapshot(()));
-        for id in 2..=REQUEST_IDS_PER_LAUNCH as u64 {
+        for id in 2..=IdleSnapshotState::CAPACITY as u64 {
             assert!(matches!(
                 state.handle(id, Command::GetSnapshot(())),
                 Body::Snapshot(s) if s.sequence == id

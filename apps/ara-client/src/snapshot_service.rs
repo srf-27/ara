@@ -1,12 +1,12 @@
 //! Foreground, disconnected C7 snapshot service for one trusted native parent.
 //! No network, room, file grants, subscription, or platform mutation is enabled.
+use ara_client::ipc::IdleSnapshotState;
 use ara_proto::{
-    ErrorCode, VERSION,
-    ipc::{Body, Command, Envelope, MAX_REQUEST_LEN, Snapshot},
+    VERSION,
+    ipc::{Envelope, MAX_REQUEST_LEN},
 };
 use prost::Message;
 use std::{
-    collections::{HashMap, hash_map::Entry},
     fs, io,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -26,7 +26,6 @@ use tokio::{
 };
 
 const REQUEST_DEADLINE: Duration = Duration::from_secs(3);
-const REQUEST_IDS_PER_LAUNCH: usize = 4096;
 
 fn denied(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
@@ -173,54 +172,11 @@ fn inherited_parent(raw: RawFd, uid: u32) -> io::Result<(StdUnixStream, i32, Own
     Ok((launcher, cred.pid, pidfd))
 }
 
-#[derive(Clone, Copy)]
-enum RequestRecord {
-    Snapshot(u64),
-    Denied,
-}
-
-#[derive(Default)]
-struct IdleService {
-    issued: u64,
-    requests: HashMap<u64, RequestRecord>,
-}
-
-impl IdleService {
-    fn handle(&mut self, id: u64, command: Command) -> Body {
-        let get_snapshot = matches!(command, Command::GetSnapshot(()));
-        let full = self.requests.len() >= REQUEST_IDS_PER_LAUNCH;
-        let record = match self.requests.entry(id) {
-            Entry::Occupied(prior) => *prior.get(),
-            // Fail closed rather than evict an old ID and accept it as fresh
-            // in this authenticated parent's lifetime.
-            Entry::Vacant(_) if full => return Body::Error(ErrorCode::Busy as i32),
-            Entry::Vacant(next) => {
-                let record = if get_snapshot {
-                    self.issued += 1;
-                    RequestRecord::Snapshot(self.issued)
-                } else {
-                    RequestRecord::Denied
-                };
-                next.insert(record);
-                record
-            }
-        };
-        match (record, get_snapshot) {
-            (RequestRecord::Snapshot(sequence), true) => Body::Snapshot(Snapshot {
-                sequence,
-                ..Snapshot::default()
-            }),
-            (RequestRecord::Denied, false) => Body::Error(ErrorCode::Forbidden as i32),
-            _ => Body::Error(ErrorCode::Replay as i32),
-        }
-    }
-}
-
 async fn one_request(
     mut stream: UnixStream,
     pidfd: &OwnedFd,
     pid: i32,
-    state: &mut IdleService,
+    state: &mut IdleSnapshotState,
 ) -> io::Result<()> {
     let size = stream.read_u32().await? as usize;
     if !(1..=MAX_REQUEST_LEN).contains(&size) {
@@ -243,7 +199,7 @@ async fn one_request(
 }
 
 async fn serve(listener: &UnixListener, pidfd: &OwnedFd, uid: u32, pid: i32) -> io::Result<()> {
-    let mut state = IdleService::default();
+    let mut state = IdleSnapshotState::default();
     loop {
         let (stream, _) = listener.accept().await?;
         let Ok(peer) = stream.peer_cred() else {
@@ -338,10 +294,14 @@ pub fn run(supervisor_fd: RawFd) -> io::Result<()> {
 
 #[test]
 fn full_request_window_keeps_retries_and_rejects_new_ids() {
-    let mut service = IdleService::default();
+    use ara_proto::{
+        ErrorCode,
+        ipc::{Body, Command},
+    };
+    let mut service = IdleSnapshotState::default();
     let mut query = |id| service.handle(id, Command::GetSnapshot(()));
     let first = query(1);
-    for id in 2..=REQUEST_IDS_PER_LAUNCH as u64 {
+    for id in 2..=IdleSnapshotState::CAPACITY as u64 {
         assert!(matches!(query(id), Body::Snapshot(s) if s.sequence == id));
     }
     assert_eq!(query(u64::MAX), Body::Error(ErrorCode::Busy as i32));

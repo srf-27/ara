@@ -1,11 +1,14 @@
 #![cfg(windows)]
 
+#[path = "support/snapshot.rs"]
+mod snapshot;
+
 use ara_client::ipc::{ReadonlyPipeServer, SnapshotClient, pipe_name_for_current_user};
 use ara_proto::{
-    ErrorCode, VERSION,
-    ipc::{Body, Command, Envelope, MAX_REQUEST_LEN, MAX_RESPONSE_LEN, Request},
+    ErrorCode,
+    ipc::{Body, Command, MAX_REQUEST_LEN},
 };
-use prost::Message;
+use snapshot::raw_rpc;
 use std::{
     ffi::c_void,
     io,
@@ -52,27 +55,6 @@ impl Drop for ChildGuard {
     }
 }
 
-async fn raw_rpc(pipe_name: &str, request_id: u64, command: Command) -> io::Result<(u64, Body)> {
-    let mut pipe = ClientOptions::new().open(pipe_name)?;
-    let bytes = Envelope {
-        version: u32::from(VERSION),
-        request_id,
-        body: Some(Body::Request(Request {
-            command: Some(command),
-        })),
-    }
-    .encode_to_vec();
-    pipe.write_u32(bytes.len() as u32).await?;
-    pipe.write_all(&bytes).await?;
-    pipe.flush().await?;
-
-    let len = pipe.read_u32().await? as usize;
-    assert!((1..=MAX_RESPONSE_LEN).contains(&len));
-    let mut frame = vec![0u8; len];
-    pipe.read_exact(&mut frame).await?;
-    Envelope::decode_response(&frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-
 #[tokio::test]
 async fn readonly_pipe_rejects_decline_file_with_canonical_error_frame() {
     let name = unique_test_pipe("golden");
@@ -96,6 +78,25 @@ async fn readonly_pipe_rejects_decline_file_with_canonical_error_frame() {
 }
 
 #[tokio::test]
+async fn named_pipe_full_window_preserves_reads_and_denials() {
+    let name = unique_test_pipe("capacity");
+    let mut server = ReadonlyPipeServer::bind(name.clone(), Some(std::process::id())).unwrap();
+    let exchange = async |id, command| {
+        let (served, response) = tokio::join!(server.accept_one(), raw_rpc(&name, id, command));
+        served.unwrap();
+        let (reply_id, body) = response.unwrap();
+        assert_eq!(reply_id, id);
+        body
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        snapshot::check_capacity(exchange),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn real_named_pipe_round_trip_dedup_and_malformed_frame_isolation() {
     let pipe_name = unique_test_pipe("roundtrip");
     let mut server = ReadonlyPipeServer::bind(pipe_name.clone(), Some(std::process::id())).unwrap();
@@ -105,7 +106,7 @@ async fn real_named_pipe_round_trip_dedup_and_malformed_frame_isolation() {
     assert!(dup.is_err(), "duplicate first_pipe_instance bind must fail");
 
     let serve_task = tokio::spawn(async move {
-        for _ in 0..8 {
+        for _ in 0..12 {
             server.accept_one().await.unwrap();
         }
     });
@@ -139,6 +140,17 @@ async fn real_named_pipe_round_trip_dedup_and_malformed_frame_isolation() {
         .await
         .unwrap();
     assert_eq!(forbidden, Body::Error(ErrorCode::Forbidden as i32));
+    for (id, command, expected) in [
+        (888, Command::CreateRoom("one".into()), ErrorCode::Replay),
+        (889, Command::CreateRoom("one".into()), ErrorCode::Forbidden),
+        (889, Command::CreateRoom("two".into()), ErrorCode::Replay),
+        (889, Command::CreateRoom("one".into()), ErrorCode::Forbidden),
+    ] {
+        assert_eq!(
+            raw_rpc(&pipe_name, id, command).await.unwrap(),
+            (id, Body::Error(expected as i32))
+        );
+    }
 
     // Oversized frame must be rejected cleanly without breaking subsequent valid calls.
     {
