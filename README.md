@@ -1,6 +1,8 @@
 # Ara
 
-Rust weak-network overlay networking, P2P file transfer, and low-privilege Tauri 2 desktop workspace.
+Ara 面向弱网组网和点对点文件传输。当前仓库含 Rust 库、实验台架、局部服务原型和 Tauri 2 桌面。生产链路尚未验收。GPUI 是下一版桌面目标，以下构建步骤适用于当前代码。
+
+[双泳道进度](WORKPLAN-CHECKLIST.md) · [系统设计](docs/architecture/design.md) · [接口契约](docs/contracts/) · [验收标准](docs/architecture/acceptance.md) · [桌面迁移](docs/architecture/desktop-design-system.md)
 
 ## Toolchain Baseline
 - **Rust**: `1.95.0` (`rust-toolchain.toml`, Edition `2024`, Cargo Resolver `3`; `1.100.0` verified in CI for forward compatibility)
