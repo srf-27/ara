@@ -74,6 +74,28 @@ async fn raw_rpc(pipe_name: &str, request_id: u64, command: Command) -> io::Resu
 }
 
 #[tokio::test]
+async fn readonly_pipe_rejects_decline_file_with_canonical_error_frame() {
+    let name = unique_test_pipe("golden");
+    let mut server = ReadonlyPipeServer::bind(name.clone(), Some(std::process::id())).unwrap();
+    let mut pipe = ClientOptions::new().open(&name).unwrap();
+    let exchange = async {
+        // v1, request 1, DeclineFile(1). Keep both directions independent of Prost.
+        pipe.write_all(&[0, 0, 0, 9, 8, 1, 16, 1, 26, 3, 0x98, 1, 1])
+            .await
+            .unwrap();
+        let mut reply = [0; 10];
+        pipe.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, [0, 0, 0, 6, 8, 1, 16, 1, 40, 5]);
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (served, ()) = tokio::join!(server.accept_one(), exchange);
+        served.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn real_named_pipe_round_trip_dedup_and_malformed_frame_isolation() {
     let pipe_name = unique_test_pipe("roundtrip");
     let mut server = ReadonlyPipeServer::bind(pipe_name.clone(), Some(std::process::id())).unwrap();
