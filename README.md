@@ -7,7 +7,7 @@ Ara 面向弱网组网和点对点文件传输。当前仓库含 Rust 库、实�
 ## Toolchain Baseline
 - **Rust**: `1.95.0` (`rust-toolchain.toml`, Edition `2024`, Cargo Resolver `3`; `1.100.0` verified in CI for forward compatibility)
 - **Node.js / pnpm**: Node `22+`, `pnpm 8.11.0` (for `apps/ara-desktop`)
-- **Python**: `3.10+` (standard library only, for `bench/harness/`)
+- **Python**: `3.10+` (standard library only for the offline checks below)
 
 ## First-Time Build Order (Fresh Clone / New Worktree)
 
@@ -26,11 +26,13 @@ cargo +1.95.0 test --workspace --locked
 - **Pure-Rust crate development** (without building `ara-desktop`): target specific packages directly (e.g., `cargo +1.95.0 test --locked -p ara-proto -p ara-identity`) or pass `--workspace --exclude ara-desktop`.
 - **Desktop HMR development** (against `http://localhost:1420`): run `pnpm --dir apps/ara-desktop dev` and build `ara-desktop` with `cargo +1.95.0 run -p ara-desktop --no-default-features --locked`.
 
-## Weak-Network Benchmark Harness
-See [`bench/harness/README.md`](bench/harness/README.md) for topology, RTT calibration, and Linux / Windows reproduction instructions:
+## Offline CI checks
+The Linux job checks the benchmark harness, mixed-workload reports and control-plane safeguards without starting a live network or cluster. See [`bench/harness/README.md`](bench/harness/README.md) for topology and RTT calibration.
 
 ```bash
 python -m unittest discover -s bench/harness -p "test_*.py" -v
+python -m unittest discover -s bench/mixed -p "test_*.py" -v
+python -m unittest discover -s deploy/control -p "test_*.py" -v
 python bench/harness/run_matrix.py --dry-run
 ```
 

@@ -20,6 +20,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Check mixed-workload reporting and isolation guards
+        run: python3 -m unittest discover -s bench/mixed -p "test_*.py" -v
+
+      - name: Check control-plane continuity and failover safeguards offline
+        run: python3 -m unittest discover -s deploy/control -p "test_*.py" -v
+
       - name: Install Linux desktop & build dependencies
         run: |
           sudo apt-get update
@@ -176,9 +182,9 @@ jobs:
         shell: pwsh
         run: cargo +1.95.0 build -p ara-client -p ara-desktop --locked
 
-      - name: Test ara-client & ara-desktop
+      - name: Test ara-client, ara-desktop & ara-platform
         shell: pwsh
-        run: cargo +1.95.0 test -p ara-client -p ara-desktop --locked
+        run: cargo +1.95.0 test -p ara-client -p ara-desktop -p ara-platform --locked
 
       - name: Run weak-network harness regression tests (Windows)
         shell: pwsh
