@@ -66,6 +66,14 @@ sudo ip netns exec ara-ns-client ping -c 40 -i 0.05 10.200.0.2
 ```
 Archive unloaded RTT min/mean/max/deviation and loss. For this veth calibration the mean must be within 3 ms of target, or 5% for high jitter. Also apply the [S2-2 timing and traffic requirements](../../docs/architecture/acceptance.md). A successful ping alone cannot qualify a transport run.
 
+For the S0 zero-loss UDP check, run the following with Python 3.12+ and a kernel and `tc` supporting netem seeds. Save the complete output, including errors.
+
+```bash
+sudo unshare --net --mount --propagation private -- python3 -B bench/harness/calibrate_udp.py --linux-veth
+```
+
+The probe creates two private namespaces and reuses the same connected UDP sockets before and after shaping. Each endpoint originates 40 echoes per phase. The shaped phase uses the zero-loss 80 ms / 100 Mbps profile with seeds 21 and 22. Both mean RTT and the increase over baseline must be within 80 ±3 ms in each direction. Each qdisc must send exactly 80 packets (40 requests and 40 replies), with no drops or backlog. Keep the separate per-arm application Echo, impairment and throughput checks.
+
 ## Windows Developer Reproduction Guide
 
 WSL2 with `netns` can exercise the Linux shaping profiles. Native Windows smoke runs use a different injection path. Neither can replace the physical-host matrix or the 52-row software comparison.
@@ -95,6 +103,7 @@ When testing two native Windows processes or Windows-outbound traffic with [Clum
    | `rate_mbit` | **Bandwidth** | Enable `Inbound` + `Outbound`, `Limit = rate_mbit * 125 KB/s` (`100 Mbps -> 12500 KB/s`, `50 Mbps -> 6250 KB/s`, `10 Mbps -> 1250 KB/s`) |
    | `jitter_ms` / `burst_gemodel` | Unsupported here | Use Linux `tc/netem` for the configured jitter and two-state Gilbert–Elliott profiles |
 3. **Calibration on Windows (UDP Echo RTT Probe — Never Use ICMP `ping`)**:
+   - For an isolated loopback observation, `python -B bench/harness/calibrate_udp.py --loopback 47836` binds only 127.0.0.1 ports 47836 and 47837. Reserve both ports. Restrict the test filter to both loopback addresses and the exact pair in both directions. Run once without shaping and once with the approved no-loss delay. Save both outputs and the separate filter hit and cleanup records. Each invocation emits 40 RTTs per origin in nanoseconds and fails on missing or mismatched echoes. It cannot attest to driver configuration or compare two invocations by itself.
    - Because the WinDivert filters above match **`udp` only**, ICMP `ping` packets do not match the filter and **must not** be used as calibration evidence for Windows Clumsy runs.
    - Use a UDP Echo RTT probe (for example, a small Python `socket.SOCK_DGRAM` echo responder + 30-sample RTT probe) whose target IP, UDP port, and both request/response directions match the active filter:
      - **Two-host setup (`<PEER_IP>`)**: run the UDP echo responder on `<PEER_IP>:<PORT>` and probe from the Windows host so requests (`ip.DstAddr == <PEER_IP>`) and replies (`ip.SrcAddr == <PEER_IP>`) both hit `udp and (ip.DstAddr == <PEER_IP> or ip.SrcAddr == <PEER_IP>)`.
