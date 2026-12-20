@@ -19,6 +19,16 @@ use tokio::{
     net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions},
     time::{sleep, timeout},
 };
+use windows_sys::Win32::{
+    Foundation::{FILETIME, INVALID_HANDLE_VALUE},
+    System::{
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
+        Threading::GetProcessTimes,
+    },
+};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_IDS_PER_LAUNCH: usize = 4096;
@@ -490,7 +500,8 @@ fn verify_client_peer(
         if client_pid != expected_pid {
             return Err(deny("named pipe client PID is not authorized"));
         }
-        require_live(pinned_client)?;
+        require_same_user_process(pinned_client, expected_sid)?;
+        return Ok(client_pid);
     }
     let client_proc = open_pinned_process(client_pid)?;
     require_same_user_process(&client_proc, expected_sid)?;
@@ -539,11 +550,45 @@ pub async fn get_snapshot(expected_pid: u32) -> io::Result<Snapshot> {
     SnapshotClient::pin(expected_pid)?.snapshot().await
 }
 
+fn parent_pid() -> io::Result<u32> {
+    // SAFETY: process snapshots ignore the PID argument and return an owned handle.
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the snapshot stays open and entry has the required size and layout.
+    let mut found = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+    while found != 0 {
+        if entry.th32ProcessID == std::process::id() {
+            return Ok(entry.th32ParentProcessID);
+        }
+        found = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
+    }
+    Err(io::Error::last_os_error())
+}
+
+fn creation_time(process: RawHandle) -> io::Result<u64> {
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: callers hold a queryable process handle and all four outputs are distinct.
+    if unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
 /// Pin a live same-user Windows process and resolve once it exits.
 pub fn watch_process_exit(pid: u32) -> io::Result<tokio::sync::oneshot::Receiver<()>> {
-    let user_sid = current_user_sid()?;
     let handle = open_pinned_process(pid)?;
-    require_same_user_process(&handle, &user_sid)?;
+    require_same_user_process(&handle, &current_user_sid()?)?;
+    watch_handle(handle)
+}
+
+fn watch_handle(handle: OwnedHandle) -> io::Result<tokio::sync::oneshot::Receiver<()>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("ara-parent-watch".into())
@@ -679,21 +724,43 @@ pub struct ReadonlyPipeServer {
 }
 
 impl ReadonlyPipeServer {
+    /// Verify the foreground launcher before binding. Watch the same process object
+    /// used for connection authorization, without a second PID lookup.
+    pub fn bind_for_parent(pid: u32) -> io::Result<(Self, tokio::sync::oneshot::Receiver<()>)> {
+        let handle = open_pinned_process(pid)?;
+        // A dead parent's PID may already identify a newer same-user process.
+        if pid != parent_pid()?
+            || creation_time(handle.as_raw_handle())?
+                > creation_time(unsafe { GetCurrentProcess() })?
+        {
+            return Err(deny("expected the live Windows parent process"));
+        }
+        let watcher = handle.try_clone()?;
+        let server = Self::bind_pinned(pipe_name_for_current_user()?, Some((pid, handle)))?;
+        Ok((server, watch_handle(watcher)?))
+    }
+
     /// Bind exclusively (`first_pipe_instance = true`) on a validated `\\.\pipe\ara-*` path.
     pub fn bind(pipe_name: String, allowed_client_pid: Option<u32>) -> io::Result<Self> {
         validate_pipe_name(&pipe_name)?;
+        let allowed = match allowed_client_pid {
+            Some(pid) => Some((pid, open_pinned_process(pid)?)),
+            None => None,
+        };
+        Self::bind_pinned(pipe_name, allowed)
+    }
+
+    fn bind_pinned(
+        pipe_name: String,
+        allowed_client: Option<(u32, OwnedHandle)>,
+    ) -> io::Result<Self> {
         let user_sid = current_user_sid()?;
         let user_sid_string = user_sid.to_sddl_string()?;
         let appcontainer_sid_string = current_appcontainer_sid_string()?;
         let integrity_sid_string = current_integrity_sid_string()?;
-        let allowed_client = match allowed_client_pid {
-            Some(pid) => {
-                let handle = open_pinned_process(pid)?;
-                require_same_user_process(&handle, &user_sid)?;
-                Some((pid, handle))
-            }
-            None => None,
-        };
+        if let Some((_, handle)) = &allowed_client {
+            require_same_user_process(handle, &user_sid)?;
+        }
         let first = create_user_only_pipe_instance(
             &pipe_name,
             &user_sid_string,
