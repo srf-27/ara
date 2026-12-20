@@ -9,6 +9,51 @@ use std::{
 
 #[tokio::test(flavor = "current_thread")]
 async fn windows_snapshot_serve_serves_pinned_parent_and_exits_on_stdin_eof() {
+    // Use an older, live process with the same SID. Age and identity alone cannot
+    // distinguish this sibling from the real launcher.
+    let mut sibling = Command::new("ping")
+        .args(["-n", "15", "127.0.0.1"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut rejected = Command::new(env!("CARGO_BIN_EXE_ara-client"))
+        .args(["snapshot-serve", "--parent-pid"])
+        .arg(sibling.id().to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Keep stdin open: even a service that rejects EOF must reject the wrong PID first.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while rejected.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let finished = rejected.try_wait().unwrap().is_some();
+    if !finished {
+        let _ = rejected.kill();
+    }
+    let rejected = rejected.wait_with_output().unwrap();
+    let alive = sibling.try_wait().unwrap().is_none();
+    let _ = sibling.kill();
+    sibling.wait().unwrap();
+    assert!(alive);
+    assert!(
+        finished,
+        "service did not reject a non-parent before stdin EOF"
+    );
+    assert!(
+        rejected.stdout.is_empty(),
+        "unexpected readiness: {:?}",
+        rejected.stdout
+    );
+    assert!(!rejected.status.success());
+    let reason = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        reason.contains("PermissionDenied") && reason.contains("parent process"),
+        "{reason}"
+    );
+
     let mut child = Command::new(env!("CARGO_BIN_EXE_ara-client"))
         .args(["snapshot-serve", "--parent-pid"])
         .arg(std::process::id().to_string())

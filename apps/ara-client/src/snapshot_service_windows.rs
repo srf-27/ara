@@ -1,6 +1,6 @@
 //! Foreground, disconnected Windows C7 snapshot service for one trusted native parent.
 //! No network, room, file grants, subscription, or platform mutation is enabled.
-use ara_client::ipc::{ReadonlyPipeServer, pipe_name_for_current_user, watch_process_exit};
+use ara_client::ipc::ReadonlyPipeServer;
 use std::{
     io::{self, Read, Write},
     thread,
@@ -21,15 +21,13 @@ fn watch_stdin_eof() -> io::Result<oneshot::Receiver<()>> {
 }
 
 pub(crate) fn run(parent_pid: u32) -> io::Result<()> {
-    let parent_exited = watch_process_exit(parent_pid)?;
-    let pipe_name = pipe_name_for_current_user()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()?;
-    let mut server = {
+    let (mut server, parent_exited) = {
         let _guard = runtime.enter();
-        ReadonlyPipeServer::bind(pipe_name, Some(parent_pid))?
+        ReadonlyPipeServer::bind_for_parent(parent_pid)?
     };
 
     // Signal readiness to the native parent only after the exclusive pipe instance is bound.
