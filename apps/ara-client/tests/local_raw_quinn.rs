@@ -406,6 +406,37 @@ async fn bound_udp_crosses_real_client_pumps_and_revocation_blocks_delivery() {
             .unwrap();
         assert_eq!(q.step_ingress(Instant::now()).unwrap().bypassed, 1);
         let queued = inbound_c.recv().await.unwrap();
+        let mut at = Instant::now();
+        for _ in 0..8 {
+            p.proxy_mut().output = Some((at, queued.clone()));
+            assert_eq!(p.flush_proxy(at).unwrap(), 1);
+        }
+        p.proxy_mut().output = Some((at, queued.clone()));
+        assert_eq!(
+            p.flush_proxy(at).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        // A valid blocked head precedes an invalid source and another valid reply.
+        at = p.next_deadline().unwrap();
+        assert_eq!(a.pop_outbound().as_ref(), Some(&queued.payload));
+        let spoofed = datagram(LEFT, RIGHT, b"wrong direction");
+        p.proxy_mut().output = Some((at, classify(&spoofed).unwrap()));
+        assert_eq!(p.flush_proxy(at).unwrap(), 1);
+        at = p.next_deadline().unwrap();
+        p.proxy_mut().output = Some((at, queued.clone()));
+        assert_eq!(
+            p.flush_proxy(at).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        at = p.next_deadline().unwrap();
+        assert_eq!(
+            p.flush_proxy(at).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let retry = p.next_deadline().unwrap();
+        for _ in 0..8 {
+            assert_eq!(a.pop_outbound().as_ref(), Some(&queued.payload));
+        }
         snapshot.version += 1;
         snapshot.members.truncate(1);
         ct.write()
@@ -416,6 +447,11 @@ async fn bound_udp_crosses_real_client_pumps_and_revocation_blocks_delivery() {
             p.deliver_session_egress(&[queued]).unwrap_err().kind(),
             std::io::ErrorKind::PermissionDenied
         );
+        assert_eq!(
+            p.flush_proxy(retry).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(p.next_deadline(), None);
         assert!(a.pop_outbound().is_none() && b.pop_outbound().is_none());
         assert_eq!(
             client_events.recv().await.unwrap(),
