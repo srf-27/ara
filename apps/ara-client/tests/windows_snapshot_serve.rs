@@ -1,5 +1,8 @@
 #![cfg(windows)]
 
+#[path = "support/snapshot.rs"]
+mod snapshot;
+
 use ara_client::ipc::SnapshotClient;
 use std::{
     io::Read,
@@ -54,6 +57,32 @@ async fn windows_snapshot_serve_serves_pinned_parent_and_exits_on_stdin_eof() {
         "{reason}"
     );
 
+    let child = launch_service();
+    let client = SnapshotClient::pin(child.id()).expect("pin child snapshot service");
+    let first = client.snapshot().await.expect("first snapshot");
+    assert_eq!(first.sequence, 1);
+    assert!(first.peers.is_empty());
+    assert!(first.transfers.is_empty());
+
+    let second = client.snapshot().await.expect("second snapshot");
+    assert_eq!(second.sequence, 2);
+
+    stop_service(child);
+
+    let child = launch_service();
+    let name = ara_client::ipc::pipe_name_for_current_user().unwrap();
+    let exchange = async |id, command| {
+        let (reply_id, body) = snapshot::raw_rpc(&name, id, command).await.unwrap();
+        assert_eq!(reply_id, id);
+        body
+    };
+    tokio::time::timeout(Duration::from_secs(60), snapshot::check_capacity(exchange))
+        .await
+        .unwrap();
+    stop_service(child);
+}
+
+fn launch_service() -> std::process::Child {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ara-client"))
         .args(["snapshot-serve", "--parent-pid"])
         .arg(std::process::id().to_string())
@@ -72,15 +101,10 @@ async fn windows_snapshot_serve_serves_pinned_parent_and_exits_on_stdin_eof() {
         .expect("read readiness byte");
     assert_eq!(ready, [0x01]);
 
-    let client = SnapshotClient::pin(child.id()).expect("pin child snapshot service");
-    let first = client.snapshot().await.expect("first snapshot");
-    assert_eq!(first.sequence, 1);
-    assert!(first.peers.is_empty());
-    assert!(first.transfers.is_empty());
+    child
+}
 
-    let second = client.snapshot().await.expect("second snapshot");
-    assert_eq!(second.sequence, 2);
-
+fn stop_service(mut child: std::process::Child) {
     // Closing stdin triggers graceful shutdown.
     drop(child.stdin.take());
     let deadline = Instant::now() + Duration::from_secs(3);

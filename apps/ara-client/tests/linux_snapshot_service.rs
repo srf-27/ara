@@ -1,5 +1,8 @@
 #![cfg(target_os = "linux")]
 
+#[path = "support/snapshot.rs"]
+mod snapshot;
+
 use ara_proto::{
     ErrorCode, VERSION,
     ipc::{Body, Command, Envelope, MAX_REQUEST_LEN, MAX_RESPONSE_LEN, Request, Snapshot},
@@ -275,6 +278,16 @@ fn real_snapshot_service_lifecycle() {
         exchange(&path, 12, Command::GetSnapshot(())),
         Body::Error(ErrorCode::Replay as i32)
     );
+    for (command, expected) in [
+        (Command::CreateRoom("changed".into()), ErrorCode::Replay),
+        (Command::LeaveRoom(()), ErrorCode::Replay),
+        (
+            Command::CreateRoom("not enabled".into()),
+            ErrorCode::Forbidden,
+        ),
+    ] {
+        assert_eq!(exchange(&path, 12, command), Body::Error(expected as i32));
+    }
     let Body::Snapshot(next) = exchange(&path, 13, Command::GetSnapshot(())) else {
         panic!("expected the next idle snapshot");
     };
@@ -319,4 +332,13 @@ fn real_snapshot_service_lifecycle() {
     fs::remove_file(&path).unwrap();
     fs::remove_file(moved_original).unwrap();
     println!("product C7: cleanup left the already replaced inode and its listener usable");
+
+    let mut full = Service::spawn();
+    full.ready();
+    runtime.block_on(snapshot::check_capacity(async |id, command| {
+        exchange(&path, id, command)
+    }));
+    full.stop();
+    assert!(!path.exists());
+    println!("product C7: 4096 distinct IDs, Busy on 4097, original read and denial preserved");
 }
