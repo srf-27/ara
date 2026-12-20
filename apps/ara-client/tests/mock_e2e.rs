@@ -131,6 +131,20 @@ async fn gate1_in_process_mock_e2e_across_tun_proxy_session_and_transfer() {
     assert_eq!(stats_rejected.rejected, 1);
     assert!(session_driver.sent_ip.try_recv().is_err());
 
+    // Both the blocked reply and a not-yet-due reply belong to the old device.
+    let reply = |data| mock_classify(&PacketBuffer::from_static(data)).unwrap();
+    for _ in 0..16 {
+        dataplane.proxy_mut().output = Some((deadline, reply(b"T-fill")));
+        assert_eq!(dataplane.flush_proxy(deadline).unwrap(), 1);
+    }
+    dataplane.proxy_mut().output = Some((deadline, reply(b"T-blocked")));
+    assert_eq!(
+        dataplane.flush_proxy(deadline).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    let retry = dataplane.next_deadline().unwrap();
+    dataplane.proxy_mut().output = Some((retry, reply(b"T-late")));
+
     // 4. DeviceLost triggers reconcile to generation 2 and restores dataplane I/O.
     reconciler.notify(NetworkChanged::DeviceLost);
     assert_eq!(net_events.try_recv(), Ok(NetworkChanged::DeviceLost));
@@ -142,8 +156,20 @@ async fn gate1_in_process_mock_e2e_across_tun_proxy_session_and_transfer() {
     let gen2 = reconciler.reconcile(&desired).unwrap();
     assert_eq!(gen2, DeviceGeneration(2));
     let tun2 = reconciler.device().unwrap();
-    dataplane.replace_tun(tun2.clone());
-    dataplane.proxy_mut().disposition = TcpDisposition::Bypass;
+    dataplane.replace_tun(
+        tun2.clone(),
+        MockProxyIngress {
+            disposition: TcpDisposition::Bypass,
+            output: None,
+        },
+    );
+    assert_eq!(dataplane.next_deadline(), None);
+    assert_eq!(dataplane.flush_proxy(retry).unwrap(), 0);
+    assert!(tun2.pop_outbound().is_none());
+    assert_eq!(dataplane.next_deadline(), None);
+    dataplane.proxy_mut().output = Some((retry, reply(b"T-new")));
+    assert_eq!(dataplane.flush_proxy(retry).unwrap(), 1);
+    assert_eq!(tun2.pop_outbound().unwrap(), "T-new");
 
     let inbound_from_peer = IpPacket {
         flow_id: FlowId(99),
@@ -302,6 +328,8 @@ fn proxy_tail_survives_partial_send_would_block_and_session_egress() {
     );
     assert_eq!(tun.pop_outbound().unwrap(), "G-peer");
     let retry = pump.next_deadline().expect("retry without another ingress");
+    pump.replace_tun(tun.clone(), Replies(Vec::new().into_iter()));
+    assert_eq!(pump.next_deadline(), Some(retry));
     assert!(retry > now);
     assert_eq!(pump.flush_proxy(retry).unwrap(), 1);
     assert_eq!(tun.pop_outbound().unwrap(), "T-second");

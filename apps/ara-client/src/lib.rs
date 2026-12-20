@@ -30,9 +30,9 @@ pub struct ClientDataplane<D, P, C> {
     session: PeerSessionHandle,
     classifier: C,
     rx_batch: Box<[PacketBuffer]>,
-    pending_proxy: Vec<PacketBuffer>,
+    pending_proxy: Vec<IpPacket>,
     proxy_retry_at: Option<Instant>,
-    session_batch: Vec<PacketBuffer>,
+    tx_batch: Vec<PacketBuffer>,
 }
 
 impl<D, P, C> ClientDataplane<D, P, C>
@@ -57,7 +57,7 @@ where
             rx_batch: vec![PacketBuffer::new(); batch_size].into_boxed_slice(),
             pending_proxy: Vec::with_capacity(batch_size),
             proxy_retry_at: None,
-            session_batch: Vec::with_capacity(batch_size),
+            tx_batch: Vec::with_capacity(batch_size),
         }
     }
 
@@ -65,7 +65,14 @@ where
         &self.tun
     }
 
-    pub fn replace_tun(&mut self, tun: Arc<D>) {
+    /// A new device needs a fresh proxy: even future poll results belong to the old host.
+    pub fn replace_tun(&mut self, tun: Arc<D>, fresh_proxy: P) {
+        if Arc::ptr_eq(&self.tun, &tun) {
+            return;
+        }
+        self.pending_proxy.clear();
+        self.proxy_retry_at = None;
+        self.proxy = fresh_proxy;
         self.tun = tun;
     }
 
@@ -113,24 +120,38 @@ where
             let Some(packet) = self.proxy.poll(now) else {
                 break;
             };
-            self.pending_proxy.push(packet.payload);
+            self.pending_proxy.push(packet);
         }
         if self.pending_proxy.is_empty() {
             return Ok(0);
         }
 
-        let result = self.tun.send_batch(&self.pending_proxy);
+        let mut result = Self::send_authorized(
+            &self.session,
+            &self.tun,
+            &mut self.tx_batch,
+            &self.pending_proxy,
+        );
+        // Authorization checks the entire batch. A bad suffix must not discard a valid head.
+        if result.is_err() && self.pending_proxy.len() > 1 {
+            result = Self::send_authorized(
+                &self.session,
+                &self.tun,
+                &mut self.tx_batch,
+                &self.pending_proxy[..1],
+            );
+        }
         let remove = match &result {
-            Ok(sent) => *sent,
-            // A malformed head cannot be retried. Report it and retain the valid tail.
-            Err(err) if err.kind() == io::ErrorKind::InvalidInput => 1,
-            Err(_) => 0,
+            Ok(Ok(sent)) => *sent,
+            Err(_) => 1,
+            Ok(Err(err)) if err.kind() == io::ErrorKind::InvalidInput => 1,
+            Ok(Err(_)) => 0,
         };
         self.pending_proxy.drain(..remove);
         // poll() already consumed these replies. Arrange a retry without waiting for new ingress.
         self.proxy_retry_at =
             (!self.pending_proxy.is_empty()).then(|| now + Duration::from_millis(1));
-        result
+        result?
     }
 
     /// Submit at most one batch. The caller owns and retries the unaccepted suffix.
@@ -139,9 +160,16 @@ where
             return Ok(0);
         }
         let packets = &packets[..packets.len().min(self.rx_batch.len())];
-        let batch = &mut self.session_batch;
-        let tun = &self.tun;
-        self.session
+        Self::send_authorized(&self.session, &self.tun, &mut self.tx_batch, packets)?
+    }
+
+    fn send_authorized(
+        session: &PeerSessionHandle,
+        tun: &D,
+        batch: &mut Vec<PacketBuffer>,
+        packets: &[IpPacket],
+    ) -> io::Result<io::Result<usize>> {
+        session
             .with_authorized_ip_egress(packets, || {
                 batch.extend(packets.iter().map(|pkt| pkt.payload.clone()));
                 let result = tun.send_batch(batch);
@@ -157,6 +185,6 @@ where
                     _ => io::ErrorKind::PermissionDenied,
                 };
                 io::Error::new(kind, reason)
-            })?
+            })
     }
 }
