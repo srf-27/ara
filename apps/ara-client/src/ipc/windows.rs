@@ -801,6 +801,89 @@ async fn one_request(pipe: &mut NamedPipeServer, state: &mut IdleSnapshotState) 
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn pinned_client_rejects_bad_replies_and_releases_each_pipe() {
+        let pid = std::process::id();
+        let name = format!(r"\\.\pipe\ara-replies-{pid}");
+        let client = SnapshotClient::pin_on_pipe(pid, name.clone()).unwrap();
+        let mut server = ReadonlyPipeServer::bind(name, Some(pid)).unwrap();
+        let mut pipe = server.next_instance.take().unwrap();
+        for (case, expected) in [
+            ("wrong-id", "Ara snapshot response ID mismatch"),
+            ("wrong-body", "unexpected response to GetSnapshot"),
+            ("zero", "invalid Ara snapshot response length"),
+            ("oversize", "invalid Ara snapshot response length"),
+            ("silent", "Ara snapshot deadline elapsed"),
+            ("valid", ""),
+        ] {
+            let respond = async {
+                pipe.connect().await.unwrap();
+                let allowed = server
+                    .allowed_client
+                    .as_ref()
+                    .map(|(pid, handle)| (*pid, handle));
+                verify_client_peer(&pipe, &server.user_sid, allowed).unwrap();
+                let size = pipe.read_u32().await.unwrap() as usize;
+                assert!((1..=MAX_REQUEST_LEN).contains(&size));
+                let mut frame = vec![0; size];
+                pipe.read_exact(&mut frame).await.unwrap();
+                let (id, command) = Envelope::decode_request(&frame).unwrap();
+                assert_eq!(command, Command::GetSnapshot(()));
+                match case {
+                    "zero" => pipe.write_u32(0).await.unwrap(),
+                    "oversize" => pipe.write_u32(262_145).await.unwrap(),
+                    "silent" => {}
+                    _ => {
+                        let body = if case == "wrong-body" {
+                            Body::Success(())
+                        } else {
+                            Body::Snapshot(Snapshot {
+                                sequence: u64::MAX,
+                                ..Default::default()
+                            })
+                        };
+                        let response = Envelope {
+                            version: 1,
+                            request_id: if case == "wrong-id" {
+                                if id == 1 { 2 } else { 1 }
+                            } else {
+                                id
+                            },
+                            body: Some(body),
+                        }
+                        .encode_to_vec();
+                        pipe.write_u32(response.len() as u32).await.unwrap();
+                        pipe.write_all(&response).await.unwrap();
+                    }
+                }
+                // Keep the server open until the client releases its one-shot connection.
+                match pipe.read(&mut [0]).await {
+                    Ok(0) => {}
+                    Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {}
+                    other => panic!("{case}: expected client disconnect, got {other:?}"),
+                }
+                pipe.disconnect().unwrap();
+            };
+            let ((), result) = timeout(Duration::from_secs(5), async {
+                tokio::join!(respond, client.snapshot())
+            })
+            .await
+            .unwrap();
+            if case == "valid" {
+                assert_eq!(result.unwrap().sequence, u64::MAX);
+            } else {
+                let err = result.unwrap_err();
+                let kind = if case == "silent" {
+                    io::ErrorKind::TimedOut
+                } else {
+                    io::ErrorKind::InvalidData
+                };
+                assert_eq!(err.kind(), kind, "{case}");
+                assert_eq!(err.to_string(), expected);
+            }
+        }
+    }
+
     #[test]
     fn rejects_remote_or_non_ara_pipe_paths() {
         assert!(validate_pipe_name(r"\\.\pipe\ara-control-S-1-5-21-1").is_ok());
