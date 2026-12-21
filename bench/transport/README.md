@@ -57,4 +57,29 @@ authenticate after closure. The limits are hot P95 ≤ 500 ms, hot P99 ≤ 1 s,
 cold P95 ≤ 3 s, and zero incorrect binds, inherited state, duplicate deliveries
 or stale mappings. This excludes automatic outage detection. It is not a physical
 network handover, native multi-host measurement, production relay, or Gate 2
-approval for the other experiments. The [current S2-1 requirements](../../docs/architecture/acceptance.md) also require fault-to-delivery timing and black-hole recovery with an initially unknown limit.
+approval for the other experiments.
+
+## Automatic outage detection and black-hole recovery (`auto`)
+
+Run the hardened 1,000-switch automatic detection matrix (`500` hot + `500` cold +
+`16` `simultaneous_outage` + `16` unknown-MTU `black_hole`) and evaluate the JSONL
+output independently:
+
+```powershell
+$env:CARGO_TARGET_DIR = 'target/codex'
+$env:ARA_S2_1_JSONL = 'D:\repo-REPO\ara\docs\benchmarks\raw\s2-1-auto\events-win-final.jsonl'
+cargo +1.95.0 test --locked --release -p ara-core --test s2_1 auto::gate2_s2_1_auto_1000 -- --ignored --exact --nocapture
+python -B bench/transport/evaluate_s2_1.py docs/benchmarks/raw/s2-1-auto/events-win-final.jsonl
+python -B -m unittest discover -s bench/transport -p "test_*.py" -v
+```
+
+`crates/ara-core/src/path_probe.rs` (`ProbeDetector` and `MtuBlackHoleDetector`)
+never receives `HopControl`. Each path uses a dedicated C1 `Probe`/`ProbeAck`
+control stream; `black_hole` adds a tiny reverse delivery-confirmation stream
+through the same `Hop`. `evaluate_s2_1.py` returns `0` (`REVIEW_REQUIRED`), `1`
+(`FAIL`), or `2` (`INVALID`), enforces strict types/duplicate checks, all 16
+base cells (spread ≤ 1), cold `dial_role` coverage, `hot_fell_back_to_cold`,
+`timeout_budget_ns`, and `planned_packets = sent_packets + unsent_packets`.
+Results stay scoped to loopback QUIC + controlled synthetic `Hop` (not dual
+physical NICs, real `ara-relayd` exits, Quinn PLPMTUD re-probing, or wire-level
+crossed-dial negotiation).
