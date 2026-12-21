@@ -6,8 +6,11 @@
 use ara_proto::ErrorCode;
 use std::{
     collections::VecDeque,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
+
+static NEXT_DETECTOR_ID: AtomicU64 = AtomicU64::new(1);
 
 pub const ACTIVE_CADENCE: Duration = Duration::from_millis(50);
 pub const IDLE_CADENCE: Duration = Duration::from_secs(1);
@@ -51,13 +54,27 @@ struct PendingProbe {
     status: ProbeStatus,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProbeReservation {
+    detector_id: u64,
+    id: u64,
+}
+
+impl ProbeReservation {
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+}
+
 /// Per-path explicit Probe/ProbeAck health detector.
 ///
 /// One instance belongs to one physical path instance and must be created fresh
 /// whenever the path is replaced; never inherit RTT or miss counters across paths.
 #[derive(Debug)]
 pub struct ProbeDetector {
+    detector_id: u64,
     next_probe_id: u64,
+    reserved_ids: VecDeque<u64>,
     srtt_ns: Option<u64>,
     rttvar_ns: u64,
     pending: VecDeque<PendingProbe>,
@@ -82,7 +99,9 @@ impl Default for ProbeDetector {
 impl ProbeDetector {
     pub fn new() -> Self {
         Self {
+            detector_id: NEXT_DETECTOR_ID.fetch_add(1, Ordering::Relaxed),
             next_probe_id: 1,
+            reserved_ids: VecDeque::with_capacity(MAX_PENDING_PROBES),
             srtt_ns: None,
             rttvar_ns: 0,
             pending: VecDeque::with_capacity(MAX_PENDING_PROBES),
@@ -132,6 +151,10 @@ impl ProbeDetector {
         self.pending.len()
     }
 
+    pub fn reserved_len(&self) -> usize {
+        self.reserved_ids.len()
+    }
+
     pub fn ignored_acks(&self) -> u64 {
         self.ignored_acks
     }
@@ -163,24 +186,90 @@ impl ProbeDetector {
         if active { ACTIVE_CADENCE } else { IDLE_CADENCE }
     }
 
-    pub fn on_send_probe(&mut self, now: Instant) -> Result<(u64, Duration), ErrorCode> {
+    /// Reserve a probe ID before local enqueue/write without clearing `local_block_since`.
+    /// Call `commit_probe_sent` only after the probe is actually handed to the transport,
+    /// or `cancel_probe_reservation` when local enqueue/write fails.
+    pub fn reserve_probe(&mut self, now: Instant) -> Result<ProbeReservation, ErrorCode> {
         self.settle_due(now);
-        if self.pending.len() >= MAX_PENDING_PROBES {
+        if self.pending.len().saturating_add(self.reserved_ids.len()) >= MAX_PENDING_PROBES {
             self.local_block_since.get_or_insert(now);
             return Err(ErrorCode::Busy);
         }
         let id = self.next_probe_id;
         let next_id = id.checked_add(1).ok_or(ErrorCode::Expired)?;
-        let t_frozen = self.current_timeout();
         self.next_probe_id = next_id;
+        self.reserved_ids.push_back(id);
+        Ok(ProbeReservation {
+            detector_id: self.detector_id,
+            id,
+        })
+    }
+
+    /// Commit a reserved probe once actually submitted to the stream/socket.
+    /// Anchors timeout and RTT measurement at `sent_at` and clears only an older `local_block_since`.
+    pub fn commit_probe_sent(
+        &mut self,
+        reservation: ProbeReservation,
+        sent_at: Instant,
+    ) -> Result<Duration, ErrorCode> {
+        if reservation.detector_id != self.detector_id {
+            return Err(ErrorCode::Replay);
+        }
+        let id = reservation.id;
+        let Some(pos) = self.reserved_ids.iter().position(|&r| r == id) else {
+            return Err(ErrorCode::Replay);
+        };
+        // Keep `pending` strictly ordered by ascending probe ID.
+        if self.pending.back().is_some_and(|p| p.id >= id) {
+            return Err(ErrorCode::Replay);
+        }
+        self.reserved_ids.remove(pos);
+        self.settle_due(sent_at);
+        let t_frozen = self.current_timeout();
         self.pending.push_back(PendingProbe {
             id,
-            sent_at: now,
+            sent_at,
             t_frozen,
-            deadline: now + t_frozen,
+            deadline: sent_at + t_frozen,
             status: ProbeStatus::InFlight,
         });
-        self.local_block_since = None;
+        if self.local_block_since.is_some_and(|b| sent_at > b) {
+            self.local_block_since = None;
+        }
+        Ok(t_frozen)
+    }
+
+    /// Release a reserved probe that failed local enqueue or write, preserving the earliest block time.
+    pub fn cancel_probe_reservation(
+        &mut self,
+        reservation: ProbeReservation,
+        now: Instant,
+    ) -> bool {
+        if reservation.detector_id != self.detector_id {
+            return false;
+        }
+        let Some(pos) = self.reserved_ids.iter().position(|&r| r == reservation.id) else {
+            return false;
+        };
+        self.reserved_ids.remove(pos);
+        self.local_block_since.get_or_insert(now);
+        true
+    }
+
+    /// Release all currently reserved unsent probe IDs when the sender disconnects.
+    pub fn cancel_all_reserved(&mut self, now: Instant) -> usize {
+        let count = self.reserved_ids.len();
+        if count > 0 {
+            self.reserved_ids.clear();
+            self.local_block_since.get_or_insert(now);
+        }
+        count
+    }
+
+    pub fn on_send_probe(&mut self, now: Instant) -> Result<(u64, Duration), ErrorCode> {
+        let res = self.reserve_probe(now)?;
+        let id = res.id();
+        let t_frozen = self.commit_probe_sent(res, now)?;
         Ok((id, t_frozen))
     }
 
@@ -663,5 +752,107 @@ mod tests {
         bh.on_large_confirmed(1296);
         assert!(!bh.check(t0 + Duration::from_secs(2), t, true));
         assert_eq!(bh.triggers(), 1);
+    }
+
+    #[test]
+    fn saturated_local_send_triggers_local_blocked_not_failed() {
+        let t0 = Instant::now();
+        let mut d = ProbeDetector::new();
+        // Seed R = 150 ms, V = 0 => T = 200 ms, active local-block threshold = 200 + 2*50 = 300 ms.
+        let (seed, _) = d.on_send_probe(t0).unwrap();
+        assert_eq!(
+            d.on_ack(seed, t0 + Duration::from_millis(150)),
+            AckOutcome::Timely
+        );
+        assert_eq!(d.current_timeout(), Duration::from_millis(200));
+
+        let b0 = t0 + Duration::from_secs(1);
+        for step in 0..=20u64 {
+            let now = b0 + Duration::from_millis(step * 50);
+            let res = d.reserve_probe(now).unwrap();
+            assert_eq!(d.reserved_len(), 1);
+            d.cancel_probe_reservation(res, now);
+            assert_eq!(d.reserved_len(), 0);
+            assert_eq!(d.pending_len(), 0);
+            assert_eq!(d.consecutive_misses(), 0);
+        }
+        let threshold = Duration::from_millis(300);
+        assert_eq!(
+            d.health(b0 + threshold - Duration::from_nanos(1), true),
+            PathHealthState::Healthy
+        );
+        assert_eq!(
+            d.health(b0 + threshold, true),
+            PathHealthState::LocalBlocked { since: b0 }
+        );
+        assert_eq!(
+            d.health(b0 + Duration::from_millis(1_000), true),
+            PathHealthState::LocalBlocked { since: b0 }
+        );
+        assert_eq!(d.consecutive_misses(), 0);
+
+        // Actual submission later anchors the timeout at `sent_at` (not reserve time) and clears block.
+        let t_ok = b0 + Duration::from_millis(1_050);
+        let res = d.reserve_probe(t_ok).unwrap();
+        let res_id = res.id();
+        let sent_at = t_ok + Duration::from_millis(25);
+        assert_eq!(
+            d.commit_probe_sent(res, sent_at),
+            Ok(Duration::from_millis(200))
+        );
+        assert_eq!(d.reserved_len(), 0);
+        assert_eq!(d.pending_len(), 1);
+        assert_eq!(d.health(sent_at, true), PathHealthState::Healthy);
+        assert_eq!(
+            d.on_ack(res_id, sent_at + Duration::from_millis(200)),
+            AckOutcome::Timely
+        );
+
+        // Older `Sent` commit must not clear a newer `local_block_since`.
+        // Prior 200 ms sample updated srtt=156.25 ms, rttvar=12.5 ms => T=206.25 ms.
+        let expected_t = Duration::from_micros(206_250);
+        let r_old = d.reserve_probe(t_ok + Duration::from_millis(50)).unwrap();
+        let newer_block = t_ok + Duration::from_millis(100);
+        d.on_local_send_blocked(newer_block);
+        assert_eq!(
+            d.commit_probe_sent(r_old, t_ok + Duration::from_millis(80)),
+            Ok(expected_t)
+        );
+        assert_eq!(
+            d.health(newer_block + expected_t + ACTIVE_CADENCE * 2, true),
+            PathHealthState::LocalBlocked { since: newer_block }
+        );
+
+        // Pending + reserved share MAX_PENDING_PROBES cap; forged/duplicate IDs are rejected;
+        // cancel_all_reserved reclaims abandoned reservations.
+        let mut cap = ProbeDetector::new();
+        let mut held = Vec::with_capacity(MAX_PENDING_PROBES);
+        for _ in 0..MAX_PENDING_PROBES {
+            held.push(cap.reserve_probe(t0).unwrap());
+        }
+        assert_eq!(cap.reserve_probe(t0), Err(ErrorCode::Busy));
+        // Forged reservation from another detector must be rejected without changing reserved_len.
+        let mut other = ProbeDetector::new();
+        let foreign = other.reserve_probe(t0).unwrap();
+        assert_eq!(cap.commit_probe_sent(foreign, t0), Err(ErrorCode::Replay));
+        assert!(!cap.cancel_probe_reservation(other.reserve_probe(t0).unwrap(), t0));
+        assert_eq!(cap.reserved_len(), MAX_PENDING_PROBES);
+        // Out-of-order commit behind an already-committed higher ID must be rejected.
+        let mut ooo = ProbeDetector::new();
+        let first_ooo = ooo.reserve_probe(t0).unwrap();
+        let second_ooo = ooo.reserve_probe(t0).unwrap();
+        assert_eq!(ooo.commit_probe_sent(second_ooo, t0), Ok(INITIAL_TIMEOUT));
+        assert_eq!(ooo.commit_probe_sent(first_ooo, t0), Err(ErrorCode::Replay));
+        assert_eq!(ooo.cancel_all_reserved(t0), 1);
+        assert_eq!(ooo.reserved_len(), 0);
+
+        assert!(cap.cancel_probe_reservation(held.pop().unwrap(), t0));
+        let replacement = cap.reserve_probe(t0).unwrap();
+        assert_eq!(cap.reserved_len(), MAX_PENDING_PROBES);
+        assert_eq!(cap.commit_probe_sent(replacement, t0), Ok(INITIAL_TIMEOUT));
+        assert_eq!(cap.pending_len(), 1);
+        assert_eq!(cap.reserved_len(), MAX_PENDING_PROBES - 1);
+        assert_eq!(cap.cancel_all_reserved(t0), MAX_PENDING_PROBES - 1);
+        assert_eq!(cap.reserved_len(), 0);
     }
 }
