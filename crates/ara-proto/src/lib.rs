@@ -2,6 +2,7 @@
 
 pub mod control;
 pub mod file;
+pub mod file_v2;
 pub mod ipc;
 pub mod mux;
 mod wire;

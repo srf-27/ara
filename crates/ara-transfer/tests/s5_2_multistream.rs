@@ -1,0 +1,1658 @@
+//! Comprehensive S5-2 tests: C6 v2 multi-stream negotiation, boundary sizes, paging,
+//! credit conservation, fair round-robin scheduling, dual-side pause/resume, all 7 crash-recovery
+//! scenarios, identity-conflict detection, receipt shortcut rules, revocation, and budget limits.
+
+use ara_identity::{BindContext, DeviceKey, SnapshotVerifier};
+use ara_proto::{
+    ErrorCode, PathId, PeerId, SessionId,
+    control::{Member, NetworkSnapshot},
+    file::{BLOCK_SIZE, CHUNK_SIZE, ChunkRange, File, FileMessage, Offer},
+    file_v2::{CoordFrame, CoordStreamHeader, CoordV2Action},
+    mux::ALPN_PEER_V2,
+};
+use ara_transfer::{
+    AttemptPauseState, LanePreference, MissingChunkMap, MultistreamConfig, MultistreamHandle,
+    MultistreamReceiver, MultistreamSender, MultistreamSource, MultistreamTarget,
+    ProgressFeedbackValidator, ProgressWatchdog, ReceiveOutcome, ResumeStats,
+    budget::{
+        BudgetConfig, DEFAULT_FILE_MEMORY_BUDGET_BYTES, DeviceTransferBudget, FairCreditScheduler,
+        LaneCreditLedger, LaneDemand, MAX_ACTIVE_MULTISTREAM_TASKS, TaskDemand,
+    },
+    storage::{
+        LocalPrincipalBinding, METADATA_OVERHEAD_BYTES, PageBitmap, ReceiverTaskStore,
+        StoreRecoveryState, TransferTaskKey, file_identity, page_chunk_count, total_chunks,
+        total_pages,
+    },
+};
+use ara_transport::{
+    BoundQuinnSession, PeerQuinnEndpoint, quinn_client_config, quinn_server_config,
+};
+use bytes::Bytes;
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::{io::AsyncReadExt, io::AsyncWriteExt, sync::watch, time::timeout};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("ara-s5-2-{label}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn synthetic_bytes(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| {
+            seed.wrapping_add((i as u8).wrapping_mul(31))
+                .wrapping_add((i >> 8) as u8)
+        })
+        .collect()
+}
+
+fn sha256_of(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+fn make_principal(tag: u8) -> LocalPrincipalBinding {
+    LocalPrincipalBinding {
+        local_user_id: [tag; 32],
+        target_dir_id: [tag.wrapping_add(1); 32],
+        target_name_hash: [tag.wrapping_add(2); 32],
+    }
+}
+
+fn make_snapshot_bytes(
+    authority: &DeviceKey,
+    network_id: [u8; 16],
+    version: u64,
+    sender: PeerId,
+    receiver: PeerId,
+    sender_allow: bool,
+    receiver_allow: bool,
+) -> ara_proto::control::SignedSnapshot {
+    let snap = NetworkSnapshot {
+        network_id: network_id.to_vec().into(),
+        version,
+        expires_at_unix_secs: now_secs() + 300,
+        members: vec![
+            Member {
+                peer_id: sender.0.to_vec().into(),
+                virtual_ip: vec![10, 10, 0, 1].into(),
+                allow_files: sender_allow,
+            },
+            Member {
+                peer_id: receiver.0.to_vec().into(),
+                virtual_ip: vec![10, 10, 0, 2].into(),
+                allow_files: receiver_allow,
+            },
+        ],
+    };
+    authority.sign_snapshot(&snap).unwrap()
+}
+
+struct BoundPair {
+    client: Arc<BoundQuinnSession>,
+    server: Arc<BoundQuinnSession>,
+    client_trust: Arc<RwLock<SnapshotVerifier>>,
+    server_trust: Arc<RwLock<SnapshotVerifier>>,
+    authority: DeviceKey,
+    client_key: DeviceKey,
+    server_key: DeviceKey,
+    network_id: [u8; 16],
+    sender_id: PeerId,
+    receiver_id: PeerId,
+}
+
+async fn make_bound_pair_with_keys(
+    client_key: DeviceKey,
+    server_key: DeviceKey,
+    authority: DeviceKey,
+    network_id: [u8; 16],
+    alpn: &[u8],
+) -> BoundPair {
+    let (client_cert, _) = client_key.tls_identity().unwrap();
+    let (server_cert, _) = server_key.tls_identity().unwrap();
+
+    let client_cfg = quinn_client_config(&client_key, &server_cert, alpn).unwrap();
+    let server_cfg = quinn_server_config(&server_key, &client_cert, alpn).unwrap();
+    let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let server_ep = PeerQuinnEndpoint::server(bind_addr, server_cfg).unwrap();
+    let server_addr = server_ep.local_addr().unwrap();
+    let client_ep = PeerQuinnEndpoint::client(bind_addr, client_cfg).unwrap();
+
+    let signed = make_snapshot_bytes(
+        &authority,
+        network_id,
+        1,
+        client_key.peer_id(),
+        server_key.peer_id(),
+        true,
+        true,
+    );
+    let mut c_trust = SnapshotVerifier::new(authority.peer_id(), network_id, 0).unwrap();
+    let mut s_trust = SnapshotVerifier::new(authority.peer_id(), network_id, 0).unwrap();
+    c_trust.apply(&signed, now_secs()).unwrap();
+    s_trust.apply(&signed, now_secs()).unwrap();
+
+    let ctx = BindContext {
+        network_id,
+        session_id: SessionId([7; 16]),
+        path_id: PathId(1),
+        generation: 1,
+        client: client_key.peer_id(),
+        client_epoch: 1,
+        server: server_key.peer_id(),
+        server_epoch: 1,
+    };
+
+    let (c_res, s_res) = tokio::join!(
+        async {
+            let sess = client_ep
+                .connect(server_addr, Duration::from_secs(5))
+                .await
+                .unwrap();
+            sess.authorize(&client_key, ctx, &c_trust, Duration::from_secs(5))
+                .await
+                .unwrap()
+        },
+        async {
+            let sess = server_ep.accept(Duration::from_secs(5)).await.unwrap();
+            sess.authorize(&server_key, ctx, &s_trust, Duration::from_secs(5))
+                .await
+                .unwrap()
+        }
+    );
+
+    let sender_id = client_key.peer_id();
+    let receiver_id = server_key.peer_id();
+    BoundPair {
+        client: Arc::new(c_res),
+        server: Arc::new(s_res),
+        client_trust: Arc::new(RwLock::new(c_trust)),
+        server_trust: Arc::new(RwLock::new(s_trust)),
+        authority,
+        client_key,
+        server_key,
+        network_id,
+        sender_id,
+        receiver_id,
+    }
+}
+
+async fn make_bound_pair(alpn: &[u8]) -> BoundPair {
+    let authority = DeviceKey::generate().unwrap();
+    let client_key = DeviceKey::generate().unwrap();
+    let server_key = DeviceKey::generate().unwrap();
+    let network_id = [0x42; 16];
+    make_bound_pair_with_keys(client_key, server_key, authority, network_id, alpn).await
+}
+
+fn live_auth(
+    trust: Arc<RwLock<SnapshotVerifier>>,
+    peer: &Arc<BoundQuinnSession>,
+) -> impl Fn() -> Result<(), ErrorCode> + Send + Sync + 'static {
+    let peer = peer.clone();
+    move || {
+        let guard = trust.read().map_err(|_| ErrorCode::Forbidden)?;
+        guard.authorize_file(peer.peer(), now_secs())
+    }
+}
+
+#[tokio::test]
+async fn multistream_quic_v2_boundary_sizes_and_lanes() {
+    let sizes = [
+        (0usize, 4u8),
+        (1, 4),
+        (65_535, 4),
+        (65_536, 4),
+        (65_537, 4),
+        (CHUNK_SIZE as usize, 4),
+        (CHUNK_SIZE as usize + 19, 4),
+        (4 * CHUNK_SIZE as usize, 4),
+        (16 * CHUNK_SIZE as usize, 8),
+    ];
+
+    for (idx, (size, lanes)) in sizes.into_iter().enumerate() {
+        let tmp = TempDir::new(&format!("sz-{size}"));
+        let data = synthetic_bytes(size, idx as u8 + 3);
+        let digest = sha256_of(&data);
+        let src_path = tmp.path().join("source.bin");
+        let dst_path = tmp.path().join("dest.bin");
+        let state_dir = tmp.path().join("state");
+        fs::write(&src_path, &data).unwrap();
+
+        let pair = make_bound_pair(ALPN_PEER_V2).await;
+        let task_key = TransferTaskKey {
+            network_id: pair.network_id,
+            sender: pair.sender_id,
+            receiver: pair.receiver_id,
+            transfer_id: idx as u64 + 1,
+        };
+        let cfg = MultistreamConfig {
+            lanes: LanePreference {
+                requested: lanes,
+                require_exact: true,
+            },
+            ..Default::default()
+        };
+        let sender_budget = DeviceTransferBudget::new(BudgetConfig::default());
+        let recv_budget = DeviceTransferBudget::new(BudgetConfig::default());
+        let sender = MultistreamSender::new(sender_budget.clone(), cfg.clone());
+        let receiver = MultistreamReceiver::new(recv_budget.clone(), cfg);
+
+        let c_auth = live_auth(pair.client_trust.clone(), &pair.client);
+        let s_auth = live_auth(pair.server_trust.clone(), &pair.server);
+        let (send_res, recv_res) = timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                sender.send_attempt(
+                    &pair.client,
+                    MultistreamSource {
+                        task_key,
+                        attempt: 1,
+                        offer: Offer {
+                            display_name: "boundary.bin".into(),
+                            size: size as u64,
+                            sha256: Bytes::copy_from_slice(&digest),
+                        },
+                        source_path: src_path,
+                        allow_receipt_shortcut: false,
+                        lane_pref: LanePreference {
+                            requested: lanes,
+                            require_exact: true,
+                        },
+                    },
+                    c_auth,
+                    None,
+                ),
+                receiver.receive_attempt(
+                    &pair.server,
+                    MultistreamTarget {
+                        task_key,
+                        size: size as u64,
+                        sha256: digest,
+                        principal: make_principal(10),
+                        state_dir,
+                        dest_path: dst_path.clone(),
+                        lane_pref: LanePreference {
+                            requested: lanes,
+                            require_exact: true,
+                        },
+                    },
+                    s_auth,
+                    None,
+                    None,
+                )
+            )
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            send_res,
+            Ok(ResumeStats {
+                reused: 0,
+                transferred: size as u64
+            })
+        );
+        assert_eq!(
+            recv_res,
+            Ok(ReceiveOutcome::Completed(ResumeStats {
+                reused: 0,
+                transferred: size as u64
+            }))
+        );
+        assert_eq!(fs::read(&dst_path).unwrap(), data);
+        assert_eq!(sender_budget.active_task_count(), 0);
+        assert_eq!(sender_budget.stream_permits_used(), 0);
+        assert_eq!(recv_budget.active_task_count(), 0);
+        assert_eq!(recv_budget.stream_permits_used(), 0);
+        assert_eq!(recv_budget.memory_used(), 0);
+        assert_eq!(recv_budget.disk_reserved(), 0);
+    }
+}
+
+#[test]
+fn page_bitmap_2048_2049_and_missing_chunk_map() {
+    let cs = u64::from(CHUNK_SIZE);
+    assert_eq!(total_chunks(2048 * cs), 2048);
+    assert_eq!(total_pages(2048 * cs), 1);
+    assert_eq!(page_chunk_count(2048 * cs, 0), Some(2048));
+    assert_eq!(page_chunk_count(2048 * cs, 1), None);
+
+    assert_eq!(total_chunks(2049 * cs), 2049);
+    assert_eq!(total_pages(2049 * cs), 2);
+    assert_eq!(page_chunk_count(2049 * cs, 0), Some(2048));
+    assert_eq!(page_chunk_count(2049 * cs, 1), Some(1));
+
+    let key = TransferTaskKey {
+        network_id: [1; 16],
+        sender: PeerId([2; 32]),
+        receiver: PeerId([3; 32]),
+        transfer_id: 99,
+    };
+    let mut bmp = PageBitmap::empty(key, 0, 2048, [0x55; 32]).unwrap();
+    bmp.set(0, true).unwrap();
+    bmp.set(2047, true).unwrap();
+    let encoded = bmp.encode();
+    let decoded = PageBitmap::decode(&encoded).unwrap();
+    assert_eq!(decoded, bmp);
+    assert_eq!(
+        decoded.persisted_ranges(),
+        vec![
+            ChunkRange {
+                start: 0,
+                end_exclusive: 1
+            },
+            ChunkRange {
+                start: 2047,
+                end_exclusive: 2048
+            }
+        ]
+    );
+    // Reject corrupted checksum and non-zero unused tail bit.
+    let mut bad = encoded.clone();
+    bad[0] ^= 1;
+    assert!(PageBitmap::decode(&bad).is_err());
+
+    let mut small = PageBitmap::empty(key, 1, 1, [0xaa; 32]).unwrap();
+    small.bits[0] = 0b10;
+    assert!(PageBitmap::decode(&small.encode()).is_err());
+
+    // Missing chunks [1, 4, 6] map to compact ChunkDispatch indices [0, 1, 2].
+    let ranges = vec![
+        ChunkRange {
+            start: 0,
+            end_exclusive: 1,
+        },
+        ChunkRange {
+            start: 2,
+            end_exclusive: 4,
+        },
+        ChunkRange {
+            start: 5,
+            end_exclusive: 6,
+        },
+    ];
+    let mut map = MissingChunkMap::from_have_ranges(0, 7, &ranges, 4).unwrap();
+    assert_eq!(map.missing_chunks(), &[1, 4, 6]);
+    assert_eq!(map.assign(0), Ok(Some(1)));
+    assert_eq!(map.assign(1), Ok(Some(4)));
+    assert_eq!(map.assign(2), Ok(Some(6)));
+    assert_eq!(map.assign(3), Ok(None));
+    // Out-of-order acks must not shift indices or allow wrong-lane ack.
+    assert_eq!(map.acknowledge(0, 4), Err(ErrorCode::InvalidFrame));
+    assert_eq!(map.acknowledge(2, 6), Ok(()));
+    assert_eq!(map.acknowledge(0, 1), Ok(()));
+    assert_eq!(map.acknowledge(1, 4), Ok(()));
+    assert_eq!(map.assign(0), Ok(None));
+
+    // Reject overlapping or out-of-page ranges.
+    assert!(
+        MissingChunkMap::from_have_ranges(
+            0,
+            7,
+            &[
+                ChunkRange {
+                    start: 0,
+                    end_exclusive: 3
+                },
+                ChunkRange {
+                    start: 2,
+                    end_exclusive: 4
+                },
+            ],
+            4,
+        )
+        .is_err()
+    );
+    assert!(
+        MissingChunkMap::from_have_ranges(
+            0,
+            7,
+            &[ChunkRange {
+                start: 0,
+                end_exclusive: 8
+            }],
+            4,
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn stalled_lane_zero_does_not_block_other_lanes() {
+    let tmp = TempDir::new("stalled-lane");
+    let size = 6 * CHUNK_SIZE as usize;
+    let data = synthetic_bytes(size, 17);
+    let digest = sha256_of(&data);
+    let src_path = tmp.path().join("src.bin");
+    let dst_path = tmp.path().join("dst.bin");
+    let state_dir = tmp.path().join("state");
+    fs::write(&src_path, &data).unwrap();
+
+    let pair = make_bound_pair(ALPN_PEER_V2).await;
+    let task_key = TransferTaskKey {
+        network_id: pair.network_id,
+        sender: pair.sender_id,
+        receiver: pair.receiver_id,
+        transfer_id: 77,
+    };
+    let (hold_tx, hold_rx) = watch::channel(true);
+    let cfg = MultistreamConfig::default();
+    let sender = MultistreamSender::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        cfg.clone(),
+    );
+    let receiver =
+        MultistreamReceiver::new(DeviceTransferBudget::new(BudgetConfig::default()), cfg);
+    let c_auth = live_auth(pair.client_trust.clone(), &pair.client);
+    let s_auth = live_auth(pair.server_trust.clone(), &pair.server);
+
+    // Wait until lanes 1..3 have already persisted chunks 1..5 to disk while lane 0 is held with FileCredit(0).
+    let state_dir_watch = state_dir.clone();
+    let release_task = tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(raw) = fs::read(state_dir_watch.join("page-0.bmp"))
+                && let Ok(bmp) = PageBitmap::decode(&raw)
+            {
+                let done: usize = (0..6).filter(|&i| bmp.is_set(i)).count();
+                if done >= 5 && !bmp.is_set(0) {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "other lanes stalled waiting on lane 0"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let _ = hold_tx.send(false);
+    });
+
+    let (send_res, recv_res) = timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            sender.send_attempt(
+                &pair.client,
+                MultistreamSource {
+                    task_key,
+                    attempt: 1,
+                    offer: Offer {
+                        display_name: "stalled.bin".into(),
+                        size: size as u64,
+                        sha256: Bytes::copy_from_slice(&digest),
+                    },
+                    source_path: src_path,
+                    allow_receipt_shortcut: false,
+                    lane_pref: LanePreference::default(),
+                },
+                c_auth,
+                None,
+            ),
+            receiver.receive_attempt(
+                &pair.server,
+                MultistreamTarget {
+                    task_key,
+                    size: size as u64,
+                    sha256: digest,
+                    principal: make_principal(11),
+                    state_dir,
+                    dest_path: dst_path.clone(),
+                    lane_pref: LanePreference::default(),
+                },
+                s_auth,
+                None,
+                Some(Arc::new(hold_rx)),
+            )
+        )
+    })
+    .await
+    .unwrap();
+    release_task.await.unwrap();
+    assert!(send_res.is_ok());
+    assert!(recv_res.is_ok());
+    assert_eq!(fs::read(&dst_path).unwrap(), data);
+}
+
+#[test]
+fn crash_recovery_matrix_all_seven_scenarios() {
+    let tmp = TempDir::new("crash-matrix");
+    let cs = CHUNK_SIZE as usize;
+    let size = (2 * cs + 19) as u64;
+    let data = synthetic_bytes(size as usize, 9);
+    let digest = sha256_of(&data);
+    let c0_hash: [u8; 32] = sha256_of(&data[..cs]);
+    let c1_hash: [u8; 32] = sha256_of(&data[cs..2 * cs]);
+    let c2_hash: [u8; 32] = sha256_of(&data[2 * cs..]);
+    let mut page_hashes = Vec::with_capacity(96);
+    page_hashes.extend_from_slice(&c0_hash);
+    page_hashes.extend_from_slice(&c1_hash);
+    page_hashes.extend_from_slice(&c2_hash);
+
+    let key = TransferTaskKey {
+        network_id: [9; 16],
+        sender: PeerId([1; 32]),
+        receiver: PeerId([2; 32]),
+        transfer_id: 500,
+    };
+    let principal = make_principal(20);
+    let state_dir = tmp.path().join("state");
+    let dest_path = tmp.path().join("target.bin");
+
+    // 1. Partial write / unsynced data: never claimed.
+    {
+        let mut store =
+            ReceiverTaskStore::open_or_create(state_dir.clone(), key, size, digest, principal, 1)
+                .unwrap();
+        store.write_staging_raw(0, &data[..cs - 10], false).unwrap();
+        let (bmp, ranges) = store
+            .verify_page_against_manifest(0, &page_hashes, |_| {})
+            .unwrap();
+        assert!(ranges.is_empty());
+        assert_eq!(bmp.missing_chunks(), vec![0, 1, 2]);
+    }
+
+    // 2. Staging data synced, bitmap missing, plus stale temp files left by a crash:
+    //    verified from disk & bitmap committed without failing on temp name collisions.
+    {
+        fs::write(state_dir.join("binding.bin.tmp-2"), b"stale").unwrap();
+        fs::write(state_dir.join("page-0.bmp.tmp-2"), b"stale").unwrap();
+        let mut store =
+            ReceiverTaskStore::open_or_create(state_dir.clone(), key, size, digest, principal, 2)
+                .unwrap();
+        store.write_staging_raw(0, &data[..cs], true).unwrap();
+        let _ = fs::remove_file(state_dir.join("page-0.bmp"));
+        let (bmp, ranges) = store
+            .verify_page_against_manifest(0, &page_hashes, |_| {})
+            .unwrap();
+        assert_eq!(
+            ranges,
+            vec![ChunkRange {
+                start: 0,
+                end_exclusive: 1
+            }]
+        );
+        assert_eq!(bmp.missing_chunks(), vec![1, 2]);
+    }
+
+    // 3. Bitmap committed, HaveRanges lost: reopened with attempt 3 returns HaveRanges([0, 1)).
+    {
+        let mut store =
+            ReceiverTaskStore::open_or_create(state_dir.clone(), key, size, digest, principal, 3)
+                .unwrap();
+        let (_bmp, ranges) = store
+            .verify_page_against_manifest(0, &page_hashes, |_| {})
+            .unwrap();
+        assert_eq!(
+            ranges,
+            vec![ChunkRange {
+                start: 0,
+                end_exclusive: 1
+            }]
+        );
+        // Reject old/same attempt and mismatched binding.
+        drop(store);
+        assert_eq!(
+            ReceiverTaskStore::open_or_create(state_dir.clone(), key, size, digest, principal, 3)
+                .err(),
+            Some(ErrorCode::Replay)
+        );
+        assert_eq!(
+            ReceiverTaskStore::open_or_create(
+                state_dir.clone(),
+                key,
+                size + 1,
+                digest,
+                principal,
+                4
+            )
+            .err(),
+            Some(ErrorCode::Forbidden)
+        );
+        assert_eq!(
+            ReceiverTaskStore::open_or_create(
+                state_dir.clone(),
+                key,
+                size,
+                digest,
+                make_principal(99),
+                4
+            )
+            .err(),
+            Some(ErrorCode::Forbidden)
+        );
+    }
+
+    // 4. All chunks synced, unpublished -> commit remaining chunks, then test revocation before publish.
+    {
+        let mut store =
+            ReceiverTaskStore::open_or_create(state_dir.clone(), key, size, digest, principal, 4)
+                .unwrap();
+        let (mut bmp, _) = store
+            .verify_page_against_manifest(0, &page_hashes, |_| {})
+            .unwrap();
+        let c1_blocks: Vec<(u32, &[u8])> = (0..cs)
+            .step_by(BLOCK_SIZE as usize)
+            .map(|off| (off as u32, &data[cs + off..cs + off + BLOCK_SIZE as usize]))
+            .collect();
+        store
+            .write_and_commit_chunk(&mut bmp, 1, &c1_hash, &c1_blocks)
+            .unwrap();
+        store
+            .write_and_commit_chunk(&mut bmp, 2, &c2_hash, &[(0, &data[2 * cs..])])
+            .unwrap();
+
+        // 7a. Revocation beats publish: no destination file created.
+        assert_eq!(
+            store.publish_verified(&dest_path, 4, || Err(ErrorCode::Forbidden), |_| {}),
+            Err(ErrorCode::Forbidden)
+        );
+        assert!(!dest_path.exists());
+    }
+
+    // 5a. Published, receipt missing, SAME name + SAME SHA-256 but DIFFERENT FileIdentity -> PublishConflict!
+    {
+        let mut store =
+            ReceiverTaskStore::open_or_create(state_dir.clone(), key, size, digest, principal, 5)
+                .unwrap();
+        store.record_publish_intent_for_test(5).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(state_dir.join("staging.part"), &dest_path).unwrap();
+            assert_eq!(
+                store.reconcile_on_open(&dest_path),
+                Ok(StoreRecoveryState::PublishConflict)
+            );
+            fs::remove_file(&dest_path).unwrap();
+        }
+        fs::write(&dest_path, &data).unwrap(); // independent inode with identical bytes & hash!
+        let dest_id = file_identity(&fs::File::open(&dest_path).unwrap()).unwrap();
+        assert_ne!(dest_id, store.binding().staging_file_id);
+        assert_eq!(
+            store.reconcile_on_open(&dest_path),
+            Ok(StoreRecoveryState::PublishConflict)
+        );
+        // Existing destination MUST be untouched.
+        assert_eq!(fs::read(&dest_path).unwrap(), data);
+        fs::remove_file(&dest_path).unwrap();
+    }
+
+    // 5b. Published, receipt missing, SAME FileIdentity hardlink -> recovers and writes receipt!
+    {
+        let mut store =
+            ReceiverTaskStore::open_or_create(state_dir.clone(), key, size, digest, principal, 6)
+                .unwrap();
+        let receipt = store
+            .publish_verified(&dest_path, 6, || Ok(()), |_| {})
+            .unwrap();
+        assert_eq!(receipt.published_file_id, store.binding().staging_file_id);
+        fs::remove_file(state_dir.join("publish.receipt")).unwrap();
+        assert_eq!(
+            store.reconcile_on_open(&dest_path),
+            Ok(StoreRecoveryState::Published(receipt))
+        );
+        // 7b. Already-published file is never deleted on later errors or overwrite attempts.
+        assert_eq!(
+            store.publish_verified(&dest_path, 6, || Ok(()), |_| {}),
+            Err(ErrorCode::Forbidden)
+        );
+        assert_eq!(fs::read(&dest_path).unwrap(), data);
+    }
+
+    // 6. Receipt persisted, Complete lost -> reopen reports Published(receipt) immediately.
+    {
+        let mut store =
+            ReceiverTaskStore::open_or_create(state_dir.clone(), key, size, digest, principal, 7)
+                .unwrap();
+        assert!(matches!(
+            store.reconcile_on_open(&dest_path),
+            Ok(StoreRecoveryState::Published(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn receipt_shortcut_rejected_on_initial_offer_allowed_on_reconnect() {
+    let tmp = TempDir::new("receipt-shortcut");
+    let data = synthetic_bytes(64, 5);
+    let digest = sha256_of(&data);
+    let src_path = tmp.path().join("src.bin");
+    let dst_path = tmp.path().join("dst.bin");
+    let state_dir = tmp.path().join("state");
+    fs::write(&src_path, &data).unwrap();
+
+    // First complete a transfer so publish.receipt exists on disk.
+    let pair = make_bound_pair(ALPN_PEER_V2).await;
+    let task_key = TransferTaskKey {
+        network_id: pair.network_id,
+        sender: pair.sender_id,
+        receiver: pair.receiver_id,
+        transfer_id: 808,
+    };
+    let cfg = MultistreamConfig::default();
+    let sender = MultistreamSender::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        cfg.clone(),
+    );
+    let receiver = MultistreamReceiver::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        cfg.clone(),
+    );
+    let (s1, r1) = tokio::join!(
+        sender.send_attempt(
+            &pair.client,
+            MultistreamSource {
+                task_key,
+                attempt: 1,
+                offer: Offer {
+                    display_name: "r.bin".into(),
+                    size: data.len() as u64,
+                    sha256: Bytes::copy_from_slice(&digest),
+                },
+                source_path: src_path.clone(),
+                allow_receipt_shortcut: false,
+                lane_pref: LanePreference::default(),
+            },
+            live_auth(pair.client_trust.clone(), &pair.client),
+            None,
+        ),
+        receiver.receive_attempt(
+            &pair.server,
+            MultistreamTarget {
+                task_key,
+                size: data.len() as u64,
+                sha256: digest,
+                principal: make_principal(3),
+                state_dir: state_dir.clone(),
+                dest_path: dst_path.clone(),
+                lane_pref: LanePreference::default(),
+            },
+            live_auth(pair.server_trust.clone(), &pair.server),
+            None,
+            None,
+        )
+    );
+    assert!(s1.is_ok() && r1.is_ok());
+
+    // Initial Offer (allow_receipt_shortcut = false) MUST reject reply 0 + Complete.
+    let (s2, r2) = tokio::join!(
+        sender.send_attempt(
+            &pair.client,
+            MultistreamSource {
+                task_key,
+                attempt: 2,
+                offer: Offer {
+                    display_name: "r.bin".into(),
+                    size: data.len() as u64,
+                    sha256: Bytes::copy_from_slice(&digest),
+                },
+                source_path: src_path.clone(),
+                allow_receipt_shortcut: false,
+                lane_pref: LanePreference::default(),
+            },
+            live_auth(pair.client_trust.clone(), &pair.client),
+            None,
+        ),
+        receiver.receive_attempt(
+            &pair.server,
+            MultistreamTarget {
+                task_key,
+                size: data.len() as u64,
+                sha256: digest,
+                principal: make_principal(3),
+                state_dir: state_dir.clone(),
+                dest_path: dst_path.clone(),
+                lane_pref: LanePreference::default(),
+            },
+            live_auth(pair.server_trust.clone(), &pair.server),
+            None,
+            None,
+        )
+    );
+    assert_eq!(s2, Err(ErrorCode::InvalidFrame));
+    assert_eq!(r2, Ok(ReceiveOutcome::AlreadyPublished));
+
+    // Reconnect check (allow_receipt_shortcut = true) with higher attempt accepts 0 + Complete.
+    let (s3, r3) = tokio::join!(
+        sender.send_attempt(
+            &pair.client,
+            MultistreamSource {
+                task_key,
+                attempt: 3,
+                offer: Offer {
+                    display_name: "r.bin".into(),
+                    size: data.len() as u64,
+                    sha256: Bytes::copy_from_slice(&digest),
+                },
+                source_path: src_path,
+                allow_receipt_shortcut: true,
+                lane_pref: LanePreference::default(),
+            },
+            live_auth(pair.client_trust.clone(), &pair.client),
+            None,
+        ),
+        receiver.receive_attempt(
+            &pair.server,
+            MultistreamTarget {
+                task_key,
+                size: data.len() as u64,
+                sha256: digest,
+                principal: make_principal(3),
+                state_dir,
+                dest_path: dst_path,
+                lane_pref: LanePreference::default(),
+            },
+            live_auth(pair.server_trust.clone(), &pair.server),
+            None,
+            None,
+        )
+    );
+    assert_eq!(s3, Ok(ResumeStats::default()));
+    assert_eq!(r3, Ok(ReceiveOutcome::AlreadyPublished));
+}
+
+#[tokio::test]
+async fn rejects_v1_alpn_and_enforces_budgets_fairness_and_controls() {
+    // v1 ALPN must be rejected by v2 multistream endpoints.
+    let v1 = make_bound_pair(b"ara-peer/1").await;
+    let budget = DeviceTransferBudget::new(BudgetConfig::default());
+    let sender = MultistreamSender::new(budget.clone(), MultistreamConfig::default());
+    let err = sender
+        .send_attempt(
+            &v1.client,
+            MultistreamSource {
+                task_key: TransferTaskKey {
+                    network_id: v1.network_id,
+                    sender: v1.sender_id,
+                    receiver: v1.receiver_id,
+                    transfer_id: 1,
+                },
+                attempt: 1,
+                offer: Offer {
+                    display_name: "a.bin".into(),
+                    size: 0,
+                    sha256: Bytes::copy_from_slice(&sha256_of(&[])),
+                },
+                source_path: PathBuf::from("unused"),
+                allow_receipt_shortcut: false,
+                lane_pref: LanePreference::default(),
+            },
+            || Ok(()),
+            None,
+        )
+        .await;
+    assert_eq!(err, Err(ErrorCode::UnsupportedVersion));
+
+    // Device 4-task cap and disk quota cap.
+    let capped = DeviceTransferBudget::new(BudgetConfig {
+        max_tasks: MAX_ACTIVE_MULTISTREAM_TASKS,
+        memory_budget_bytes: DEFAULT_FILE_MEMORY_BUDGET_BYTES,
+        manifest_hash_budget_bytes: 32 * 1024 * 1024,
+        disk_quota_bytes: 100 + METADATA_OVERHEAD_BYTES,
+        max_stream_permits: 32,
+    });
+    let mut slots = Vec::new();
+    for i in 1..=MAX_ACTIVE_MULTISTREAM_TASKS {
+        slots.push(
+            capped
+                .try_admit_task(TransferTaskKey {
+                    network_id: [1; 16],
+                    sender: PeerId([2; 32]),
+                    receiver: PeerId([3; 32]),
+                    transfer_id: i as u64,
+                })
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        capped
+            .try_admit_task(TransferTaskKey {
+                network_id: [1; 16],
+                sender: PeerId([2; 32]),
+                receiver: PeerId([3; 32]),
+                transfer_id: 99,
+            })
+            .err(),
+        Some(ErrorCode::Busy)
+    );
+    assert_eq!(
+        capped
+            .try_reserve_disk_quota(101 + METADATA_OVERHEAD_BYTES)
+            .err(),
+        Some(ErrorCode::Busy)
+    );
+    let _dq = capped
+        .try_reserve_disk_quota(100 + METADATA_OVERHEAD_BYTES)
+        .unwrap();
+    drop(slots);
+
+    // Credit ledger conservation and FileCredit(0) pause / < H rejection.
+    let small = DeviceTransferBudget::new(BudgetConfig {
+        memory_budget_bytes: 2 * u64::from(BLOCK_SIZE),
+        ..Default::default()
+    });
+    let mut ledger = LaneCreditLedger::new(&small).unwrap();
+    assert_eq!(
+        ledger.grant_segment(u64::from(BLOCK_SIZE)),
+        Ok(u64::from(BLOCK_SIZE))
+    );
+    assert_eq!(small.memory_used(), u64::from(BLOCK_SIZE));
+    ledger.pause_lane();
+    assert_eq!(
+        ledger.resume_lane(u64::from(BLOCK_SIZE) - 1),
+        Err(ErrorCode::InvalidFrame)
+    );
+    assert_eq!(
+        ledger.resume_lane(u64::from(BLOCK_SIZE)),
+        Ok(u64::from(BLOCK_SIZE))
+    );
+    assert_eq!(small.memory_used(), u64::from(BLOCK_SIZE));
+    ledger.on_block_received(u64::from(BLOCK_SIZE)).unwrap();
+    ledger
+        .on_bytes_persisted_and_freed(u64::from(BLOCK_SIZE))
+        .unwrap();
+    assert_eq!(small.memory_used(), 0);
+    assert_eq!(ledger.apply_peer_credit(0), Ok(false));
+    assert_eq!(
+        ledger.apply_peer_credit(u64::from(BLOCK_SIZE) - 1),
+        Err(ErrorCode::InvalidFrame)
+    );
+    assert_eq!(ledger.apply_peer_credit(u64::from(BLOCK_SIZE)), Ok(true));
+
+    // Fair round-robin credit scheduler across 4 tasks under tight budget.
+    let mut sched = FairCreditScheduler::new();
+    let mut demands = (1..=4)
+        .map(|id| TaskDemand {
+            task_id: id,
+            lanes: vec![
+                LaneDemand {
+                    lane: 0,
+                    remaining_bytes: 2 * u64::from(BLOCK_SIZE),
+                    paused: false,
+                },
+                LaneDemand {
+                    lane: 1,
+                    remaining_bytes: 2 * u64::from(BLOCK_SIZE),
+                    paused: false,
+                },
+            ],
+        })
+        .collect::<Vec<_>>();
+    let grants = sched.schedule_pass(&mut demands, 4 * u64::from(BLOCK_SIZE));
+    assert_eq!(grants.len(), 4);
+    for g in grants {
+        assert_eq!(g.bytes, u64::from(BLOCK_SIZE));
+    }
+
+    // Dual-side pause state, watchdog, and progress feedback validator.
+    let mut ps = AttemptPauseState::default();
+    ps.apply_local_pause(true).unwrap();
+    ps.apply_remote_pause();
+    ps.apply_local_resume();
+    assert!(ps.is_paused());
+    ps.apply_remote_resume();
+    assert!(!ps.is_paused());
+    ps.mark_sender_committed();
+    assert_eq!(ps.apply_local_pause(true), Err(ErrorCode::Busy));
+
+    let t0 = Instant::now();
+    let mut wd = ProgressWatchdog::new(Duration::from_secs(30), None, t0);
+    // Pause after 10 s unpaused, resume at 60 s: only 20 s of idle budget remain (expires at t0 + 80 s).
+    wd.set_task_paused(true, t0 + Duration::from_secs(10));
+    assert!(!wd.is_expired(t0 + Duration::from_secs(60)));
+    wd.set_task_paused(false, t0 + Duration::from_secs(60));
+    assert!(!wd.is_expired(t0 + Duration::from_secs(79)));
+    assert!(wd.is_expired(t0 + Duration::from_secs(80)));
+
+    let mut pv = ProgressFeedbackValidator::new(100);
+    assert_eq!(
+        pv.validate(CoordV2Action::VerifyExistingProgress, 40, false),
+        Ok(())
+    );
+    assert_eq!(
+        pv.validate(CoordV2Action::VerifyExistingProgress, 40, false),
+        Err(ErrorCode::InvalidFrame)
+    );
+    assert_eq!(
+        pv.validate(CoordV2Action::VerifyExistingProgress, 50, true),
+        Err(ErrorCode::InvalidFrame)
+    );
+    assert_eq!(
+        pv.validate(CoordV2Action::FinalVerifyProgress, 50, false),
+        Err(ErrorCode::InvalidFrame)
+    );
+    assert_eq!(
+        pv.validate(CoordV2Action::FinalVerifyProgress, 101, true),
+        Err(ErrorCode::InvalidFrame)
+    );
+    assert_eq!(
+        pv.validate(CoordV2Action::FinalVerifyProgress, 80, true),
+        Ok(())
+    );
+    assert_eq!(
+        pv.validate(CoordV2Action::FinalVerifyProgress, 70, true),
+        Err(ErrorCode::InvalidFrame)
+    );
+}
+
+#[tokio::test]
+async fn duplicate_lane_header_and_source_edit_and_cancel_are_rejected() {
+    // 1. Existing destination conflict preserves original contents.
+    let tmp = TempDir::new("negatives");
+    let size = 4 * CHUNK_SIZE as usize;
+    let data = synthetic_bytes(size, 42);
+    let digest = sha256_of(&data);
+    let src_path = tmp.path().join("src.bin");
+    let dst_path = tmp.path().join("dst.bin");
+    let state_dir = tmp.path().join("state");
+    fs::write(&src_path, &data).unwrap();
+
+    // Verify existing destination conflict preserves original contents.
+    let existing = b"DO NOT OVERWRITE";
+    fs::write(&dst_path, existing).unwrap();
+    let pair = make_bound_pair(ALPN_PEER_V2).await;
+    let key = TransferTaskKey {
+        network_id: pair.network_id,
+        sender: pair.sender_id,
+        receiver: pair.receiver_id,
+        transfer_id: 901,
+    };
+    let sender = MultistreamSender::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        MultistreamConfig::default(),
+    );
+    let receiver = MultistreamReceiver::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        MultistreamConfig::default(),
+    );
+    let (s_res, r_res) = timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            sender.send_attempt(
+                &pair.client,
+                MultistreamSource {
+                    task_key: key,
+                    attempt: 1,
+                    offer: Offer {
+                        display_name: "conflict.bin".into(),
+                        size: size as u64,
+                        sha256: Bytes::copy_from_slice(&digest),
+                    },
+                    source_path: src_path.clone(),
+                    allow_receipt_shortcut: false,
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair.client_trust.clone(), &pair.client),
+                None,
+            ),
+            receiver.receive_attempt(
+                &pair.server,
+                MultistreamTarget {
+                    task_key: key,
+                    size: size as u64,
+                    sha256: digest,
+                    principal: make_principal(7),
+                    state_dir: state_dir.clone(),
+                    dest_path: dst_path.clone(),
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair.server_trust.clone(), &pair.server),
+                None,
+                None,
+            )
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(s_res, Err(ErrorCode::Forbidden));
+    assert_eq!(r_res, Err(ErrorCode::Forbidden));
+    assert_eq!(fs::read(&dst_path).unwrap(), existing);
+
+    // 2. Duplicate lane header rejected by receiver.
+    fs::remove_file(&dst_path).unwrap();
+    let dup_key = TransferTaskKey {
+        transfer_id: 902,
+        ..key
+    };
+    let dup_state = tmp.path().join("dup-state");
+    let recv_task = {
+        let srv = pair.server.clone();
+        let trust = pair.server_trust.clone();
+        let dst = dst_path.clone();
+        tokio::spawn(async move {
+            receiver
+                .receive_attempt(
+                    &srv,
+                    MultistreamTarget {
+                        task_key: dup_key,
+                        size: size as u64,
+                        sha256: digest,
+                        principal: make_principal(7),
+                        state_dir: dup_state,
+                        dest_path: dst,
+                        lane_pref: LanePreference::default(),
+                    },
+                    live_auth(trust, &srv),
+                    None,
+                    None,
+                )
+                .await
+        })
+    };
+    let (mut crx, mut ctx) = pair.client.open_stream().await.unwrap().into_inner();
+    ctx.write_all(
+        &CoordStreamHeader {
+            transfer_id: 902,
+            attempt: 1,
+            requested_lanes: 4,
+        }
+        .encode()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    ctx.write_all(
+        &CoordFrame::V1(FileMessage {
+            transfer_id: 902,
+            body: Some(File::Offer(Offer {
+                display_name: "dup.bin".into(),
+                size: size as u64,
+                sha256: Bytes::copy_from_slice(&digest),
+            })),
+        })
+        .encode_prefixed()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut b = [0u8; 1];
+    crx.read_exact(&mut b).await.unwrap();
+    assert_eq!(b[0], 4);
+    let len = crx.read_u32().await.unwrap() as usize;
+    let mut accept_buf = vec![0u8; len];
+    crx.read_exact(&mut accept_buf).await.unwrap();
+    // Send ManifestPage for page 0 (4 chunks).
+    let mut hashes = Vec::with_capacity(4 * 32);
+    for c in 0..4 {
+        hashes.extend_from_slice(&sha256_of(
+            &data[c * CHUNK_SIZE as usize..(c + 1) * CHUNK_SIZE as usize],
+        ));
+    }
+    ctx.write_all(
+        &CoordFrame::V1(FileMessage {
+            transfer_id: 902,
+            body: Some(File::ManifestPage(ara_proto::file::ManifestPage {
+                first_chunk: 0,
+                hashes: Bytes::from(hashes),
+            })),
+        })
+        .encode_prefixed()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let hlen = crx.read_u32().await.unwrap() as usize;
+    let mut hbuf = vec![0u8; hlen];
+    crx.read_exact(&mut hbuf).await.unwrap();
+    // Open two streams both claiming lane 0.
+    let data_hdr = ara_proto::file_v2::DataStreamHeader {
+        transfer_id: 902,
+        attempt: 1,
+        lane: 0,
+    }
+    .encode()
+    .unwrap();
+    let (_r1, mut t1) = pair.client.open_stream().await.unwrap().into_inner();
+    t1.write_all(&data_hdr).await.unwrap();
+    t1.flush().await.unwrap();
+    let (_r2, mut t2) = pair.client.open_stream().await.unwrap().into_inner();
+    t2.write_all(&data_hdr).await.unwrap();
+    t2.flush().await.unwrap();
+    assert_eq!(recv_task.await.unwrap(), Err(ErrorCode::InvalidFrame));
+    assert!(!dst_path.exists());
+
+    // 3. Cancel stops cleanly and leaves no destination file.
+    let (handle, rx_ctrl) = MultistreamHandle::new(4);
+    let cancel_key = TransferTaskKey {
+        transfer_id: 903,
+        ..key
+    };
+    let cancel_state = tmp.path().join("cancel-state");
+    let (hold_tx, hold_rx) = watch::channel(true);
+    let receiver2 = MultistreamReceiver::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        MultistreamConfig::default(),
+    );
+    let cancel_trigger = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = handle.cancel().await;
+        let _ = hold_tx.send(false);
+    });
+    let (cs_res, cr_res) = timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            sender.send_attempt(
+                &pair.client,
+                MultistreamSource {
+                    task_key: cancel_key,
+                    attempt: 1,
+                    offer: Offer {
+                        display_name: "cancel.bin".into(),
+                        size: size as u64,
+                        sha256: Bytes::copy_from_slice(&digest),
+                    },
+                    source_path: src_path,
+                    allow_receipt_shortcut: false,
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair.client_trust.clone(), &pair.client),
+                Some(rx_ctrl),
+            ),
+            receiver2.receive_attempt(
+                &pair.server,
+                MultistreamTarget {
+                    task_key: cancel_key,
+                    size: size as u64,
+                    sha256: digest,
+                    principal: make_principal(7),
+                    state_dir: cancel_state,
+                    dest_path: dst_path.clone(),
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair.server_trust.clone(), &pair.server),
+                None,
+                Some(Arc::new(hold_rx)),
+            )
+        )
+    })
+    .await
+    .unwrap();
+    cancel_trigger.await.unwrap();
+    assert!(cs_res.is_err());
+    assert!(cr_res.is_err());
+    assert!(!dst_path.exists());
+}
+
+#[tokio::test]
+async fn mid_flight_source_edit_aborts_without_publishing() {
+    let tmp = TempDir::new("src-edit");
+    let cs = CHUNK_SIZE as usize;
+    let chunks = 16usize;
+    let size = chunks * cs;
+    let data = synthetic_bytes(size, 51);
+    let digest = sha256_of(&data);
+    let src_path = tmp.path().join("src.bin");
+    let dst_path = tmp.path().join("dst.bin");
+    let state_dir = tmp.path().join("state");
+    fs::write(&src_path, &data).unwrap();
+
+    let pair = make_bound_pair(ALPN_PEER_V2).await;
+    let key = TransferTaskKey {
+        network_id: pair.network_id,
+        sender: pair.sender_id,
+        receiver: pair.receiver_id,
+        transfer_id: 910,
+    };
+    let (hold_tx, hold_rx) = watch::channel(true);
+    let sender = MultistreamSender::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        MultistreamConfig::default(),
+    );
+    let receiver = MultistreamReceiver::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        MultistreamConfig::default(),
+    );
+
+    let edit_src = src_path.clone();
+    let watch_dir = state_dir.clone();
+    let mutator = tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // page-0.bmp is written before any data stream opens, so chunk 15 has not been read for sending yet.
+        while !watch_dir.join("page-0.bmp").exists() {
+            assert!(Instant::now() < deadline, "page-0.bmp was not created");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Mutate chunk 15 in-place keeping the exact same file length and inode.
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = fs::OpenOptions::new().write(true).open(&edit_src).unwrap();
+        f.seek(SeekFrom::Start(((chunks - 1) * cs) as u64)).unwrap();
+        f.write_all(&[0xff; 64]).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        let _ = hold_tx.send(false);
+    });
+
+    let (s_res, r_res) = timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            sender.send_attempt(
+                &pair.client,
+                MultistreamSource {
+                    task_key: key,
+                    attempt: 1,
+                    offer: Offer {
+                        display_name: "mut.bin".into(),
+                        size: size as u64,
+                        sha256: Bytes::copy_from_slice(&digest),
+                    },
+                    source_path: src_path,
+                    allow_receipt_shortcut: false,
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair.client_trust.clone(), &pair.client),
+                None,
+            ),
+            receiver.receive_attempt(
+                &pair.server,
+                MultistreamTarget {
+                    task_key: key,
+                    size: size as u64,
+                    sha256: digest,
+                    principal: make_principal(13),
+                    state_dir,
+                    dest_path: dst_path.clone(),
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair.server_trust.clone(), &pair.server),
+                None,
+                Some(Arc::new(hold_rx)),
+            )
+        )
+    })
+    .await
+    .unwrap();
+    mutator.await.unwrap();
+    assert!(s_res.is_err());
+    assert!(r_res.is_err());
+    assert!(!dst_path.exists());
+}
+
+#[tokio::test]
+async fn mid_transfer_cancel_and_multistream_resume_across_fresh_quic_session() {
+    let tmp = TempDir::new("ms-resume");
+    let cs = CHUNK_SIZE as usize;
+    let size = 6 * cs;
+    let data = synthetic_bytes(size, 63);
+    let digest = sha256_of(&data);
+    let src_path = tmp.path().join("src.bin");
+    let dst_path = tmp.path().join("dst.bin");
+    let state_dir = tmp.path().join("state");
+    fs::write(&src_path, &data).unwrap();
+
+    // Attempt 1: hold lane 0 until chunks 1..5 are durably persisted, then cancel.
+    let pair1 = make_bound_pair(ALPN_PEER_V2).await;
+    let key = TransferTaskKey {
+        network_id: pair1.network_id,
+        sender: pair1.sender_id,
+        receiver: pair1.receiver_id,
+        transfer_id: 920,
+    };
+    let (hold_tx, hold_rx) = watch::channel(true);
+    let (s_handle, s_ctrl) = MultistreamHandle::new(4);
+    let sender = MultistreamSender::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        MultistreamConfig::default(),
+    );
+    let receiver = MultistreamReceiver::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        MultistreamConfig::default(),
+    );
+    let watch_dir = state_dir.clone();
+    let stopper = tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(raw) = fs::read(watch_dir.join("page-0.bmp"))
+                && let Ok(bmp) = PageBitmap::decode(&raw)
+                && (1..6).all(|i| bmp.is_set(i))
+                && !bmp.is_set(0)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "chunks 1..5 did not persist");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = s_handle.cancel().await;
+        let _ = hold_tx.send(false);
+    });
+    let (s1, r1) = timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            sender.send_attempt(
+                &pair1.client,
+                MultistreamSource {
+                    task_key: key,
+                    attempt: 1,
+                    offer: Offer {
+                        display_name: "resume.bin".into(),
+                        size: size as u64,
+                        sha256: Bytes::copy_from_slice(&digest),
+                    },
+                    source_path: src_path.clone(),
+                    allow_receipt_shortcut: false,
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair1.client_trust.clone(), &pair1.client),
+                Some(s_ctrl),
+            ),
+            receiver.receive_attempt(
+                &pair1.server,
+                MultistreamTarget {
+                    task_key: key,
+                    size: size as u64,
+                    sha256: digest,
+                    principal: make_principal(14),
+                    state_dir: state_dir.clone(),
+                    dest_path: dst_path.clone(),
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair1.server_trust.clone(), &pair1.server),
+                None,
+                Some(Arc::new(hold_rx)),
+            )
+        )
+    })
+    .await
+    .unwrap();
+    stopper.await.unwrap();
+    assert!(s1.is_err());
+    assert!(r1.is_err());
+    assert!(!dst_path.exists());
+
+    // Attempt 2 on a brand-new QUIC session (same peer identities and pinned authority)
+    // reuses 5 persisted chunks and sends only chunk 0.
+    let c_key = pair1.client_key;
+    let s_key = pair1.server_key;
+    let auth_key = pair1.authority;
+    let net_id = pair1.network_id;
+    drop((pair1.client, pair1.server));
+    let pair2 = make_bound_pair_with_keys(c_key, s_key, auth_key, net_id, ALPN_PEER_V2).await;
+    let (s2, r2) = timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            sender.send_attempt(
+                &pair2.client,
+                MultistreamSource {
+                    task_key: key,
+                    attempt: 2,
+                    offer: Offer {
+                        display_name: "resume.bin".into(),
+                        size: size as u64,
+                        sha256: Bytes::copy_from_slice(&digest),
+                    },
+                    source_path: src_path,
+                    allow_receipt_shortcut: false,
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair2.client_trust.clone(), &pair2.client),
+                None,
+            ),
+            receiver.receive_attempt(
+                &pair2.server,
+                MultistreamTarget {
+                    task_key: key,
+                    size: size as u64,
+                    sha256: digest,
+                    principal: make_principal(14),
+                    state_dir: state_dir.clone(),
+                    dest_path: dst_path.clone(),
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair2.server_trust.clone(), &pair2.server),
+                None,
+                None,
+            )
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s2,
+        Ok(ResumeStats {
+            reused: 5 * cs as u64,
+            transferred: cs as u64,
+        })
+    );
+    assert_eq!(
+        r2,
+        Ok(ReceiveOutcome::Completed(ResumeStats {
+            reused: 5 * cs as u64,
+            transferred: cs as u64,
+        }))
+    );
+    assert_eq!(fs::read(&dst_path).unwrap(), data);
+    assert!(state_dir.join("publish.receipt").exists());
+}
+
+#[tokio::test]
+async fn live_dual_side_pause_and_resume_over_quic() {
+    let tmp = TempDir::new("dual-pause");
+    let cs = CHUNK_SIZE as usize;
+    let size = 4 * cs;
+    let data = synthetic_bytes(size, 77);
+    let digest = sha256_of(&data);
+    let src_path = tmp.path().join("src.bin");
+    let dst_path = tmp.path().join("dst.bin");
+    let state_dir = tmp.path().join("state");
+    fs::write(&src_path, &data).unwrap();
+
+    let pair = make_bound_pair(ALPN_PEER_V2).await;
+    let key = TransferTaskKey {
+        network_id: pair.network_id,
+        sender: pair.sender_id,
+        receiver: pair.receiver_id,
+        transfer_id: 930,
+    };
+    let (s_handle, s_ctrl) = MultistreamHandle::new(8);
+    let (r_handle, r_ctrl) = MultistreamHandle::new(8);
+    let sender = MultistreamSender::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        MultistreamConfig::default(),
+    );
+    let receiver = MultistreamReceiver::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        MultistreamConfig::default(),
+    );
+
+    // Pause both sides immediately before starting data flow, verify transfer does not complete
+    // when only one side resumes, then resume the second side and confirm clean completion.
+    s_handle.pause().await.unwrap();
+    r_handle.pause().await.unwrap();
+    let dst_check = dst_path.clone();
+    let controller = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !dst_check.exists(),
+            "transfer completed while both sides paused"
+        );
+        s_handle.resume().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !dst_check.exists(),
+            "transfer completed while receiver still paused"
+        );
+        r_handle.resume().await.unwrap();
+    });
+
+    let (s_res, r_res) = timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            sender.send_attempt(
+                &pair.client,
+                MultistreamSource {
+                    task_key: key,
+                    attempt: 1,
+                    offer: Offer {
+                        display_name: "pause.bin".into(),
+                        size: size as u64,
+                        sha256: Bytes::copy_from_slice(&digest),
+                    },
+                    source_path: src_path,
+                    allow_receipt_shortcut: false,
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair.client_trust.clone(), &pair.client),
+                Some(s_ctrl),
+            ),
+            receiver.receive_attempt(
+                &pair.server,
+                MultistreamTarget {
+                    task_key: key,
+                    size: size as u64,
+                    sha256: digest,
+                    principal: make_principal(15),
+                    state_dir,
+                    dest_path: dst_path.clone(),
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair.server_trust.clone(), &pair.server),
+                Some(r_ctrl),
+                None,
+            )
+        )
+    })
+    .await
+    .unwrap();
+    controller.await.unwrap();
+    assert_eq!(
+        s_res,
+        Ok(ResumeStats {
+            reused: 0,
+            transferred: size as u64,
+        })
+    );
+    assert_eq!(
+        r_res,
+        Ok(ReceiveOutcome::Completed(ResumeStats {
+            reused: 0,
+            transferred: size as u64,
+        }))
+    );
+    assert_eq!(fs::read(&dst_path).unwrap(), data);
+}

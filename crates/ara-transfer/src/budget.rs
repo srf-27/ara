@@ -1,0 +1,555 @@
+//! Unified device-level admission, memory, manifest-hash, disk-quota, and stream-permit budgets,
+//! plus per-lane credit conservation (`0 <= W <= B <= H`) and two-level fair round-robin scheduling.
+
+use crate::storage::TransferTaskKey;
+use ara_proto::{ErrorCode, file::BLOCK_SIZE, file_v2::MAX_LANES};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::Notify;
+
+pub const MAX_ACTIVE_MULTISTREAM_TASKS: usize = 4;
+pub const DEFAULT_FILE_MEMORY_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
+pub const DEFAULT_MANIFEST_HASH_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
+pub const DEFAULT_MAX_STREAM_PERMITS: usize = 32;
+
+#[derive(Debug, Clone, Copy)]
+pub struct BudgetConfig {
+    pub max_tasks: usize,
+    pub memory_budget_bytes: u64,
+    pub manifest_hash_budget_bytes: u64,
+    pub disk_quota_bytes: u64,
+    pub max_stream_permits: usize,
+}
+
+impl Default for BudgetConfig {
+    fn default() -> Self {
+        Self {
+            max_tasks: MAX_ACTIVE_MULTISTREAM_TASKS,
+            memory_budget_bytes: DEFAULT_FILE_MEMORY_BUDGET_BYTES,
+            manifest_hash_budget_bytes: DEFAULT_MANIFEST_HASH_BUDGET_BYTES,
+            disk_quota_bytes: u64::MAX,
+            max_stream_permits: DEFAULT_MAX_STREAM_PERMITS,
+        }
+    }
+}
+
+struct BudgetState {
+    active_tasks: HashSet<TransferTaskKey>,
+    memory_used: u64,
+    manifest_hash_used: u64,
+    disk_reserved: u64,
+    stream_permits_used: usize,
+}
+
+pub struct DeviceTransferBudget {
+    config: BudgetConfig,
+    state: Mutex<BudgetState>,
+    notify: Notify,
+}
+
+impl DeviceTransferBudget {
+    pub fn new(config: BudgetConfig) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            state: Mutex::new(BudgetState {
+                active_tasks: HashSet::new(),
+                memory_used: 0,
+                manifest_hash_used: 0,
+                disk_reserved: 0,
+                stream_permits_used: 0,
+            }),
+            notify: Notify::new(),
+        })
+    }
+
+    pub fn memory_used(&self) -> u64 {
+        self.state.lock().unwrap().memory_used
+    }
+
+    pub fn manifest_hash_used(&self) -> u64 {
+        self.state.lock().unwrap().manifest_hash_used
+    }
+
+    pub fn disk_reserved(&self) -> u64 {
+        self.state.lock().unwrap().disk_reserved
+    }
+
+    pub fn stream_permits_used(&self) -> usize {
+        self.state.lock().unwrap().stream_permits_used
+    }
+
+    pub fn active_task_count(&self) -> usize {
+        self.state.lock().unwrap().active_tasks.len()
+    }
+
+    pub fn available_memory(&self) -> u64 {
+        let state = self.state.lock().unwrap();
+        self.config
+            .memory_budget_bytes
+            .saturating_sub(state.memory_used)
+    }
+
+    pub fn notify(&self) -> &Notify {
+        &self.notify
+    }
+
+    pub fn try_admit_task(
+        self: &Arc<Self>,
+        task_key: TransferTaskKey,
+    ) -> Result<TaskSlotGuard, ErrorCode> {
+        let mut state = self.state.lock().map_err(|_| ErrorCode::Busy)?;
+        if state.active_tasks.contains(&task_key)
+            || state.active_tasks.len() >= self.config.max_tasks
+        {
+            return Err(ErrorCode::Busy);
+        }
+        state.active_tasks.insert(task_key);
+        Ok(TaskSlotGuard {
+            budget: self.clone(),
+            task_key,
+        })
+    }
+
+    pub fn try_reserve_memory(
+        self: &Arc<Self>,
+        bytes: u64,
+    ) -> Result<MemoryReservationGuard, ErrorCode> {
+        let mut state = self.state.lock().map_err(|_| ErrorCode::Busy)?;
+        let next = state
+            .memory_used
+            .checked_add(bytes)
+            .ok_or(ErrorCode::Busy)?;
+        if next > self.config.memory_budget_bytes {
+            return Err(ErrorCode::Busy);
+        }
+        state.memory_used = next;
+        Ok(MemoryReservationGuard {
+            budget: self.clone(),
+            bytes,
+            is_manifest: false,
+        })
+    }
+
+    /// Reserve manifest digest memory inside BOTH the 32 MiB manifest sub-budget and the unified
+    /// parent memory budget without double counting.
+    pub fn try_reserve_manifest(
+        self: &Arc<Self>,
+        bytes: u64,
+    ) -> Result<MemoryReservationGuard, ErrorCode> {
+        let mut state = self.state.lock().map_err(|_| ErrorCode::Busy)?;
+        let next_manifest = state
+            .manifest_hash_used
+            .checked_add(bytes)
+            .ok_or(ErrorCode::Busy)?;
+        let next_mem = state
+            .memory_used
+            .checked_add(bytes)
+            .ok_or(ErrorCode::Busy)?;
+        if next_manifest > self.config.manifest_hash_budget_bytes
+            || next_mem > self.config.memory_budget_bytes
+        {
+            return Err(ErrorCode::Busy);
+        }
+        state.manifest_hash_used = next_manifest;
+        state.memory_used = next_mem;
+        Ok(MemoryReservationGuard {
+            budget: self.clone(),
+            bytes,
+            is_manifest: true,
+        })
+    }
+
+    pub fn try_reserve_disk_quota(
+        self: &Arc<Self>,
+        bytes: u64,
+    ) -> Result<DiskQuotaGuard, ErrorCode> {
+        let mut state = self.state.lock().map_err(|_| ErrorCode::Busy)?;
+        let next = state
+            .disk_reserved
+            .checked_add(bytes)
+            .ok_or(ErrorCode::Busy)?;
+        if next > self.config.disk_quota_bytes {
+            return Err(ErrorCode::Busy);
+        }
+        state.disk_reserved = next;
+        Ok(DiskQuotaGuard {
+            budget: self.clone(),
+            bytes,
+        })
+    }
+
+    pub fn try_reserve_streams(
+        self: &Arc<Self>,
+        count: usize,
+    ) -> Result<StreamPermitGuard, ErrorCode> {
+        if count == 0 {
+            return Ok(StreamPermitGuard {
+                budget: self.clone(),
+                count: 0,
+            });
+        }
+        let mut state = self.state.lock().map_err(|_| ErrorCode::Busy)?;
+        let next = state
+            .stream_permits_used
+            .checked_add(count)
+            .ok_or(ErrorCode::Busy)?;
+        if next > self.config.max_stream_permits {
+            return Err(ErrorCode::Busy);
+        }
+        state.stream_permits_used = next;
+        Ok(StreamPermitGuard {
+            budget: self.clone(),
+            count,
+        })
+    }
+}
+
+pub struct TaskSlotGuard {
+    budget: Arc<DeviceTransferBudget>,
+    task_key: TransferTaskKey,
+}
+
+impl Drop for TaskSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.budget.state.lock() {
+            state.active_tasks.remove(&self.task_key);
+        }
+        self.budget.notify.notify_waiters();
+    }
+}
+
+pub struct MemoryReservationGuard {
+    budget: Arc<DeviceTransferBudget>,
+    bytes: u64,
+    is_manifest: bool,
+}
+
+impl MemoryReservationGuard {
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn shrink(&mut self, release: u64) {
+        let delta = release.min(self.bytes);
+        if delta == 0 {
+            return;
+        }
+        if let Ok(mut state) = self.budget.state.lock() {
+            state.memory_used = state.memory_used.saturating_sub(delta);
+            if self.is_manifest {
+                state.manifest_hash_used = state.manifest_hash_used.saturating_sub(delta);
+            }
+        }
+        self.bytes -= delta;
+        self.budget.notify.notify_waiters();
+    }
+
+    pub fn try_grow(&mut self, add: u64) -> Result<(), ErrorCode> {
+        if add == 0 {
+            return Ok(());
+        }
+        let mut state = self.budget.state.lock().map_err(|_| ErrorCode::Busy)?;
+        let next_mem = state.memory_used.checked_add(add).ok_or(ErrorCode::Busy)?;
+        if next_mem > self.budget.config.memory_budget_bytes {
+            return Err(ErrorCode::Busy);
+        }
+        if self.is_manifest {
+            let next_manifest = state
+                .manifest_hash_used
+                .checked_add(add)
+                .ok_or(ErrorCode::Busy)?;
+            if next_manifest > self.budget.config.manifest_hash_budget_bytes {
+                return Err(ErrorCode::Busy);
+            }
+            state.manifest_hash_used = next_manifest;
+        }
+        state.memory_used = next_mem;
+        self.bytes = self.bytes.saturating_add(add);
+        Ok(())
+    }
+}
+
+impl Drop for MemoryReservationGuard {
+    fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        if let Ok(mut state) = self.budget.state.lock() {
+            state.memory_used = state.memory_used.saturating_sub(self.bytes);
+            if self.is_manifest {
+                state.manifest_hash_used = state.manifest_hash_used.saturating_sub(self.bytes);
+            }
+        }
+        self.budget.notify.notify_waiters();
+    }
+}
+
+pub struct DiskQuotaGuard {
+    budget: Arc<DeviceTransferBudget>,
+    bytes: u64,
+}
+
+impl Drop for DiskQuotaGuard {
+    fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        if let Ok(mut state) = self.budget.state.lock() {
+            state.disk_reserved = state.disk_reserved.saturating_sub(self.bytes);
+        }
+        self.budget.notify.notify_waiters();
+    }
+}
+
+pub struct StreamPermitGuard {
+    budget: Arc<DeviceTransferBudget>,
+    count: usize,
+}
+
+impl StreamPermitGuard {
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    pub fn release_excess(&mut self, release: usize) {
+        let delta = release.min(self.count);
+        if delta == 0 {
+            return;
+        }
+        if let Ok(mut state) = self.budget.state.lock() {
+            state.stream_permits_used = state.stream_permits_used.saturating_sub(delta);
+        }
+        self.count -= delta;
+        self.budget.notify.notify_waiters();
+    }
+}
+
+impl Drop for StreamPermitGuard {
+    fn drop(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        if let Ok(mut state) = self.budget.state.lock() {
+            state.stream_permits_used = state.stream_permits_used.saturating_sub(self.count);
+        }
+        self.budget.notify.notify_waiters();
+    }
+}
+
+/// Per-lane cumulative credit accounting strictly preserving `0 <= W <= B <= H`.
+/// Both unspent credit (`H - B`) and in-use buffers (`B - W`) remain reserved in the
+/// parent `DeviceTransferBudget` (`H - W`).
+pub struct LaneCreditLedger {
+    high_water: u64,
+    received: u64,
+    released: u64,
+    paused: bool,
+    reservation: MemoryReservationGuard,
+}
+
+impl LaneCreditLedger {
+    pub fn new(budget: &Arc<DeviceTransferBudget>) -> Result<Self, ErrorCode> {
+        let reservation = budget.try_reserve_memory(0)?;
+        Ok(Self {
+            high_water: 0,
+            received: 0,
+            released: 0,
+            paused: false,
+            reservation,
+        })
+    }
+
+    pub fn high_water(&self) -> u64 {
+        self.high_water
+    }
+
+    pub fn received(&self) -> u64 {
+        self.received
+    }
+
+    pub fn released(&self) -> u64 {
+        self.released
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn reserved_bytes(&self) -> u64 {
+        self.high_water - self.released
+    }
+
+    /// Sender-side validation of an incoming `FileCredit(limit)` for this lane.
+    /// `0` pauses only this lane while preserving `H`. Non-zero `< H` is rejected.
+    pub fn apply_peer_credit(&mut self, limit: u64) -> Result<bool, ErrorCode> {
+        if limit == 0 {
+            self.paused = true;
+            return Ok(false);
+        }
+        if limit < self.high_water {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        self.high_water = limit;
+        self.paused = false;
+        Ok(true)
+    }
+
+    pub fn pause_lane(&mut self) {
+        self.paused = true;
+    }
+
+    pub fn resume_lane(&mut self, new_high_water: u64) -> Result<u64, ErrorCode> {
+        if new_high_water < self.high_water || (self.high_water == 0 && new_high_water == 0) {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let add = new_high_water - self.high_water;
+        if add > 0 {
+            self.reservation.try_grow(add)?;
+            self.high_water = new_high_water;
+        }
+        self.paused = false;
+        Ok(self.high_water)
+    }
+
+    pub fn grant_segment(&mut self, bytes: u64) -> Result<u64, ErrorCode> {
+        if bytes == 0 || bytes > u64::from(BLOCK_SIZE) {
+            return Err(ErrorCode::InvalidLength);
+        }
+        if self.paused {
+            return Err(ErrorCode::Busy);
+        }
+        let next = self.high_water.checked_add(bytes).ok_or(ErrorCode::Busy)?;
+        self.reservation.try_grow(bytes)?;
+        self.high_water = next;
+        Ok(self.high_water)
+    }
+
+    pub fn on_block_received(&mut self, bytes: u64) -> Result<(), ErrorCode> {
+        let next = self
+            .received
+            .checked_add(bytes)
+            .ok_or(ErrorCode::InvalidLength)?;
+        if next > self.high_water {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        self.received = next;
+        Ok(())
+    }
+
+    pub fn on_bytes_persisted_and_freed(&mut self, bytes: u64) -> Result<(), ErrorCode> {
+        let next = self
+            .released
+            .checked_add(bytes)
+            .ok_or(ErrorCode::InvalidLength)?;
+        if next > self.received {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        self.released = next;
+        self.reservation.shrink(bytes);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LaneDemand {
+    pub lane: u8,
+    pub remaining_bytes: u64,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskDemand {
+    pub task_id: u64,
+    pub lanes: Vec<LaneDemand>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreditGrant {
+    pub task_id: u64,
+    pub lane: u8,
+    pub bytes: u64,
+}
+
+/// Two-level fair round-robin credit scheduler across ready tasks and ready lanes.
+/// Grants at most one legal segment per visit so every ready `(task, lane)` receives
+/// one turn before any lane receives a second segment, coalescing total grants per lane.
+pub struct FairCreditScheduler {
+    next_task_idx: usize,
+}
+
+impl Default for FairCreditScheduler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FairCreditScheduler {
+    pub fn new() -> Self {
+        Self { next_task_idx: 0 }
+    }
+
+    pub fn schedule_pass(
+        &mut self,
+        tasks: &mut [TaskDemand],
+        mut available_budget: u64,
+    ) -> Vec<CreditGrant> {
+        if tasks.is_empty() || available_budget == 0 {
+            return Vec::new();
+        }
+        let mut grants: Vec<CreditGrant> = Vec::new();
+        let mut lane_cursors = vec![0usize; tasks.len()];
+        let task_count = tasks.len();
+
+        loop {
+            let mut granted_in_round = false;
+            for offset in 0..task_count {
+                let t_idx = (self.next_task_idx + offset) % task_count;
+                let task = &mut tasks[t_idx];
+                let lane_count = task.lanes.len().min(MAX_LANES as usize);
+                if lane_count == 0 {
+                    continue;
+                }
+                let start = lane_cursors[t_idx] % lane_count;
+                let mut picked = None;
+                for l_off in 0..lane_count {
+                    let l_idx = (start + l_off) % lane_count;
+                    let lane = &task.lanes[l_idx];
+                    if !lane.paused && lane.remaining_bytes > 0 {
+                        let seg = lane.remaining_bytes.min(u64::from(BLOCK_SIZE));
+                        if seg <= available_budget {
+                            picked = Some((l_idx, seg));
+                            lane_cursors[t_idx] = (l_idx + 1) % lane_count;
+                            break;
+                        }
+                    }
+                }
+                if let Some((l_idx, seg)) = picked {
+                    let task_id = task.task_id;
+                    let lane_id = task.lanes[l_idx].lane;
+                    task.lanes[l_idx].remaining_bytes -= seg;
+                    available_budget -= seg;
+                    if let Some(existing) = grants
+                        .iter_mut()
+                        .find(|g| g.task_id == task_id && g.lane == lane_id)
+                    {
+                        existing.bytes += seg;
+                    } else {
+                        grants.push(CreditGrant {
+                            task_id,
+                            lane: lane_id,
+                            bytes: seg,
+                        });
+                    }
+                    granted_in_round = true;
+                }
+            }
+            if !granted_in_round {
+                break;
+            }
+            self.next_task_idx = (self.next_task_idx + 1) % task_count;
+        }
+        grants
+    }
+}

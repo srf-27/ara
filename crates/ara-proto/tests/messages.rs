@@ -392,3 +392,247 @@ fn ipc_rejects_unrecognized_duplicate_or_invalid_commands() {
         Err(ErrorCode::InvalidLength)
     );
 }
+
+#[test]
+fn file_v2_headers_coord_records_and_negative_cases() {
+    use ara_proto::file_v2::{
+        CHUNKS_PER_PAGE, CoordFrame, CoordLaneReply, CoordStreamHeader, CoordV2Action,
+        CoordV2Record, DataStreamHeader,
+    };
+
+    let coord_hdr = CoordStreamHeader {
+        transfer_id: 1,
+        attempt: 2,
+        requested_lanes: 4,
+    };
+    let coord_bytes = coord_hdr.encode().unwrap();
+    let expected_coord = [
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x02, 0x04,
+    ];
+    assert_eq!(coord_bytes, expected_coord);
+    assert_eq!(CoordStreamHeader::decode(&coord_bytes), Ok(coord_hdr));
+    assert!(CoordStreamHeader::decode(&coord_bytes[..17]).is_err());
+    for bad_lanes in [0, 3, 9, 255] {
+        assert!(
+            CoordStreamHeader {
+                transfer_id: 1,
+                attempt: 1,
+                requested_lanes: bad_lanes
+            }
+            .encode()
+            .is_err()
+        );
+    }
+    assert!(
+        CoordStreamHeader {
+            transfer_id: 0,
+            attempt: 1,
+            requested_lanes: 4
+        }
+        .encode()
+        .is_err()
+    );
+    assert!(
+        CoordStreamHeader {
+            transfer_id: 1,
+            attempt: 0,
+            requested_lanes: 4
+        }
+        .encode()
+        .is_err()
+    );
+
+    assert_eq!(CoordLaneReply::decode_reply(0, 4), Ok(CoordLaneReply::Zero));
+    assert_eq!(
+        CoordLaneReply::decode_reply(4, 4),
+        Ok(CoordLaneReply::Agreed(4))
+    );
+    assert!(CoordLaneReply::decode_reply(1, 4).is_err());
+    assert!(CoordLaneReply::decode_reply(3, 4).is_err());
+    assert!(CoordLaneReply::decode_reply(5, 4).is_err());
+    assert!(CoordLaneReply::decode_reply(9, 8).is_err());
+
+    let data_hdr = DataStreamHeader {
+        transfer_id: 1,
+        attempt: 2,
+        lane: 0,
+    };
+    let data_bytes = data_hdr.encode().unwrap();
+    let expected_data = [
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x02, 0x00,
+    ];
+    assert_eq!(data_bytes, expected_data);
+    assert_eq!(DataStreamHeader::decode(&data_bytes), Ok(data_hdr));
+    assert_eq!(data_hdr.validate_for(1, 2, 4), Ok(()));
+    assert!(data_hdr.validate_for(2, 2, 4).is_err());
+    assert!(data_hdr.validate_for(1, 3, 4).is_err());
+    assert!(
+        DataStreamHeader {
+            transfer_id: 1,
+            attempt: 2,
+            lane: 4
+        }
+        .validate_for(1, 2, 4)
+        .is_err()
+    );
+    assert!(
+        DataStreamHeader {
+            transfer_id: 1,
+            attempt: 2,
+            lane: 8
+        }
+        .encode()
+        .is_err()
+    );
+
+    let accept = CoordFrame::V1(FileMessage {
+        transfer_id: 1,
+        body: Some(File::Accept(())),
+    });
+    check_prefixed_frame(&accept.encode_body().unwrap(), "0000000408011a00");
+    assert_eq!(
+        CoordFrame::decode_body(accept.encode_body().unwrap(), false),
+        Ok(accept)
+    );
+
+    let cases = [
+        (CoordV2Record::pause(), "00000006080152020801"),
+        (CoordV2Record::resume(), "00000006080152020802"),
+        (
+            CoordV2Record::verify_existing_progress(1_048_576),
+            "0000000a08015206080310808040",
+        ),
+        (
+            CoordV2Record::final_verify_progress(u64::MAX),
+            "000000110801520d080410ffffffffffffffffff01",
+        ),
+    ];
+    for (record, golden) in cases {
+        let frame = CoordFrame::V2 {
+            transfer_id: 1,
+            record,
+        };
+        let body = frame.encode_body().unwrap();
+        check_prefixed_frame(&body, golden);
+        assert_eq!(frame.encode_prefixed().unwrap().len(), 4 + body.len());
+        assert_eq!(CoordFrame::decode_body(body.clone(), true), Ok(frame));
+        assert_eq!(
+            CoordFrame::decode_body(body.clone(), false),
+            Err(ErrorCode::InvalidFrame)
+        );
+        assert_eq!(
+            FileMessage::decode_frame(body),
+            Err(ErrorCode::InvalidFrame)
+        );
+    }
+
+    // Unknown actions, wrong values, duplicate/mixed/unknown tags, non-canonical varint/default.
+    assert!(
+        CoordFrame::V2 {
+            transfer_id: 1,
+            record: CoordV2Record {
+                action: 0,
+                value: 0
+            }
+        }
+        .encode_body()
+        .is_err()
+    );
+    assert!(
+        CoordFrame::V2 {
+            transfer_id: 1,
+            record: CoordV2Record {
+                action: 5,
+                value: 0
+            }
+        }
+        .encode_body()
+        .is_err()
+    );
+    assert!(
+        CoordFrame::V2 {
+            transfer_id: 1,
+            record: CoordV2Record {
+                action: CoordV2Action::Pause as u32,
+                value: 1
+            }
+        }
+        .encode_body()
+        .is_err()
+    );
+    assert!(
+        CoordFrame::V2 {
+            transfer_id: 1,
+            record: CoordV2Record {
+                action: CoordV2Action::Resume as u32,
+                value: 1
+            }
+        }
+        .encode_body()
+        .is_err()
+    );
+    assert!(
+        CoordFrame::V2 {
+            transfer_id: 1,
+            record: CoordV2Record {
+                action: CoordV2Action::VerifyExistingProgress as u32,
+                value: 0
+            }
+        }
+        .encode_body()
+        .is_err()
+    );
+    assert!(
+        CoordFrame::V2 {
+            transfer_id: 1,
+            record: CoordV2Record {
+                action: CoordV2Action::FinalVerifyProgress as u32,
+                value: 0
+            }
+        }
+        .encode_body()
+        .is_err()
+    );
+    for bad in [
+        // Explicit value = 0 on Pause
+        vec![0x08, 0x01, 0x52, 0x04, 0x08, 0x01, 0x10, 0x00],
+        // Duplicate transfer_id tag 1
+        vec![0x08, 0x01, 0x08, 0x01, 0x52, 0x02, 0x08, 0x01],
+        // Duplicate tag 10
+        vec![0x08, 0x01, 0x52, 0x02, 0x08, 0x01, 0x52, 0x02, 0x08, 0x02],
+        // Mixed tag 3 (Accept) and tag 10 (V2)
+        vec![0x08, 0x01, 0x1a, 0x00, 0x52, 0x02, 0x08, 0x01],
+        // Unknown tag 11
+        vec![0x08, 0x01, 0x52, 0x02, 0x08, 0x01, 0x58, 0x00],
+        // Empty
+        vec![],
+        // Zero transfer_id
+        vec![0x08, 0x00, 0x52, 0x02, 0x08, 0x01],
+        // Non-minimal varint for transfer_id = 1
+        vec![0x08, 0x81, 0x00, 0x52, 0x02, 0x08, 0x01],
+    ] {
+        assert_eq!(
+            CoordFrame::decode_body(bad.into(), true),
+            Err(ErrorCode::InvalidFrame)
+        );
+    }
+    assert_eq!(
+        CoordFrame::decode_body(vec![0u8; FileMessage::MAX_LEN + 1].into(), true),
+        Err(ErrorCode::InvalidLength)
+    );
+
+    // Worst-case 2,048-chunk ManifestPage fits within FileMessage::MAX_LEN (<= 65,566 B).
+    let max_page = CoordFrame::V1(FileMessage {
+        transfer_id: u64::MAX,
+        body: Some(File::ManifestPage(ManifestPage {
+            first_chunk: u64::MAX - CHUNKS_PER_PAGE,
+            hashes: Bytes::from(vec![0xaa; CHUNKS_PER_PAGE as usize * 32]),
+        })),
+    });
+    let encoded_page = max_page.encode_body().unwrap();
+    assert!(encoded_page.len() <= 65_566);
+    assert!(encoded_page.len() <= FileMessage::MAX_LEN);
+    assert_eq!(CoordFrame::decode_body(encoded_page, true), Ok(max_page));
+}
