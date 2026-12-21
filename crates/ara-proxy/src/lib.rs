@@ -1,5 +1,7 @@
 //! Contract 5. Synchronous ingress for a caller-driven TCP split proxy.
 
+pub mod split;
+
 use ara_proto::{ErrorCode, IpPacket};
 use std::time::Instant;
 
