@@ -1,6 +1,8 @@
 # S2-2 本机实验
 
-`s2_2` 用 smoltcp 回环验证 TCP 分片和并发。每个分片最多容纳 64 个连接，常规矩阵覆盖 1、16、128、512、1,024 流。`single_set_128` 另测单个 SocketSet 的上限。`s2_2_yamux` 验证流上限、双向半关闭和阻塞读者的隔离。
+`s2_2` 用 smoltcp 回环验证 TCP 分片和并发。每个分片最多容纳 64 个连接，常规矩阵覆盖 1、16、128、512、1,024 流。`single_set_128` 另测单个 SocketSet 的上限。`s2_2_yamux`（位于 `crates/ara-transport/tests/s2_2_yamux.rs`，需通过 `cargo +1.95.0 test --locked -p ara-transport --test s2_2_yamux` 运行）分别验证 32 流协议组与 24 许可应用组的有效载荷传输、慢读信用耗尽隔离、双向半关闭及超限拒绝。注：`yamux 0.14.1` 的 `Connection::poll_new_outbound` 触及 `Err(ConnectionError::TooManyStreams)` 时会调用 `active.cleanup(e)` 终止整条连接，协议组因此分两段 32 流会话验证；生产调用方须在开流前自行限流。
+
+原生 veth 矩阵运行与独立判定使用 `run_s2_2_veth.py` 与 `evaluate_s2_2.py`（单测 `python3 -B -m unittest discover -s bench/proxy -p 'test_*.py'`，已接入 CI）。`evaluate_s2_2.py` 严格校验 84/52 格键、精确 `run_order` 排列与跨种子轮换、双端守恒、`echo_rtt_ns`、`echo+work <= 45s`、`final_verified >= ticks[250]` 及 `FAIL (1) > INVALID (2) > REVIEW_REQUIRED (0)` 优先级。
 
 `s2_2_c5` 使用真实 Quinn、双向证书和 SESSION_BIND。软件矩阵在本机 UDP 回环上运行，Raw 将 IP 包分片后发 DATAGRAM，Split 用两段 smoltcp TCP 和一条 QUIC 流。测试覆盖背压、正常 FIN、意外断路和逐字节核验。
 
