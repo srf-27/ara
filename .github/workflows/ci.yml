@@ -223,6 +223,10 @@ jobs:
         shell: pwsh
         run: python -m unittest discover -s bench/harness -p "test_*.py" -v
 
+      - name: Check mixed-workload reporting and S2-3B evaluator (Windows)
+        shell: pwsh
+        run: python -m unittest discover -s bench/mixed -p "test_*.py" -v
+
       - name: Run S2-1 evaluator counterexample tests (Windows)
         shell: pwsh
         run: python -m unittest discover -s bench/transport -p "test_*.py" -v
