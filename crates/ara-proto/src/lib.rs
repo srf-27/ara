@@ -3,6 +3,7 @@
 pub mod control;
 pub mod file;
 pub mod ipc;
+pub mod mux;
 mod wire;
 
 pub use prost::Message;

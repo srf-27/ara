@@ -1,7 +1,107 @@
 use ara_identity::TlsSession;
 use ara_proto::{ErrorCode, Message};
 use rustls::{ProtocolVersion, Side, pki_types::CertificateDer};
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc};
+
+/// Multi-path peer QUIC endpoint supporting non-loopback or custom UDP sockets and ALPN negotiation.
+pub struct PeerQuinnEndpoint {
+    inner: quinn::Endpoint,
+}
+
+impl PeerQuinnEndpoint {
+    fn harden_server_config(config: &mut quinn::ServerConfig) {
+        config
+            .max_incoming(32)
+            .incoming_buffer_size(64 * 1024)
+            .incoming_buffer_size_total(2 * 1024 * 1024)
+            .migration(false)
+            .preferred_address_v4(None)
+            .preferred_address_v6(None);
+    }
+
+    pub fn client(local: SocketAddr, config: quinn::ClientConfig) -> Result<Self, ErrorCode> {
+        let mut inner = quinn::Endpoint::client(local).map_err(|_| ErrorCode::NotFound)?;
+        inner.set_default_client_config(config);
+        Ok(Self { inner })
+    }
+
+    pub fn server(local: SocketAddr, mut config: quinn::ServerConfig) -> Result<Self, ErrorCode> {
+        Self::harden_server_config(&mut config);
+        let inner = quinn::Endpoint::server(config, local).map_err(|_| ErrorCode::NotFound)?;
+        Ok(Self { inner })
+    }
+
+    pub fn dual(
+        local: SocketAddr,
+        mut server: quinn::ServerConfig,
+        client: quinn::ClientConfig,
+    ) -> Result<Self, ErrorCode> {
+        Self::harden_server_config(&mut server);
+        let mut inner = quinn::Endpoint::server(server, local).map_err(|_| ErrorCode::NotFound)?;
+        inner.set_default_client_config(client);
+        Ok(Self { inner })
+    }
+
+    pub fn from_socket(
+        socket: Arc<dyn quinn::AsyncUdpSocket>,
+        mut server: Option<quinn::ServerConfig>,
+        client: Option<quinn::ClientConfig>,
+    ) -> Result<Self, ErrorCode> {
+        if let Some(cfg) = server.as_mut() {
+            Self::harden_server_config(cfg);
+        }
+        let runtime = quinn::default_runtime().ok_or(ErrorCode::NotFound)?;
+        let mut inner = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            server,
+            socket,
+            runtime,
+        )
+        .map_err(|_| ErrorCode::NotFound)?;
+        if let Some(cfg) = client {
+            inner.set_default_client_config(cfg);
+        }
+        Ok(Self { inner })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr, ErrorCode> {
+        self.inner.local_addr().map_err(|_| ErrorCode::NotFound)
+    }
+
+    pub async fn connect(
+        &self,
+        remote: SocketAddr,
+        timeout: Duration,
+    ) -> Result<QuinnSession, ErrorCode> {
+        let connecting = self
+            .inner
+            .connect(remote, "peer.ara")
+            .map_err(|_| ErrorCode::NotFound)?;
+        tokio::time::timeout(
+            timeout.min(Duration::from_secs(30)),
+            QuinnSession::establish(connecting),
+        )
+        .await
+        .map_err(|_| ErrorCode::Expired)?
+        .map_err(|_| ErrorCode::NotFound)
+    }
+
+    pub async fn accept(&self, timeout: Duration) -> Result<QuinnSession, ErrorCode> {
+        tokio::time::timeout(timeout.min(Duration::from_secs(30)), async {
+            let incoming = self.inner.accept().await.ok_or(ErrorCode::NotFound)?;
+            let connecting = incoming.accept().map_err(|_| ErrorCode::NotFound)?;
+            QuinnSession::establish(connecting)
+                .await
+                .map_err(|_| ErrorCode::NotFound)
+        })
+        .await
+        .map_err(|_| ErrorCode::Expired)?
+    }
+
+    pub fn close(&self, reason: ErrorCode) {
+        self.inner.close((reason as u32).into(), b"endpoint closed");
+    }
+}
 
 /// One explicit loopback socket. No public raw endpoint or rebind access.
 pub struct LoopbackQuinnEndpoint {
@@ -171,7 +271,7 @@ use bytes::Bytes;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, join};
 
-use crate::ReliableStream;
+use crate::{ReliableStream, TransportStatsSnapshot};
 
 /// Direct QUIC I/O is exposed only after a verified SESSION_BIND on this connection.
 pub struct BoundQuinnSession {
@@ -284,6 +384,63 @@ impl BoundQuinnSession {
 
     pub fn max_datagram_size(&self) -> Option<usize> {
         self.connection.max_datagram_size()
+    }
+
+    pub fn alpn(&self) -> Option<Vec<u8>> {
+        self.connection
+            .handshake_data()?
+            .downcast::<quinn::crypto::rustls::HandshakeData>()
+            .ok()
+            .and_then(|data| data.protocol)
+    }
+
+    pub fn require_alpn(&self, expected: &[u8]) -> Result<(), ErrorCode> {
+        if self.alpn().as_deref() == Some(expected) {
+            Ok(())
+        } else {
+            Err(ErrorCode::UnsupportedVersion)
+        }
+    }
+
+    pub fn remote_address(&self) -> SocketAddr {
+        self.connection.remote_address()
+    }
+
+    pub fn local_ip(&self) -> Option<std::net::IpAddr> {
+        self.connection.local_ip()
+    }
+
+    pub fn rtt(&self) -> Duration {
+        self.connection.rtt()
+    }
+
+    pub fn stats_snapshot(&self) -> TransportStatsSnapshot {
+        let stats = self.connection.stats();
+        TransportStatsSnapshot {
+            rtt: stats.path.rtt,
+            udp_tx_datagrams: stats.udp_tx.datagrams,
+            udp_tx_bytes: stats.udp_tx.bytes,
+            udp_rx_datagrams: stats.udp_rx.datagrams,
+            udp_rx_bytes: stats.udp_rx.bytes,
+            lost_packets: stats.path.lost_packets,
+            cwnd: stats.path.cwnd,
+        }
+    }
+
+    /// Queue a datagram once without evicting previously queued datagrams.
+    pub fn try_send_datagram(&self, packet: Bytes) -> Result<(), ErrorCode> {
+        let mut fut = std::pin::pin!(self.connection.send_datagram_wait(packet));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(fut.as_mut(), &mut cx) {
+            std::task::Poll::Ready(Ok(())) => Ok(()),
+            std::task::Poll::Pending => Err(ErrorCode::Busy),
+            std::task::Poll::Ready(Err(err)) => Err(match err {
+                quinn::SendDatagramError::TooLarge => ErrorCode::InvalidLength,
+                quinn::SendDatagramError::ConnectionLost(_) => ErrorCode::NotFound,
+                quinn::SendDatagramError::UnsupportedByPeer
+                | quinn::SendDatagramError::Disabled => ErrorCode::Forbidden,
+            }),
+        }
     }
 
     /// Await buffer space without replacing an already-queued datagram.

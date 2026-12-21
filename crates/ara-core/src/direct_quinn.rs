@@ -1,5 +1,7 @@
 //! A single explicitly approved local IPv4/UDP path on a dedicated C1 connection.
-use super::{PathStatsSnapshot, PeerSessionHandle, SessionEvent, StreamRequest};
+use super::{
+    PathStatsSnapshot, PeerSessionHandle, SessionEvent, StreamRequest, fragment::SequenceWindow,
+};
 use ara_identity::SnapshotVerifier;
 use ara_proto::{ErrorCode, IpPacket, OverlayHeader, TrafficClass};
 use ara_transport::{BoundQuinnSession, TransportKind};
@@ -250,7 +252,7 @@ impl Route {
 
     async fn receive(&self, incoming: &mpsc::Sender<IpPacket>) -> ErrorCode {
         let result: Result<(), ErrorCode> = async {
-            let mut seen = Sequences::default();
+            let mut seen = SequenceWindow::default();
             loop {
                 let room = incoming.reserve().await.map_err(|_| ErrorCode::NotFound)?;
                 let bytes = self
@@ -286,69 +288,13 @@ async fn reject_streams(mut requests: mpsc::Receiver<StreamRequest>) -> ErrorCod
     ErrorCode::NotFound
 }
 
-#[derive(Default)]
-struct Sequences {
-    high: Option<u64>,
-    // Bit n records the sequence n behind `high`, youngest word first.
-    bits: [u64; 4],
-}
-
-impl Sequences {
-    fn accept(&mut self, n: u64) -> bool {
-        match self.high {
-            Some(hi) if n <= hi => {
-                let offset = hi - n;
-                if offset >= 256 {
-                    return false;
-                }
-                let word = &mut self.bits[(offset / 64) as usize];
-                let mask = 1 << (offset % 64);
-                if *word & mask != 0 {
-                    return false;
-                }
-                *word |= mask;
-            }
-            Some(hi) => {
-                let delta = n - hi;
-                if delta >= 256 {
-                    self.bits = [0; 4];
-                } else {
-                    let words = (delta / 64) as usize;
-                    let shift = delta % 64;
-                    for i in (0..self.bits.len()).rev() {
-                        self.bits[i] = match i.checked_sub(words) {
-                            Some(j) => {
-                                let upper = self.bits[j] << shift;
-                                let carry = if shift != 0 && j > 0 {
-                                    self.bits[j - 1] >> (64 - shift)
-                                } else {
-                                    0
-                                };
-                                upper | carry
-                            }
-                            None => 0,
-                        };
-                    }
-                }
-                self.bits[0] |= 1;
-                self.high = Some(n);
-            }
-            None => {
-                self.bits[0] = 1;
-                self.high = Some(n);
-            }
-        }
-        true
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::Sequences;
+    use super::SequenceWindow;
 
     #[test]
     fn recent_reordering_is_delivered_once_and_old_packets_do_not_stop_the_path() {
-        let mut seq = Sequences::default();
+        let mut seq = SequenceWindow::default();
         // Cross the 64-bit word boundary both with and without a carry.
         let input = [0, 64, 1, 65, 1, 0, 126, 129, 65, 255, 0, 3, 256, 0, 3, 257];
         let delivered = input
