@@ -397,6 +397,10 @@ class EvaluateS22Tests(unittest.TestCase):
             kv.classify_arm_status("loss5_split_bbr", "", 40_000_000_000, 20_000_000_000, 25_000_000_001, False, "workload_body_invalid"),
             "TIMEOUT",
         )
+        self.assertEqual(
+            kv.classify_arm_status("zero_raw_cubic", "C5_NATIVE_CANDIDATE samples=251", 28_000_000_000, 1_000_000_000, 26_000_000_000, False, "missing_drain_summary"),
+            "IO_ERROR",
+        )
         rec = kv.parse_arm_json(
             "zero_raw_cubic",
             36053030,
@@ -413,6 +417,57 @@ class EvaluateS22Tests(unittest.TestCase):
         self.assertEqual(rec["controller_elapsed_ns"], 27_500_000_000)
         self.assertEqual(rec["quic_lost"], [0, 0])
         self.assertEqual(rec["status"], "COMPLETED")
+
+    def test_reconcile_zero_preserves_ledgers_on_drop_failure(self) -> None:
+        cases = (
+            ("zero_raw_cubic", 1, 0, 0),
+            ("loss15_split_bbr", 0, 1, 1),
+        )
+        for mode, drops0, drops1, bad_dir in cases:
+            tx0, del0 = 100, 100 - drops0
+            tx1, del1 = 50, 50 - drops1
+            ticks = make_ticks(159_375_000)
+            final_v = ticks[-1][3]
+            out = "\n".join(
+                [
+                    f"C5_VETH_UDP side=0 sent_packets={tx0} sent_bytes={tx0 * 1000} recv_packets={del1} recv_bytes={del1 * 1000} invalid=0",
+                    f"C5_VETH_UDP side=1 sent_packets={tx1} sent_bytes={tx1 * 1000} recv_packets={del0} recv_bytes={del0 * 1000} invalid=0",
+                    "C5_NATIVE_CANDIDATE samples=251",
+                    *[f"C5_VETH_WINDOW tick={t[0]} t_ns={t[1]} submitted={t[2]} verified={t[3]}" for t in ticks],
+                    f"drain submitted={final_v} verified={final_v} paths=[[0, 0, 0, 0], [0, 0, 0, 0]]",
+                ]
+            )
+            rows0 = [
+                {"packets": 0, "bytes": 0, "drops": 0, "qlen": 0, "backlog": 0, "options": "opt"},
+                {"packets": 0, "bytes": 0, "drops": 0, "qlen": 0, "backlog": 0, "options": "opt"},
+            ]
+            rows1 = [
+                {"packets": del0, "bytes": del0 * 1042, "drops": drops0, "qlen": 0, "backlog": 0, "options": "opt"},
+                {"packets": del1, "bytes": del1 * 1042, "drops": drops1, "qlen": 0, "backlog": 0, "options": "opt"},
+            ]
+            state: dict[str, object] = {"output": out, "ledgers": None}
+            with self.assertRaises(RuntimeError) as ctx:
+                kv.reconcile_zero(mode, out, rows0, rows1, state=state)
+            self.assertEqual(str(ctx.exception), "configured_zero_loss_but_qdisc_dropped")
+            ledgers = state["ledgers"]
+            self.assertIsInstance(ledgers, list)
+            assert isinstance(ledgers, list)
+            self.assertEqual(len(ledgers), 2)
+            status = kv.classify_arm_status(
+                mode, out, 28_000_000_000, 1_000_000_000, 26_000_000_000, False, str(ctx.exception)
+            )
+            self.assertEqual(status, "COMPLETED")
+            rec = kv.parse_arm_json(
+                mode, 36053030, 80_500_000, 1_000_000_000, 26_000_000_000, 28_000_000_000, out, ledgers, status
+            )
+            fails: list[str] = []
+            invalids: list[str] = []
+            ok, a_fail, a_inv, _, _ = ev._check_arm_metrics(rec, "linux_veth", fails, invalids)
+            self.assertFalse(ok)
+            self.assertTrue(a_fail)
+            self.assertFalse(a_inv)
+            self.assertEqual(invalids, [])
+            self.assertTrue(any(f"dir {bad_dir}: unexpected tc_drop=1" in f for f in fails))
 
 
 if __name__ == "__main__":
