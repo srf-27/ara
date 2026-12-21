@@ -199,6 +199,30 @@ impl<T: RouteTable> RouteRecovery<T> {
         self.table
     }
 
+    pub fn table(&self) -> &T {
+        &self.table
+    }
+
+    pub(crate) fn table_mut(&mut self) -> &mut T {
+        &mut self.table
+    }
+
+    pub(crate) fn watermark_latched_enabled(&self) -> Option<bool> {
+        self.watermark_enabled
+    }
+
+    pub fn scope(&self) -> &RouteScope {
+        &self.scope
+    }
+
+    pub fn desired(&self) -> &DesiredNetwork {
+        &self.desired
+    }
+
+    pub fn compute_delta(&self, snapshot: &RouteSnapshot) -> io::Result<(Vec<IpNet>, Vec<IpNet>)> {
+        self.delta(snapshot)
+    }
+
     /// The loss is from this service. Its generation was captured at source.
     pub fn report_loss(&mut self, generation: DeviceGeneration) {
         self.last_loss = self.last_loss.max(Some(generation));
@@ -307,11 +331,20 @@ impl<T: RouteTable> RouteRecovery<T> {
     /// None means idle, backing off, or invalidated by an event during repair.
     /// Only an exact readback can confirm the current generation.
     pub fn try_repair(&mut self) -> io::Result<Option<DeviceGeneration>> {
+        self.try_repair_with_hook(|_, _| Ok(()))
+    }
+
+    /// Same as `try_repair`, invoking `before_apply(add, remove)` immediately before
+    /// mutating the route table (after event, backoff, watermark, and delta checks pass).
+    pub(crate) fn try_repair_with_hook(
+        &mut self,
+        mut before_apply: impl FnMut(&[IpNet], &[IpNet]) -> io::Result<()>,
+    ) -> io::Result<Option<DeviceGeneration>> {
         let drained = self.collect()?;
         if self.due.is_none_or(|due| Instant::now() < due) {
             return Ok(None);
         }
-        let result = self.repair(drained);
+        let result = self.repair(drained, &mut before_apply);
         if result.is_err() {
             self.due = Some(Instant::now() + self.backoff);
             self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
@@ -319,13 +352,17 @@ impl<T: RouteTable> RouteRecovery<T> {
         result
     }
 
-    fn repair(&mut self, drained: bool) -> io::Result<Option<DeviceGeneration>> {
+    fn repair(
+        &mut self,
+        drained: bool,
+        before_apply: &mut impl FnMut(&[IpNet], &[IpNet]) -> io::Result<()>,
+    ) -> io::Result<Option<DeviceGeneration>> {
         let mark = self.watermark()?;
         if !drained && mark.is_none() {
             return Ok(None);
         }
         self.due = None;
-        self.reconcile(mark)?;
+        self.reconcile(mark, before_apply)?;
         let drained = self.collect()?;
         let expected = self.last_watermark;
         // A clean, unchanged source fence covers the unread tail and readback.
@@ -342,7 +379,11 @@ impl<T: RouteTable> RouteRecovery<T> {
         Ok(Some(self.scope.owner.generation))
     }
 
-    fn reconcile(&mut self, mark: Option<RecoveryWatermark>) -> io::Result<()> {
+    fn reconcile(
+        &mut self,
+        mark: Option<RecoveryWatermark>,
+        before_apply: &mut impl FnMut(&[IpNet], &[IpNet]) -> io::Result<()>,
+    ) -> io::Result<()> {
         let before = self.table.snapshot()?;
         let (add, remove) = self.delta(&before)?;
         if add.is_empty() && remove.is_empty() {
@@ -353,6 +394,7 @@ impl<T: RouteTable> RouteRecovery<T> {
         }
         self.due = None;
         if let Some(mut expected) = mark {
+            before_apply(&add, &remove)?;
             let version = self
                 .table
                 .compare_apply_at(expected, &before, &add, &remove)?;
@@ -363,6 +405,7 @@ impl<T: RouteTable> RouteRecovery<T> {
             self.last_watermark = Some(expected);
         } else {
             self.watermark()?;
+            before_apply(&add, &remove)?;
             self.table
                 .compare_apply(&before, self.scope.owner, &add, &remove)?;
         }
