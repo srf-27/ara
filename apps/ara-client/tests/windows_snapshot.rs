@@ -1,20 +1,19 @@
 #![cfg(windows)]
 
+#[path = "support/pipe_security.rs"]
+mod pipe_security;
 #[path = "support/snapshot.rs"]
 mod snapshot;
 
-use ara_client::ipc::{ReadonlyPipeServer, SnapshotClient, pipe_name_for_current_user};
+use ara_client::ipc::{ReadonlyPipeServer, SnapshotClient};
 use ara_proto::{
     ErrorCode,
     ipc::{Body, Command, MAX_REQUEST_LEN},
 };
 use snapshot::raw_rpc;
 use std::{
-    ffi::c_void,
     io,
-    os::windows::io::RawHandle,
     process::{Child, Command as ProcessCommand, Stdio},
-    ptr,
     sync::atomic::{AtomicU64, Ordering},
 };
 use tokio::{
@@ -210,172 +209,6 @@ async fn rejects_queries_after_pinned_process_exits() {
 
     let err = client.snapshot().await.unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-}
-
-#[test]
-fn pipe_security_descriptor_is_protected_current_user_only_dacl() {
-    const SE_KERNEL_OBJECT: u32 = 6;
-    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
-    const SDDL_REVISION_1: u32 = 1;
-
-    #[link(name = "advapi32")]
-    unsafe extern "system" {
-        fn GetSecurityInfo(
-            handle: RawHandle,
-            object_type: u32,
-            security_info: u32,
-            ppsid_owner: *mut *mut c_void,
-            ppsid_group: *mut *mut c_void,
-            pp_dacl: *mut *mut c_void,
-            pp_sacl: *mut *mut c_void,
-            pp_sd: *mut *mut c_void,
-        ) -> u32;
-        fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            sd: *const c_void,
-            requested_sddl_revision: u32,
-            security_information: u32,
-            string_sd: *mut *mut u16,
-            string_sd_len: *mut u32,
-        ) -> i32;
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn LocalFree(mem: *mut c_void) -> *mut c_void;
-    }
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let _guard = rt.enter();
-
-    let default_pipe = pipe_name_for_current_user().unwrap();
-    let user_sid = default_pipe
-        .strip_prefix(r"\\.\pipe\ara-control-")
-        .expect("pipe name must embed user SID");
-    assert!(user_sid.starts_with("S-1-"), "unexpected SID: {user_sid}");
-
-    let pipe_name = unique_test_pipe("dacl");
-    let server = ReadonlyPipeServer::bind(pipe_name, None).unwrap();
-    let handle = server.listener_raw_handle().expect("active pipe handle");
-
-    let mut sd: *mut c_void = ptr::null_mut();
-    let status = unsafe {
-        GetSecurityInfo(
-            handle,
-            SE_KERNEL_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &mut sd,
-        )
-    };
-    assert_eq!(status, 0, "GetSecurityInfo failed with {status}");
-    assert!(!sd.is_null());
-
-    let mut sddl_ptr: *mut u16 = ptr::null_mut();
-    let mut sddl_len: u32 = 0;
-    let ok = unsafe {
-        ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            sd,
-            SDDL_REVISION_1,
-            DACL_SECURITY_INFORMATION,
-            &mut sddl_ptr,
-            &mut sddl_len,
-        )
-    };
-    unsafe { LocalFree(sd) };
-    assert_ne!(
-        ok, 0,
-        "ConvertSecurityDescriptorToStringSecurityDescriptorW failed"
-    );
-    let sddl = unsafe {
-        let slice = std::slice::from_raw_parts(sddl_ptr, sddl_len as usize);
-        let text = String::from_utf16_lossy(slice);
-        LocalFree(sddl_ptr.cast());
-        text
-    };
-    let sddl = sddl.trim_end_matches('\0');
-    assert!(
-        sddl.starts_with("D:P("),
-        "expected protected DACL, got: {sddl}"
-    );
-    assert!(
-        sddl_matches_current_user_trustee(sddl, user_sid),
-        "DACL must grant access to current user SID {user_sid}, got: {sddl}"
-    );
-    for forbidden in [
-        ";;;WD)",
-        ";;;AU)",
-        ";;;AN)",
-        ";;;NU)",
-        ";;;BG)",
-        ";;;BU)",
-        ";;;AC)",
-        ";;;S-1-15-2-1)",
-    ] {
-        assert!(
-            !sddl.contains(forbidden),
-            "DACL must not contain broad trustee {forbidden}: {sddl}"
-        );
-    }
-}
-
-fn sddl_well_known_alias(user_sid: &str) -> Option<&'static str> {
-    // ConvertSecurityDescriptorToStringSecurityDescriptorW abbreviates well-known user SIDs
-    // (such as the GitHub Actions windows-latest built-in Administrator RID -500 -> "LA").
-    if user_sid.starts_with("S-1-5-21-") && user_sid.ends_with("-500") {
-        Some("LA")
-    } else if user_sid == "S-1-5-18" {
-        Some("SY")
-    } else if user_sid == "S-1-5-19" {
-        Some("LS")
-    } else if user_sid == "S-1-5-20" {
-        Some("NS")
-    } else {
-        None
-    }
-}
-
-fn sddl_matches_current_user_trustee(sddl: &str, user_sid: &str) -> bool {
-    let exact = format!(";;;{user_sid})");
-    if sddl.contains(&exact) {
-        return true;
-    }
-    if let Some(alias) = sddl_well_known_alias(user_sid) {
-        let aliased = format!(";;;{alias})");
-        return sddl.contains(&aliased);
-    }
-    false
-}
-
-#[test]
-fn sddl_trustee_matcher_handles_builtin_admin_alias_without_weakening_other_sids() {
-    let admin_sid = "S-1-5-21-1326781838-1725453237-3268527573-500";
-    let regular_sid = "S-1-5-21-1326781838-1725453237-3268527573-1001";
-    assert!(sddl_matches_current_user_trustee(
-        "D:P(A;;FA;;;LA)",
-        admin_sid
-    ));
-    assert!(sddl_matches_current_user_trustee(
-        &format!("D:P(A;;FA;;;{admin_sid})"),
-        admin_sid
-    ));
-    assert!(!sddl_matches_current_user_trustee(
-        "D:P(A;;FA;;;LA)",
-        regular_sid
-    ));
-    assert!(sddl_matches_current_user_trustee(
-        &format!("D:P(A;;FA;;;{regular_sid})"),
-        regular_sid
-    ));
-    assert!(!sddl_matches_current_user_trustee(
-        "D:P(A;;FA;;;WD)",
-        admin_sid
-    ));
 }
 
 #[test]
