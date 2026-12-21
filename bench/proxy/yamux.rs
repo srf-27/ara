@@ -2,7 +2,7 @@
 use std::{future::poll_fn, pin::pin, sync::Arc, task::Poll, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     time::timeout,
 };
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
@@ -75,8 +75,7 @@ async fn protocol_limit() {
     ));
 }
 
-#[tokio::test]
-async fn protocol_group_transfers_32_live_streams_and_rejects_33rd() {
+async fn protocol_group_session(verify_33rd_rejection: bool) {
     let (a, b) = duplex(4096);
     let mut client = connection(a, Mode::Client);
     let mut server = connection(b, Mode::Server);
@@ -89,12 +88,9 @@ async fn protocol_group_transfers_32_live_streams_and_rejects_33rd() {
                 .compat(),
         );
     }
-    // With 32 live outbound streams, the 33rd must be refused by yamux itself.
-    assert!(matches!(
-        poll_fn(|cx| client.poll_new_outbound(cx)).await,
-        Err(ConnectionError::TooManyStreams)
-    ));
-    let (tx, mut rx) = mpsc::channel(MAX_STREAMS);
+    let (tx, mut rx) = mpsc::channel::<Channel>(MAX_STREAMS);
+    let (reject_tx, reject_rx) = oneshot::channel::<()>();
+    let (rejected_tx, rejected_rx) = oneshot::channel::<bool>();
     let body = async move {
         let mut accepted = Vec::with_capacity(MAX_STREAMS);
         for (idx, stream) in outbound.iter_mut().enumerate() {
@@ -106,17 +102,72 @@ async fn protocol_group_transfers_32_live_streams_and_rejects_33rd() {
             assert_eq!(buf, [idx as u8, 0xa5]);
             accepted.push(inc);
         }
-        // Verify reverse direction + half-close on one stream while all 32 remain live.
-        half_close(&mut outbound[0], &mut accepted[0]).await;
+        if verify_33rd_rejection {
+            // Assert the 33rd stream is rejected while all 32 streams are live on both sides.
+            // yamux 0.14.1 treats TooManyStreams as connection-fatal (active.cleanup), so this
+            // check runs in its own 32-stream session after payload transfer completes.
+            reject_tx.send(()).unwrap();
+            assert!(
+                rejected_rx.await.unwrap(),
+                "33rd stream must fail with TooManyStreams while all 32 streams are live"
+            );
+            return;
+        }
+        // Slow-reader credit exhaustion on stream 0 must isolate stream 0 without blocking others.
+        // Account for the 2-byte live-transfer payload already sent on stream 0.
+        let (first_out, rest_out) = outbound.split_at_mut(1);
+        let (first_in, rest_in) = accepted.split_at_mut(1);
+        let chunk = [42; 8192];
+        let mut to_write = DEFAULT_CREDIT as usize - 2;
+        while to_write > 0 {
+            let n = to_write.min(chunk.len());
+            first_out[0].write_all(&chunk[..n]).await.unwrap();
+            to_write -= n;
+        }
+        first_out[0].flush().await.unwrap();
+        let mut extra = pin!(first_out[0].write_u8(99));
+        assert!(poll_fn(|cx| Poll::Ready(extra.as_mut().poll(cx).is_pending())).await);
+        // Exercise both client-first and server-first half-close while stream 0 stays blocked.
+        half_close(&mut rest_out[0], &mut rest_in[0]).await;
+        half_close(&mut rest_in[1], &mut rest_out[1]).await;
+        assert!(poll_fn(|cx| Poll::Ready(extra.as_mut().poll(cx).is_pending())).await);
+        // Drain stream 0, verify the blocked byte arrives, then close stream 0 cleanly.
+        let mut buf = [0u8; 8192];
+        let mut to_read = DEFAULT_CREDIT as usize - 2;
+        while to_read > 0 {
+            let n = to_read.min(buf.len());
+            first_in[0].read_exact(&mut buf[..n]).await.unwrap();
+            assert_eq!(&buf[..n], &chunk[..n]);
+            to_read -= n;
+        }
+        extra.await.unwrap();
+        assert_eq!(first_in[0].read_u8().await.unwrap(), 99);
+        half_close(&mut first_out[0], &mut first_in[0]).await;
     };
     let mut run = pin!(body);
+    let mut reject_rx = pin!(reject_rx);
+    let mut reject_armed = verify_33rd_rejection;
+    let mut rejected_sent = false;
+    let mut rejected_tx = Some(rejected_tx);
     timeout(Duration::from_secs(10), async {
         loop {
             tokio::select! {
                 () = &mut run => break,
-                _ = poll_fn(|cx| client.poll_next_inbound(cx)) => panic!("unexpected client event"),
-                next = poll_fn(|cx| server.poll_next_inbound(cx)) => {
-                    let stream = next.unwrap().unwrap().compat();
+                res = &mut reject_rx, if reject_armed => {
+                    reject_armed = false;
+                    res.unwrap();
+                    let rejected = matches!(
+                        poll_fn(|cx| client.poll_new_outbound(cx)).await,
+                        Err(ConnectionError::TooManyStreams)
+                    );
+                    rejected_sent = true;
+                    rejected_tx.take().unwrap().send(rejected).unwrap();
+                }
+                ev = poll_fn(|cx| client.poll_next_inbound(cx)), if !rejected_sent => {
+                    panic!("unexpected client event: {ev:?}");
+                }
+                next = poll_fn(|cx| server.poll_next_inbound(cx)), if !rejected_sent => {
+                    let stream = next.expect("server EOF").expect("server error").compat();
                     tx.try_send(stream).expect("protocol group accepts all 32 streams");
                 }
             }
@@ -124,6 +175,12 @@ async fn protocol_group_transfers_32_live_streams_and_rejects_33rd() {
     })
     .await
     .expect("yamux 32-stream protocol group stalled");
+}
+
+#[tokio::test]
+async fn protocol_group_transfers_32_live_streams_and_rejects_33rd() {
+    protocol_group_session(false).await;
+    protocol_group_session(true).await;
 }
 
 #[tokio::test]

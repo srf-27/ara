@@ -123,6 +123,12 @@ def _check_arm_metrics(
             fails.append(f"arm {aid}: controller_elapsed_ns={ctrl} > {ARM_MAX_NS}")
             arm_failed = True
 
+    if _is_nonneg_int(rec.get("echo_elapsed_ns")) and _is_nonneg_int(rec.get("work_elapsed_ns")):
+        combined = rec["echo_elapsed_ns"] + rec["work_elapsed_ns"]
+        if combined > ARM_MAX_NS:
+            fails.append(f"arm {aid}: echo_elapsed_ns+work_elapsed_ns={combined} > {ARM_MAX_NS}")
+            arm_failed = True
+
     # Always inspect quic_lost even when other fields are missing (FAIL > INVALID rule).
     ql = rec.get("quic_lost")
     if ql is None:
@@ -268,6 +274,9 @@ def _check_arm_metrics(
                 if warm_bytes * 8_000_000_000 < ZERO_FLOOR_BPS * warm_ns:
                     fails.append(f"arm {aid}: zero-loss throughput below 85 Mbps ({warm_bytes} B / {warm_ns} ns)")
                     arm_failed = True
+            if _is_nonneg_int(f_ver) and f_ver < ticks[250][3]:
+                fails.append(f"arm {aid}: final_verified={f_ver} < ticks[250]={ticks[250][3]}")
+                arm_failed = True
 
     ok = not arm_failed and not arm_invalid and warm_bytes is not None and warm_ns is not None and warm_ns > 0
     return ok, arm_failed, arm_invalid, warm_bytes, warm_ns
@@ -324,7 +333,7 @@ def evaluate_lines(lines: list[str]) -> dict[str, Any]:
         env = str(meta.get("env", "linux_veth"))
 
     parsed: dict[tuple[int, int, str, str], tuple[bool, bool, bool, int | None, int | None, dict[str, Any]]] = {}
-    zero_orders: dict[int, list[tuple[int, str]]] = {}
+    run_orders: dict[tuple[int, str, int], list[tuple[int, str]]] = {}
 
     for rec in arms:
         seed = rec.get("seed")
@@ -341,6 +350,10 @@ def evaluate_lines(lines: list[str]) -> dict[str, Any]:
             ok_key = False
         if rec.get("env") != env:
             invalids.append(f"arm {aid}: env {rec.get('env')!r} != meta env {env!r}")
+        run_order = rec.get("run_order")
+        valid_order = type(run_order) is int and run_order in (0, 1, 2, 3)
+        if not valid_order:
+            invalids.append(f"arm {aid}: missing/invalid run_order={run_order!r}")
         ok, a_fail, a_inv, w_bytes, w_ns = _check_arm_metrics(rec, env, fails, invalids)
         if not ok_key:
             continue
@@ -350,12 +363,17 @@ def evaluate_lines(lines: list[str]) -> dict[str, Any]:
             continue
         seen_keys.add(key)
         parsed[key] = (ok, a_fail, a_inv, w_bytes, w_ns, rec)
-        if profile == "zero" and _is_nonneg_int(rec.get("run_order")):
-            zero_orders.setdefault(int(seed), []).append((int(rec["run_order"]), str(arm)))
+        if valid_order:
+            run_orders.setdefault((int(group), str(profile), int(seed)), []).append((int(run_order), str(arm)))
 
-    # Validate completeness and pairwise comparisons.
+    # Validate completeness, unexpected extra cells, rotation, and pairwise comparisons.
+    expected_keys: set[tuple[int, int, str, str]] = set()
     pairs_out: list[dict[str, Any]] = []
     if env in ("linux_veth", "dual_physical"):
+        for seed in NATIVE_SEEDS:
+            for prof in NATIVE_PROFILES:
+                for arm in ARMS:
+                    expected_keys.add((seed, 1, prof, arm))
         for seed in NATIVE_SEEDS:
             zero_ok = True
             zero_failed = False
@@ -377,11 +395,27 @@ def evaluate_lines(lines: list[str]) -> dict[str, Any]:
                     s_entry = parsed.get((seed, 1, prof, split_arm))
                     pair_row = _compare_pair(label, seed, 1, prof, floor_bps, zero_ok, zero_failed, r_entry, s_entry, fails, invalids)
                     pairs_out.append(pair_row)
-        # Check arm-order rotation across seeds when run_order is present.
-        order_sigs = [tuple(a for _, a in sorted(zero_orders[s])) for s in NATIVE_SEEDS if s in zero_orders and len(zero_orders[s]) == 4]
-        if len(order_sigs) == 3 and len(set(order_sigs)) < 2:
-            fails.append("arm order was not rotated across native seeds")
+        # Check exact run_order permutation and rotation across seeds for every profile.
+        for prof in NATIVE_PROFILES:
+            order_sigs: list[tuple[str, ...]] = []
+            for seed in NATIVE_SEEDS:
+                entries = run_orders.get((1, prof, seed), [])
+                if len(entries) == 4:
+                    ord_vals = sorted(o for o, _ in entries)
+                    if ord_vals != [0, 1, 2, 3]:
+                        invalids.append(f"invalid run_order permutation group=1 profile={prof} seed={seed}: {ord_vals}")
+                    else:
+                        order_sigs.append(tuple(a for _, a in sorted(entries)))
+            if len(order_sigs) == len(NATIVE_SEEDS) and len(set(order_sigs)) < 2:
+                fails.append(f"arm order was not rotated across native seeds for profile={prof}")
     elif env == "windows_software":
+        for arm in ARMS:
+            expected_keys.add((36053030, 1, "zero", arm))
+        for group in (1, 4):
+            for seed in SW_SEEDS:
+                for prof in SW_PROFILES:
+                    for arm in ARMS:
+                        expected_keys.add((seed, group, prof, arm))
         zero_ok = True
         zero_failed = False
         for arm in ARMS:
@@ -392,6 +426,11 @@ def evaluate_lines(lines: list[str]) -> dict[str, Any]:
             elif not entry[0]:
                 zero_ok = False
                 zero_failed |= entry[1]
+        entries = run_orders.get((1, "zero", 36053030), [])
+        if len(entries) == 4:
+            ord_vals = sorted(o for o, _ in entries)
+            if ord_vals != [0, 1, 2, 3]:
+                invalids.append(f"invalid run_order permutation group=1 profile=zero seed=36053030: {ord_vals}")
         for group in (1, 4):
             for seed in SW_SEEDS:
                 for prof in SW_PROFILES:
@@ -403,6 +442,22 @@ def evaluate_lines(lines: list[str]) -> dict[str, Any]:
                         r_entry = parsed.get((seed, group, prof, raw_arm))
                         s_entry = parsed.get((seed, group, prof, split_arm))
                         pairs_out.append(_compare_pair(label, seed, group, prof, floor_bps, zero_ok, zero_failed, r_entry, s_entry, fails, invalids))
+            for prof in SW_PROFILES:
+                order_sigs = []
+                for seed in SW_SEEDS:
+                    entries = run_orders.get((group, prof, seed), [])
+                    if len(entries) == 4:
+                        ord_vals = sorted(o for o, _ in entries)
+                        if ord_vals != [0, 1, 2, 3]:
+                            invalids.append(f"invalid run_order permutation group={group} profile={prof} seed={seed}: {ord_vals}")
+                        else:
+                            order_sigs.append(tuple(a for _, a in sorted(entries)))
+                if len(order_sigs) == len(SW_SEEDS) and len(set(order_sigs)) < 2:
+                    fails.append(f"arm order was not rotated across software seeds for group={group} profile={prof}")
+
+    for key in sorted(parsed):
+        if key not in expected_keys:
+            invalids.append(f"unexpected extra matrix cell {key}")
 
     if fails:
         status = "FAIL"
@@ -425,6 +480,7 @@ def evaluate_lines(lines: list[str]) -> dict[str, Any]:
             "pairs_total": len(pairs_out),
             "pairs_pass": sum(1 for p in pairs_out if p["decision"] == "PASS"),
             "pairs_fail": sum(1 for p in pairs_out if p["decision"] == "FAIL"),
+            "pairs_blocked": sum(1 for p in pairs_out if p["decision"] == "BLOCKED_BY_ZERO_PREREQ"),
             "pairs_invalid": sum(1 for p in pairs_out if p["decision"] == "INVALID"),
         },
         "pairs": pairs_out,

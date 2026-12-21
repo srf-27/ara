@@ -4,7 +4,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent / "c5_lab"))
 import evaluate_s2_2 as ev  # noqa: E402
+import kernel_veth as kv  # noqa: E402
 
 
 def make_ticks(warm_bytes: int, cold_ns: int = 10_000_000_000, warm_ns: int = 15_000_000_000) -> list[list[int]]:
@@ -220,18 +222,20 @@ class EvaluateS22Tests(unittest.TestCase):
             "run_id": "sw1",
         }
         rows: list[dict[str, object]] = []
-        for arm in ev.ARMS:
-            rows.append(make_arm(36053030, "zero", arm, 159_375_000, env="windows_software", group=1))
+        for order, arm in enumerate(ev.ARMS):
+            rows.append(make_arm(36053030, "zero", arm, 159_375_000, run_order=order, env="windows_software", group=1))
         for group in (1, 4):
-            for seed in ev.SW_SEEDS:
+            for s_idx, seed in enumerate(ev.SW_SEEDS):
+                rotated = list(ev.ARMS[s_idx:]) + list(ev.ARMS[:s_idx])
                 for prof in ev.SW_PROFILES:
-                    for arm in ev.ARMS:
+                    for order, arm in enumerate(rotated):
                         wb = {"raw_cubic": 1_000_000, "raw_bbr": 1_200_000, "split_cubic": 80_000_000, "split_bbr": 90_000_000}[arm]
-                        rows.append(make_arm(seed, prof, arm, wb, env="windows_software", group=group))
+                        rows.append(make_arm(seed, prof, arm, wb, run_order=order, env="windows_software", group=group))
         res = run(meta, rows)
         self.assertEqual(res["status"], "REVIEW_REQUIRED")
         self.assertEqual(res["summary"]["rows_seen"], 52)
         self.assertEqual(res["summary"]["pairs_pass"], 36)
+        self.assertEqual(res["summary"]["pairs_blocked"], 0)
 
     def test_strict_int_rotation_and_controller_timeout(self) -> None:
         meta, rows = make_native_dataset()
@@ -249,6 +253,166 @@ class EvaluateS22Tests(unittest.TestCase):
         meta, rows = make_native_dataset()
         rows[0]["controller_elapsed_ns"] = 45_000_000_001
         self.assertEqual(run(meta, rows)["status"], "FAIL")
+
+    def test_extra_row_and_run_order_validation(self) -> None:
+        meta, rows = make_native_dataset()
+        rows.append(make_arm(99999999, "zero", "raw_cubic", 159_375_000, run_order=0))
+        res = run(meta, rows)
+        self.assertEqual(res["status"], "INVALID")
+        self.assertEqual(res["exit_code"], 2)
+        self.assertTrue(any("unexpected extra matrix cell" in msg for msg in res["invalids"]))
+
+        meta, rows = make_native_dataset()
+        del rows[0]["run_order"]
+        res = run(meta, rows)
+        self.assertEqual(res["status"], "INVALID")
+        self.assertEqual(res["exit_code"], 2)
+        self.assertTrue(any("run_order" in msg for msg in res["invalids"]))
+
+        meta, rows = make_native_dataset()
+        rows[0]["run_order"] = True
+        self.assertEqual(run(meta, rows)["status"], "INVALID")
+
+        meta, rows = make_native_dataset()
+        for r in rows:
+            if r["seed"] == 36053030 and r["profile"] == "loss5" and r["arm"] in ("raw_cubic", "split_cubic"):
+                r["run_order"] = 0
+        self.assertEqual(run(meta, rows)["status"], "INVALID")
+
+        meta, rows = make_native_dataset()
+        for r in rows:
+            if r["profile"] == "loss15":
+                r["run_order"] = ev.ARMS.index(str(r["arm"]))
+        res = run(meta, rows)
+        self.assertEqual(res["status"], "FAIL")
+        self.assertTrue(any("profile=loss15" in f for f in res["fails"]))
+
+    def test_echo_rtt_bounds_and_t100_reanchor_drift(self) -> None:
+        for ok_rtt in (75_000_000, 90_000_000):
+            meta, rows = make_native_dataset()
+            rows[0]["echo_rtt_ns"] = ok_rtt
+            self.assertEqual(run(meta, rows)["status"], "REVIEW_REQUIRED")
+
+        for bad_rtt in (74_999_999, 90_000_001):
+            meta, rows = make_native_dataset()
+            rows[0]["echo_rtt_ns"] = bad_rtt
+            self.assertEqual(run(meta, rows)["status"], "FAIL")
+
+        # Shift t100 by +40 ms: ticks 101..=250 re-anchored to actual t100 must succeed.
+        meta, rows = make_native_dataset()
+        ticks = rows[0]["ticks"]
+        assert isinstance(ticks, list)
+        ticks[100][1] = 10_040_000_000
+        for i in range(101, 251):
+            ticks[i][1] = 10_040_000_000 + (i - 100) * ev.STEP_NS
+        self.assertEqual(run(meta, rows)["status"], "REVIEW_REQUIRED")
+
+        # 1 ns before actual t100 + 100 ms must fail even though it is after t0 + 101 * 100 ms.
+        ticks[101][1] = 10_139_999_999
+        self.assertEqual(run(meta, rows)["status"], "FAIL")
+
+    def test_combined_elapsed_final_verified_and_pairs_blocked(self) -> None:
+        meta, rows = make_native_dataset()
+        rows[0]["echo_elapsed_ns"] = 20_000_000_000
+        rows[0]["work_elapsed_ns"] = 25_000_000_001
+        rows[0]["controller_elapsed_ns"] = 45_000_000_000
+        res = run(meta, rows)
+        self.assertEqual(res["status"], "FAIL")
+        self.assertTrue(any("echo_elapsed_ns+work_elapsed_ns" in f for f in res["fails"]))
+
+        meta, rows = make_native_dataset()
+        ticks = rows[0]["ticks"]
+        assert isinstance(ticks, list)
+        low_v = int(ticks[250][3]) - 1
+        rows[0]["final_submitted"] = low_v
+        rows[0]["final_verified"] = low_v
+        res = run(meta, rows)
+        self.assertEqual(res["status"], "FAIL")
+        self.assertTrue(any("final_verified" in f for f in res["fails"]))
+
+        meta, rows = make_native_dataset()
+        ticks = make_ticks(159_374_999)
+        rows[0]["ticks"] = ticks
+        rows[0]["final_submitted"] = ticks[-1][3]
+        rows[0]["final_verified"] = ticks[-1][3]
+        res = run(meta, rows)
+        self.assertEqual(res["status"], "FAIL")
+        self.assertEqual(res["summary"]["pairs_blocked"], 18)
+
+    def test_software_rotation_required(self) -> None:
+        meta = {
+            "kind": "meta",
+            "plan_id": "s2-2-sw-test",
+            "env": "windows_software",
+            "commit": "0000000",
+            "cargo_lock_sha256": "deadbeef",
+            "run_id": "sw1",
+        }
+        rows: list[dict[str, object]] = []
+        for order, arm in enumerate(ev.ARMS):
+            rows.append(make_arm(36053030, "zero", arm, 159_375_000, run_order=order, env="windows_software", group=1))
+        for group in (1, 4):
+            for s_idx, seed in enumerate(ev.SW_SEEDS):
+                rotated = list(ev.ARMS[s_idx:]) + list(ev.ARMS[:s_idx])
+                for prof in ev.SW_PROFILES:
+                    for order, arm in enumerate(rotated):
+                        if group == 4 and prof == "loss25":
+                            order = ev.ARMS.index(arm)
+                        wb = {"raw_cubic": 1_000_000, "raw_bbr": 1_200_000, "split_cubic": 80_000_000, "split_bbr": 90_000_000}[arm]
+                        rows.append(make_arm(seed, prof, arm, wb, run_order=order, env="windows_software", group=group))
+        res = run(meta, rows)
+        self.assertEqual(res["status"], "FAIL")
+        self.assertTrue(any("group=4 profile=loss25" in f for f in res["fails"]))
+
+    def test_kernel_veth_classify_and_parse_arm_json(self) -> None:
+        self.assertEqual(
+            kv.classify_arm_status("zero_raw_cubic", "C5_NATIVE_END elapsed_ns=1", 28_000_000_000, 1_000_000_000, 26_000_000_000, False, None),
+            "COMPLETED",
+        )
+        self.assertEqual(
+            kv.classify_arm_status("loss25_split_cubic", "panicked: veth arm deadline exceeded", 44_000_000_000, 1_000_000_000, 42_000_000_000, False, "workload_body_invalid"),
+            "TIMEOUT",
+        )
+        self.assertEqual(
+            kv.classify_arm_status("zero_raw_cubic", "C5_NATIVE_CANDIDATE samples=251", 28_000_000_000, 1_000_000_000, 26_000_000_000, False, "0% capacity screen below 85 Mbps or invalid window"),
+            "COMPLETED",
+        )
+        self.assertEqual(
+            kv.classify_arm_status("zero_raw_cubic", "C5_NATIVE_CANDIDATE samples=251", 28_000_000_000, 1_000_000_000, 26_000_000_000, False, "configured_zero_loss_but_qdisc_dropped"),
+            "COMPLETED",
+        )
+        self.assertEqual(
+            kv.classify_arm_status("zero_raw_cubic", "socket error", 28_000_000_000, 1_000_000_000, 26_000_000_000, False, "configured_zero_loss_but_qdisc_dropped"),
+            "IO_ERROR",
+        )
+        self.assertEqual(
+            kv.classify_arm_status("zero_raw_cubic", "BELOW_85", 28_000_000_000, 1_000_000_000, 26_000_000_000, False, "workload_body_invalid"),
+            "COMPLETED",
+        )
+        self.assertEqual(
+            kv.classify_arm_status("burst20exp_split_bbr", "TCP terminated before FIN", 37_000_000_000, 1_000_000_000, 35_000_000_000, False, "workload_body_invalid"),
+            "IO_ERROR",
+        )
+        self.assertEqual(
+            kv.classify_arm_status("loss5_split_bbr", "", 40_000_000_000, 20_000_000_000, 25_000_000_001, False, "workload_body_invalid"),
+            "TIMEOUT",
+        )
+        rec = kv.parse_arm_json(
+            "zero_raw_cubic",
+            36053030,
+            80_500_000,
+            1_000_000_000,
+            26_000_000_000,
+            27_500_000_000,
+            "C5_VETH_WINDOW tick=0 t_ns=0 submitted=0 verified=0\n"
+            "drain submitted=100 verified=100 paths=[[1, 2, 0, 0], [3, 4, 0, 0]]\n",
+            [],
+            "COMPLETED",
+        )
+        self.assertEqual(rec["work_elapsed_ns"], 26_000_000_000)
+        self.assertEqual(rec["controller_elapsed_ns"], 27_500_000_000)
+        self.assertEqual(rec["quic_lost"], [0, 0])
+        self.assertEqual(rec["status"], "COMPLETED")
 
 
 if __name__ == "__main__":
