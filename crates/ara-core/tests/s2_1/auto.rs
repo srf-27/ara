@@ -8,7 +8,10 @@ use super::{
     hop::{Hop, HopControl},
     quic::Pair,
 };
-use ara_core::path_probe::{AckOutcome, MtuBlackHoleDetector, PathHealthState, ProbeDetector};
+use ara_core::path_probe::{
+    AckOutcome, MAX_PENDING_PROBES, MtuBlackHoleDetector, PathHealthState, ProbeDetector,
+    ProbeReservation,
+};
 use ara_identity::BindContext;
 use ara_proto::{
     FlowId, IpPacket, Message, TrafficClass,
@@ -18,7 +21,7 @@ use bytes::Bytes;
 use etherparse::PacketBuilder;
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::OpenOptions,
     io::{BufWriter, Write},
     net::SocketAddr,
@@ -226,6 +229,11 @@ fn slot_deadline(origin: Instant, slot: u64) -> Instant {
     origin + Duration::from_nanos(slot.saturating_mul(DATA_INTERVAL.as_nanos() as u64))
 }
 
+enum ProbeTxOutcome {
+    Sent(ProbeReservation, Instant),
+    Failed(ProbeReservation, Instant),
+}
+
 struct LivePath {
     endpoints: [Endpoint; 2],
     hop: Hop,
@@ -234,8 +242,11 @@ struct LivePath {
     mtu: u16,
     biz_src: usize,
     detector: ProbeDetector,
-    probe_tx: mpsc::Sender<u64>,
+    probe_tx: mpsc::Sender<ProbeReservation>,
+    sent_rx: mpsc::Receiver<ProbeTxOutcome>,
     ack_rx: mpsc::Receiver<(u64, Instant)>,
+    reserved_ids: VecDeque<u64>,
+    early_acks: VecDeque<(u64, Instant)>,
     fb_rx: Option<mpsc::Receiver<u64>>,
     next_probe_due: Instant,
     tasks: Vec<JoinHandle<()>>,
@@ -280,7 +291,8 @@ impl LivePath {
         let dst_conn = bound.sessions[1 - biz_src].connection().clone();
 
         // Dedicated authenticated C1 Probe/ProbeAck control stream (biz_src -> biz_dst).
-        let (probe_tx, mut probe_rx) = mpsc::channel::<u64>(64);
+        let (probe_tx, mut probe_rx) = mpsc::channel::<ProbeReservation>(MAX_PENDING_PROBES);
+        let (sent_tx, sent_rx) = mpsc::channel::<ProbeTxOutcome>(64);
         let (ack_tx, ack_rx) = mpsc::channel::<(u64, Instant)>(64);
         let (c_tx, c_rx) = src_conn.open_bi().await.unwrap();
         let mut tasks = Vec::new();
@@ -289,8 +301,16 @@ impl LivePath {
             let mut tx = c_tx;
             let mut rx = c_rx;
             let tx_task = async {
-                while let Some(id) = probe_rx.recv().await {
-                    if !write_control(&mut tx, Control::Probe(id)).await {
+                while let Some(res) = probe_rx.recv().await {
+                    // shortcut: quinn SendStream::write_all reports stream acceptance, not wire last-byte commit.
+                    if write_control(&mut tx, Control::Probe(res.id())).await {
+                        let _ = sent_tx.try_send(ProbeTxOutcome::Sent(res, Instant::now()));
+                    } else {
+                        let failed_at = Instant::now();
+                        let _ = sent_tx.try_send(ProbeTxOutcome::Failed(res, failed_at));
+                        while let Ok(rem) = probe_rx.try_recv() {
+                            let _ = sent_tx.try_send(ProbeTxOutcome::Failed(rem, failed_at));
+                        }
                         break;
                     }
                 }
@@ -413,7 +433,10 @@ impl LivePath {
                 biz_src,
                 detector: ProbeDetector::new(),
                 probe_tx,
+                sent_rx,
                 ack_rx,
+                reserved_ids: VecDeque::with_capacity(MAX_PENDING_PROBES),
+                early_acks: VecDeque::with_capacity(64),
                 fb_rx: fb_rx_opt,
                 next_probe_due: Instant::now(),
                 tasks,
@@ -426,14 +449,95 @@ impl LivePath {
         self.bound.sessions[self.biz_src].connection()
     }
 
+    fn drain_sent_outcomes(&mut self, on_timely: &mut impl FnMut()) {
+        loop {
+            match self.sent_rx.try_recv() {
+                Ok(ProbeTxOutcome::Sent(res, sent_at)) => {
+                    let id = res.id();
+                    let pos = self
+                        .reserved_ids
+                        .iter()
+                        .position(|&r| r == id)
+                        .expect("desynced ProbeReservation on Sent");
+                    self.reserved_ids.remove(pos);
+                    self.detector
+                        .commit_probe_sent(res, sent_at)
+                        .expect("valid ProbeReservation commit");
+                    let mut remaining = VecDeque::with_capacity(self.early_acks.len());
+                    while let Some((ack_id, ack_at)) = self.early_acks.pop_front() {
+                        if ack_id == id {
+                            if self.detector.on_ack(ack_id, ack_at.max(sent_at))
+                                == AckOutcome::Timely
+                            {
+                                on_timely();
+                            }
+                        } else {
+                            remaining.push_back((ack_id, ack_at));
+                        }
+                    }
+                    self.early_acks = remaining;
+                }
+                Ok(ProbeTxOutcome::Failed(res, failed_at)) => {
+                    let id = res.id();
+                    let pos = self
+                        .reserved_ids
+                        .iter()
+                        .position(|&r| r == id)
+                        .expect("desynced ProbeReservation on Failed");
+                    self.reserved_ids.remove(pos);
+                    self.early_acks.retain(|&(ack_id, _)| ack_id != id);
+                    assert!(
+                        self.detector.cancel_probe_reservation(res, failed_at),
+                        "desynced ProbeDetector cancel for id={id}"
+                    );
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    if !self.reserved_ids.is_empty() || self.detector.reserved_len() > 0 {
+                        self.reserved_ids.clear();
+                        self.early_acks.clear();
+                        self.detector.cancel_all_reserved(Instant::now());
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    fn process_ack(&mut self, id: u64, at: Instant, on_timely: &mut impl FnMut()) {
+        if self.reserved_ids.contains(&id) {
+            // Deduplicate early acks so repeated frames cannot evict valid entries for other probes.
+            if !self.early_acks.iter().any(|&(eid, _)| eid == id) {
+                if self.early_acks.len() == 64 {
+                    self.early_acks.pop_front();
+                }
+                self.early_acks.push_back((id, at));
+            }
+        } else if self.detector.on_ack(id, at) == AckOutcome::Timely {
+            on_timely();
+        }
+    }
+
+    fn handle_ack(&mut self, id: u64, at: Instant, mut on_timely: impl FnMut()) {
+        // Process already-committed acks / buffer early acks before newer Sent commits run settle_due.
+        self.process_ack(id, at, &mut on_timely);
+        self.drain_sent_outcomes(&mut on_timely);
+    }
+
     fn send_probe_if_due(&mut self, now: Instant, active: bool) {
         if now < self.next_probe_due {
             return;
         }
-        match self.detector.on_send_probe(now) {
-            Ok((id, _)) => {
-                if self.probe_tx.try_send(id).is_err() {
-                    self.detector.on_local_send_blocked(now);
+        match self.detector.reserve_probe(now) {
+            Ok(res) => {
+                let id = res.id();
+                match self.probe_tx.try_send(res) {
+                    Ok(()) => self.reserved_ids.push_back(id),
+                    Err(
+                        mpsc::error::TrySendError::Full(r) | mpsc::error::TrySendError::Closed(r),
+                    ) => {
+                        assert!(self.detector.cancel_probe_reservation(r, now));
+                    }
                 }
             }
             Err(_) => {
@@ -444,10 +548,13 @@ impl LivePath {
     }
 
     fn drain_acks(&mut self, mut on_timely: impl FnMut()) {
+        // Drain already-arrived acks before newer Sent commits advance settle_due.
         while let Ok((id, at)) = self.ack_rx.try_recv() {
-            if self.detector.on_ack(id, at) == AckOutcome::Timely {
-                on_timely();
-            }
+            self.process_ack(id, at, &mut on_timely);
+        }
+        self.drain_sent_outcomes(&mut on_timely);
+        while let Ok((id, at)) = self.ack_rx.try_recv() {
+            self.process_ack(id, at, &mut on_timely);
         }
     }
 
@@ -516,7 +623,7 @@ async fn wait_fresh(path: &mut LivePath) -> bool {
         tokio::select! {
             _ = sleep_until(wake.into()) => {}
             Some((id, at)) = path.ack_rx.recv() => {
-                path.detector.on_ack(id, at);
+                path.handle_ack(id, at, || {});
             }
         }
     }
@@ -649,7 +756,7 @@ async fn run_switch(pair: &Pair, spec: SwitchSpec, sink: &JsonlSink) -> Result<(
             .min(pre_start + STEADY_WINDOW + Duration::from_millis(5));
         tokio::select! {
             _ = sleep_until(wake.into()) => {}
-            Some((id, at)) = primary.ack_rx.recv() => { primary.detector.on_ack(id, at); }
+            Some((id, at)) = primary.ack_rx.recv() => { primary.handle_ack(id, at, || {}); }
             Some(d) = deliver_rx.recv() => {
                 if let Some(accepted) = receiver.accept(d)
                     && let Some((_, expected)) = planned.get(&accepted.seq)
@@ -864,7 +971,7 @@ async fn run_switch(pair: &Pair, spec: SwitchSpec, sink: &JsonlSink) -> Result<(
             .min(now + Duration::from_millis(5));
         tokio::select! {
             _ = sleep_until(wake.into()) => {}
-            Some((id, at)) = primary.ack_rx.recv() => { primary.detector.on_ack(id, at); }
+            Some((id, at)) = primary.ack_rx.recv() => { primary.handle_ack(id, at, || {}); }
             Some(d) = deliver_rx.recv() => {
                 if let Some(accepted) = receiver.accept(d)
                     && let Some((plan_at, expected)) = planned.get(&accepted.seq)
@@ -927,7 +1034,7 @@ async fn run_switch(pair: &Pair, spec: SwitchSpec, sink: &JsonlSink) -> Result<(
                 .min(post_start + STEADY_WINDOW + Duration::from_millis(5));
             tokio::select! {
                 _ = sleep_until(wake.into()) => {}
-                Some((id, at)) = new_path.ack_rx.recv() => { new_path.detector.on_ack(id, at); }
+                Some((id, at)) = new_path.ack_rx.recv() => { new_path.handle_ack(id, at, || {}); }
                 Some(d) = deliver_rx.recv() => { let _ = receiver.accept(d); }
             }
         }
@@ -1022,7 +1129,7 @@ async fn wait_fresh_single(path: &mut LivePath, deadline: Instant) -> bool {
         tokio::select! {
             _ = sleep_until(wake.into()) => {}
             Some((id, at)) = path.ack_rx.recv() => {
-                path.detector.on_ack(id, at);
+                path.handle_ack(id, at, || {});
             }
         }
     }
@@ -1102,9 +1209,7 @@ async fn run_black_hole(
         tokio::select! {
             _ = sleep_until(next_data.min(path.next_probe_due).into()) => {}
             Some((id, at)) = path.ack_rx.recv() => {
-                if path.detector.on_ack(id, at) == AckOutcome::Timely {
-                    bh.on_small_probe_timely_ack();
-                }
+                path.handle_ack(id, at, || bh.on_small_probe_timely_ack());
             }
             Some(d) = deliver_rx.recv() => {
                 if !delivered_seqs.insert(d.seq) {
@@ -1187,9 +1292,7 @@ async fn run_black_hole(
         tokio::select! {
             _ = sleep_until(next_data.min(path.next_probe_due).min(now + Duration::from_millis(5)).into()) => {}
             Some((id, at)) = path.ack_rx.recv() => {
-                if path.detector.on_ack(id, at) == AckOutcome::Timely {
-                    bh.on_small_probe_timely_ack();
-                }
+                path.handle_ack(id, at, || bh.on_small_probe_timely_ack());
             }
             Some(d) = deliver_rx.recv() => {
                 if !delivered_seqs.insert(d.seq) {
@@ -1345,6 +1448,53 @@ async fn s2_1_auto_detect_smoke() {
     timeout(Duration::from_secs(120), run_matrix(8, 8, 2, 4, 8))
         .await
         .expect("s2_1_auto_detect_smoke timed out");
+}
+
+#[test]
+fn saturated_probe_channel_reports_local_blocked_not_failed() {
+    let (probe_tx, _probe_rx) = mpsc::channel::<ProbeReservation>(1);
+    let mut detector = ProbeDetector::new();
+    let t0 = Instant::now();
+    let mut reserved_ids = VecDeque::new();
+
+    // Fill the single channel slot and leave it unconsumed so subsequent sends hit local saturation.
+    let first = detector.reserve_probe(t0).unwrap();
+    let first_id = first.id();
+    probe_tx.try_send(first).unwrap();
+    reserved_ids.push_back(first_id);
+
+    let block_start = t0 + Duration::from_millis(50);
+    for step in 0..=20u64 {
+        let now = block_start + Duration::from_millis(step * 50);
+        match detector.reserve_probe(now) {
+            Ok(res) => {
+                let id = res.id();
+                match probe_tx.try_send(res) {
+                    Ok(()) => reserved_ids.push_back(id),
+                    Err(
+                        mpsc::error::TrySendError::Full(r) | mpsc::error::TrySendError::Closed(r),
+                    ) => {
+                        assert!(detector.cancel_probe_reservation(r, now));
+                    }
+                }
+            }
+            Err(_) => detector.on_local_send_blocked(now),
+        }
+        assert_eq!(detector.pending_len(), 0);
+        assert_eq!(detector.consecutive_misses(), 0);
+    }
+
+    assert_eq!(
+        detector.health(block_start + Duration::from_millis(1_000), true),
+        PathHealthState::LocalBlocked { since: block_start }
+    );
+    assert_eq!(detector.consecutive_misses(), 0);
+    assert_eq!(reserved_ids.len(), 1);
+    assert_eq!(
+        detector.cancel_all_reserved(block_start + Duration::from_millis(1_000)),
+        1
+    );
+    assert_eq!(detector.reserved_len(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
