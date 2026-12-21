@@ -1,0 +1,1766 @@
+//! Production Contract 7 (C7) IPC service boundary: cancel-safe framing, persisted
+//! non-overlapping request ID ranges, numeric-ordered separate bounded read/ack/ctrl/write tables
+//! with cross-table watermark replay checks, single-subscription 1–2 Hz telemetry coalescing,
+//! persisted revisioned Policy CAS, session-bound single-use grants, private `0600`/`0700`
+//! storage with parent-dir fsync, and sanitized diagnostics.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use ara_identity::fill_secure_random;
+use ara_proto::{
+    ErrorCode, SessionId, VERSION,
+    ipc::{
+        Body, Command, Envelope, MAX_REQUEST_LEN, MAX_RESPONSE_LEN, Mode, Policy, Request, Snapshot,
+    },
+};
+use bytes::{Buf, BytesMut};
+use prost::Message;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::Mutex,
+    time::timeout,
+};
+
+use super::grants::{FileGrantPurpose, FileGrantStore, GRANT_TOKEN_LEN, RedeemedGrant};
+
+pub const MAX_READ_CACHE: usize = 64;
+pub const MAX_ACK_CACHE: usize = 64;
+pub const MAX_WRITE_ENTRIES: usize = 1024;
+pub const C7_IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+const RANGE_FILE_NAME: &str = "c7-id-ranges.bin";
+const WRITE_JOURNAL_NAME: &str = "c7-write-journal.bin";
+const POLICY_REV_FILE_NAME: &str = "c7-policy-rev.bin";
+const LOCK_FILE_NAME: &str = "c7-service.lock";
+const WRITE_LOCK_FILE_NAME: &str = "c7-write-journal.lock";
+const POLICY_LOCK_FILE_NAME: &str = "c7-policy-rev.lock";
+const RANGE_MAGIC: &[u8; 4] = b"C7R1";
+const WRITE_MAGIC: &[u8; 4] = b"C7W1";
+const POLICY_MAGIC: &[u8; 4] = b"C7P1";
+
+/// Explicit service capabilities. Never inferred from the first `GetSnapshot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceCapabilities {
+    pub snapshot: bool,
+    pub telemetry: bool,
+    pub rooms: bool,
+    pub files: bool,
+    pub policy_cas: bool,
+    pub repair: bool,
+    pub diagnostics: bool,
+}
+
+impl ServiceCapabilities {
+    pub const fn readonly() -> Self {
+        Self {
+            snapshot: true,
+            telemetry: false,
+            rooms: false,
+            files: false,
+            policy_cas: false,
+            repair: false,
+            diagnostics: false,
+        }
+    }
+
+    pub const fn full() -> Self {
+        Self {
+            snapshot: true,
+            telemetry: true,
+            rooms: true,
+            files: true,
+            policy_cas: true,
+            repair: true,
+            diagnostics: true,
+        }
+    }
+}
+
+/// Canonical 4-byte big-endian length-prefixed request encoder.
+pub fn encode_c7_request(request_id: u64, command: Command) -> Result<Vec<u8>, ErrorCode> {
+    if request_id == 0 {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    let body = Envelope {
+        version: u32::from(VERSION),
+        request_id,
+        body: Some(Body::Request(Request {
+            command: Some(command),
+        })),
+    }
+    .encode_to_vec();
+    if body.is_empty() || body.len() > MAX_REQUEST_LEN {
+        return Err(ErrorCode::InvalidLength);
+    }
+    let _ = Envelope::decode_request(&body)?;
+    Ok(body)
+}
+
+/// Canonical 4-byte big-endian length-prefixed response encoder.
+pub fn encode_c7_response(request_id: u64, response: Body) -> Result<Vec<u8>, ErrorCode> {
+    if request_id == 0 {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    let body = Envelope {
+        version: u32::from(VERSION),
+        request_id,
+        body: Some(response),
+    }
+    .encode_to_vec();
+    if body.is_empty() || body.len() > MAX_RESPONSE_LEN {
+        return Err(ErrorCode::InvalidLength);
+    }
+    let _ = Envelope::decode_response(&body)?;
+    Ok(body)
+}
+
+pub async fn write_c7_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+    max_len: usize,
+) -> io::Result<()> {
+    if payload.is_empty() || payload.len() > max_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "C7 frame length out of bounds",
+        ));
+    }
+    writer.write_u32(payload.len() as u32).await?;
+    writer.write_all(payload).await?;
+    writer.flush().await
+}
+
+/// Cancel-safe buffered C7 request reader. Validates the 4-byte length prefix (`1..=MAX_REQUEST_LEN`)
+/// before accumulating body bytes, and reads at most the exact remaining frame length.
+pub async fn read_c7_request_buffered<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut BytesMut,
+) -> io::Result<Option<(u64, Command)>> {
+    let mut chunk = [0u8; 4096];
+    loop {
+        let needed = if buf.len() >= 4 {
+            let size = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            if !(1..=MAX_REQUEST_LEN).contains(&size) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid C7 request length",
+                ));
+            }
+            let total = 4 + size;
+            if buf.len() >= total {
+                buf.advance(4);
+                let frame = buf.split_to(size);
+                let decoded = Envelope::decode_request(&frame)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                return Ok(Some(decoded));
+            }
+            total - buf.len()
+        } else {
+            4 - buf.len()
+        };
+        let to_read = needed.min(chunk.len());
+        let n = reader.read(&mut chunk[..to_read]).await?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+pub async fn read_c7_request<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<(u64, Command)> {
+    let mut buf = BytesMut::with_capacity(1024);
+    read_c7_request_buffered(reader, &mut buf)
+        .await?
+        .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
+}
+
+pub async fn read_c7_response<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<(u64, Body)> {
+    let size = reader.read_u32().await? as usize;
+    if !(1..=MAX_RESPONSE_LEN).contains(&size) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid C7 response length",
+        ));
+    }
+    let mut frame = vec![0u8; size];
+    reader.read_exact(&mut frame).await?;
+    Envelope::decode_response(&frame).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+/// Ensure `dir` exists as a non-symlink directory and on Unix is owner-only (`0700`-compatible).
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), ErrorCode> {
+    if fs::symlink_metadata(dir).is_err() {
+        let mut builder = DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(dir).map_err(|_| ErrorCode::Unspecified)?;
+    }
+    let meta = fs::symlink_metadata(dir).map_err(|_| ErrorCode::Unspecified)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(ErrorCode::Forbidden);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no pointer arguments or side effects.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+            return Err(ErrorCode::Forbidden);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_dir_if_unix(dir: &Path) -> Result<(), ErrorCode> {
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|_| ErrorCode::Unspecified)
+}
+
+#[cfg(not(unix))]
+fn sync_dir_if_unix(_dir: &Path) -> Result<(), ErrorCode> {
+    Ok(())
+}
+
+fn open_private_new(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn atomic_write_verified(dir: &Path, file_name: &str, data: &[u8]) -> Result<(), ErrorCode> {
+    ensure_private_dir(dir)?;
+    let mut nonce = [0u8; 8];
+    fill_secure_random(&mut nonce)?;
+    let mut suffix = String::with_capacity(16);
+    for b in nonce {
+        use std::fmt::Write;
+        let _ = write!(&mut suffix, "{b:02x}");
+    }
+    let tmp_path = dir.join(format!("{file_name}.tmp-{suffix}"));
+    let final_path = dir.join(file_name);
+    let mut file = open_private_new(&tmp_path).map_err(|_| ErrorCode::Unspecified)?;
+    let write_res = file.write_all(data).and_then(|()| file.sync_all());
+    drop(file);
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ErrorCode::Unspecified);
+    }
+    if fs::rename(&tmp_path, &final_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ErrorCode::Unspecified);
+    }
+    sync_dir_if_unix(dir)
+}
+
+fn cleanup_stale_tmp(dir: &Path, prefix: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let needle = format!("{prefix}.tmp-");
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        if entry.file_name().to_string_lossy().starts_with(&needle) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn lock_file(dir: &Path, file_name: &str) -> Result<File, ErrorCode> {
+    ensure_private_dir(dir)?;
+    let lock_path = dir.join(file_name);
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(lock_path).map_err(|_| ErrorCode::Unspecified)?;
+    file.try_lock().map_err(|_| ErrorCode::Busy)?;
+    Ok(file)
+}
+
+/// Persisted monotonic policy revision store (`c7-policy-rev.bin`, BLAKE3-verified).
+pub struct PolicyRevisionStore {
+    state_dir: Option<PathBuf>,
+    _lock: Option<File>,
+    revision: u64,
+}
+
+impl PolicyRevisionStore {
+    pub fn in_memory() -> Self {
+        Self {
+            state_dir: None,
+            _lock: None,
+            revision: 1,
+        }
+    }
+
+    pub fn open(state_dir: PathBuf) -> Result<Self, ErrorCode> {
+        let lock = lock_file(&state_dir, POLICY_LOCK_FILE_NAME)?;
+        cleanup_stale_tmp(&state_dir, POLICY_REV_FILE_NAME);
+        let path = state_dir.join(POLICY_REV_FILE_NAME);
+        let mut revision = 1u64;
+        if path.exists() {
+            let mut bytes = Vec::new();
+            File::open(&path)
+                .and_then(|mut f| f.read_to_end(&mut bytes))
+                .map_err(|_| ErrorCode::Unspecified)?;
+            if bytes.len() != 44 || &bytes[..4] != POLICY_MAGIC {
+                return Err(ErrorCode::InvalidFrame);
+            }
+            let expected = blake3::hash(&bytes[..12]);
+            if expected.as_bytes() != &bytes[12..44] {
+                return Err(ErrorCode::Crypto);
+            }
+            let stored = u64::from_be_bytes(
+                bytes[4..12]
+                    .try_into()
+                    .map_err(|_| ErrorCode::InvalidFrame)?,
+            );
+            if stored == 0 {
+                return Err(ErrorCode::InvalidFrame);
+            }
+            revision = stored;
+        }
+        Ok(Self {
+            state_dir: Some(state_dir),
+            _lock: Some(lock),
+            revision,
+        })
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn save(&mut self, next_revision: u64) -> Result<(), ErrorCode> {
+        if next_revision <= self.revision {
+            return Err(ErrorCode::Rollback);
+        }
+        if let Some(dir) = &self.state_dir {
+            let mut buf = Vec::with_capacity(44);
+            buf.extend_from_slice(POLICY_MAGIC);
+            buf.extend_from_slice(&next_revision.to_be_bytes());
+            let hash = blake3::hash(&buf);
+            buf.extend_from_slice(hash.as_bytes());
+            atomic_write_verified(dir, POLICY_REV_FILE_NAME, &buf)?;
+        }
+        self.revision = next_revision;
+        Ok(())
+    }
+}
+
+/// Non-overlapping persisted request ID range issued to a single client instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestIdRange {
+    pub client_id: String,
+    pub start: u64,
+    pub end_inclusive: u64,
+}
+
+impl RequestIdRange {
+    pub fn contains(&self, id: u64) -> bool {
+        id != 0 && id >= self.start && id <= self.end_inclusive
+    }
+}
+
+/// Allocates non-overlapping request ID ranges and persists the high-water mark before handing out.
+pub struct RequestRangeAllocator {
+    state_dir: Option<PathBuf>,
+    _lock: Option<File>,
+    next_free_id: u64,
+    issued: Vec<RequestIdRange>,
+}
+
+impl RequestRangeAllocator {
+    pub fn in_memory() -> Self {
+        Self {
+            state_dir: None,
+            _lock: None,
+            next_free_id: 1,
+            issued: Vec::new(),
+        }
+    }
+
+    pub fn open(state_dir: PathBuf) -> Result<Self, ErrorCode> {
+        let lock = lock_file(&state_dir, LOCK_FILE_NAME)?;
+        cleanup_stale_tmp(&state_dir, RANGE_FILE_NAME);
+        let path = state_dir.join(RANGE_FILE_NAME);
+        let mut next_free_id = 1u64;
+        if path.exists() {
+            let mut bytes = Vec::new();
+            File::open(&path)
+                .and_then(|mut f| f.read_to_end(&mut bytes))
+                .map_err(|_| ErrorCode::Unspecified)?;
+            if bytes.len() != 44 || &bytes[..4] != RANGE_MAGIC {
+                return Err(ErrorCode::InvalidFrame);
+            }
+            let expected = blake3::hash(&bytes[..12]);
+            if expected.as_bytes() != &bytes[12..44] {
+                return Err(ErrorCode::Crypto);
+            }
+            let stored = u64::from_be_bytes(
+                bytes[4..12]
+                    .try_into()
+                    .map_err(|_| ErrorCode::InvalidFrame)?,
+            );
+            if stored == 0 {
+                return Err(ErrorCode::InvalidFrame);
+            }
+            next_free_id = stored;
+        }
+        Ok(Self {
+            state_dir: Some(state_dir),
+            _lock: Some(lock),
+            next_free_id,
+            issued: Vec::new(),
+        })
+    }
+
+    pub fn next_free_id(&self) -> u64 {
+        self.next_free_id
+    }
+
+    /// Persist the updated high-water mark before returning the range. Never wraps around.
+    pub fn allocate(
+        &mut self,
+        client_id: impl Into<String>,
+        count: u64,
+    ) -> Result<RequestIdRange, ErrorCode> {
+        let client_id = client_id.into();
+        if client_id.trim().is_empty() || count == 0 {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let start = self.next_free_id;
+        let end_inclusive = start
+            .checked_add(count - 1)
+            .ok_or(ErrorCode::InvalidLength)?;
+        let new_next = end_inclusive
+            .checked_add(1)
+            .ok_or(ErrorCode::InvalidLength)?;
+
+        if let Some(dir) = &self.state_dir {
+            let mut buf = Vec::with_capacity(44);
+            buf.extend_from_slice(RANGE_MAGIC);
+            buf.extend_from_slice(&new_next.to_be_bytes());
+            let hash = blake3::hash(&buf);
+            buf.extend_from_slice(hash.as_bytes());
+            atomic_write_verified(dir, RANGE_FILE_NAME, &buf)?;
+        }
+        self.next_free_id = new_next;
+        let range = RequestIdRange {
+            client_id,
+            start,
+            end_inclusive,
+        };
+        if self.issued.len() >= 1024 {
+            self.issued.remove(0);
+        }
+        self.issued.push(range.clone());
+        Ok(range)
+    }
+}
+
+/// Canonical digest of a `Command` bound to its request ID for replay detection.
+fn command_digest(command: &Command) -> [u8; 32] {
+    let bytes = Request {
+        command: Some(command.clone()),
+    }
+    .encode_to_vec();
+    *blake3::hash(&bytes).as_bytes()
+}
+
+fn policy_cas_digest(expected_revision: u64, policy: &Policy) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ara-c7-policy-cas-v1:");
+    hasher.update(&expected_revision.to_be_bytes());
+    hasher.update(&policy.encode_to_vec());
+    *hasher.finalize().as_bytes()
+}
+
+fn valid_room_code(code: &str) -> bool {
+    code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn diag_stable_ref(token: &[u8; GRANT_TOKEN_LEN]) -> [u8; 16] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ara-c7-diag-ref:");
+    hasher.update(token);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest.as_bytes()[..16]);
+    out
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CachedWriteOutcome {
+    Success,
+    Error(ErrorCode),
+    /// Plaintext room code is held only in memory for same-(session, generation) retry;
+    /// the durable journal stores only a redacted marker (no credential on disk).
+    RoomCode {
+        live_code: Option<String>,
+    },
+    TransferId(u64),
+    /// Durable journal stores only `stable_ref`; live `grant_token` is never persisted.
+    DiagnosticsIssued {
+        stable_ref: [u8; 16],
+        grant_token: Option<[u8; GRANT_TOKEN_LEN]>,
+    },
+    /// Stores the exact revision and effective policy produced by the original CAS write.
+    PolicyApplied {
+        revision: u64,
+        effective: Policy,
+    },
+}
+
+impl CachedWriteOutcome {
+    fn to_body(&self, same_context: bool) -> Body {
+        match self {
+            Self::Success | Self::PolicyApplied { .. } => Body::Success(()),
+            Self::Error(code) => Body::Error(*code as i32),
+            Self::RoomCode { live_code } => match live_code {
+                Some(code) if same_context => Body::RoomCode(code.clone()),
+                _ => Body::Error(ErrorCode::Expired as i32),
+            },
+            Self::TransferId(id) => Body::TransferId(*id),
+            // Expired, reloaded, or cross-session/cross-generation single-use diagnostics grants are never re-issued.
+            Self::DiagnosticsIssued { grant_token, .. } => match grant_token {
+                Some(token) if same_context => {
+                    Body::DiagnosticsGrant(bytes::Bytes::copy_from_slice(token))
+                }
+                _ => Body::Error(ErrorCode::Expired as i32),
+            },
+        }
+    }
+
+    fn stable_id(&self) -> Option<String> {
+        match self {
+            Self::TransferId(id) => Some(id.to_string()),
+            Self::PolicyApplied { revision, .. } => Some(revision.to_string()),
+            Self::DiagnosticsIssued { stable_ref, .. } => {
+                let mut hex = String::with_capacity(32);
+                for b in stable_ref {
+                    use std::fmt::Write;
+                    let _ = write!(&mut hex, "{b:02x}");
+                }
+                Some(hex)
+            }
+            Self::RoomCode { .. } | Self::Success | Self::Error(_) => None,
+        }
+    }
+
+    fn error_code(&self) -> Option<ErrorCode> {
+        match self {
+            Self::Error(code) => Some(*code),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WriteState {
+    Pending,
+    Completed(CachedWriteOutcome),
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct WriteRecord {
+    digest: [u8; 32],
+    state: WriteState,
+    origin_generation: u64,
+    origin_session: Option<SessionId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OperationQueryResult {
+    NotFound,
+    Pending,
+    Completed {
+        stable_id: Option<String>,
+        error: Option<ErrorCode>,
+    },
+    Unknown,
+}
+
+/// Bounded write deduplication and intent table keyed by `(principal, request_id)`.
+/// Never evicts pending, unknown, or retryable records; full table rejects new writes with `Busy`.
+pub struct WriteDedupeTable {
+    capacity: usize,
+    journal_dir: Option<PathBuf>,
+    _lock: Option<File>,
+    entries: HashMap<([u8; 32], u64), WriteRecord>,
+}
+
+impl WriteDedupeTable {
+    pub fn in_memory(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            journal_dir: None,
+            _lock: None,
+            entries: HashMap::new(),
+        }
+    }
+
+    pub fn open(journal_dir: PathBuf, capacity: usize) -> Result<Self, ErrorCode> {
+        let cap = capacity.max(1);
+        let lock = lock_file(&journal_dir, WRITE_LOCK_FILE_NAME)?;
+        cleanup_stale_tmp(&journal_dir, WRITE_JOURNAL_NAME);
+        let path = journal_dir.join(WRITE_JOURNAL_NAME);
+        let mut entries = HashMap::new();
+        if path.exists() {
+            let mut bytes = Vec::new();
+            File::open(&path)
+                .and_then(|mut f| f.read_to_end(&mut bytes))
+                .map_err(|_| ErrorCode::Unspecified)?;
+            if bytes.len() < 40 || &bytes[..4] != WRITE_MAGIC {
+                return Err(ErrorCode::InvalidFrame);
+            }
+            let payload_len = bytes.len() - 32;
+            let expected = blake3::hash(&bytes[..payload_len]);
+            if expected.as_bytes() != &bytes[payload_len..] {
+                return Err(ErrorCode::Crypto);
+            }
+            let count = u32::from_be_bytes(
+                bytes[4..8]
+                    .try_into()
+                    .map_err(|_| ErrorCode::InvalidFrame)?,
+            ) as usize;
+            if count > cap {
+                return Err(ErrorCode::InvalidLength);
+            }
+            let mut pos = 8usize;
+            for _ in 0..count {
+                if pos + 73 > payload_len {
+                    return Err(ErrorCode::InvalidFrame);
+                }
+                let user: [u8; 32] = bytes[pos..pos + 32]
+                    .try_into()
+                    .map_err(|_| ErrorCode::InvalidFrame)?;
+                pos += 32;
+                let req_id = u64::from_be_bytes(
+                    bytes[pos..pos + 8]
+                        .try_into()
+                        .map_err(|_| ErrorCode::InvalidFrame)?,
+                );
+                pos += 8;
+                let digest: [u8; 32] = bytes[pos..pos + 32]
+                    .try_into()
+                    .map_err(|_| ErrorCode::InvalidFrame)?;
+                pos += 32;
+                let tag = bytes[pos];
+                pos += 1;
+                let state = match tag {
+                    // Restarted pending intents have no proven outcome: stay Unknown, never re-execute.
+                    0 | 1 => WriteState::Unknown,
+                    2 => WriteState::Completed(CachedWriteOutcome::Success),
+                    3 => {
+                        if pos + 4 > payload_len {
+                            return Err(ErrorCode::InvalidFrame);
+                        }
+                        let code_raw = i32::from_be_bytes(
+                            bytes[pos..pos + 4]
+                                .try_into()
+                                .map_err(|_| ErrorCode::InvalidFrame)?,
+                        );
+                        pos += 4;
+                        let code =
+                            ErrorCode::try_from(code_raw).map_err(|_| ErrorCode::InvalidFrame)?;
+                        WriteState::Completed(CachedWriteOutcome::Error(code))
+                    }
+                    // Redacted room-code marker (zero plaintext credential bytes persisted on disk).
+                    4 => WriteState::Completed(CachedWriteOutcome::RoomCode { live_code: None }),
+                    5 => {
+                        if pos + 8 > payload_len {
+                            return Err(ErrorCode::InvalidFrame);
+                        }
+                        let tid = u64::from_be_bytes(
+                            bytes[pos..pos + 8]
+                                .try_into()
+                                .map_err(|_| ErrorCode::InvalidFrame)?,
+                        );
+                        pos += 8;
+                        WriteState::Completed(CachedWriteOutcome::TransferId(tid))
+                    }
+                    6 => {
+                        if pos + 16 > payload_len {
+                            return Err(ErrorCode::InvalidFrame);
+                        }
+                        let stable_ref: [u8; 16] = bytes[pos..pos + 16]
+                            .try_into()
+                            .map_err(|_| ErrorCode::InvalidFrame)?;
+                        pos += 16;
+                        WriteState::Completed(CachedWriteOutcome::DiagnosticsIssued {
+                            stable_ref,
+                            grant_token: None,
+                        })
+                    }
+                    7 => {
+                        if pos + 12 > payload_len {
+                            return Err(ErrorCode::InvalidFrame);
+                        }
+                        let revision = u64::from_be_bytes(
+                            bytes[pos..pos + 8]
+                                .try_into()
+                                .map_err(|_| ErrorCode::InvalidFrame)?,
+                        );
+                        pos += 8;
+                        let plen = u32::from_be_bytes(
+                            bytes[pos..pos + 4]
+                                .try_into()
+                                .map_err(|_| ErrorCode::InvalidFrame)?,
+                        ) as usize;
+                        pos += 4;
+                        if revision == 0 || plen > 256 || pos + plen > payload_len {
+                            return Err(ErrorCode::InvalidFrame);
+                        }
+                        let raw_pol = &bytes[pos..pos + plen];
+                        pos += plen;
+                        let effective =
+                            Policy::decode(raw_pol).map_err(|_| ErrorCode::InvalidFrame)?;
+                        if Mode::try_from(effective.mode).is_err()
+                            || effective.encode_to_vec() != raw_pol
+                        {
+                            return Err(ErrorCode::InvalidFrame);
+                        }
+                        WriteState::Completed(CachedWriteOutcome::PolicyApplied {
+                            revision,
+                            effective,
+                        })
+                    }
+                    _ => return Err(ErrorCode::InvalidFrame),
+                };
+                let key = (user, req_id);
+                if entries.contains_key(&key) {
+                    return Err(ErrorCode::InvalidFrame);
+                }
+                entries.insert(
+                    key,
+                    WriteRecord {
+                        digest,
+                        state,
+                        origin_generation: 0,
+                        origin_session: None,
+                    },
+                );
+            }
+            if pos != payload_len {
+                return Err(ErrorCode::InvalidFrame);
+            }
+        }
+        Ok(Self {
+            capacity: cap,
+            journal_dir: Some(journal_dir),
+            _lock: Some(lock),
+            entries,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains_key(&self, principal: [u8; 32], request_id: u64) -> bool {
+        self.entries.contains_key(&(principal, request_id))
+    }
+
+    fn persist(&self) -> Result<(), ErrorCode> {
+        let Some(dir) = &self.journal_dir else {
+            return Ok(());
+        };
+        let mut buf = Vec::with_capacity(40 + self.entries.len() * 96);
+        buf.extend_from_slice(WRITE_MAGIC);
+        buf.extend_from_slice(&(self.entries.len() as u32).to_be_bytes());
+        for ((user, req_id), rec) in &self.entries {
+            buf.extend_from_slice(user);
+            buf.extend_from_slice(&req_id.to_be_bytes());
+            buf.extend_from_slice(&rec.digest);
+            match &rec.state {
+                WriteState::Pending => buf.push(0),
+                WriteState::Unknown => buf.push(1),
+                WriteState::Completed(CachedWriteOutcome::Success) => buf.push(2),
+                WriteState::Completed(CachedWriteOutcome::Error(code)) => {
+                    buf.push(3);
+                    buf.extend_from_slice(&(*code as i32).to_be_bytes());
+                }
+                WriteState::Completed(CachedWriteOutcome::RoomCode { .. }) => {
+                    // Never write plaintext room code credentials to disk.
+                    buf.push(4);
+                }
+                WriteState::Completed(CachedWriteOutcome::TransferId(tid)) => {
+                    buf.push(5);
+                    buf.extend_from_slice(&tid.to_be_bytes());
+                }
+                WriteState::Completed(CachedWriteOutcome::DiagnosticsIssued {
+                    stable_ref, ..
+                }) => {
+                    buf.push(6);
+                    buf.extend_from_slice(stable_ref);
+                }
+                WriteState::Completed(CachedWriteOutcome::PolicyApplied {
+                    revision,
+                    effective,
+                }) => {
+                    let raw = effective.encode_to_vec();
+                    if raw.len() > 256 || *revision == 0 {
+                        return Err(ErrorCode::InvalidFrame);
+                    }
+                    buf.push(7);
+                    buf.extend_from_slice(&revision.to_be_bytes());
+                    buf.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+                    buf.extend_from_slice(&raw);
+                }
+            }
+        }
+        let hash = blake3::hash(&buf);
+        buf.extend_from_slice(hash.as_bytes());
+        atomic_write_verified(dir, WRITE_JOURNAL_NAME, &buf)
+    }
+
+    /// Begin a new write or return the original `(CachedWriteOutcome, same_context)` on duplicate.
+    pub fn begin_or_replay_outcome(
+        &mut self,
+        principal: [u8; 32],
+        session: SessionId,
+        request_id: u64,
+        digest: [u8; 32],
+        generation: u64,
+    ) -> Result<Option<(CachedWriteOutcome, bool)>, ErrorCode> {
+        let key = (principal, request_id);
+        if let Some(existing) = self.entries.get(&key) {
+            if existing.digest != digest {
+                return Err(ErrorCode::Replay);
+            }
+            let same_context = existing.origin_generation == generation
+                && generation != 0
+                && existing.origin_session == Some(session);
+            return match &existing.state {
+                WriteState::Pending => Err(ErrorCode::Busy),
+                WriteState::Unknown => Err(ErrorCode::Unspecified),
+                WriteState::Completed(outcome) => Ok(Some((outcome.clone(), same_context))),
+            };
+        }
+        if self.entries.len() >= self.capacity {
+            return Err(ErrorCode::Busy);
+        }
+        self.entries.insert(
+            key,
+            WriteRecord {
+                digest,
+                state: WriteState::Pending,
+                origin_generation: generation,
+                origin_session: Some(session),
+            },
+        );
+        if let Err(err) = self.persist() {
+            self.entries.remove(&key);
+            return Err(err);
+        }
+        Ok(None)
+    }
+
+    /// Begin a new write or resolve a duplicate/replay as a wire `Body`.
+    pub fn begin_or_replay(
+        &mut self,
+        principal: [u8; 32],
+        session: SessionId,
+        request_id: u64,
+        digest: [u8; 32],
+        generation: u64,
+    ) -> Result<Option<Body>, ErrorCode> {
+        Ok(self
+            .begin_or_replay_outcome(principal, session, request_id, digest, generation)?
+            .map(|(outcome, same_ctx)| outcome.to_body(same_ctx)))
+    }
+
+    pub fn finish(
+        &mut self,
+        principal: [u8; 32],
+        request_id: u64,
+        outcome: CachedWriteOutcome,
+    ) -> Result<Body, ErrorCode> {
+        let key = (principal, request_id);
+        let Some(rec) = self.entries.get_mut(&key) else {
+            return Err(ErrorCode::NotFound);
+        };
+        let same_ctx = rec.origin_generation != 0 && rec.origin_session.is_some();
+        rec.state = WriteState::Completed(outcome.clone());
+        let body = outcome.to_body(same_ctx);
+        if self.persist().is_err() {
+            if let Some(rec) = self.entries.get_mut(&key) {
+                rec.state = WriteState::Unknown;
+            }
+            return Err(ErrorCode::Unspecified);
+        }
+        Ok(body)
+    }
+
+    pub fn mark_unknown(&mut self, principal: [u8; 32], request_id: u64) {
+        if let Some(rec) = self.entries.get_mut(&(principal, request_id)) {
+            rec.state = WriteState::Unknown;
+            let _ = self.persist();
+        }
+    }
+
+    pub fn query(&self, principal: [u8; 32], request_id: u64) -> OperationQueryResult {
+        match self.entries.get(&(principal, request_id)) {
+            None => OperationQueryResult::NotFound,
+            Some(rec) => match &rec.state {
+                WriteState::Pending => OperationQueryResult::Pending,
+                WriteState::Unknown => OperationQueryResult::Unknown,
+                WriteState::Completed(outcome) => OperationQueryResult::Completed {
+                    stable_id: outcome.stable_id(),
+                    error: outcome.error_code(),
+                },
+            },
+        }
+    }
+}
+
+/// Per-connection bounded read/ack/control caches using numeric-order eviction (`BTreeMap::pop_first`)
+/// and shared watermark anti-replay across tables.
+pub struct ConnectionState {
+    pub generation: u64,
+    read_high_water: u64,
+    reads: BTreeMap<u64, Snapshot>,
+    ack_high_water: u64,
+    acks: BTreeMap<u64, u64>,
+    ctrl_high_water: u64,
+    ctrl_cache: BTreeMap<u64, ([u8; 32], Body)>,
+    sub_request_id: Option<u64>,
+    sub_hz: u32,
+    last_emitted_seq: u64,
+    unacked: Option<(u64, Snapshot)>,
+    pending_latest: Option<Snapshot>,
+}
+
+impl ConnectionState {
+    pub fn new(generation: u64) -> Self {
+        Self {
+            generation: generation.max(1),
+            read_high_water: 0,
+            reads: BTreeMap::new(),
+            ack_high_water: 0,
+            acks: BTreeMap::new(),
+            ctrl_high_water: 0,
+            ctrl_cache: BTreeMap::new(),
+            sub_request_id: None,
+            sub_hz: 0,
+            last_emitted_seq: 0,
+            unacked: None,
+            pending_latest: None,
+        }
+    }
+
+    pub fn subscription_hz(&self) -> Option<u32> {
+        self.sub_request_id.map(|_| self.sub_hz)
+    }
+
+    pub fn subscription_request_id(&self) -> Option<u64> {
+        self.sub_request_id
+    }
+
+    pub fn has_unacked(&self) -> bool {
+        self.unacked.is_some()
+    }
+
+    fn max_evicted_watermark(&self) -> u64 {
+        self.read_high_water
+            .max(self.ack_high_water)
+            .max(self.ctrl_high_water)
+    }
+
+    fn seen_in_any_non_write(&self, id: u64) -> bool {
+        self.reads.contains_key(&id)
+            || self.acks.contains_key(&id)
+            || self.ctrl_cache.contains_key(&id)
+    }
+
+    fn record_ctrl(&mut self, id: u64, digest: [u8; 32], body: Body) {
+        if self.ctrl_cache.contains_key(&id) {
+            return;
+        }
+        if self.ctrl_cache.len() >= MAX_ACK_CACHE
+            && let Some((evicted, _)) = self.ctrl_cache.pop_first()
+        {
+            self.ctrl_high_water = self.ctrl_high_water.max(evicted);
+        }
+        self.ctrl_cache.insert(id, (digest, body));
+    }
+
+    fn lookup_or_record_read(
+        &mut self,
+        id: u64,
+        fetch: impl FnOnce() -> Snapshot,
+    ) -> Result<Snapshot, ErrorCode> {
+        if self.acks.contains_key(&id) || self.ctrl_cache.contains_key(&id) {
+            return Err(ErrorCode::Replay);
+        }
+        if let Some(snap) = self.reads.get(&id) {
+            return Ok(snap.clone());
+        }
+        if id <= self.max_evicted_watermark() {
+            return Err(ErrorCode::Replay);
+        }
+        let snap = fetch();
+        if self.reads.len() >= MAX_READ_CACHE
+            && let Some((evicted, _)) = self.reads.pop_first()
+        {
+            self.read_high_water = self.read_high_water.max(evicted);
+        }
+        self.reads.insert(id, snap.clone());
+        Ok(snap)
+    }
+
+    fn record_ack(&mut self, id: u64, seq: u64) {
+        if self.acks.contains_key(&id) {
+            return;
+        }
+        if self.acks.len() >= MAX_ACK_CACHE
+            && let Some((evicted, _)) = self.acks.pop_first()
+        {
+            self.ack_high_water = self.ack_high_water.max(evicted);
+        }
+        self.acks.insert(id, seq);
+    }
+
+    pub fn offer_telemetry(&mut self, snapshot: Snapshot) -> Option<(u64, Body)> {
+        let sub_id = self.sub_request_id?;
+        if snapshot.sequence == 0 {
+            return None;
+        }
+        if self.unacked.is_some() {
+            // Coalesce while one push is in flight: retain only the newest snapshot.
+            if self
+                .pending_latest
+                .as_ref()
+                .is_none_or(|prev| snapshot.sequence >= prev.sequence)
+            {
+                self.pending_latest = Some(snapshot);
+            }
+            return None;
+        }
+        if snapshot.sequence <= self.last_emitted_seq {
+            return None;
+        }
+        let seq = snapshot.sequence;
+        self.last_emitted_seq = seq;
+        self.unacked = Some((seq, snapshot.clone()));
+        Some((sub_id, Body::Snapshot(snapshot)))
+    }
+
+    pub fn drain_pending_telemetry(&mut self) -> Option<(u64, Body)> {
+        if self.unacked.is_some() {
+            return None;
+        }
+        let latest = self.pending_latest.take()?;
+        self.offer_telemetry(latest)
+    }
+
+    pub fn unsubscribe(&mut self) {
+        self.sub_request_id = None;
+        self.sub_hz = 0;
+        self.unacked = None;
+        self.pending_latest = None;
+    }
+}
+
+/// Allowlisted redacted diagnostics artifact (excludes tokens, keys, paths, room codes, raw logs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SanitizedDiagnostics {
+    pub schema_version: u32,
+    pub online_peers: usize,
+    pub total_peers: usize,
+    pub active_transfers: usize,
+    pub game_p99_ms: u32,
+    pub tx_bytes_per_sec: u64,
+    pub effective_mode: Mode,
+    pub policy_revision: u64,
+}
+
+impl SanitizedDiagnostics {
+    pub fn to_sanitized_bytes(&self) -> Vec<u8> {
+        format!(
+            "schema={}\nonline_peers={}\ntotal_peers={}\nactive_transfers={}\ngame_p99_ms={}\ntx_bytes_per_sec={}\neffective_mode={:?}\npolicy_revision={}\n",
+            self.schema_version,
+            self.online_peers,
+            self.total_peers,
+            self.active_transfers,
+            self.game_p99_ms,
+            self.tx_bytes_per_sec,
+            self.effective_mode,
+            self.policy_revision
+        )
+        .into_bytes()
+    }
+}
+
+/// Backend hooks executed only after C7 authentication, replay checks, capability gating, and
+/// durable intent registration succeed.
+pub trait C7Backend: Send {
+    fn authorize_user(&self, principal: [u8; 32]) -> Result<(), ErrorCode>;
+    fn snapshot(&mut self) -> Snapshot;
+    fn create_room(&mut self, name: &str) -> Result<String, ErrorCode>;
+    fn join_room(&mut self, code: &str) -> Result<(), ErrorCode>;
+    fn leave_room(&mut self) -> Result<(), ErrorCode>;
+    fn send_file(&mut self, peer_id: [u8; 32], grant: RedeemedGrant) -> Result<u64, ErrorCode>;
+    fn accept_file(&mut self, transfer_id: u64, grant: RedeemedGrant) -> Result<(), ErrorCode>;
+    fn decline_file(&mut self, transfer_id: u64) -> Result<(), ErrorCode>;
+    fn pause_transfer(&mut self, transfer_id: u64) -> Result<(), ErrorCode>;
+    fn resume_transfer(&mut self, transfer_id: u64) -> Result<(), ErrorCode>;
+    fn cancel_transfer(&mut self, transfer_id: u64) -> Result<(), ErrorCode>;
+    fn apply_policy(&mut self, next: Policy) -> Result<Policy, ErrorCode>;
+    fn repair_network(&mut self) -> Result<(), ErrorCode>;
+    fn export_diagnostics(&mut self, policy_revision: u64)
+    -> Result<(PathBuf, Vec<u8>), ErrorCode>;
+}
+
+pub struct C7Service<B: C7Backend> {
+    capabilities: ServiceCapabilities,
+    policy_store: PolicyRevisionStore,
+    preferred_policy: Policy,
+    effective_policy: Policy,
+    writes: WriteDedupeTable,
+    grants: FileGrantStore,
+    backend: B,
+}
+
+impl<B: C7Backend> C7Service<B> {
+    pub fn new(
+        capabilities: ServiceCapabilities,
+        writes: WriteDedupeTable,
+        grants: FileGrantStore,
+        initial_policy: Policy,
+        backend: B,
+    ) -> Self {
+        Self::with_policy_store(
+            capabilities,
+            PolicyRevisionStore::in_memory(),
+            writes,
+            grants,
+            initial_policy,
+            backend,
+        )
+    }
+
+    pub fn with_policy_store(
+        capabilities: ServiceCapabilities,
+        policy_store: PolicyRevisionStore,
+        writes: WriteDedupeTable,
+        grants: FileGrantStore,
+        initial_policy: Policy,
+        backend: B,
+    ) -> Self {
+        Self {
+            capabilities,
+            policy_store,
+            preferred_policy: initial_policy.clone(),
+            effective_policy: initial_policy,
+            writes,
+            grants,
+            backend,
+        }
+    }
+
+    pub fn capabilities(&self) -> ServiceCapabilities {
+        self.capabilities
+    }
+
+    pub fn policy_revision(&self) -> u64 {
+        self.policy_store.revision()
+    }
+
+    pub fn preferred_policy(&self) -> Policy {
+        self.preferred_policy.clone()
+    }
+
+    pub fn effective_policy(&self) -> Policy {
+        self.effective_policy.clone()
+    }
+
+    pub fn grants_mut(&mut self) -> &mut FileGrantStore {
+        &mut self.grants
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    pub fn write_table_len(&self) -> usize {
+        self.writes.len()
+    }
+
+    /// Re-verify current caller identity before answering cross-generation operation status queries.
+    pub fn query_operation(
+        &self,
+        principal: [u8; 32],
+        request_id: u64,
+    ) -> Result<OperationQueryResult, ErrorCode> {
+        self.backend.authorize_user(principal)?;
+        Ok(self.writes.query(principal, request_id))
+    }
+
+    /// Revisioned Policy CAS (per C7 production write rules). Prevents last-writer-wins overwrites,
+    /// checks cross-table connection caches/watermarks, persists revision, and returns original
+    /// `(revision, effective_policy)` on idempotent retry.
+    pub fn set_policy_cas(
+        &mut self,
+        conn: &mut ConnectionState,
+        principal: [u8; 32],
+        session: SessionId,
+        request_id: u64,
+        expected_revision: u64,
+        next: Policy,
+    ) -> Result<(u64, Policy), ErrorCode> {
+        self.backend.authorize_user(principal)?;
+        if !self.capabilities.policy_cas {
+            return Err(ErrorCode::Forbidden);
+        }
+        if request_id == 0 || Mode::try_from(next.mode).is_err() {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        if conn.seen_in_any_non_write(request_id) {
+            return Err(ErrorCode::Replay);
+        }
+        if !self.writes.contains_key(principal, request_id)
+            && request_id <= conn.max_evicted_watermark()
+        {
+            return Err(ErrorCode::Replay);
+        }
+        let digest = policy_cas_digest(expected_revision, &next);
+        if let Some((outcome, _same_ctx)) = self.writes.begin_or_replay_outcome(
+            principal,
+            session,
+            request_id,
+            digest,
+            conn.generation,
+        )? {
+            return match outcome {
+                CachedWriteOutcome::PolicyApplied {
+                    revision,
+                    effective,
+                } => Ok((revision, effective)),
+                CachedWriteOutcome::Error(code) => Err(code),
+                _ => Err(ErrorCode::Unspecified),
+            };
+        }
+        let current_rev = self.policy_store.revision();
+        if expected_revision != current_rev {
+            let _ = self.writes.finish(
+                principal,
+                request_id,
+                CachedWriteOutcome::Error(ErrorCode::Rollback),
+            );
+            return Err(ErrorCode::Rollback);
+        }
+        let Some(next_rev) = current_rev.checked_add(1) else {
+            let _ = self.writes.finish(
+                principal,
+                request_id,
+                CachedWriteOutcome::Error(ErrorCode::InvalidLength),
+            );
+            return Err(ErrorCode::InvalidLength);
+        };
+        match self.backend.apply_policy(next.clone()) {
+            Ok(effective) => {
+                if let Err(err) = self.policy_store.save(next_rev) {
+                    self.writes.mark_unknown(principal, request_id);
+                    return Err(err);
+                }
+                self.preferred_policy = next;
+                self.effective_policy = effective.clone();
+                let _ = self.writes.finish(
+                    principal,
+                    request_id,
+                    CachedWriteOutcome::PolicyApplied {
+                        revision: next_rev,
+                        effective: effective.clone(),
+                    },
+                )?;
+                Ok((next_rev, effective))
+            }
+            Err(err) => {
+                let _ = self
+                    .writes
+                    .finish(principal, request_id, CachedWriteOutcome::Error(err));
+                Err(err)
+            }
+        }
+    }
+
+    pub fn dispatch(
+        &mut self,
+        conn: &mut ConnectionState,
+        principal: [u8; 32],
+        session: SessionId,
+        request_id: u64,
+        command: Command,
+        now: Instant,
+    ) -> Body {
+        if request_id == 0 {
+            return Body::Error(ErrorCode::InvalidFrame as i32);
+        }
+        if let Err(code) = self.backend.authorize_user(principal) {
+            return Body::Error(code as i32);
+        }
+
+        match command {
+            Command::GetSnapshot(()) => {
+                if !self.capabilities.snapshot {
+                    return Body::Error(ErrorCode::Forbidden as i32);
+                }
+                if self.writes.contains_key(principal, request_id) {
+                    return Body::Error(ErrorCode::Replay as i32);
+                }
+                match conn.lookup_or_record_read(request_id, || self.backend.snapshot()) {
+                    Ok(snap) => Body::Snapshot(snap),
+                    Err(code) => Body::Error(code as i32),
+                }
+            }
+            Command::SubscribeTelemetry(hz) => {
+                if !self.capabilities.telemetry {
+                    return Body::Error(ErrorCode::Forbidden as i32);
+                }
+                if !matches!(hz, 1 | 2) {
+                    return Body::Error(ErrorCode::InvalidFrame as i32);
+                }
+                if conn.reads.contains_key(&request_id)
+                    || conn.acks.contains_key(&request_id)
+                    || self.writes.contains_key(principal, request_id)
+                {
+                    return Body::Error(ErrorCode::Replay as i32);
+                }
+                let digest = command_digest(&Command::SubscribeTelemetry(hz));
+                if let Some((prior_digest, prior_body)) = conn.ctrl_cache.get(&request_id) {
+                    return if *prior_digest == digest {
+                        prior_body.clone()
+                    } else {
+                        Body::Error(ErrorCode::Replay as i32)
+                    };
+                }
+                if request_id <= conn.max_evicted_watermark() {
+                    return Body::Error(ErrorCode::Replay as i32);
+                }
+                let body = if conn.sub_request_id.is_some() {
+                    Body::Error(ErrorCode::Busy as i32)
+                } else {
+                    conn.sub_request_id = Some(request_id);
+                    conn.sub_hz = hz;
+                    Body::Success(())
+                };
+                conn.record_ctrl(request_id, digest, body.clone());
+                body
+            }
+            Command::AckTelemetry(seq) => {
+                if !self.capabilities.telemetry {
+                    return Body::Error(ErrorCode::Forbidden as i32);
+                }
+                if seq == 0 {
+                    return Body::Error(ErrorCode::InvalidFrame as i32);
+                }
+                if conn.reads.contains_key(&request_id)
+                    || self.writes.contains_key(principal, request_id)
+                {
+                    return Body::Error(ErrorCode::Replay as i32);
+                }
+                if let Some(&prior_seq) = conn.acks.get(&request_id) {
+                    return if prior_seq == seq {
+                        Body::Success(())
+                    } else {
+                        Body::Error(ErrorCode::Replay as i32)
+                    };
+                }
+                let digest = command_digest(&Command::AckTelemetry(seq));
+                if let Some((prior_digest, prior_body)) = conn.ctrl_cache.get(&request_id) {
+                    return if *prior_digest == digest {
+                        prior_body.clone()
+                    } else {
+                        Body::Error(ErrorCode::Replay as i32)
+                    };
+                }
+                if request_id <= conn.max_evicted_watermark() {
+                    return Body::Error(ErrorCode::Replay as i32);
+                }
+                match &conn.unacked {
+                    Some((expected_seq, _)) if *expected_seq == seq => {
+                        conn.unacked = None;
+                        conn.record_ack(request_id, seq);
+                        Body::Success(())
+                    }
+                    _ => {
+                        let body = Body::Error(ErrorCode::InvalidFrame as i32);
+                        conn.record_ctrl(request_id, digest, body.clone());
+                        body
+                    }
+                }
+            }
+            Command::UnsubscribeTelemetry(()) => {
+                if !self.capabilities.telemetry {
+                    return Body::Error(ErrorCode::Forbidden as i32);
+                }
+                if conn.reads.contains_key(&request_id)
+                    || conn.acks.contains_key(&request_id)
+                    || self.writes.contains_key(principal, request_id)
+                {
+                    return Body::Error(ErrorCode::Replay as i32);
+                }
+                let digest = command_digest(&Command::UnsubscribeTelemetry(()));
+                if let Some((prior_digest, prior_body)) = conn.ctrl_cache.get(&request_id) {
+                    return if *prior_digest == digest {
+                        prior_body.clone()
+                    } else {
+                        Body::Error(ErrorCode::Replay as i32)
+                    };
+                }
+                if request_id <= conn.max_evicted_watermark() {
+                    return Body::Error(ErrorCode::Replay as i32);
+                }
+                conn.unsubscribe();
+                let body = Body::Success(());
+                conn.record_ctrl(request_id, digest, body.clone());
+                body
+            }
+            // Plain v1 SetPolicy lacks a revision field; refuse silent last-writer-wins writes
+            // and record the ID in ctrl_cache so it cannot be reused for another command.
+            Command::SetPolicy(policy) => {
+                if conn.reads.contains_key(&request_id)
+                    || conn.acks.contains_key(&request_id)
+                    || self.writes.contains_key(principal, request_id)
+                {
+                    return Body::Error(ErrorCode::Replay as i32);
+                }
+                let digest = command_digest(&Command::SetPolicy(policy));
+                if let Some((prior_digest, prior_body)) = conn.ctrl_cache.get(&request_id) {
+                    return if *prior_digest == digest {
+                        prior_body.clone()
+                    } else {
+                        Body::Error(ErrorCode::Replay as i32)
+                    };
+                }
+                if request_id <= conn.max_evicted_watermark() {
+                    return Body::Error(ErrorCode::Replay as i32);
+                }
+                let body = Body::Error(ErrorCode::UnsupportedVersion as i32);
+                conn.record_ctrl(request_id, digest, body.clone());
+                body
+            }
+            write_cmd => {
+                if conn.seen_in_any_non_write(request_id) {
+                    return Body::Error(ErrorCode::Replay as i32);
+                }
+                if !self.writes.contains_key(principal, request_id)
+                    && request_id <= conn.max_evicted_watermark()
+                {
+                    return Body::Error(ErrorCode::Replay as i32);
+                }
+                let allowed = match &write_cmd {
+                    Command::CreateRoom(_) | Command::JoinRoom(_) | Command::LeaveRoom(()) => {
+                        self.capabilities.rooms
+                    }
+                    Command::SendFile(_)
+                    | Command::AcceptFile(_)
+                    | Command::DeclineFile(_)
+                    | Command::PauseTransfer(_)
+                    | Command::ResumeTransfer(_)
+                    | Command::CancelTransfer(_) => self.capabilities.files,
+                    Command::RepairNetwork(()) => self.capabilities.repair,
+                    Command::ExportDiagnostics(()) => self.capabilities.diagnostics,
+                    _ => false,
+                };
+                if !allowed {
+                    return Body::Error(ErrorCode::Forbidden as i32);
+                }
+                let digest = command_digest(&write_cmd);
+                match self.writes.begin_or_replay_outcome(
+                    principal,
+                    session,
+                    request_id,
+                    digest,
+                    conn.generation,
+                ) {
+                    Ok(Some((
+                        CachedWriteOutcome::DiagnosticsIssued { grant_token, .. },
+                        same_ctx,
+                    ))) => {
+                        if let Some(tok) = grant_token
+                            && same_ctx
+                            && self.grants.is_live(
+                                &tok,
+                                principal,
+                                session,
+                                FileGrantPurpose::DiagnosticsExport,
+                                now,
+                            )
+                        {
+                            return Body::DiagnosticsGrant(bytes::Bytes::copy_from_slice(&tok));
+                        }
+                        return Body::Error(ErrorCode::Expired as i32);
+                    }
+                    Ok(Some((outcome, same_ctx))) => return outcome.to_body(same_ctx),
+                    Ok(None) => {}
+                    Err(code) => return Body::Error(code as i32),
+                }
+                let outcome = self.execute_write(principal, session, write_cmd, now);
+                match self.writes.finish(principal, request_id, outcome) {
+                    Ok(body) => body,
+                    Err(code) => {
+                        self.writes.mark_unknown(principal, request_id);
+                        Body::Error(code as i32)
+                    }
+                }
+            }
+        }
+    }
+
+    fn execute_write(
+        &mut self,
+        principal: [u8; 32],
+        session: SessionId,
+        cmd: Command,
+        now: Instant,
+    ) -> CachedWriteOutcome {
+        match cmd {
+            Command::CreateRoom(name) => match self.backend.create_room(&name) {
+                Ok(code) if valid_room_code(&code) => CachedWriteOutcome::RoomCode {
+                    live_code: Some(code),
+                },
+                Ok(_) => CachedWriteOutcome::Error(ErrorCode::InvalidFrame),
+                Err(err) => CachedWriteOutcome::Error(err),
+            },
+            Command::JoinRoom(code) => match self.backend.join_room(&code) {
+                Ok(()) => CachedWriteOutcome::Success,
+                Err(err) => CachedWriteOutcome::Error(err),
+            },
+            Command::LeaveRoom(()) => match self.backend.leave_room() {
+                Ok(()) => CachedWriteOutcome::Success,
+                Err(err) => CachedWriteOutcome::Error(err),
+            },
+            Command::SendFile(req) => {
+                let Ok(peer_id): Result<[u8; 32], _> = req.peer_id.as_ref().try_into() else {
+                    return CachedWriteOutcome::Error(ErrorCode::InvalidFrame);
+                };
+                let Ok(token): Result<[u8; GRANT_TOKEN_LEN], _> =
+                    req.source_grant.as_ref().try_into()
+                else {
+                    return CachedWriteOutcome::Error(ErrorCode::InvalidFrame);
+                };
+                let grant = match self.grants.consume(
+                    &token,
+                    principal,
+                    session,
+                    FileGrantPurpose::SendSource,
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(err) => return CachedWriteOutcome::Error(err),
+                };
+                match self.backend.send_file(peer_id, grant) {
+                    Ok(id) if id != 0 => CachedWriteOutcome::TransferId(id),
+                    Ok(_) => CachedWriteOutcome::Error(ErrorCode::Unspecified),
+                    Err(err) => CachedWriteOutcome::Error(err),
+                }
+            }
+            Command::AcceptFile(req) => {
+                let Ok(token): Result<[u8; GRANT_TOKEN_LEN], _> =
+                    req.destination_grant.as_ref().try_into()
+                else {
+                    return CachedWriteOutcome::Error(ErrorCode::InvalidFrame);
+                };
+                let grant = match self.grants.consume(
+                    &token,
+                    principal,
+                    session,
+                    FileGrantPurpose::ReceiveDestination,
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(err) => return CachedWriteOutcome::Error(err),
+                };
+                match self.backend.accept_file(req.transfer_id, grant) {
+                    Ok(()) => CachedWriteOutcome::Success,
+                    Err(err) => CachedWriteOutcome::Error(err),
+                }
+            }
+            Command::DeclineFile(id) => match self.backend.decline_file(id) {
+                Ok(()) => CachedWriteOutcome::Success,
+                Err(err) => CachedWriteOutcome::Error(err),
+            },
+            Command::PauseTransfer(id) => match self.backend.pause_transfer(id) {
+                Ok(()) => CachedWriteOutcome::Success,
+                Err(err) => CachedWriteOutcome::Error(err),
+            },
+            Command::ResumeTransfer(id) => match self.backend.resume_transfer(id) {
+                Ok(()) => CachedWriteOutcome::Success,
+                Err(err) => CachedWriteOutcome::Error(err),
+            },
+            Command::CancelTransfer(id) => match self.backend.cancel_transfer(id) {
+                Ok(()) => CachedWriteOutcome::Success,
+                Err(err) => CachedWriteOutcome::Error(err),
+            },
+            Command::RepairNetwork(()) => match self.backend.repair_network() {
+                Ok(()) => CachedWriteOutcome::Success,
+                Err(err) => CachedWriteOutcome::Error(err),
+            },
+            Command::ExportDiagnostics(()) => {
+                let (dest_path, bytes) = match self
+                    .backend
+                    .export_diagnostics(self.policy_store.revision())
+                {
+                    Ok(out) => out,
+                    Err(err) => return CachedWriteOutcome::Error(err),
+                };
+                let Some(parent) = dest_path.parent() else {
+                    return CachedWriteOutcome::Error(ErrorCode::InvalidFrame);
+                };
+                let Some(fname) = dest_path.file_name().and_then(|n| n.to_str()) else {
+                    return CachedWriteOutcome::Error(ErrorCode::InvalidFrame);
+                };
+                match dest_path.try_exists() {
+                    Ok(false) => {}
+                    _ => return CachedWriteOutcome::Error(ErrorCode::Forbidden),
+                }
+                // Write artifact durably FIRST, then issue grant bound to its FileIdentity.
+                if atomic_write_verified(parent, fname, &bytes).is_err() {
+                    return CachedWriteOutcome::Error(ErrorCode::Unspecified);
+                }
+                match self.grants.issue_existing_diagnostics(
+                    principal,
+                    session,
+                    dest_path.clone(),
+                    Duration::from_secs(300),
+                    now,
+                ) {
+                    Ok(issued) => CachedWriteOutcome::DiagnosticsIssued {
+                        stable_ref: diag_stable_ref(&issued.token),
+                        grant_token: Some(issued.token),
+                    },
+                    Err(err) => {
+                        let _ = fs::remove_file(&dest_path);
+                        CachedWriteOutcome::Error(err)
+                    }
+                }
+            }
+            _ => CachedWriteOutcome::Error(ErrorCode::InvalidFrame),
+        }
+    }
+}
+
+/// Serve one authenticated persistent C7 connection with cancel-safe bounded framing and 1–2 Hz telemetry pushes.
+pub async fn serve_c7_connection<S, B>(
+    mut stream: S,
+    service: Arc<Mutex<C7Service<B>>>,
+    principal: [u8; 32],
+    session: SessionId,
+    generation: u64,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    B: C7Backend,
+{
+    let mut conn = ConnectionState::new(generation);
+    let mut req_buf = BytesMut::with_capacity(1024);
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut current_hz = 1u32;
+
+    loop {
+        let subscribed = conn.subscription_hz();
+        let next_tick = async {
+            if subscribed.is_some() {
+                ticker.tick().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            req = read_c7_request_buffered(&mut stream, &mut req_buf) => {
+                let (req_id, cmd) = match req? {
+                    Some(pair) => pair,
+                    None => return Ok(()),
+                };
+                let body = {
+                    let mut svc = service.lock().await;
+                    svc.dispatch(&mut conn, principal, session, req_id, cmd, Instant::now())
+                };
+                if let Some(hz) = conn.subscription_hz()
+                    && hz != current_hz
+                {
+                    current_hz = hz;
+                    let period = if hz == 2 {
+                        Duration::from_millis(500)
+                    } else {
+                        Duration::from_secs(1)
+                    };
+                    ticker = tokio::time::interval(period);
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                }
+                let encoded = encode_c7_response(req_id, body)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                timeout(C7_IO_TIMEOUT, write_c7_frame(&mut stream, &encoded, MAX_RESPONSE_LEN))
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "C7 response timeout"))??;
+                if let Some((sub_id, push_body)) = conn.drain_pending_telemetry() {
+                    let push = encode_c7_response(sub_id, push_body)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    timeout(C7_IO_TIMEOUT, write_c7_frame(&mut stream, &push, MAX_RESPONSE_LEN))
+                        .await
+                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "C7 telemetry timeout"))??;
+                }
+            }
+            _ = next_tick => {
+                let snap = {
+                    let mut svc = service.lock().await;
+                    if svc.backend.authorize_user(principal).is_err() {
+                        conn.unsubscribe();
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "caller revoked"));
+                    }
+                    svc.backend.snapshot()
+                };
+                if let Some((sub_id, push_body)) = conn.offer_telemetry(snap) {
+                    let push = encode_c7_response(sub_id, push_body)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    timeout(C7_IO_TIMEOUT, write_c7_frame(&mut stream, &push, MAX_RESPONSE_LEN))
+                        .await
+                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "C7 telemetry timeout"))??;
+                }
+            }
+        }
+    }
+}
