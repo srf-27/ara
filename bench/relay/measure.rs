@@ -283,3 +283,112 @@ fn published_forward() {
         );
     }
 }
+
+#[test]
+#[ignore = "release-only full-table RelayEngine diagnostic; not an 8C/10GbE NIC gate"]
+fn relay_engine_full_table() {
+    use ara_proto::PeerId;
+    use ara_relay::allocation::{RelayEngine, RelayEngineConfig, RouteInstall};
+    use std::net::IpAddr;
+
+    if cfg!(debug_assertions) {
+        panic!("use --release");
+    }
+    let alloc_count = 100_000usize;
+    let route_count = 500_000usize;
+    let t0 = Instant::now();
+    let before = rss().expect("RSS unavailable");
+    let mut engine = RelayEngine::new([0x42; 32], RelayEngineConfig::default(), t0).unwrap();
+
+    // Distribute 100,000 allocations across 12,500 source IPs (8/IP = 16 ops/IP),
+    // matching governor's real-clock 16 ops/s/IP burst without bypassing rate limiting.
+    let mut alloc_ids = Vec::with_capacity(alloc_count);
+    let mut addrs = Vec::with_capacity(alloc_count);
+    for i in 0..alloc_count {
+        let ip_idx = i / 8;
+        let ip = IpAddr::from([10, (ip_idx >> 8) as u8, (ip_idx & 0xff) as u8, 1]);
+        let addr = SocketAddr::new(ip, 20_000 + (i % 8) as u16);
+        let peer = PeerId({
+            let mut b = [0u8; 32];
+            b[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            b
+        });
+        let ch = engine.issue_challenge(peer, addr, t0).unwrap();
+        let lease = engine.confirm_allocation(peer, addr, &ch, t0).unwrap();
+        alloc_ids.push(lease.allocation_id);
+        addrs.push(addr);
+    }
+
+    let t_routes = t0 + Duration::from_secs(20);
+    for h in 0..route_count {
+        let src_i = h % alloc_count;
+        let dst_i = (src_i + 1) % alloc_count;
+        let in_h = (h as u64) + 1;
+        let out_h = in_h | (1 << 63);
+        engine
+            .install_route(
+                RouteInstall {
+                    source_allocation: alloc_ids[src_i],
+                    dest_allocation: alloc_ids[dst_i],
+                    incoming_handle: in_h,
+                    incoming_key: key(in_h),
+                    outgoing_handle: out_h,
+                    outgoing_key: key(out_h),
+                    bytes_per_second: NonZeroU32::new(100_000_000).unwrap(),
+                },
+                t_routes,
+            )
+            .unwrap();
+    }
+    let after_load = rss().expect("RSS unavailable");
+    assert_eq!(engine.allocation_count(), alloc_count);
+    assert_eq!(engine.route_count(), route_count);
+
+    // One uniform pass covering all 500,000 routes (min_hits == max_hits == 1).
+    let payload = [0x5a; 1172];
+    let mut frame_buf = [0u8; 1200];
+    let t_fwd = t_routes + Duration::from_secs(1);
+    let fwd_start = Instant::now();
+    for h in 0..route_count {
+        let in_h = (h as u64) + 1;
+        let src_i = h % alloc_count;
+        let dst_i = (src_i + 1) % alloc_count;
+        let hdr = sign_relay(&key(in_h), in_h, 0, &payload);
+        frame_buf[..RelayHeader::LEN].copy_from_slice(&hdr.encode());
+        frame_buf[RelayHeader::LEN..].copy_from_slice(&payload);
+        let dst = engine.forward(addrs[src_i], &mut frame_buf, t_fwd).unwrap();
+        assert_eq!(dst, addrs[dst_i]);
+    }
+    let fwd_elapsed_ns = fwd_start.elapsed().as_nanos();
+
+    // Wait >62.5 ms so governor's real-clock 16 ops/s/IP bucket refills for renewal.
+    std::thread::sleep(Duration::from_millis(100));
+    // Renew sample allocations & routes; verify replay protection survives renewal.
+    let t_renew = t_routes + Duration::from_secs(30);
+    let mut peer0 = [0u8; 32];
+    peer0[..8].copy_from_slice(&0u64.to_be_bytes());
+    engine
+        .renew_allocation(alloc_ids[0], PeerId(peer0), addrs[0], t_renew)
+        .unwrap();
+    let new_route_exp = engine.renew_route(1, t_renew).unwrap();
+    assert!(new_route_exp > t_routes + Duration::from_secs(60));
+    let mut replay = [0u8; 1200];
+    replay[..RelayHeader::LEN].copy_from_slice(&sign_relay(&key(1), 1, 0, &payload).encode());
+    replay[RelayHeader::LEN..].copy_from_slice(&payload);
+    assert_eq!(
+        engine.forward(addrs[0], &mut replay, t_renew),
+        Err(ErrorCode::Replay)
+    );
+    let after_renew = rss().expect("RSS unavailable");
+    let peak = after_load.max(after_renew);
+    let delta_b = peak.saturating_sub(before);
+    let st = engine.stats();
+    assert_eq!(st.forwarded, route_count as u64);
+    assert_eq!(st.rejected_replay, 1);
+    println!(
+        "S2_3A_FULL_TABLE allocations={alloc_count} routes={route_count} forwarded={} fwd_elapsed_ns={fwd_elapsed_ns} rss_before_B={before} rss_loaded_B={after_load} rss_peak_B={peak} delta_B={delta_b} delta_MiB={:.3} state_le_512mib={} nic_gate=NOT_EVALUATED",
+        st.forwarded,
+        delta_b as f64 / 1_048_576.0,
+        delta_b <= 512 * 1024 * 1024
+    );
+}
