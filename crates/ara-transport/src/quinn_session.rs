@@ -1,7 +1,62 @@
-use ara_identity::TlsSession;
+use ara_identity::{DeviceKey, TlsSession};
 use ara_proto::{ErrorCode, Message};
-use rustls::{ProtocolVersion, Side, pki_types::CertificateDer};
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use rustls::{
+    ClientConfig, ProtocolVersion, RootCertStore, ServerConfig, Side, pki_types::CertificateDer,
+    server::WebPkiClientVerifier, version::TLS13,
+};
 use std::{net::SocketAddr, sync::Arc};
+
+/// Build a TLS 1.3 QUIC client config pinned to the peer's exact certificate and ALPN.
+pub fn quinn_client_config(
+    key: &DeviceKey,
+    peer_cert_der: &[u8],
+    alpn: &[u8],
+) -> Result<quinn::ClientConfig, ErrorCode> {
+    let (cert, private_key) = key.tls_identity()?;
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(peer_cert_der.to_vec()))
+        .map_err(|_| ErrorCode::Crypto)?;
+    #[expect(deprecated, reason = "workspace pins rustls to ring")]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS13])
+        .map_err(|_| ErrorCode::Crypto)?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(vec![cert], private_key)
+        .map_err(|_| ErrorCode::Crypto)?;
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    let quic = QuicClientConfig::try_from(tls).map_err(|_| ErrorCode::Crypto)?;
+    Ok(quinn::ClientConfig::new(Arc::new(quic)))
+}
+
+/// Build a TLS 1.3 QUIC server config pinned to the client's exact certificate and ALPN.
+pub fn quinn_server_config(
+    key: &DeviceKey,
+    client_cert_der: &[u8],
+    alpn: &[u8],
+) -> Result<quinn::ServerConfig, ErrorCode> {
+    let (cert, private_key) = key.tls_identity()?;
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(client_cert_der.to_vec()))
+        .map_err(|_| ErrorCode::Crypto)?;
+    #[expect(deprecated, reason = "workspace pins rustls to ring")]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = WebPkiClientVerifier::builder_with_provider(roots.into(), provider.clone())
+        .build()
+        .map_err(|_| ErrorCode::Crypto)?;
+    let mut tls = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS13])
+        .map_err(|_| ErrorCode::Crypto)?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(vec![cert], private_key)
+        .map_err(|_| ErrorCode::Crypto)?;
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    let quic = QuicServerConfig::try_from(tls).map_err(|_| ErrorCode::Crypto)?;
+    Ok(quinn::ServerConfig::with_crypto(Arc::new(quic)))
+}
 
 /// Multi-path peer QUIC endpoint supporting non-loopback or custom UDP sockets and ALPN negotiation.
 pub struct PeerQuinnEndpoint {
@@ -265,7 +320,7 @@ impl TlsSession for QuinnSession {
     }
 }
 
-use ara_identity::{AuthenticatedPeer, BindContext, DeviceKey, SnapshotVerifier};
+use ara_identity::{AuthenticatedPeer, BindContext, SnapshotVerifier};
 use ara_proto::control::{Control, ControlMessage};
 use bytes::Bytes;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

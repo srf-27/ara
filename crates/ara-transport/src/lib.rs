@@ -4,7 +4,8 @@ mod quinn_session;
 pub mod tls_fallback;
 
 pub use quinn_session::{
-    BoundQuinnSession, LoopbackQuinnEndpoint, PeerQuinnEndpoint, QuinnSession,
+    BoundQuinnSession, LoopbackQuinnEndpoint, PeerQuinnEndpoint, QuinnSession, quinn_client_config,
+    quinn_server_config,
 };
 pub use tls_fallback::{
     BoundTbSession, BoundTrSession, TB_APP_INBOUND_LIMIT, TB_PROTOCOL_MAX_STREAMS, TbStream,

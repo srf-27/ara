@@ -1,4 +1,7 @@
-//! Read-only Contract 7 local IPC endpoints.
+//! Contract 7 local IPC endpoints and single-use file/diagnostics grant store.
+
+pub mod grants;
+pub use grants::{FileGrantPurpose, FileGrantStore, IssuedGrant, RedeemedGrant};
 
 mod idle;
 pub use idle::IdleSnapshotState;

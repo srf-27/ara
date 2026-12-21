@@ -1,7 +1,15 @@
 //! Contract 6. TUN-bypassing 1 MiB chunked P2P file transfer engine.
 
+pub mod budget;
 mod chunk_dispatch;
 pub use chunk_dispatch::{ChunkDispatch, DEFAULT_CHUNK_LANES, MAX_CHUNK_LANES};
+pub mod multistream;
+pub use multistream::{
+    AttemptPauseState, ControlSignal, DEFAULT_IDLE_TIMEOUT, LanePreference, MissingChunkMap,
+    MultistreamConfig, MultistreamHandle, MultistreamReceiver, MultistreamSender,
+    MultistreamSource, MultistreamTarget, MultistreamTransport, PROGRESS_REPORT_INTERVAL,
+    ProgressFeedbackValidator, ProgressWatchdog, ReceiveOutcome,
+};
 mod receiver;
 pub use receiver::receive_to_staging;
 mod resumable;
@@ -9,6 +17,7 @@ pub use resumable::{
     BoundFileSender, ResumeSource, ResumeStats, ResumeTarget, receive_bound_resumable,
     receive_resumable, send_resumable,
 };
+pub mod storage;
 
 use ara_core::{PeerSessionHandle, StreamPurpose};
 use ara_proto::{
@@ -137,7 +146,7 @@ pub async fn read_file_frame<R: AsyncRead + Unpin>(
     receive_frame(reader, &mut BytesMut::new()).await
 }
 
-async fn receive_frame<R: AsyncRead + Unpin>(
+pub(crate) async fn receive_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
     pending: &mut BytesMut,
 ) -> Result<Option<FileMessage>, ErrorCode> {

@@ -228,6 +228,10 @@ fn process_user_sid(process: RawHandle) -> io::Result<UserSidBuffer> {
     Ok(buf)
 }
 
+pub(crate) fn current_user_sid_string() -> io::Result<String> {
+    current_user_sid()?.to_sddl_string()
+}
+
 fn current_user_sid() -> io::Result<UserSidBuffer> {
     // SAFETY: GetCurrentProcess returns the current process pseudo-handle.
     process_user_sid(unsafe { GetCurrentProcess() })

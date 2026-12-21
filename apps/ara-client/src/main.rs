@@ -2,6 +2,8 @@ use clap::{Args, Parser, Subcommand};
 use ipnet::Ipv4Net;
 use std::{io, num::NonZeroU32, process::ExitCode};
 
+#[cfg(any(target_os = "linux", windows))]
+mod file_cli;
 #[cfg(target_os = "linux")]
 mod snapshot_service;
 #[cfg(windows)]
@@ -48,6 +50,12 @@ enum Command {
     Tun {
         #[command(subcommand)]
         command: TunCommand,
+    },
+    /// Headless C6 v2 multi-stream persistent file transfer over authenticated QUIC.
+    #[cfg(any(target_os = "linux", windows))]
+    File {
+        #[command(subcommand)]
+        command: Box<file_cli::FileCommand>,
     },
 }
 
@@ -164,6 +172,8 @@ fn main() -> ExitCode {
         Command::Tun {
             command: TunCommand::Observe(args),
         } => observe(args),
+        #[cfg(any(target_os = "linux", windows))]
+        Command::File { command } => file_cli::run(*command),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -53,6 +53,14 @@ impl DeviceKey {
     }
 }
 
+pub fn fill_secure_random(dest: &mut [u8]) -> Result<(), ErrorCode> {
+    #[expect(deprecated, reason = "workspace pins rustls to ring")]
+    rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(dest)
+        .map_err(|_| ErrorCode::Crypto)
+}
+
 fn verifying_key(id: PeerId) -> Result<VerifyingKey, ErrorCode> {
     let key = VerifyingKey::from_bytes(&id.0).map_err(|_| ErrorCode::Unauthenticated)?;
     if key.is_weak() {
