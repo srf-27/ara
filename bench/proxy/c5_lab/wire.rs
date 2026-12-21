@@ -261,6 +261,7 @@ async fn submit_raw(
 #[derive(Clone, Copy, Debug)]
 struct RawDelayBackpressure {
     min_rtt_us: u64,
+    prev_rtt_us: u64,
     rate_bps: f64,
     probed_queue: bool,
     credit_bytes: f64,
@@ -273,6 +274,7 @@ impl Default for RawDelayBackpressure {
     fn default() -> Self {
         Self {
             min_rtt_us: 0,
+            prev_rtt_us: 0,
             // Conservative ramp start; grows geometrically with RTT feedback (no hardcoded BDP/link rate).
             rate_bps: 16_000_000.0,
             probed_queue: false,
@@ -319,39 +321,51 @@ impl RawDelayBackpressure {
         let target_q = (self.min_rtt_us / 8).clamp(4_000, 12_000);
         let target_rtt = self.min_rtt_us.saturating_add(target_q);
         let half_target = self.min_rtt_us.saturating_add(target_q / 2);
+        let severe_rtt = target_rtt.saturating_add(target_q.saturating_mul(2));
         let next = if rtt_us <= half_target {
-            // Fast startup ramp before first queue signal; gentle +5% probing in steady state
-            // so we do not periodically overshoot +25% into netem limit=1000.
-            // Keep the anti-runaway ceiling at 1.25x observed_bps (not 1.05x) so steady-state
-            // timer/TCP jitter (~5%) cannot trap rate_bps below link capacity when queue is empty.
-            let gain = if self.probed_queue { 1.05 } else { 1.25 };
+            // Fast startup ramp before first queue signal; gentle +2.5% probing in steady state
+            // so phase lag over an 80 ms pipe does not trigger growing limit-cycle overshoots.
+            // Keep the anti-runaway ceiling at 1.25x observed_bps without slashing an already-
+            // probed rate during a transient outer pause (such as BBR ProbeRTT).
+            let gain = if self.probed_queue { 1.025 } else { 1.25 };
             let grown = self.rate_bps * gain;
             match observed_bps {
+                Some(obs) if self.probed_queue => grown.min((obs * 1.25).max(self.rate_bps)),
                 Some(obs) => grown.min((obs * 1.25).max(16_000_000.0)),
                 None => grown,
             }
         } else if rtt_us <= target_rtt {
-            let grown = self.rate_bps * 1.015;
+            let grown = self.rate_bps * 1.01;
             match observed_bps {
+                Some(obs) if self.probed_queue => grown.min((obs * 1.25).max(self.rate_bps)),
                 Some(obs) => grown.min((obs * 1.25).max(16_000_000.0)),
                 None => grown,
             }
-        } else {
+        } else if rtt_us <= severe_rtt && rtt_us < self.prev_rtt_us {
+            // Moderate queue is already draining; hold current rate to avoid double-slashing
+            // below link capacity and emptying the pipe.
             self.probed_queue = true;
-            let base = match observed_bps {
-                Some(obs) => self.rate_bps.min(obs.max(4_000_000.0)),
-                None => self.rate_bps,
+            self.rate_bps
+        } else {
+            let use_observed = !self.probed_queue || rtt_us > severe_rtt;
+            self.probed_queue = true;
+            let base = if use_observed {
+                match observed_bps {
+                    Some(obs) => self.rate_bps.min(obs.max(4_000_000.0)),
+                    None => self.rate_bps,
+                }
+            } else {
+                self.rate_bps
             };
             let ratio = target_rtt as f64 / rtt_us as f64;
-            // Mild queue excess (target_q..2*target_q) trims gently so raw mode stays above 85 Mbps
-            // (~87.3 Mbps wire ceiling) while draining; larger excursions keep full proportional pullback.
-            let factor = if rtt_us <= target_rtt.saturating_add(target_q) {
-                ratio.max(0.975)
+            let factor = if rtt_us <= severe_rtt {
+                ratio.max(0.96)
             } else {
                 ratio
             };
             base * factor
         };
+        self.prev_rtt_us = rtt_us;
         self.rate_bps = next.clamp(4_000_000.0, 2_000_000_000.0);
     }
 
@@ -751,20 +765,27 @@ fn raw_delay_backpressure_ramps_and_pulls_back_without_hardcoded_rate() {
     // Updates faster than 100 ms are ignored so RTT noise cannot spike the rate.
     bp.update_rate(80_000, t0 + Duration::from_millis(50));
     assert!((bp.rate_bps - 20_000_000.0).abs() < 1.0);
-    // Buffer zone (85 ms < rtt <= 90 ms) probes gently (+1.5%).
+    // Buffer zone (85 ms < rtt <= 90 ms) probes gently (+1%).
     bp.update_rate(88_000, t0 + Duration::from_millis(100));
-    assert!((bp.rate_bps - 20_300_000.0).abs() < 1.0);
-    // Above target (90 ms) pulls back proportionally by target/rtt.
+    assert!((bp.rate_bps - 20_200_000.0).abs() < 1.0);
+    // Above severe_rtt (110 ms) pulls back proportionally by target/rtt.
     bp.update_rate(120_000, t0 + Duration::from_millis(200));
-    assert!((bp.rate_bps - 20_300_000.0 * (90_000.0 / 120_000.0)).abs() < 1.0);
+    assert!((bp.rate_bps - 20_200_000.0 * (90_000.0 / 120_000.0)).abs() < 1.0);
+    // Draining queue inside severe_rtt (102 ms < 120 ms) holds rate instead of double-slashing.
+    let held = bp.rate_bps;
+    bp.update_rate(102_000, t0 + Duration::from_millis(300));
+    assert!((bp.rate_bps - held).abs() < 1.0);
+    // Rising moderate queue inside severe_rtt (105 ms >= 102 ms) trims gently (floored at 0.96).
+    bp.update_rate(105_000, t0 + Duration::from_millis(400));
+    assert!((bp.rate_bps - held * 0.96).abs() < 1.0);
+    // After observing queuing once, steady-state probing uses gentle +2.5% instead of +25%.
+    let rate_before = bp.rate_bps;
+    bp.update_rate(80_000, t0 + Duration::from_millis(500));
+    assert!((bp.rate_bps - rate_before * 1.025).abs() < 1.0);
     // Per-packet pacing emits a bounded wait on consecutive frames.
-    let t_pace = t0 + Duration::from_millis(210);
+    let t_pace = t0 + Duration::from_millis(510);
     assert!(bp.pace(1_200, 80_000, t_pace).is_none());
     assert!(bp.pace(1_200, 80_000, t_pace).is_some());
-    // After observing queuing once, steady-state probing uses gentle +5% instead of +25%.
-    let rate_before = bp.rate_bps;
-    bp.update_rate(80_000, t0 + Duration::from_millis(300));
-    assert!((bp.rate_bps - rate_before * 1.05).abs() < 1.0);
 }
 
 #[test]
@@ -830,6 +851,33 @@ fn raw_delay_backpressure_does_not_run_away_when_app_limited() {
         "pullback should anchor to observed rate, got {:.2} Mbps",
         bp.rate_bps / 1e6
     );
+}
+
+#[test]
+fn raw_delay_backpressure_ignores_transient_pause_after_probing() {
+    let t0 = Instant::now();
+    let mut bp = RawDelayBackpressure {
+        min_rtt_us: 80_000,
+        prev_rtt_us: 80_000,
+        rate_bps: 96_000_000.0,
+        probed_queue: true,
+        last_adjust: Some(t0),
+        window_bytes: 500_000, // 40 Mbps over 100 ms
+        ..RawDelayBackpressure::default()
+    };
+    // Transient pause with empty queue holds the probed rate instead of slashing to 1.25x obs.
+    bp.update_rate(80_000, t0 + Duration::from_millis(100));
+    assert!((bp.rate_bps - 96_000_000.0).abs() < 1.0);
+
+    // Transient pause with rising moderate queue (98 ms <= severe_rtt 110 ms) trims gently by 0.96.
+    bp.window_bytes = 500_000;
+    bp.update_rate(98_000, t0 + Duration::from_millis(200));
+    assert!((bp.rate_bps - 96_000_000.0 * 0.96).abs() < 1.0);
+
+    // Genuine severe queue (120 ms > 110 ms) anchors down to observed throughput (40 Mbps).
+    bp.window_bytes = 500_000;
+    bp.update_rate(120_000, t0 + Duration::from_millis(300));
+    assert!((bp.rate_bps - 40_000_000.0 * (90_000.0 / 120_000.0)).abs() < 1.0);
 }
 
 #[path = "raw_floor.rs"]

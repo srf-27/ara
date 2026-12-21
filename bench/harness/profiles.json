@@ -80,6 +80,44 @@
         "one_minus_k_pct": 0.1
       },
       "notes": "Gilbert-Elliott correlated burst loss: 40ms one-way per leg (80ms target RTT), ~20% bad-state occupancy on forward leg"
+    },
+    {
+      "id": "loss-5-80ms-100m",
+      "category": "loss",
+      "delay_ms": 40,
+      "target_rtt_ms": 80,
+      "jitter_ms": 5,
+      "loss_pct": 5.0,
+      "rate_mbit": 100,
+      "burst_gemodel": null,
+      "notes": "S2-2 native 5% random loss: 40ms one-way per leg (80ms target RTT), 5ms forward normal jitter, 100 Mbps"
+    },
+    {
+      "id": "loss-25-j5-80ms-100m",
+      "category": "loss",
+      "delay_ms": 40,
+      "target_rtt_ms": 80,
+      "jitter_ms": 5,
+      "loss_pct": 25.0,
+      "rate_mbit": 100,
+      "burst_gemodel": null,
+      "notes": "S2-2 historical 25% / 5ms jitter control: 40ms one-way per leg (80ms target RTT), 25% forward loss, 100 Mbps"
+    },
+    {
+      "id": "burst-gemodel-20-expected",
+      "category": "burst-loss",
+      "delay_ms": 40,
+      "target_rtt_ms": 80,
+      "jitter_ms": 10,
+      "loss_pct": 0.0,
+      "rate_mbit": 100,
+      "burst_gemodel": {
+        "p_pct": 5.0,
+        "r_pct": 20.0,
+        "one_minus_h_pct": 99.6,
+        "one_minus_k_pct": 0.1
+      },
+      "notes": "S2-2 expected-20% Gilbert-Elliott burst loss: p=5%, r=20%, bad=99.6%, good=0.1%, 40ms one-way, 10ms forward jitter, 100 Mbps"
     }
   ]
 }

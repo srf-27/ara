@@ -238,11 +238,26 @@ class SeededQdiscTests(unittest.TestCase):
         self.assertIsNotNone(fwd["burst_gemodel"])
         self.assertEqual((rev["delay_ms"], rev["rate_mbit"], rev["loss_pct"], rev["jitter_ms"],
                           rev["burst_gemodel"]), (40, 100, 0, 0, None))
+        for name, loss, jitter in (("loss-5-80ms-100m", 5.0, 5), ("loss-25-j5-80ms-100m", 25.0, 5)):
+            nf, nr = q.loss_profiles(name)
+            self.assertEqual((nf["delay_ms"], nf["rate_mbit"], nf["loss_pct"], nf["jitter_ms"]),
+                             (40, 100, loss, jitter))
+            self.assertEqual((nr["loss_pct"], nr["jitter_ms"]), (0, 0))
+        bf, br = q.loss_profiles("burst-gemodel-20-expected")
+        self.assertEqual(bf["burst_gemodel"],
+                         {"p_pct": 5.0, "r_pct": 20.0, "one_minus_h_pct": 99.6, "one_minus_k_pct": 0.1})
+        self.assertIsNone(br["burst_gemodel"])
         script = Path(__file__).resolve().parents[1] / "proxy/c5_lab/kernel_veth.py"
         mod = runpy.run_path(str(script))
         parse_cli = mod["parse_cli"]
         self.assertEqual(parse_cli(["kernel_veth.py", "/bin/x", "loss15_split_bbr"]),
                          ("/bin/x", "loss15_split_bbr", None, 36053030))
+        self.assertEqual(parse_cli(["kernel_veth.py", "/bin/x", "loss5_raw_cubic"]),
+                         ("/bin/x", "loss5_raw_cubic", None, 36053030))
+        self.assertEqual(parse_cli(["kernel_veth.py", "/bin/x", "loss25j5_split_cubic"]),
+                         ("/bin/x", "loss25j5_split_cubic", None, 36053030))
+        self.assertEqual(parse_cli(["kernel_veth.py", "/bin/x", "burst20exp_split_bbr"]),
+                         ("/bin/x", "burst20exp_split_bbr", None, 36053030))
         self.assertEqual(parse_cli(["kernel_veth.py", "/bin/x", "burst20_split_bbr", "--seed", "36053031"]),
                          ("/bin/x", "burst20_split_bbr", None, 36053031))
         self.assertEqual(parse_cli(["kernel_veth.py", "/bin/x", "zero_split_bbr", "--trace-pacing-adaptive", "--seed", "36053032"]),

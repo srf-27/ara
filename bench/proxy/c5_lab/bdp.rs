@@ -58,9 +58,14 @@ pub(super) struct DelayWindow {
     min_rtt_us: u64,
     window: u64,
     cap: u64,
+    prev_lost_packets: u64,
+    loss_cooldown_ticks: u8,
+    probed_queue: bool,
 }
 
 impl DelayWindow {
+    const LOSS_COOLDOWN_TICKS: u8 = 10;
+
     pub(super) fn new(cap: u64) -> Self {
         let floor = CHUNK as u64;
         let cap = cap.max(floor);
@@ -68,14 +73,31 @@ impl DelayWindow {
             min_rtt_us: 0,
             window: (8 * CHUNK as u64).min(cap),
             cap,
+            prev_lost_packets: 0,
+            loss_cooldown_ticks: 0,
+            probed_queue: false,
         }
     }
 
     pub(super) fn update(&mut self, cwnd: u64, rtt_us: u64, lost_packets: u64) -> u64 {
         let floor = CHUNK as u64;
-        // When the path observes packet loss, unacked stream bytes stay pinned in send_window
+        // Track only newly reported losses (resetting baseline if cumulative counter regresses).
+        let delta_lost = if lost_packets < self.prev_lost_packets {
+            self.prev_lost_packets = lost_packets;
+            0
+        } else {
+            let d = lost_packets - self.prev_lost_packets;
+            self.prev_lost_packets = lost_packets;
+            d
+        };
+        if delta_lost > 0 {
+            self.loss_cooldown_ticks = Self::LOSS_COOLDOWN_TICKS;
+        } else if self.loss_cooldown_ticks > 0 {
+            self.loss_cooldown_ticks -= 1;
+        }
+        // When the path observes recent packet loss, unacked stream bytes stay pinned in send_window
         // across retransmission RTTs while cwnd tracks only wire in-flight packets.
-        let loss_active = lost_packets > 0;
+        let loss_active = delta_lost > 0 || self.loss_cooldown_ticks > 0;
         let cwnd_ceiling = if loss_active {
             cwnd.saturating_mul(3)
         } else {
@@ -95,18 +117,24 @@ impl DelayWindow {
         let target_q = if loss_active {
             (self.min_rtt_us / 3).clamp(18_000, 32_000)
         } else {
-            (self.min_rtt_us / 8).clamp(4_000, 12_000)
+            (self.min_rtt_us / 16).clamp(3_000, 6_000)
         };
         let target_rtt = self.min_rtt_us.saturating_add(target_q);
         let half_target = self.min_rtt_us.saturating_add(target_q / 2);
         let next = if rtt_us <= half_target {
-            self.window
-                .saturating_add((self.window / 4).max(floor))
-                .min(cwnd_ceiling)
+            let step = if self.probed_queue && !loss_active {
+                (self.window / 16).max(2 * floor)
+            } else {
+                (self.window / 4).max(floor)
+            };
+            self.window.saturating_add(step).min(cwnd_ceiling)
         } else if rtt_us <= target_rtt {
-            self.window.saturating_add(4 * floor).min(cwnd_ceiling)
+            let add = if loss_active { 4 * floor } else { 2 * floor };
+            self.window.saturating_add(add).min(cwnd_ceiling)
         } else {
-            ((u128::from(self.window) * u128::from(target_rtt)) / u128::from(rtt_us)) as u64
+            self.probed_queue = true;
+            (((u128::from(self.window) * u128::from(target_rtt)) / u128::from(rtt_us)) as u64)
+                .min(cwnd_ceiling)
         };
         self.window = next.clamp(floor, self.cap);
         self.window
@@ -1601,22 +1629,48 @@ fn delay_window_ramps_without_hardcoded_bdp_and_pulls_back_on_queue_growth() {
         cur = next;
     }
     assert!((1_000_000..=4_000_000).contains(&cur));
-    // Clean buffer zone (85 ms < rtt <= 90 ms) grows additively by 4*CHUNK.
-    let add = w.update(2_000_000, 88_000, 0);
+    // Clean buffer zone (82.5 ms < rtt <= 85 ms) grows additively by 2*CHUNK.
+    let add = w.update(2_000_000, 84_000, 0);
     assert_eq!(
         add,
-        (cur + 4 * CHUNK as u64).min(2_000_000 + 4 * CHUNK as u64)
+        (cur + 2 * CHUNK as u64).min(2_000_000 + 4 * CHUNK as u64)
     );
-    // Clean queueing delay above target (90 ms) pulls back proportionally by target/rtt.
+    // Clean queueing delay above target (85 ms) pulls back proportionally by target/rtt.
     let reduced = w.update(2_000_000, 120_000, 0);
-    assert_eq!(reduced, ((u128::from(add) * 90_000) / 120_000) as u64);
-    // Active loss widens jitter headroom (target_q = min_rtt/3 = 26.666 ms -> 106.666 ms) and 3*cwnd ceiling.
+    assert_eq!(
+        reduced,
+        (((u128::from(add) * 85_000) / 120_000) as u64).min(2_000_000 + 4 * CHUNK as u64)
+    );
+    // Active newly-reported loss widens jitter headroom (target_q = min_rtt/3 = 26.666 ms -> 106.666 ms) and 3*cwnd ceiling.
     let loss_grow = w.update(1_000_000, 100_000, 5);
     assert_eq!(
         loss_grow,
         (reduced + 4 * CHUNK as u64).min(3_000_000 + 4 * CHUNK as u64)
     );
+    // After the clean cooldown expires with no new losses, return to the clean target_q
+    // and keep steady-state growth capped at +1/16 (min 2*CHUNK) instead of +1/4.
+    for _ in 0..DelayWindow::LOSS_COOLDOWN_TICKS {
+        w.update(1_000_000, 80_000, 5);
+    }
+    let clean_again = w.update(1_000_000, 80_000, 5);
+    assert!(clean_again <= 1_000_000 + 4 * CHUNK as u64);
+    let clean_probe = w.update(2_000_000, 80_000, 5);
+    assert_eq!(
+        clean_probe,
+        clean_again + (clean_again / 16).max(2 * CHUNK as u64)
+    );
+    // Counter reset rebuilds baseline without falsely triggering loss mode.
+    w.update(2_000_000, 80_000, 2);
+    assert_eq!(w.prev_lost_packets, 2);
+    assert_eq!(w.loss_cooldown_ticks, 0);
+    // Active loss restores fast +1/4 recovery even after probing the queue.
+    let before_loss = w.window;
+    let loss_probe = w.update(2_000_000, 80_000, 3);
+    assert_eq!(
+        loss_probe,
+        before_loss + (before_loss / 4).max(CHUNK as u64)
+    );
     // Never drops below CHUNK even under extreme RTT spikes.
-    let floor = w.update(2_000_000, 10_000_000_000, 5);
+    let floor = w.update(2_000_000, 10_000_000_000, 3);
     assert_eq!(floor, CHUNK as u64);
 }
