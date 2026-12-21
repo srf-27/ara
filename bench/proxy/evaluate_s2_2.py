@@ -393,7 +393,8 @@ def evaluate_lines(lines: list[str]) -> dict[str, Any]:
                 for label, raw_arm, split_arm in PAIR_SPECS:
                     r_entry = parsed.get((seed, 1, prof, raw_arm))
                     s_entry = parsed.get((seed, 1, prof, split_arm))
-                    pair_row = _compare_pair(label, seed, 1, prof, floor_bps, zero_ok, zero_failed, r_entry, s_entry, fails, invalids)
+                    pair_floor = floor_bps if split_arm == "split_bbr" else 0
+                    pair_row = _compare_pair(label, seed, 1, prof, pair_floor, zero_ok, zero_failed, r_entry, s_entry, fails, invalids)
                     pairs_out.append(pair_row)
         # Check exact run_order permutation and rotation across seeds for every profile.
         for prof in NATIVE_PROFILES:
@@ -441,7 +442,8 @@ def evaluate_lines(lines: list[str]) -> dict[str, Any]:
                     for label, raw_arm, split_arm in PAIR_SPECS:
                         r_entry = parsed.get((seed, group, prof, raw_arm))
                         s_entry = parsed.get((seed, group, prof, split_arm))
-                        pairs_out.append(_compare_pair(label, seed, group, prof, floor_bps, zero_ok, zero_failed, r_entry, s_entry, fails, invalids))
+                        pair_floor = floor_bps if split_arm == "split_bbr" else 0
+                        pairs_out.append(_compare_pair(label, seed, group, prof, pair_floor, zero_ok, zero_failed, r_entry, s_entry, fails, invalids))
             for prof in SW_PROFILES:
                 order_sigs = []
                 for seed in SW_SEEDS:

@@ -469,6 +469,55 @@ class EvaluateS22Tests(unittest.TestCase):
             self.assertEqual(invalids, [])
             self.assertTrue(any(f"dir {bad_dir}: unexpected tc_drop=1" in f for f in fails))
 
+    def test_high_loss_floor_applies_to_split_bbr_only_cubic_strictly_faster(self) -> None:
+        # Realistic RFC 9438 / Mathis CUBIC throughput (~0.33 Mbps vs ~0.18 Mbps) passes high-loss pairs.
+        meta, rows = make_native_dataset()
+        for r in rows:
+            if r["profile"] in ("loss15", "loss25j5", "loss25", "burst20", "burst20exp"):
+                if r["arm"] == "raw_cubic":
+                    wb = 337_500  # 0.18 Mbps over 15 s
+                elif r["arm"] == "split_cubic":
+                    wb = 620_000  # ~0.33 Mbps over 15 s
+                else:
+                    continue
+                ticks = make_ticks(wb)
+                r["ticks"] = ticks
+                r["final_submitted"] = ticks[-1][3]
+                r["final_verified"] = ticks[-1][3]
+        res = run(meta, rows)
+        self.assertEqual(res["status"], "REVIEW_REQUIRED")
+        self.assertEqual(res["exit_code"], 0)
+        rc_sc = [p for p in res["pairs"] if p["pair"] == "matched_rc_sc" and p["profile"] != "loss5"]
+        self.assertTrue(rc_sc)
+        for p in rc_sc:
+            self.assertEqual(p["floor_bps"], 0)
+            self.assertEqual(p["minimum"], "N/A")
+            self.assertEqual(p["strictly_faster"], "PASS")
+            self.assertEqual(p["decision"], "PASS")
+
+        # Tied or slower split_cubic vs raw_cubic on loss15 still fails.
+        for bad_wb in (337_500, 337_499):
+            meta, rows = make_native_dataset()
+            rc = next(r for r in rows if r["seed"] == 36053030 and r["profile"] == "loss15" and r["arm"] == "raw_cubic")
+            sc = next(r for r in rows if r["seed"] == 36053030 and r["profile"] == "loss15" and r["arm"] == "split_cubic")
+            t_rc = make_ticks(337_500)
+            t_sc = make_ticks(bad_wb)
+            rc["ticks"], rc["final_submitted"], rc["final_verified"] = t_rc, t_rc[-1][3], t_rc[-1][3]
+            sc["ticks"], sc["final_submitted"], sc["final_verified"] = t_sc, t_sc[-1][3], t_sc[-1][3]
+            res = run(meta, rows)
+            self.assertEqual(res["status"], "FAIL")
+            self.assertTrue(any("not strictly faster" in f for f in res["fails"]))
+
+        # split_bbr 1 byte below 40 Mbps (loss15) or 20 Mbps (loss25) still fails.
+        for prof, wb in (("loss15", 74_999_999), ("loss25", 37_499_999)):
+            meta, rows = make_native_dataset()
+            sb = next(r for r in rows if r["seed"] == 36053030 and r["profile"] == prof and r["arm"] == "split_bbr")
+            t_sb = make_ticks(wb)
+            sb["ticks"], sb["final_submitted"], sb["final_verified"] = t_sb, t_sb[-1][3], t_sb[-1][3]
+            res = run(meta, rows)
+            self.assertEqual(res["status"], "FAIL")
+            self.assertTrue(any("split below floor" in f for f in res["fails"]))
+
 
 if __name__ == "__main__":
     unittest.main()
