@@ -56,7 +56,7 @@ def make_dataset(
             "max_dest_pending_bytes": 64 * 1024,
             "max_batch_attempts": 64,
         }
-        if mode == "slow10":
+        if mode in ev.SLOW_MODES:
             rec.update(
                 {
                     "slow_target_pct": 10,
@@ -109,7 +109,7 @@ class EvaluateS23ATests(unittest.TestCase):
         res = run(meta, arms, sec)
         self.assertEqual(res["status"], "REVIEW_REQUIRED")
         self.assertEqual(res["exit_code"], 0)
-        self.assertEqual(res["summary"]["arms_seen"], 8)
+        self.assertEqual(res["summary"]["arms_seen"], 12)
         self.assertEqual(res["summary"]["security_seen"], 7)
 
     def test_vm_or_missing_hw_counters_returns_blocked_not_pass(self) -> None:
@@ -144,8 +144,25 @@ class EvaluateS23ATests(unittest.TestCase):
         arms[0]["route_max_hits"] = 302
         self.assertEqual(run(meta, arms, sec)["status"], "FAIL")
 
+        # Cross-check route_hits * routes against injected_frames.
         meta, arms, sec = make_dataset()
-        arms[2]["injected_frames"] = 215_999_999  # 64B below 432x traversal
+        arms[0]["route_min_hits"] = 1
+        arms[0]["route_max_hits"] = 2
+        res = run(meta, arms, sec)
+        self.assertEqual(res["status"], "FAIL")
+        self.assertTrue(any("inconsistent with injected_frames" in f for f in res["fails"]))
+
+        # Renewals must meet full window / TTL floor (not merely > 0).
+        meta, arms, sec = make_dataset()
+        arms[0]["alloc_renewals"] = 1
+        self.assertEqual(run(meta, arms, sec)["status"], "FAIL")
+
+        meta, arms, sec = make_dataset()
+        arms[0]["route_renewals"] = 1
+        self.assertEqual(run(meta, arms, sec)["status"], "FAIL")
+
+        meta, arms, sec = make_dataset()
+        arms[6]["injected_frames"] = 215_999_999  # 64B below 432x traversal
         self.assertEqual(run(meta, arms, sec)["status"], "FAIL")
 
     def test_slow10_quota_recovery_and_hops2_conservation(self) -> None:
@@ -154,11 +171,32 @@ class EvaluateS23ATests(unittest.TestCase):
         slow["slow_delivered_frames"] = int(slow["slow_injected_frames"]) // 2 + 1  # type: ignore[arg-type]
         self.assertEqual(run(meta, arms, sec)["status"], "FAIL")
 
+        # slow_injected_frames must match 10% of injected_frames.
+        meta, arms, sec = make_dataset()
+        slow = next(a for a in arms if a["hops"] == 1 and a["frame_bytes"] == 1200 and a["mode"] == "slow10")
+        slow["slow_injected_frames"] = 10
+        slow["slow_delivered_frames"] = 5
+        slow["slow_queued_or_dropped"] = 5
+        res = run(meta, arms, sec)
+        self.assertEqual(res["status"], "FAIL")
+        self.assertTrue(any("not 10%" in f for f in res["fails"]))
+
         meta, arms, sec = make_dataset()
         hop2 = next(a for a in arms if a["hops"] == 2 and a["frame_bytes"] == 1200 and a["mode"] == "healthy")
         hop2["nodes"] = [
             {"rx_frames": 150_000_000, "tx_frames": 140_000_000},
             {"rx_frames": 140_000_001, "tx_frames": 140_000_001},  # fabricated packet
+        ]
+        res = run(meta, arms, sec)
+        self.assertEqual(res["status"], "FAIL")
+        self.assertTrue(any("conservation violation" in f for f in res["fails"]))
+
+        # hops=2 slow10 must verify healthy + slow <= r2_tx.
+        meta, arms, sec = make_dataset()
+        hop2_slow = next(a for a in arms if a["hops"] == 2 and a["frame_bytes"] == 1200 and a["mode"] == "slow10_both")
+        hop2_slow["nodes"] = [
+            {"rx_frames": 150_000_000, "tx_frames": 145_000_000},
+            {"rx_frames": 145_000_000, "tx_frames": 140_000_000},
         ]
         res = run(meta, arms, sec)
         self.assertEqual(res["status"], "FAIL")
@@ -173,6 +211,16 @@ class EvaluateS23ATests(unittest.TestCase):
         sec[-1]["delivered"] = 1
         self.assertEqual(run(meta, arms, sec)["status"], "FAIL")
 
+        # FAIL > INVALID even when rejected == 0 alongside delivered == 1.
+        meta, arms, sec = make_dataset()
+        sec[-1]["delivered"] = 1
+        sec[-1]["rejected"] = 0
+        res = run(meta, arms, sec)
+        self.assertEqual(res["status"], "FAIL")
+        self.assertEqual(res["exit_code"], 1)
+        self.assertTrue(res["invalids"])
+        self.assertTrue(any("delivered=1" in f for f in res["fails"]))
+
         meta, arms, sec = make_dataset()
         extra = dict(arms[0])
         extra["arm_id"] = "extra-cell"
@@ -185,6 +233,23 @@ class EvaluateS23ATests(unittest.TestCase):
         dup = json.dumps(meta)[:-1] + ', "cpus": 8}'
         res = ev.evaluate_lines([dup] + [json.dumps(a) for a in arms] + [json.dumps(s) for s in sec])
         self.assertEqual(res["status"], "INVALID")
+
+        # Reject NaN/Infinity, bool/float integers, and missing meta/cells.
+        meta, arms, sec = make_dataset()
+        nan_line = json.dumps(arms[0]).replace('"allocations": 100000', '"allocations": NaN')
+        self.assertEqual(
+            ev.evaluate_lines([json.dumps(meta), nan_line] + [json.dumps(a) for a in arms[1:]] + [json.dumps(s) for s in sec])["status"],
+            "INVALID",
+        )
+        meta, arms, sec = make_dataset()
+        arms[0]["allocations"] = True
+        self.assertEqual(run(meta, arms, sec)["status"], "INVALID")
+        meta, arms, sec = make_dataset()
+        arms[0]["warmup_ns"] = 30_000_000_000.0
+        self.assertEqual(run(meta, arms, sec)["status"], "INVALID")
+        meta, arms, sec = make_dataset()
+        self.assertEqual(ev.evaluate_lines([json.dumps(a) for a in arms] + [json.dumps(s) for s in sec])["status"], "INVALID")
+        self.assertEqual(run(meta, arms[:-1], sec)["status"], "INVALID")
 
 
 if __name__ == "__main__":
