@@ -346,6 +346,31 @@ async fn raw_tls() -> (
 }
 
 #[tokio::test]
+async fn c1_bind_preface_matches_wire_and_stops_before_http() {
+    let message = SessionBind {
+        context: (0..129u8).collect::<Vec<_>>().into(),
+        confirmation: vec![0xab; 16].into(),
+    };
+    let mut expected = vec![0, 0, 0, 0x99, 0x0a, 0x96, 1, 0x0a, 0x81, 1];
+    expected.extend(0..129u8);
+    expected.extend([0x12, 0x10]);
+    expected.extend([0xab; 16]);
+    let mut out = Vec::new();
+    send(&mut out, message.clone()).await.unwrap();
+    assert_eq!(out, expected);
+    for end in 0..expected.len() {
+        assert_eq!(
+            receive(&mut &expected[..end]).await,
+            Err(ErrorCode::InvalidFrame)
+        );
+    }
+    expected.extend_from_slice(b"GET /");
+    let mut reader = expected.as_slice();
+    assert_eq!(receive(&mut reader).await, Ok(message));
+    assert_eq!(reader, b"GET /");
+}
+
+#[tokio::test]
 async fn replay_on_another_tls_exporter_and_malformed_prefaces_fail() {
     let (first, pending) = raw_tls().await;
     let prior = key(CLIENT)

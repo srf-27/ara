@@ -133,7 +133,7 @@ fn control_and_file_bounds() {
     );
 }
 
-fn check_ipc_frame(encoded: &[u8], golden: &str) {
+fn check_prefixed_frame(encoded: &[u8], golden: &str) {
     let expected: Vec<_> = golden
         .as_bytes()
         .chunks_exact(2)
@@ -142,6 +142,37 @@ fn check_ipc_frame(encoded: &[u8], golden: &str) {
     assert_eq!(golden.len(), expected.len() * 2);
     assert_eq!(&expected[..4], &(encoded.len() as u32).to_be_bytes());
     assert_eq!(&expected[4..], encoded);
+}
+
+#[test]
+fn control_variants_keep_their_wire_tags_and_full_width() {
+    for (body, golden) in [
+        (Control::Probe(u64::MAX), "0000000b10ffffffffffffffffff01"),
+        (Control::ProbeAck(150), "00000003189601"),
+        (
+            Control::ProbeAck(u64::MAX),
+            "0000000b18ffffffffffffffffff01",
+        ),
+        (Control::Close(ErrorCode::NotFound as i32), "00000002200b"),
+    ] {
+        let frame = ControlMessage {
+            body: Some(body.clone()),
+        }
+        .encode_to_vec();
+        check_prefixed_frame(&frame, golden);
+        for end in 0..frame.len() {
+            assert!(ControlMessage::decode_frame(Bytes::copy_from_slice(&frame[..end])).is_err());
+        }
+        assert_eq!(ControlMessage::decode_frame(frame.into()), Ok(body));
+    }
+    assert_eq!(
+        ControlMessage::decode_frame(Bytes::from_static(&[0x20, 12])),
+        Err(ErrorCode::InvalidFrame)
+    );
+}
+
+fn check_ipc_frame(encoded: &[u8], golden: &str) {
+    check_prefixed_frame(encoded, golden);
     for end in 0..encoded.len() {
         assert!(Envelope::decode_request(&encoded[..end]).is_err());
         assert!(Envelope::decode_response(&encoded[..end]).is_err());
