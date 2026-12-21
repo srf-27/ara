@@ -364,10 +364,15 @@ dependencies = [
 name = "ara-desktop-cpui"
 version = "0.1.0"
 dependencies = [
+ "ara-client",
+ "ara-proto",
+ "bytes",
  "clap",
  "cpui",
+ "prost",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

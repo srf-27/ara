@@ -110,6 +110,76 @@ impl FileGrantStore {
         self.entries.len()
     }
 
+    /// Read-only check verifying a grant token is still present, unexpired, and bound to
+    /// `user_id_hash`, `session_id`, and `expected_purpose`.
+    pub fn is_live(
+        &self,
+        token: &[u8; GRANT_TOKEN_LEN],
+        user_id_hash: [u8; 32],
+        session_id: SessionId,
+        expected_purpose: FileGrantPurpose,
+        now: Instant,
+    ) -> bool {
+        self.entries.get(token).is_some_and(|entry| {
+            now < entry.expires_at
+                && entry.user_id_hash == user_id_hash
+                && entry.session_id == session_id
+                && entry.purpose == expected_purpose
+        })
+    }
+
+    /// Issue a `DiagnosticsExport` grant for an already-written regular non-symlink artifact,
+    /// pinning its parent directory and live `FileIdentity`.
+    pub fn issue_existing_diagnostics(
+        &mut self,
+        user_id_hash: [u8; 32],
+        session_id: SessionId,
+        path: PathBuf,
+        ttl: Duration,
+        now: Instant,
+    ) -> Result<IssuedGrant, ErrorCode> {
+        self.prune_expired(now);
+        if self.entries.len() >= self.max_entries {
+            return Err(ErrorCode::Busy);
+        }
+        let parent = path.parent().ok_or(ErrorCode::InvalidFrame)?;
+        let dir_identity_hash = hash_dir_identity(parent).map_err(|_| ErrorCode::NotFound)?;
+        let sym_meta = fs::symlink_metadata(&path).map_err(|_| ErrorCode::NotFound)?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            return Err(ErrorCode::Forbidden);
+        }
+        let file = fs::File::open(&path).map_err(|_| ErrorCode::NotFound)?;
+        let meta = file.metadata().map_err(|_| ErrorCode::Unspecified)?;
+        if !meta.is_file() {
+            return Err(ErrorCode::Forbidden);
+        }
+        let captured_id = file_identity(&file).map_err(|_| ErrorCode::Unspecified)?;
+
+        let mut token = [0u8; GRANT_TOKEN_LEN];
+        fill_secure_random(&mut token)?;
+        if self.entries.contains_key(&token) {
+            return Err(ErrorCode::Busy);
+        }
+        let expires_at = now.checked_add(ttl).ok_or(ErrorCode::InvalidFrame)?;
+        self.entries.insert(
+            token,
+            GrantEntry {
+                user_id_hash,
+                session_id,
+                purpose: FileGrantPurpose::DiagnosticsExport,
+                path,
+                file_identity: Some(captured_id),
+                dir_identity_hash,
+                expires_at,
+            },
+        );
+        Ok(IssuedGrant {
+            token,
+            user_id_hash,
+            expires_at,
+        })
+    }
+
     fn prune_expired(&mut self, now: Instant) {
         self.entries.retain(|_, entry| entry.expires_at > now);
     }
@@ -200,6 +270,10 @@ impl FileGrantStore {
             return Err(ErrorCode::Forbidden);
         }
         if let Some(expected_id) = entry.file_identity {
+            let sym_meta = fs::symlink_metadata(&entry.path).map_err(|_| ErrorCode::NotFound)?;
+            if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+                return Err(ErrorCode::Forbidden);
+            }
             let file = fs::File::open(&entry.path).map_err(|_| ErrorCode::NotFound)?;
             let current_id = file_identity(&file).map_err(|_| ErrorCode::Unspecified)?;
             if current_id != expected_id {
