@@ -4,6 +4,7 @@ mod direct_quinn;
 mod file_quinn;
 pub mod fragment;
 pub mod path_probe;
+pub mod session_v2;
 
 use ara_proto::{ErrorCode, IpPacket, PathId, PeerId, SessionId};
 use ara_transport::{ReliableStream, TransportKind};
