@@ -2,7 +2,9 @@ use ara_identity::{ReplayWindow, sign_relay};
 use ara_proto::{ErrorCode, PeerId, RelayHeader};
 use ara_relay::{
     MAX_FRAME,
-    allocation::{ALLOCATION_TTL, ROUTE_TTL, RelayEngine, RelayEngineConfig, RouteInstall},
+    allocation::{
+        ALLOCATION_TTL, ROUTE_TTL, RelayEngine, RelayEngineConfig, RouteInstall, RouteKeyRotation,
+    },
     egress::{
         DEFAULT_BATCH_MAX_ATTEMPTS, DEFAULT_DEST_QUEUE_BYTES, DEFAULT_DEST_QUEUE_PACKETS,
         DEFAULT_GLOBAL_PENDING_BYTES, EgressScheduler,
@@ -451,4 +453,164 @@ fn relay_engine_atomic_dual_budget_per_stage_stats_and_revocation() {
     assert_eq!(st.rejected_not_found, 2);
     assert_eq!(st.rejected_forbidden, 1);
     assert_eq!(st.rejected_unauthenticated, 1);
+}
+
+#[test]
+fn auth_expiry_key_rotation_and_generation_checked_egress() {
+    let t0 = Instant::now();
+    let mut engine = RelayEngine::new([0x66; 32], RelayEngineConfig::default(), t0).unwrap();
+    let peer_a = PeerId([0xa1; 32]);
+    let peer_b = PeerId([0xb2; 32]);
+    let addr_a = SocketAddr::from(([198, 51, 100, 1], 45001));
+    let addr_b = SocketAddr::from(([198, 51, 100, 2], 45002));
+    let auth_a = t0 + Duration::from_secs(30);
+    let auth_b = t0 + Duration::from_secs(45);
+
+    let ca = engine.issue_challenge(peer_a, addr_a, t0).unwrap();
+    let aa = engine
+        .confirm_allocation_with_expiry(peer_a, addr_a, &ca, Some(auth_a), t0)
+        .unwrap();
+    assert_eq!(aa.expires_at, auth_a);
+    let gen_a = engine.allocation_generation(aa.allocation_id).unwrap();
+    assert!(!engine.revoke_allocation_generation(aa.allocation_id, gen_a + 99));
+    assert_eq!(engine.allocation_count(), 1);
+
+    let cb = engine.issue_challenge(peer_b, addr_b, t0).unwrap();
+    let ab = engine
+        .confirm_allocation_with_expiry(peer_b, addr_b, &cb, Some(auth_b), t0)
+        .unwrap();
+
+    // Renewal without a newer auth expiry cannot extend past the prior auth expiry.
+    let renewed_a = engine
+        .renew_allocation_with_expiry(
+            aa.allocation_id,
+            peer_a,
+            addr_a,
+            None,
+            t0 + Duration::from_secs(5),
+        )
+        .unwrap();
+    assert_eq!(renewed_a, auth_a);
+
+    let route_auth = t0 + Duration::from_secs(20);
+    let r1 = engine
+        .install_route_with_expiry(
+            RouteInstall {
+                source_allocation: aa.allocation_id,
+                dest_allocation: ab.allocation_id,
+                incoming_handle: 10,
+                incoming_key: [1; 32],
+                outgoing_handle: 11,
+                outgoing_key: [2; 32],
+                bytes_per_second: NonZeroU32::new(2_000).unwrap(),
+            },
+            Some(route_auth),
+            t0,
+        )
+        .unwrap();
+    assert_eq!(r1.expires_at, route_auth);
+    let gen1 = engine.route_generation(10).unwrap();
+
+    // Forward 1 packet (1000 B); remaining route credit is 1000 B.
+    let mut pkt = build_frame(&[1; 32], 10, 0, &[0xaa; 972]);
+    let (dst, h, g) = engine.forward_with_meta(addr_a, &mut pkt, t0).unwrap();
+    assert_eq!((dst, h, g), (addr_b, 10, gen1));
+
+    // Reject reusing old key during rotation.
+    assert_eq!(
+        engine.rotate_route_keys(
+            RouteKeyRotation {
+                old_incoming_handle: 10,
+                new_incoming_handle: 20,
+                new_incoming_key: [1; 32],
+                new_outgoing_handle: 21,
+                new_outgoing_key: [4; 32],
+            },
+            None,
+            t0
+        ),
+        Err(ErrorCode::InvalidFrame)
+    );
+
+    // Valid key rotation retires handle 10 immediately, starts counter 0 on handle 21,
+    // and carries over the remaining 1000 B budget (anti-reset).
+    let r2 = engine
+        .rotate_route_keys(
+            RouteKeyRotation {
+                old_incoming_handle: 10,
+                new_incoming_handle: 20,
+                new_incoming_key: [3; 32],
+                new_outgoing_handle: 21,
+                new_outgoing_key: [4; 32],
+            },
+            None,
+            t0,
+        )
+        .unwrap();
+    assert_eq!(r2.expires_at, route_auth);
+    let gen2 = engine.route_generation(20).unwrap();
+    assert!(gen2 > gen1);
+    assert!(!engine.is_route_live(10, gen1, t0));
+    assert!(engine.is_route_live(20, gen2, t0));
+
+    let mut old_pkt = build_frame(&[1; 32], 10, 1, b"stale");
+    assert_eq!(
+        engine.forward(addr_a, &mut old_pkt, t0),
+        Err(ErrorCode::NotFound)
+    );
+    let mut over_budget = build_frame(&[3; 32], 20, 0, &[0xbb; 1172]);
+    assert_eq!(
+        engine.forward(addr_a, &mut over_budget, t0),
+        Err(ErrorCode::Busy)
+    );
+    let mut rotated_ok = build_frame(&[3; 32], 20, 1, &[0xcc; 972]);
+    assert_eq!(engine.forward(addr_a, &mut rotated_ok, t0), Ok(addr_b));
+    let out_hdr = RelayHeader::decode(&rotated_ok[..RelayHeader::LEN]).unwrap();
+    assert_eq!((out_hdr.route_handle, out_hdr.counter), (21, 0));
+
+    // Stale-generation revoke must NOT delete the rotated route.
+    assert!(!engine.revoke_route_generation(20, gen1));
+    assert!(engine.is_route_live(20, gen2, t0));
+
+    // Rotate on expired route MUST fail rather than resurrecting it before sweep runs.
+    assert_eq!(
+        engine.rotate_route_keys(
+            RouteKeyRotation {
+                old_incoming_handle: 20,
+                new_incoming_handle: 30,
+                new_incoming_key: [5; 32],
+                new_outgoing_handle: 31,
+                new_outgoing_key: [6; 32],
+            },
+            None,
+            route_auth
+        ),
+        Err(ErrorCode::Expired)
+    );
+
+    // Egress dequeue re-validates generation and prioritizes revocation over expiry.
+    let mut sched = EgressScheduler::with_default_budgets();
+    sched
+        .enqueue_tagged_at(addr_b, addr_b, (10, gen1), Bytes::from_static(b"old"), t0)
+        .unwrap();
+    sched
+        .enqueue_tagged_at(addr_b, addr_b, (20, gen2), Bytes::from_static(b"new"), t0)
+        .unwrap();
+    let mut sent = Vec::new();
+    let stats = sched.flush_batch_validated(
+        8,
+        Duration::from_millis(50),
+        t0 + Duration::from_millis(25), // past 20 ms expiry: old MUST count as revoked first!
+        |(h, g)| engine.is_route_live(h, g, t0),
+        |_t, _nh, b| {
+            sent.push(b.to_vec());
+            Ok(())
+        },
+    );
+    assert_eq!(stats.revoked_packets, 1);
+    assert_eq!(stats.expired_packets, 1);
+    assert_eq!(stats.sent_packets, 0);
+    assert!(sent.is_empty());
+    assert_eq!(sched.counters().dropped_revoked, 1);
+    assert_eq!(sched.counters().dropped_expired, 1);
 }
