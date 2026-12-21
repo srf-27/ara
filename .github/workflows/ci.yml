@@ -82,6 +82,9 @@ jobs:
       - name: Test workspace (x86_64-unknown-linux-gnu)
         run: cargo +1.95.0 test --workspace --target x86_64-unknown-linux-gnu --locked
 
+      - name: Smoke-test native CPUI desktop offscreen rendering
+        run: target/x86_64-unknown-linux-gnu/debug/ara-desktop-cpui --offscreen-smoke
+
       - name: Exercise Linux C7 CLI, service and desktop in private namespaces
         run: |
           cargo +1.95.0 test --locked --target x86_64-unknown-linux-gnu -p ara-client \
@@ -215,9 +218,13 @@ jobs:
         shell: pwsh
         run: python -B bench/harness/check_workspace.py target/debug
 
-      - name: Test ara-client, ara-desktop & ara-platform
+      - name: Test ara-client, ara-desktop, ara-desktop-cpui & ara-platform
         shell: pwsh
-        run: cargo +1.95.0 test -p ara-client -p ara-desktop -p ara-platform --locked
+        run: cargo +1.95.0 test -p ara-client -p ara-desktop -p ara-desktop-cpui -p ara-platform --locked
+
+      - name: Smoke-test native CPUI desktop offscreen rendering (Windows)
+        shell: pwsh
+        run: target/debug/ara-desktop-cpui.exe --offscreen-smoke
 
       - name: Run weak-network harness regression tests (Windows)
         shell: pwsh
