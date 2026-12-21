@@ -27,6 +27,8 @@ cargo +1.95.0 test --workspace --locked
 - **Desktop HMR development** (against `http://localhost:1420`): run `pnpm --dir apps/ara-desktop dev` and build `ara-desktop` with `cargo +1.95.0 run -p ara-desktop --no-default-features --locked`.
 
 ## Offline CI checks
+After a native debug build, run `python -B bench/harness/check_workspace.py target/debug` (adjust the directory for a custom target or target triple). Linux and Windows CI check the locked build dependency tree, hash all five binaries and run the four CLI help paths. Desktop window checks and service readiness are separate.
+
 The Linux job checks the benchmark harness, mixed-workload reports and control-plane safeguards without starting a live network or cluster. See [`bench/harness/README.md`](bench/harness/README.md) for topology and RTT calibration.
 
 ```bash
