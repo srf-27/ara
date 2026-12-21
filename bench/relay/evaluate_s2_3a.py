@@ -21,11 +21,18 @@ from pathlib import Path
 from typing import Any
 
 REQUIRED_ARMS = tuple(
-    (hops, frame_bytes, mode)
-    for hops in (1, 2)
+    arm
     for frame_bytes in (1200, 64)
-    for mode in ("healthy", "slow10")
+    for arm in (
+        (1, frame_bytes, "healthy"),
+        (1, frame_bytes, "slow10"),
+        (2, frame_bytes, "healthy"),
+        (2, frame_bytes, "slow10_r1"),
+        (2, frame_bytes, "slow10_r2"),
+        (2, frame_bytes, "slow10_both"),
+    )
 )
+SLOW_MODES = ("slow10", "slow10_r1", "slow10_r2", "slow10_both")
 SECURITY_CLASSES = (
     "unverified",
     "revoked",
@@ -115,16 +122,28 @@ def _check_arm(
 
     rmin = rec.get("route_min_hits")
     rmax = rec.get("route_max_hits")
+    routes = rec.get("routes") if _is_nonneg_int(rec.get("routes")) else None
+    allocs = rec.get("allocations") if _is_nonneg_int(rec.get("allocations")) else None
+    inj = rec.get("injected_frames") if _is_nonneg_int(rec.get("injected_frames")) else None
+    deliv = rec.get("healthy_delivered_frames") if _is_nonneg_int(rec.get("healthy_delivered_frames")) else None
+
     if _is_nonneg_int(rmin) and _is_nonneg_int(rmax):
         if rmin < 1:
             fails.append(f"arm {aid}: route_min_hits={rmin} < 1 (incomplete route coverage)")
         if rmax < rmin or rmax - rmin > 1:
             fails.append(f"arm {aid}: uneven route rotation min={rmin} max={rmax}")
+        if routes is not None and routes > 0 and inj is not None:
+            if routes * rmin > inj or inj > routes * rmax:
+                fails.append(f"arm {aid}: route hits [{rmin}, {rmax}] * {routes} inconsistent with injected_frames={inj}")
 
-    if _is_nonneg_int(rec.get("alloc_renewals")) and rec["alloc_renewals"] == 0:
-        fails.append(f"arm {aid}: alloc_renewals == 0 across >=180 s window")
-    if _is_nonneg_int(rec.get("route_renewals")) and rec["route_renewals"] == 0:
-        fails.append(f"arm {aid}: route_renewals == 0 across >=180 s window")
+    if window_ns is not None and allocs is not None and _is_nonneg_int(rec.get("alloc_renewals")):
+        min_alloc_ren = allocs * (window_ns // (120 * NS_PER_SEC))
+        if rec["alloc_renewals"] == 0 or rec["alloc_renewals"] < min_alloc_ren:
+            fails.append(f"arm {aid}: alloc_renewals={rec['alloc_renewals']} < required {max(1, min_alloc_ren)}")
+    if window_ns is not None and routes is not None and _is_nonneg_int(rec.get("route_renewals")):
+        min_route_ren = routes * (window_ns // (60 * NS_PER_SEC))
+        if rec["route_renewals"] == 0 or rec["route_renewals"] < min_route_ren:
+            fails.append(f"arm {aid}: route_renewals={rec['route_renewals']} < required {max(1, min_route_ren)}")
 
     if _is_nonneg_int(rec.get("state_peak_bytes")) and rec["state_peak_bytes"] > STATE_MAX_BYTES:
         fails.append(f"arm {aid}: state_peak_bytes={rec['state_peak_bytes']} > {STATE_MAX_BYTES}")
@@ -137,8 +156,6 @@ def _check_arm(
     if _is_nonneg_int(rec.get("max_batch_attempts")) and rec["max_batch_attempts"] > BATCH_MAX_ATTEMPTS:
         fails.append(f"arm {aid}: max_batch_attempts={rec['max_batch_attempts']} > {BATCH_MAX_ATTEMPTS}")
 
-    inj = rec.get("injected_frames") if _is_nonneg_int(rec.get("injected_frames")) else None
-    deliv = rec.get("healthy_delivered_frames") if _is_nonneg_int(rec.get("healthy_delivered_frames")) else None
     if window_ns is not None and inj is not None and deliv is not None:
         if deliv > inj:
             fails.append(f"arm {aid}: healthy_delivered_frames={deliv} > injected_frames={inj}")
@@ -157,7 +174,8 @@ def _check_arm(
             if deliv * NS_PER_SEC < 1_000_000 * window_ns:
                 fails.append(f"arm {aid}: 64B healthy delivery below 1.0 Mpps")
 
-    if mode == "slow10":
+    s_del_valid: int | None = None
+    if mode in SLOW_MODES:
         for k in ("slow_target_pct", "slow_route_pct", "slow_inject_pct"):
             v = rec.get(k)
             if not _is_nonneg_int(v):
@@ -170,6 +188,9 @@ def _check_arm(
         if not _is_pos_int(s_inj) or not _is_nonneg_int(s_del) or not _is_nonneg_int(s_qd):
             invalids.append(f"arm {aid}: missing/invalid slow_injected/delivered/queued_or_dropped")
         else:
+            s_del_valid = s_del
+            if inj is not None and abs(s_inj * 10 - inj) > 10:
+                fails.append(f"arm {aid}: slow_injected_frames={s_inj} is not 10% of injected_frames={inj}")
             if s_del * 2 > s_inj:
                 fails.append(f"arm {aid}: slow_delivered_frames={s_del} exceeds half of slow_injected={s_inj}")
             if s_qd == 0:
@@ -196,8 +217,9 @@ def _check_arm(
             if ok_nodes and inj is not None and deliv is not None:
                 r1_rx, r1_tx = nodes[0]["rx_frames"], nodes[0]["tx_frames"]
                 r2_rx, r2_tx = nodes[1]["rx_frames"], nodes[1]["tx_frames"]
-                if r1_rx > inj or r1_tx > r1_rx or r2_rx > r1_tx or r2_tx > r2_rx or deliv > r2_tx:
-                    fails.append(f"arm {aid}: hops=2 conservation violation r1=({r1_rx},{r1_tx}) r2=({r2_rx},{r2_tx}) inj={inj} deliv={deliv}")
+                total_deliv = deliv + (s_del_valid or 0)
+                if r1_rx > inj or r1_tx > r1_rx or r2_rx > r1_tx or r2_tx > r2_rx or total_deliv > r2_tx:
+                    fails.append(f"arm {aid}: hops=2 conservation violation r1=({r1_rx},{r1_tx}) r2=({r2_rx},{r2_tx}) inj={inj} total_deliv={total_deliv}")
 
     if hw_counters:
         mac_c = rec.get("mac_cycles")
@@ -215,11 +237,13 @@ def _check_security(rec: dict[str, Any], fails: list[str], invalids: list[str]) 
     cls = rec.get("security_class")
     delivered = rec.get("delivered")
     rejected = rec.get("rejected")
-    if not _is_nonneg_int(delivered) or not _is_pos_int(rejected):
-        invalids.append(f"security {cls!r}: invalid delivered/rejected")
-        return
-    if delivered != 0:
+    # Always inspect delivered and challenge amplification before reporting invalid counts (FAIL > INVALID).
+    if not _is_nonneg_int(delivered):
+        invalids.append(f"security {cls!r}: invalid delivered={delivered!r}")
+    elif delivered != 0:
         fails.append(f"security {cls}: delivered={delivered} != 0")
+    if not _is_pos_int(rejected):
+        invalids.append(f"security {cls!r}: invalid rejected={rejected!r}")
     if cls == "unverified":
         ch_max = rec.get("challenge_max_bytes")
         req_min = rec.get("challenge_min_request_bytes")
