@@ -11,20 +11,26 @@ use crate::{DeviceKey, verifying_key};
 
 const DOMAIN: &[u8] = b"Ara-Network-Snapshot-v1\0";
 
-fn signable(payload: &[u8]) -> Result<Vec<u8>, ErrorCode> {
-    if payload.is_empty() || payload.len() > SignedSnapshot::MAX_PAYLOAD {
+fn check_length(len: usize) -> Result<(), ErrorCode> {
+    if len == 0 || len > SignedSnapshot::MAX_PAYLOAD {
         return Err(ErrorCode::InvalidLength);
     }
-    Ok([DOMAIN, payload].concat())
+    Ok(())
 }
 
 impl DeviceKey {
     /// The control authority must use a separate key from any device.
     pub fn sign_snapshot(&self, snapshot: &NetworkSnapshot) -> Result<SignedSnapshot, ErrorCode> {
-        let payload = Bytes::from(snapshot.encode_to_vec());
-        let signature = self.0.sign(&signable(&payload)?);
+        let len = snapshot.encoded_len();
+        check_length(len)?;
+        let mut input = Vec::with_capacity(DOMAIN.len() + len);
+        input.extend_from_slice(DOMAIN);
+        snapshot
+            .encode(&mut input)
+            .map_err(|_| ErrorCode::InvalidLength)?;
+        let signature = self.0.sign(&input);
         Ok(SignedSnapshot {
-            payload,
+            payload: Bytes::from(input).slice(DOMAIN.len()..),
             signature: Bytes::copy_from_slice(&signature.to_bytes()),
         })
     }
@@ -61,8 +67,9 @@ impl SnapshotVerifier {
     ) -> Result<&NetworkSnapshot, ErrorCode> {
         let signature =
             Signature::from_slice(&signed.signature).map_err(|_| ErrorCode::InvalidLength)?;
+        check_length(signed.payload.len())?;
         self.authority
-            .verify_strict(&signable(&signed.payload)?, &signature)
+            .verify_strict(&[DOMAIN, signed.payload.as_ref()].concat(), &signature)
             .map_err(|_| ErrorCode::Unauthenticated)?;
         let snapshot =
             NetworkSnapshot::decode(signed.payload.clone()).map_err(|_| ErrorCode::InvalidFrame)?;
