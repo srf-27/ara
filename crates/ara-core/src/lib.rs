@@ -4,6 +4,7 @@ mod direct_quinn;
 mod file_quinn;
 pub mod fragment;
 pub mod path_probe;
+pub mod redundancy;
 pub mod scheduler;
 pub mod session_v2;
 
