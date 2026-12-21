@@ -24,6 +24,7 @@
 
 pub mod api;
 pub(crate) mod floor;
+pub mod idempotency;
 pub mod model;
 pub mod pg;
 #[cfg(target_os = "linux")]

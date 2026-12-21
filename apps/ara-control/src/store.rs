@@ -10,6 +10,10 @@ use ara_proto::{ErrorCode, PeerId};
 use ipnet::IpNet;
 
 use crate::{
+    idempotency::{
+        IdempotencyKey, IdempotentContext, IdempotentOutcome, MAX_IDEMPOTENCY_ENTRIES,
+        StoredIdempotency, encode_json_bounded, opt_str_bytes, opt_u64_bytes,
+    },
     model::{
         AclRuleDto, BootstrapDirectoryConfig, CandidateEndpoint, CandidateLeaseDto, ControlError,
         CreateRoomRequest, CreateRoomResponse, DEFAULT_OFFLINE_GRACE_SECS,
@@ -19,8 +23,9 @@ use crate::{
         PublishedSnapshot, RedactedRoomCode, RegisterDeviceResponse, RelayDirectoryEntry,
         RelayInterconnectPolicy, SnapshotEnvelopeDto, SnapshotMemberInput, UpsertCandidatesRequest,
         allocate_virtual_ip, compute_device_token, compute_room_code_mac, default_room_subnet,
-        format_virtual_ip, i64_from_u64, mint_and_verify_snapshot, parse_peer_id, random_bytes,
-        validate_peer_public_key, validate_snapshot_windows, validate_subnet, verify_device_token,
+        format_virtual_ip, i64_from_u64, mint_and_verify_snapshot, parse_network_id, parse_peer_id,
+        random_bytes, validate_peer_public_key, validate_snapshot_windows, validate_subnet,
+        verify_device_token,
     },
     pg::PgStore,
 };
@@ -62,6 +67,41 @@ impl Store {
         }
     }
 
+    pub async fn register_device_idempotent(
+        &self,
+        peer_id: PeerId,
+        display_name: &str,
+        presented_token: Option<&[u8]>,
+        authority_id: PeerId,
+        hmac_secret: &[u8; 32],
+        now: u64,
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<RegisterDeviceResponse>, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.register_device_idempotent(
+                peer_id,
+                display_name,
+                presented_token,
+                authority_id,
+                hmac_secret,
+                now,
+                idem_key,
+            ),
+            Self::Postgres(pg) => {
+                pg.register_device_idempotent(
+                    peer_id,
+                    display_name,
+                    presented_token,
+                    authority_id,
+                    hmac_secret,
+                    now,
+                    idem_key,
+                )
+                .await
+            }
+        }
+    }
+
     pub async fn register_device(
         &self,
         peer_id: PeerId,
@@ -71,27 +111,18 @@ impl Store {
         hmac_secret: &[u8; 32],
         now: u64,
     ) -> Result<RegisterDeviceResponse, ControlError> {
-        match self {
-            Self::Memory(mem) => mem.register_device(
+        Ok(self
+            .register_device_idempotent(
                 peer_id,
                 display_name,
                 presented_token,
                 authority_id,
                 hmac_secret,
                 now,
-            ),
-            Self::Postgres(pg) => {
-                pg.register_device(
-                    peer_id,
-                    display_name,
-                    presented_token,
-                    authority_id,
-                    hmac_secret,
-                    now,
-                )
-                .await
-            }
-        }
+                None,
+            )
+            .await?
+            .value)
     }
 
     pub async fn authenticate_device(
@@ -109,6 +140,26 @@ impl Store {
         }
     }
 
+    pub async fn create_room_idempotent(
+        &self,
+        owner: PeerId,
+        req: CreateRoomRequest,
+        authority_key: &DeviceKey,
+        hmac_secret: &[u8; 32],
+        now: u64,
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<CreateRoomResponse>, ControlError> {
+        match self {
+            Self::Memory(mem) => {
+                mem.create_room_idempotent(owner, req, authority_key, hmac_secret, now, idem_key)
+            }
+            Self::Postgres(pg) => {
+                pg.create_room_idempotent(owner, req, authority_key, hmac_secret, now, idem_key)
+                    .await
+            }
+        }
+    }
+
     pub async fn create_room(
         &self,
         owner: PeerId,
@@ -117,10 +168,27 @@ impl Store {
         hmac_secret: &[u8; 32],
         now: u64,
     ) -> Result<CreateRoomResponse, ControlError> {
+        Ok(self
+            .create_room_idempotent(owner, req, authority_key, hmac_secret, now, None)
+            .await?
+            .value)
+    }
+
+    pub async fn join_room_idempotent(
+        &self,
+        peer: PeerId,
+        code: &RedactedRoomCode,
+        authority_key: &DeviceKey,
+        hmac_secret: &[u8; 32],
+        now: u64,
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<JoinRoomResponse>, ControlError> {
         match self {
-            Self::Memory(mem) => mem.create_room(owner, req, authority_key, hmac_secret, now),
+            Self::Memory(mem) => {
+                mem.join_room_idempotent(peer, code, authority_key, hmac_secret, now, idem_key)
+            }
             Self::Postgres(pg) => {
-                pg.create_room(owner, req, authority_key, hmac_secret, now)
+                pg.join_room_idempotent(peer, code, authority_key, hmac_secret, now, idem_key)
                     .await
             }
         }
@@ -134,11 +202,40 @@ impl Store {
         hmac_secret: &[u8; 32],
         now: u64,
     ) -> Result<JoinRoomResponse, ControlError> {
+        Ok(self
+            .join_room_idempotent(peer, code, authority_key, hmac_secret, now, None)
+            .await?
+            .value)
+    }
+
+    pub async fn publish_snapshot_envelope_idempotent(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: PublishSnapshotRequest,
+        authority_key: &DeviceKey,
+        now: u64,
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<SnapshotEnvelopeDto>, ControlError> {
         match self {
-            Self::Memory(mem) => mem.join_room(peer, code, authority_key, hmac_secret, now),
+            Self::Memory(mem) => mem.publish_snapshot_envelope_idempotent(
+                caller,
+                network_id,
+                req,
+                authority_key,
+                now,
+                idem_key,
+            ),
             Self::Postgres(pg) => {
-                pg.join_room(peer, code, authority_key, hmac_secret, now)
-                    .await
+                pg.publish_snapshot_envelope_idempotent(
+                    caller,
+                    network_id,
+                    req,
+                    authority_key,
+                    now,
+                    idem_key,
+                )
+                .await
             }
         }
     }
@@ -176,6 +273,25 @@ impl Store {
         }
     }
 
+    pub async fn set_acl_rule_idempotent(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        rule: AclRuleDto,
+        now: u64,
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<()>, ControlError> {
+        match self {
+            Self::Memory(mem) => {
+                mem.set_acl_rule_idempotent(caller, network_id, rule, now, idem_key)
+            }
+            Self::Postgres(pg) => {
+                pg.set_acl_rule_idempotent(caller, network_id, rule, now, idem_key)
+                    .await
+            }
+        }
+    }
+
     pub async fn set_acl_rule(
         &self,
         caller: PeerId,
@@ -183,10 +299,10 @@ impl Store {
         rule: AclRuleDto,
         now: u64,
     ) -> Result<(), ControlError> {
-        match self {
-            Self::Memory(mem) => mem.set_acl_rule(caller, network_id, rule, now),
-            Self::Postgres(pg) => pg.set_acl_rule(caller, network_id, rule, now).await,
-        }
+        Ok(self
+            .set_acl_rule_idempotent(caller, network_id, rule, now, None)
+            .await?
+            .value)
     }
 
     pub async fn list_acl_rules(
@@ -197,6 +313,38 @@ impl Store {
         match self {
             Self::Memory(mem) => mem.list_acl_rules(caller, network_id),
             Self::Postgres(pg) => pg.list_acl_rules(caller, network_id).await,
+        }
+    }
+
+    pub async fn set_file_grant_envelope_idempotent(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: FileGrantRequest,
+        authority_key: &DeviceKey,
+        now: u64,
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<SnapshotEnvelopeDto>, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.set_file_grant_envelope_idempotent(
+                caller,
+                network_id,
+                req,
+                authority_key,
+                now,
+                idem_key,
+            ),
+            Self::Postgres(pg) => {
+                pg.set_file_grant_envelope_idempotent(
+                    caller,
+                    network_id,
+                    req,
+                    authority_key,
+                    now,
+                    idem_key,
+                )
+                .await
+            }
         }
     }
 
@@ -213,6 +361,38 @@ impl Store {
             Self::Postgres(pg) => {
                 pg.set_file_grant(caller, network_id, req, authority_key, now)
                     .await
+            }
+        }
+    }
+
+    pub async fn revoke_member_envelope_idempotent(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        target: PeerId,
+        authority_key: &DeviceKey,
+        now: u64,
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<SnapshotEnvelopeDto>, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.revoke_member_envelope_idempotent(
+                caller,
+                network_id,
+                target,
+                authority_key,
+                now,
+                idem_key,
+            ),
+            Self::Postgres(pg) => {
+                pg.revoke_member_envelope_idempotent(
+                    caller,
+                    network_id,
+                    target,
+                    authority_key,
+                    now,
+                    idem_key,
+                )
+                .await
             }
         }
     }
@@ -234,6 +414,25 @@ impl Store {
         }
     }
 
+    pub async fn upsert_candidates_idempotent(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: UpsertCandidatesRequest,
+        now: u64,
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<CandidateLeaseDto>, ControlError> {
+        match self {
+            Self::Memory(mem) => {
+                mem.upsert_candidates_idempotent(caller, network_id, req, now, idem_key)
+            }
+            Self::Postgres(pg) => {
+                pg.upsert_candidates_idempotent(caller, network_id, req, now, idem_key)
+                    .await
+            }
+        }
+    }
+
     pub async fn upsert_candidates(
         &self,
         caller: PeerId,
@@ -241,10 +440,10 @@ impl Store {
         req: UpsertCandidatesRequest,
         now: u64,
     ) -> Result<CandidateLeaseDto, ControlError> {
-        match self {
-            Self::Memory(mem) => mem.upsert_candidates(caller, network_id, req, now),
-            Self::Postgres(pg) => pg.upsert_candidates(caller, network_id, req, now).await,
-        }
+        Ok(self
+            .upsert_candidates_idempotent(caller, network_id, req, now, None)
+            .await?
+            .value)
     }
 
     pub async fn list_candidates(
@@ -334,6 +533,53 @@ struct MemInner {
     // Retired relay keys cannot be recycled as client identities.
     reserved_relay_ids: HashSet<PeerId>,
     interconnects: BTreeMap<(String, String), RelayInterconnectPolicy>,
+    idempotency: HashMap<(PeerId, String), StoredIdempotency>,
+}
+
+fn check_mem_idem(
+    map: &HashMap<(PeerId, String), StoredIdempotency>,
+    operator: PeerId,
+    ctx: &IdempotentContext<'_>,
+) -> Result<Option<StoredIdempotency>, ControlError> {
+    let key = (operator, ctx.key.as_str().to_owned());
+    if let Some(existing) = map.get(&key) {
+        existing.verify_match(ctx)?;
+        return Ok(Some(existing.clone()));
+    }
+    if map.len() >= MAX_IDEMPOTENCY_ENTRIES {
+        return Err(ControlError::busy(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "idempotency table full",
+        ));
+    }
+    Ok(None)
+}
+
+fn save_mem_idem(
+    map: &mut HashMap<(PeerId, String), StoredIdempotency>,
+    operator: PeerId,
+    ctx: &IdempotentContext<'_>,
+    status: u16,
+    body: Vec<u8>,
+) -> Result<(), ControlError> {
+    let key = (operator, ctx.key.as_str().to_owned());
+    if map.len() >= MAX_IDEMPOTENCY_ENTRIES && !map.contains_key(&key) {
+        return Err(ControlError::busy(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "idempotency table full",
+        ));
+    }
+    map.insert(
+        key,
+        StoredIdempotency {
+            operation: ctx.operation.to_owned(),
+            scope_key: ctx.scope_key.to_owned(),
+            request_digest: ctx.digest,
+            response_status: status,
+            response_body: body,
+        },
+    );
+    Ok(())
 }
 
 struct DeviceRow {
@@ -529,7 +775,7 @@ impl MemStore {
         Ok(())
     }
 
-    pub fn register_device(
+    pub fn register_device_idempotent(
         &self,
         peer_id: PeerId,
         display_name: &str,
@@ -537,10 +783,15 @@ impl MemStore {
         authority_id: PeerId,
         hmac_secret: &[u8; 32],
         now: u64,
-    ) -> Result<RegisterDeviceResponse, ControlError> {
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<RegisterDeviceResponse>, ControlError> {
         validate_peer_public_key(peer_id, authority_id)?;
         let display_name = validate_display_name(display_name)?.to_owned();
         i64_from_u64(now)?;
+        let scope = hex::encode(peer_id.0);
+        let ctx = idem_key.map(|k| {
+            IdempotentContext::new(k, "register_device", &scope, &[display_name.as_bytes()])
+        });
 
         let mut guard = self.lock();
         if guard.reserved_relay_ids.contains(&peer_id) {
@@ -548,7 +799,7 @@ impl MemStore {
                 "relay node peer_id cannot be registered as a client device",
             ));
         }
-        if let Some(existing) = guard.devices.get_mut(&peer_id) {
+        if let Some(existing) = guard.devices.get(&peer_id) {
             if existing.revoked_at_unix_secs.is_some() {
                 return Err(ControlError::forbidden("device identity is revoked"));
             }
@@ -558,18 +809,59 @@ impl MemStore {
                 ));
             };
             verify_device_token(hmac_secret, peer_id, &existing.credential_nonce, tag)?;
-            existing.display_name = display_name;
-            let token = compute_device_token(hmac_secret, peer_id, &existing.credential_nonce);
-            return Ok(RegisterDeviceResponse {
-                peer_id: hex::encode(peer_id.0),
+            let nonce = existing.credential_nonce;
+            let reg_at = existing.registered_at_unix_secs;
+            if let Some(ref c) = ctx
+                && let Some(stored) = check_mem_idem(&guard.idempotency, peer_id, c)?
+            {
+                let mut resp: RegisterDeviceResponse = stored.decode_json()?;
+                resp.auth_token = hex::encode(compute_device_token(hmac_secret, peer_id, &nonce));
+                return Ok(IdempotentOutcome::replayed(resp));
+            }
+            let token = compute_device_token(hmac_secret, peer_id, &nonce);
+            let resp = RegisterDeviceResponse {
+                peer_id: scope.clone(),
                 auth_token: hex::encode(token),
                 authority_peer_id: hex::encode(authority_id.0),
-                registered_at_unix_secs: existing.registered_at_unix_secs,
-            });
+                registered_at_unix_secs: reg_at,
+            };
+            if let Some(ref c) = ctx {
+                let mut stored_resp = resp.clone();
+                stored_resp.auth_token.clear();
+                let body = encode_json_bounded(&stored_resp)?;
+                save_mem_idem(&mut guard.idempotency, peer_id, c, 201, body)?;
+            }
+            guard
+                .devices
+                .get_mut(&peer_id)
+                .expect("checked above")
+                .display_name = display_name;
+            return Ok(IdempotentOutcome::fresh(resp));
         }
 
+        if let Some(ref c) = ctx
+            && check_mem_idem(&guard.idempotency, peer_id, c)?.is_some()
+        {
+            return Err(ControlError::new(
+                ErrorCode::Replay,
+                axum::http::StatusCode::CONFLICT,
+                "idempotency key already bound to missing device",
+            ));
+        }
         let nonce = random_bytes::<16>()?;
         let token = compute_device_token(hmac_secret, peer_id, &nonce);
+        let resp = RegisterDeviceResponse {
+            peer_id: scope.clone(),
+            auth_token: hex::encode(token),
+            authority_peer_id: hex::encode(authority_id.0),
+            registered_at_unix_secs: now,
+        };
+        if let Some(ref c) = ctx {
+            let mut stored_resp = resp.clone();
+            stored_resp.auth_token.clear();
+            let body = encode_json_bounded(&stored_resp)?;
+            save_mem_idem(&mut guard.idempotency, peer_id, c, 201, body)?;
+        }
         guard.devices.insert(
             peer_id,
             DeviceRow {
@@ -579,12 +871,29 @@ impl MemStore {
                 revoked_at_unix_secs: None,
             },
         );
-        Ok(RegisterDeviceResponse {
-            peer_id: hex::encode(peer_id.0),
-            auth_token: hex::encode(token),
-            authority_peer_id: hex::encode(authority_id.0),
-            registered_at_unix_secs: now,
-        })
+        Ok(IdempotentOutcome::fresh(resp))
+    }
+
+    pub fn register_device(
+        &self,
+        peer_id: PeerId,
+        display_name: &str,
+        presented_token: Option<&[u8]>,
+        authority_id: PeerId,
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<RegisterDeviceResponse, ControlError> {
+        Ok(self
+            .register_device_idempotent(
+                peer_id,
+                display_name,
+                presented_token,
+                authority_id,
+                hmac_secret,
+                now,
+                None,
+            )?
+            .value)
     }
 
     pub fn authenticate_device(
@@ -604,14 +913,15 @@ impl MemStore {
         verify_device_token(hmac_secret, peer_id, &row.credential_nonce, presented_token)
     }
 
-    pub fn create_room(
+    pub fn create_room_idempotent(
         &self,
         owner: PeerId,
         req: CreateRoomRequest,
         authority_key: &DeviceKey,
         hmac_secret: &[u8; 32],
         now: u64,
-    ) -> Result<CreateRoomResponse, ControlError> {
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<CreateRoomResponse>, ControlError> {
         let room_name = validate_room_name(&req.room_name)?.to_owned();
         let ttl_secs = req.snapshot_ttl_secs.unwrap_or(DEFAULT_SNAPSHOT_TTL_SECS);
         let grace_secs = req.offline_grace_secs.unwrap_or(DEFAULT_OFFLINE_GRACE_SECS);
@@ -621,7 +931,6 @@ impl MemStore {
             .unwrap_or(DEFAULT_ROOM_CODE_TTL_SECS)
             .clamp(30, 86_400);
 
-        let network_id = random_bytes::<16>()?;
         let subnet = match &req.subnet_cidr {
             Some(raw) => {
                 let parsed = IpNet::from_str(raw.trim()).map_err(|_| {
@@ -629,8 +938,21 @@ impl MemStore {
                 })?;
                 validate_subnet(parsed)?
             }
-            None => default_room_subnet(&network_id),
+            None => default_room_subnet(&[0u8; 16]),
         };
+        let has_explicit_subnet = req.subnet_cidr.is_some();
+        let ctx = idem_key.map(|k| {
+            let sub_b = opt_str_bytes(req.subnet_cidr.as_deref());
+            let ttl_b = opt_u64_bytes(req.snapshot_ttl_secs);
+            let grace_b = opt_u64_bytes(req.offline_grace_secs);
+            let cttl_b = opt_u64_bytes(req.room_code_ttl_secs);
+            IdempotentContext::new(
+                k,
+                "create_room",
+                "",
+                &[room_name.as_bytes(), sub_b, &ttl_b, &grace_b, &cttl_b],
+            )
+        });
 
         let mut guard = self.lock();
         if guard
@@ -640,6 +962,18 @@ impl MemStore {
         {
             return Err(ControlError::forbidden("owner device is not active"));
         }
+        if let Some(ref c) = ctx
+            && let Some(stored) = check_mem_idem(&guard.idempotency, owner, c)?
+        {
+            return Ok(IdempotentOutcome::replayed(stored.decode_json()?));
+        }
+
+        let network_id = random_bytes::<16>()?;
+        let subnet = if has_explicit_subnet {
+            subnet
+        } else {
+            default_room_subnet(&network_id)
+        };
 
         let mut found_code = None;
         for _ in 0..MAX_ROOM_CODE_ATTEMPTS {
@@ -680,6 +1014,27 @@ impl MemStore {
             }],
         )?;
 
+        let code_expires = now.checked_add(code_ttl).ok_or_else(|| {
+            ControlError::bad_request(ErrorCode::InvalidFrame, "timestamp overflow")
+        })?;
+        i64_from_u64(code_expires)?;
+        let resp = CreateRoomResponse {
+            network_id: hex::encode(network_id),
+            room_name: room_name.clone(),
+            room_code: code.expose_once().to_owned(),
+            room_code_expires_at_unix_secs: code_expires,
+            subnet_cidr: subnet.to_string(),
+            virtual_ip: owner_ip_str,
+            snapshot: SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id()),
+        };
+        if let Some(ref c) = ctx {
+            // Never persist plaintext room_code (0001_control_schema.sql invariant #1).
+            let mut stored_resp = resp.clone();
+            stored_resp.room_code.clear();
+            let body = encode_json_bounded(&stored_resp)?;
+            save_mem_idem(&mut guard.idempotency, owner, c, 201, body)?;
+        }
+
         let mut members = HashMap::new();
         members.insert(
             owner,
@@ -691,15 +1046,11 @@ impl MemStore {
                 revoked_at_unix_secs: None,
             },
         );
-        let code_expires = now.checked_add(code_ttl).ok_or_else(|| {
-            ControlError::bad_request(ErrorCode::InvalidFrame, "timestamp overflow")
-        })?;
-        i64_from_u64(code_expires)?;
         guard.room_code_index.insert(code_mac, network_id);
         guard.rooms.insert(
             network_id,
             RoomRow {
-                room_name: room_name.clone(),
+                room_name,
                 owner_peer_id: owner,
                 room_code_mac: code_mac,
                 room_code_expires_at_unix_secs: code_expires,
@@ -710,31 +1061,38 @@ impl MemStore {
                 offline_grace_secs: grace_secs,
                 members,
                 acl_rules: BTreeMap::new(),
-                latest_snapshot: published.clone(),
+                latest_snapshot: published,
                 candidates: HashMap::new(),
             },
         );
 
-        Ok(CreateRoomResponse {
-            network_id: hex::encode(network_id),
-            room_name,
-            room_code: code.expose_once().to_owned(),
-            room_code_expires_at_unix_secs: code_expires,
-            subnet_cidr: subnet.to_string(),
-            virtual_ip: owner_ip_str,
-            snapshot: SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id()),
-        })
+        Ok(IdempotentOutcome::fresh(resp))
     }
 
-    pub fn join_room(
+    pub fn create_room(
+        &self,
+        owner: PeerId,
+        req: CreateRoomRequest,
+        authority_key: &DeviceKey,
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<CreateRoomResponse, ControlError> {
+        Ok(self
+            .create_room_idempotent(owner, req, authority_key, hmac_secret, now, None)?
+            .value)
+    }
+
+    pub fn join_room_idempotent(
         &self,
         peer: PeerId,
         code: &RedactedRoomCode,
         authority_key: &DeviceKey,
         hmac_secret: &[u8; 32],
         now: u64,
-    ) -> Result<JoinRoomResponse, ControlError> {
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<JoinRoomResponse>, ControlError> {
         let code_mac = compute_room_code_mac(hmac_secret, code);
+        let ctx = idem_key.map(|k| IdempotentContext::new(k, "join_room", "", &[&code_mac[..]]));
         let mut guard = self.lock();
         if guard
             .devices
@@ -743,12 +1101,30 @@ impl MemStore {
         {
             return Err(ControlError::forbidden("joining device is not active"));
         }
+        if let Some(ref c) = ctx
+            && let Some(stored) = check_mem_idem(&guard.idempotency, peer, c)?
+        {
+            let replay: JoinRoomResponse = stored.decode_json()?;
+            let nid = parse_network_id(&replay.network_id)
+                .map_err(|_| ControlError::internal("corrupt stored idempotency response"))?;
+            let room = guard
+                .rooms
+                .get(&nid)
+                .ok_or_else(|| ControlError::not_found("room no longer exists"))?;
+            room.ensure_active_member(&guard.devices, peer)?;
+            return Ok(IdempotentOutcome::replayed(replay));
+        }
 
         let network_id = *guard
             .room_code_index
             .get(&code_mac)
             .ok_or_else(|| ControlError::not_found("invalid or expired room code"))?;
-        let MemInner { devices, rooms, .. } = &mut *guard;
+        let MemInner {
+            devices,
+            rooms,
+            idempotency,
+            ..
+        } = &mut *guard;
         let room = rooms
             .get_mut(&network_id)
             .ok_or_else(|| ControlError::not_found("invalid or expired room code"))?;
@@ -763,7 +1139,7 @@ impl MemStore {
             }
             let ip_str = format_virtual_ip(&existing.virtual_ip)?.to_string();
             room.refresh_if_stale(devices, authority_key, now)?;
-            return Ok(JoinRoomResponse {
+            let resp = JoinRoomResponse {
                 network_id: hex::encode(network_id),
                 room_name: room.room_name.clone(),
                 virtual_ip: ip_str,
@@ -771,7 +1147,11 @@ impl MemStore {
                     &room.latest_snapshot,
                     authority_key.peer_id(),
                 ),
-            });
+            };
+            if let Some(ref c) = ctx {
+                save_mem_idem(idempotency, peer, c, 200, encode_json_bounded(&resp)?)?;
+            }
+            return Ok(IdempotentOutcome::fresh(resp));
         }
 
         let occupied: HashSet<Vec<u8>> = room
@@ -804,6 +1184,16 @@ impl MemStore {
             inputs,
         )?;
 
+        let resp = JoinRoomResponse {
+            network_id: hex::encode(network_id),
+            room_name: room.room_name.clone(),
+            virtual_ip: assigned_ip_str,
+            snapshot: SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id()),
+        };
+        if let Some(ref c) = ctx {
+            save_mem_idem(idempotency, peer, c, 200, encode_json_bounded(&resp)?)?;
+        }
+
         room.next_host_offset = next_offset;
         room.members.insert(
             peer,
@@ -816,30 +1206,62 @@ impl MemStore {
             },
         );
         room.snapshot_version = next_ver;
-        room.latest_snapshot = published.clone();
+        room.latest_snapshot = published;
 
-        Ok(JoinRoomResponse {
-            network_id: hex::encode(network_id),
-            room_name: room.room_name.clone(),
-            virtual_ip: assigned_ip_str,
-            snapshot: SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id()),
-        })
+        Ok(IdempotentOutcome::fresh(resp))
     }
 
-    pub fn publish_snapshot(
+    pub fn join_room(
+        &self,
+        peer: PeerId,
+        code: &RedactedRoomCode,
+        authority_key: &DeviceKey,
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<JoinRoomResponse, ControlError> {
+        Ok(self
+            .join_room_idempotent(peer, code, authority_key, hmac_secret, now, None)?
+            .value)
+    }
+
+    fn publish_snapshot_inner(
         &self,
         caller: PeerId,
         network_id: [u8; 16],
         req: PublishSnapshotRequest,
         authority_key: &DeviceKey,
         now: u64,
-    ) -> Result<PublishedSnapshot, ControlError> {
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<
+        (
+            Option<PublishedSnapshot>,
+            IdempotentOutcome<SnapshotEnvelopeDto>,
+        ),
+        ControlError,
+    > {
+        let scope = hex::encode(network_id);
+        let ctx = idem_key.map(|k| {
+            let v_b = opt_u64_bytes(req.version);
+            let t_b = opt_u64_bytes(req.snapshot_ttl_secs);
+            let g_b = opt_u64_bytes(req.offline_grace_secs);
+            IdempotentContext::new(k, "publish_snapshot", &scope, &[&v_b, &t_b, &g_b])
+        });
         let mut guard = self.lock();
-        let MemInner { devices, rooms, .. } = &mut *guard;
+        let MemInner {
+            devices,
+            rooms,
+            idempotency,
+            ..
+        } = &mut *guard;
         let room = rooms
             .get_mut(&network_id)
             .ok_or_else(|| ControlError::not_found("room not found"))?;
         room.ensure_active_member(devices, caller)?;
+        if let Some(ref c) = ctx
+            && let Some(stored) = check_mem_idem(idempotency, caller, c)?
+        {
+            return Ok((None, IdempotentOutcome::replayed(stored.decode_json()?)));
+        }
 
         // Explicit version jumps or TTL/grace overrides require room owner; regular members may only refresh (+1).
         if (req.version.is_some()
@@ -875,12 +1297,44 @@ impl MemStore {
             (ttl, grace),
             room.active_member_inputs(devices),
         )?;
+        let dto = SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id());
+        if let Some(ref c) = ctx {
+            save_mem_idem(idempotency, caller, c, 200, encode_json_bounded(&dto)?)?;
+        }
 
         room.snapshot_ttl_secs = ttl;
         room.offline_grace_secs = grace;
         room.snapshot_version = target_version;
         room.latest_snapshot = published.clone();
-        Ok(published)
+        Ok((Some(published), IdempotentOutcome::fresh(dto)))
+    }
+
+    pub fn publish_snapshot_envelope_idempotent(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: PublishSnapshotRequest,
+        authority_key: &DeviceKey,
+        now: u64,
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<SnapshotEnvelopeDto>, ControlError> {
+        Ok(self
+            .publish_snapshot_inner(caller, network_id, req, authority_key, now, idem_key)?
+            .1)
+    }
+
+    pub fn publish_snapshot(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: PublishSnapshotRequest,
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<PublishedSnapshot, ControlError> {
+        Ok(self
+            .publish_snapshot_inner(caller, network_id, req, authority_key, now, None)?
+            .0
+            .expect("fresh publish returns snapshot"))
     }
 
     pub fn get_latest_snapshot(
@@ -906,13 +1360,14 @@ impl MemStore {
         Ok(room.latest_snapshot.clone())
     }
 
-    pub fn set_acl_rule(
+    pub fn set_acl_rule_idempotent(
         &self,
         caller: PeerId,
         network_id: [u8; 16],
         rule: AclRuleDto,
         now: u64,
-    ) -> Result<(), ControlError> {
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<()>, ControlError> {
         let src = parse_peer_id(&rule.src_peer_id)?;
         let dst = parse_peer_id(&rule.dst_peer_id)?;
         if src == dst {
@@ -921,18 +1376,48 @@ impl MemStore {
                 "acl src_peer_id and dst_peer_id must differ",
             ));
         }
+        let scope = hex::encode(network_id);
+        let allow_b = [u8::from(rule.allow_network)];
+        let ctx = idem_key.map(|k| {
+            IdempotentContext::new(k, "set_acl_rule", &scope, &[&src.0, &dst.0, &allow_b])
+        });
 
         let mut guard = self.lock();
-        let MemInner { devices, rooms, .. } = &mut *guard;
+        let MemInner {
+            devices,
+            rooms,
+            idempotency,
+            ..
+        } = &mut *guard;
         let room = rooms
             .get_mut(&network_id)
             .ok_or_else(|| ControlError::not_found("room not found"))?;
         room.ensure_owner(devices, caller)?;
+        if let Some(ref c) = ctx
+            && check_mem_idem(idempotency, caller, c)?.is_some()
+        {
+            return Ok(IdempotentOutcome::replayed(()));
+        }
         room.ensure_active_member(devices, src)?;
         room.ensure_active_member(devices, dst)?;
         i64_from_u64(now)?;
+        if let Some(ref c) = ctx {
+            save_mem_idem(idempotency, caller, c, 204, Vec::new())?;
+        }
         room.acl_rules.insert((src.0, dst.0), rule.allow_network);
-        Ok(())
+        Ok(IdempotentOutcome::fresh(()))
+    }
+
+    pub fn set_acl_rule(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        rule: AclRuleDto,
+        now: u64,
+    ) -> Result<(), ControlError> {
+        Ok(self
+            .set_acl_rule_idempotent(caller, network_id, rule, now, None)?
+            .value)
     }
 
     pub fn list_acl_rules(
@@ -957,14 +1442,21 @@ impl MemStore {
             .collect())
     }
 
-    pub fn set_file_grant(
+    fn set_file_grant_inner(
         &self,
         caller: PeerId,
         network_id: [u8; 16],
         req: FileGrantRequest,
         authority_key: &DeviceKey,
         now: u64,
-    ) -> Result<PublishedSnapshot, ControlError> {
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<
+        (
+            Option<PublishedSnapshot>,
+            IdempotentOutcome<SnapshotEnvelopeDto>,
+        ),
+        ControlError,
+    > {
         let target = parse_peer_id(&req.target_peer_id)?;
         let expires_at = if req.allow_files {
             if let Some(exp) = req.expires_at_unix_secs {
@@ -979,13 +1471,29 @@ impl MemStore {
         } else {
             None
         };
+        let scope = hex::encode(network_id);
+        let allow_b = [u8::from(req.allow_files)];
+        let exp_b = opt_u64_bytes(req.expires_at_unix_secs);
+        let ctx = idem_key.map(|k| {
+            IdempotentContext::new(k, "set_file_grant", &scope, &[&target.0, &allow_b, &exp_b])
+        });
 
         let mut guard = self.lock();
-        let MemInner { devices, rooms, .. } = &mut *guard;
+        let MemInner {
+            devices,
+            rooms,
+            idempotency,
+            ..
+        } = &mut *guard;
         let room = rooms
             .get_mut(&network_id)
             .ok_or_else(|| ControlError::not_found("room not found"))?;
         room.ensure_owner(devices, caller)?;
+        if let Some(ref c) = ctx
+            && let Some(stored) = check_mem_idem(idempotency, caller, c)?
+        {
+            return Ok((None, IdempotentOutcome::replayed(stored.decode_json()?)));
+        }
 
         room.ensure_active_member(devices, target)?;
         let mut inputs = room.active_member_inputs(devices);
@@ -1008,6 +1516,10 @@ impl MemStore {
             (room.snapshot_ttl_secs, room.offline_grace_secs),
             inputs,
         )?;
+        let dto = SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id());
+        if let Some(ref c) = ctx {
+            save_mem_idem(idempotency, caller, c, 200, encode_json_bounded(&dto)?)?;
+        }
         let member = room
             .members
             .get_mut(&target)
@@ -1016,23 +1528,71 @@ impl MemStore {
         member.file_grant_expires_at_unix_secs = expires_at;
         room.snapshot_version = next_ver;
         room.latest_snapshot = published.clone();
-        Ok(published)
+        Ok((Some(published), IdempotentOutcome::fresh(dto)))
     }
 
-    pub fn revoke_member(
+    pub fn set_file_grant_envelope_idempotent(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: FileGrantRequest,
+        authority_key: &DeviceKey,
+        now: u64,
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<SnapshotEnvelopeDto>, ControlError> {
+        Ok(self
+            .set_file_grant_inner(caller, network_id, req, authority_key, now, idem_key)?
+            .1)
+    }
+
+    pub fn set_file_grant(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: FileGrantRequest,
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<PublishedSnapshot, ControlError> {
+        Ok(self
+            .set_file_grant_inner(caller, network_id, req, authority_key, now, None)?
+            .0
+            .expect("fresh file grant returns snapshot"))
+    }
+
+    fn revoke_member_inner(
         &self,
         caller: PeerId,
         network_id: [u8; 16],
         target: PeerId,
         authority_key: &DeviceKey,
         now: u64,
-    ) -> Result<PublishedSnapshot, ControlError> {
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<
+        (
+            Option<PublishedSnapshot>,
+            IdempotentOutcome<SnapshotEnvelopeDto>,
+        ),
+        ControlError,
+    > {
+        let scope = hex::encode(network_id);
+        let ctx =
+            idem_key.map(|k| IdempotentContext::new(k, "revoke_member", &scope, &[&target.0]));
         let mut guard = self.lock();
-        let MemInner { devices, rooms, .. } = &mut *guard;
+        let MemInner {
+            devices,
+            rooms,
+            idempotency,
+            ..
+        } = &mut *guard;
         let room = rooms
             .get_mut(&network_id)
             .ok_or_else(|| ControlError::not_found("room not found"))?;
         room.ensure_owner(devices, caller)?;
+        if let Some(ref c) = ctx
+            && let Some(stored) = check_mem_idem(idempotency, caller, c)?
+        {
+            return Ok((None, IdempotentOutcome::replayed(stored.decode_json()?)));
+        }
         if target == room.owner_peer_id {
             return Err(ControlError::forbidden("room owner cannot be revoked"));
         }
@@ -1059,6 +1619,10 @@ impl MemStore {
             (room.snapshot_ttl_secs, room.offline_grace_secs),
             inputs,
         )?;
+        let dto = SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id());
+        if let Some(ref c) = ctx {
+            save_mem_idem(idempotency, caller, c, 200, encode_json_bounded(&dto)?)?;
+        }
         let member = room
             .members
             .get_mut(&target)
@@ -1069,23 +1633,75 @@ impl MemStore {
         room.candidates.remove(&target);
         room.snapshot_version = next_ver;
         room.latest_snapshot = published.clone();
-        Ok(published)
+        Ok((Some(published), IdempotentOutcome::fresh(dto)))
     }
 
-    pub fn upsert_candidates(
+    pub fn revoke_member_envelope_idempotent(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        target: PeerId,
+        authority_key: &DeviceKey,
+        now: u64,
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<SnapshotEnvelopeDto>, ControlError> {
+        Ok(self
+            .revoke_member_inner(caller, network_id, target, authority_key, now, idem_key)?
+            .1)
+    }
+
+    pub fn revoke_member(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        target: PeerId,
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<PublishedSnapshot, ControlError> {
+        Ok(self
+            .revoke_member_inner(caller, network_id, target, authority_key, now, None)?
+            .0
+            .expect("fresh revoke returns snapshot"))
+    }
+
+    pub fn upsert_candidates_idempotent(
         &self,
         caller: PeerId,
         network_id: [u8; 16],
         req: UpsertCandidatesRequest,
         now: u64,
-    ) -> Result<CandidateLeaseDto, ControlError> {
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<CandidateLeaseDto>, ControlError> {
         validate_candidates_req(&req)?;
+        let scope = hex::encode(network_id);
+        let cand_json = serde_json::to_vec(&req.candidates)
+            .map_err(|_| ControlError::internal("failed to serialize candidates"))?;
+        let gen_b = req.generation.to_le_bytes();
+        let ttl_b = req.ttl_secs.to_le_bytes();
+        let ctx = idem_key.map(|k| {
+            IdempotentContext::new(
+                k,
+                "upsert_candidates",
+                &scope,
+                &[&gen_b, &ttl_b, &cand_json],
+            )
+        });
         let mut guard = self.lock();
-        let MemInner { devices, rooms, .. } = &mut *guard;
+        let MemInner {
+            devices,
+            rooms,
+            idempotency,
+            ..
+        } = &mut *guard;
         let room = rooms
             .get_mut(&network_id)
             .ok_or_else(|| ControlError::not_found("room not found"))?;
         room.ensure_active_member(devices, caller)?;
+        if let Some(ref c) = ctx
+            && let Some(stored) = check_mem_idem(idempotency, caller, c)?
+        {
+            return Ok(IdempotentOutcome::replayed(stored.decode_json()?));
+        }
 
         if let Some(existing) = room.candidates.get(&caller)
             && existing.lease_expires_at_unix_secs > now
@@ -1100,18 +1716,34 @@ impl MemStore {
             ControlError::bad_request(ErrorCode::InvalidFrame, "timestamp overflow")
         })?;
         i64_from_u64(expires)?;
-        let row = CandidateLeaseRow {
-            generation: req.generation,
-            candidates: req.candidates.clone(),
-            lease_expires_at_unix_secs: expires,
-        };
-        room.candidates.insert(caller, row);
-        Ok(CandidateLeaseDto {
+        let dto = CandidateLeaseDto {
             peer_id: hex::encode(caller.0),
             generation: req.generation,
             lease_expires_at_unix_secs: expires,
+            candidates: req.candidates.clone(),
+        };
+        if let Some(ref c) = ctx {
+            save_mem_idem(idempotency, caller, c, 200, encode_json_bounded(&dto)?)?;
+        }
+        let row = CandidateLeaseRow {
+            generation: req.generation,
             candidates: req.candidates,
-        })
+            lease_expires_at_unix_secs: expires,
+        };
+        room.candidates.insert(caller, row);
+        Ok(IdempotentOutcome::fresh(dto))
+    }
+
+    pub fn upsert_candidates(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: UpsertCandidatesRequest,
+        now: u64,
+    ) -> Result<CandidateLeaseDto, ControlError> {
+        Ok(self
+            .upsert_candidates_idempotent(caller, network_id, req, now, None)?
+            .value)
     }
 
     pub fn list_candidates(

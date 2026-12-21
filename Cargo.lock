@@ -146,6 +146,7 @@ dependencies = [
  "ara-transfer",
  "ara-transport",
  "axum",
+ "blake3",
  "bytes",
  "clap",
  "getrandom 0.3.4",
