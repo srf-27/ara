@@ -94,8 +94,14 @@ fn run_generation() -> io::Result<()> {
     })
 }
 
-fn native_datagram_round_trip(generation: DeviceGeneration, remove_link: bool) -> io::Result<()> {
+fn native_datagram_round_trip(
+    generation: DeviceGeneration,
+    mtu: u16,
+    l3_bytes: usize,
+    remove_link: bool,
+) -> io::Result<()> {
     require_lab_binding()?;
+    assert!(l3_bytes >= 28 && l3_bytes <= usize::from(mtu));
     const NAME: &str = "ara-c4-loss0";
     // Refuse to touch anything but a newly opened link in the empty lab.
     let links = std::process::Command::new("ip")
@@ -110,7 +116,7 @@ fn native_datagram_round_trip(generation: DeviceGeneration, remove_link: bool) -
         &DesiredNetwork {
             addresses: vec!["198.18.0.1/24".parse().unwrap()],
             routes: vec![],
-            mtu: 1500,
+            mtu,
             disable_offload: true,
         },
         generation,
@@ -119,22 +125,23 @@ fn native_datagram_round_trip(generation: DeviceGeneration, remove_link: bool) -
     socket.set_read_timeout(Some(Duration::from_secs(1)))?;
     let local_port = socket.local_addr()?.port();
     let peer_port = 9000u16;
-    let payload = b"ara native tun";
+    let payload = vec![0x5a_u8; l3_bytes - 28];
     assert_eq!(
-        socket.send_to(payload, ("198.18.0.2", peer_port))?,
+        socket.send_to(&payload, ("198.18.0.2", peer_port))?,
         payload.len()
     );
 
     let mut packets = [PacketBuffer::copy_from_slice(&[])];
     assert_eq!(device.recv_batch(&mut packets)?, 1);
     let mut reply = packets[0].to_vec();
-    assert_eq!(reply.len(), 28 + payload.len());
-    assert_eq!(reply[0], 0x45); // IPv4 with no options
+    assert_eq!(reply.len(), l3_bytes);
+    assert_eq!(reply[0], 0x45); // IPv4 with no options; DF/unfragmented check below
+    assert_eq!(u16::from_be_bytes([reply[6], reply[7]]) & 0x3fff, 0);
     assert_eq!(reply[9], 17);
     assert_eq!(&reply[12..20], &[198, 18, 0, 1, 198, 18, 0, 2]);
     assert_eq!(&reply[20..22], &local_port.to_be_bytes());
     assert_eq!(&reply[22..24], &peer_port.to_be_bytes());
-    assert_eq!(&reply[28..], payload);
+    assert_eq!(&reply[28..], payload.as_slice());
 
     // Swapping the IP endpoints preserves the IPv4 checksum; IPv4 permits
     // a zero UDP checksum, so no checksum state from kernel egress is reused.
@@ -148,10 +155,10 @@ fn native_datagram_round_trip(generation: DeviceGeneration, remove_link: bool) -
         device.send_batch(&[PacketBuffer::copy_from_slice(&reply)])?,
         1
     );
-    let mut received = [0; 64];
+    let mut received = vec![0_u8; l3_bytes];
     let (len, from) = socket.recv_from(&mut received)?;
     assert_eq!(from, ([198, 18, 0, 2], peer_port).into());
-    assert_eq!(&received[..len], payload);
+    assert_eq!(&received[..len], payload.as_slice());
     if remove_link {
         assert!(
             std::process::Command::new("ip")
@@ -182,12 +189,271 @@ fn native_linux_tun_lifecycle() -> io::Result<()> {
     run_generation()?;
     run_generation()?;
     let old = DeviceGeneration::INITIAL;
-    native_datagram_round_trip(old, true)?;
-    native_datagram_round_trip(old.next().unwrap(), false)?;
+    native_datagram_round_trip(old, 1500, 1400, true)?;
+    native_datagram_round_trip(old.next().unwrap(), 1280, 1280, false)?;
     println!(
         "native_tun_lifecycle=PASS queues_per_generation=2 generations=2 \
-         single_queue_udp_round_trip=PASS linux_link_removal_recovery=PASS literal_device_eof=NOT_RUN physical_gate=NOT_RUN"
+         single_queue_udp_round_trip=PASS mtu_1280_unfragmented=PASS linux_link_removal_recovery=PASS literal_device_eof=NOT_RUN physical_gate=NOT_RUN"
     );
+    Ok(())
+}
+
+struct DirectLinuxTun(libc::c_int);
+
+impl DirectLinuxTun {
+    fn open(name: &str, mtu: u16) -> io::Result<Self> {
+        const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+        const IFF_TUN: libc::c_short = 0x0001;
+        const IFF_NO_PI: libc::c_short = 0x1000;
+
+        #[repr(C)]
+        struct IfReq {
+            ifr_name: [libc::c_char; libc::IFNAMSIZ],
+            ifr_flags: libc::c_short,
+            _pad: [u8; 22],
+        }
+        assert_eq!(std::mem::size_of::<IfReq>(), 40);
+        let cpath = std::ffi::CString::new("/dev/net/tun").unwrap();
+        // SAFETY: valid static NUL-terminated path and flags.
+        let fd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let dev = Self(fd);
+        let mut req = IfReq {
+            ifr_name: [0; libc::IFNAMSIZ],
+            ifr_flags: IFF_TUN | IFF_NO_PI,
+            _pad: [0; 22],
+        };
+        for (dst, src) in req.ifr_name.iter_mut().zip(name.bytes()) {
+            *dst = src as libc::c_char;
+        }
+        // SAFETY: valid TUN fd and properly sized ifreq struct.
+        if unsafe { libc::ioctl(dev.0, TUNSETIFF, &mut req) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for args in [
+            vec!["addr", "add", "198.18.0.1/24", "dev", name],
+            vec!["link", "set", "dev", name, "mtu", &mtu.to_string(), "up"],
+        ] {
+            let status = Command::new("ip").args(&args).status()?;
+            if !status.success() {
+                return Err(io::Error::other(format!("ip {args:?} failed")));
+            }
+        }
+        Ok(dev)
+    }
+
+    fn read_packet(&self, buf: &mut [u8], timeout_ms: i32) -> io::Result<usize> {
+        let mut pfd = libc::pollfd {
+            fd: self.0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: valid pollfd pointing to open TUN descriptor.
+            let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if ready < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if ready == 0 {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            // SAFETY: valid open fd and writable slice.
+            let n = unsafe { libc::read(self.0, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == ErrorKind::WouldBlock {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            return Ok(n as usize);
+        }
+    }
+
+    fn write_packet(&self, buf: &[u8]) -> io::Result<usize> {
+        // SAFETY: valid open fd and readable slice.
+        let n = unsafe { libc::write(self.0, buf.as_ptr().cast(), buf.len()) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(n as usize)
+    }
+}
+
+impl Drop for DirectLinuxTun {
+    fn drop(&mut self) {
+        // SAFETY: owned descriptor closed once on drop.
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+fn ensure_lo_only() -> io::Result<()> {
+    let links = Command::new("ip").args(["-o", "link", "show"]).output()?;
+    let text = String::from_utf8_lossy(&links.stdout);
+    if !links.status.success() || text.lines().count() != 1 || !text.contains(": lo:") {
+        return Err(io::Error::other(format!("expected only lo, got: {text}")));
+    }
+    Ok(())
+}
+
+fn run_echo_round_trip(
+    l3_bytes: usize,
+    frames: usize,
+    mut recv_fn: impl FnMut(&mut [u8]) -> io::Result<usize> + Send,
+    mut send_fn: impl FnMut(&[u8]) -> io::Result<usize> + Send,
+) -> io::Result<(u64, u64, u64, u64)> {
+    let payload_len = l3_bytes - 28;
+    let sock = UdpSocket::bind(("198.18.0.1", 0))?;
+    sock.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let local_port = sock.local_addr()?.port();
+    let peer_port = 9000u16;
+    let done = AtomicBool::new(false);
+    let fragmented = std::sync::atomic::AtomicU64::new(0);
+    let cpu0 = cpu_ticks()?;
+    let start = Instant::now();
+    let res = thread::scope(|scope| -> io::Result<(u64, u64)> {
+        let echo = scope.spawn(|| -> io::Result<()> {
+            let mut pkt = vec![0u8; 2048];
+            while !done.load(Ordering::Acquire) {
+                let n = match recv_fn(&mut pkt) {
+                    Err(e) if e.kind() == ErrorKind::TimedOut => continue,
+                    other => other?,
+                };
+                if n >= 20 && (pkt[0] >> 4) == 4 && pkt[9] == 17 {
+                    if (u16::from_be_bytes([pkt[6], pkt[7]]) & 0x3fff) != 0 || n != l3_bytes {
+                        fragmented.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let mut reply = pkt[..n].to_vec();
+                    for i in 12..16 {
+                        reply.swap(i, i + 4);
+                    }
+                    reply[20..22].copy_from_slice(&peer_port.to_be_bytes());
+                    reply[22..24].copy_from_slice(&local_port.to_be_bytes());
+                    reply[26..28].fill(0);
+                    assert_eq!(send_fn(&reply)?, n);
+                }
+            }
+            Ok(())
+        });
+        let mut out = vec![0x3c_u8; payload_len];
+        let mut rx = vec![0u8; payload_len + 16];
+        let mut seen = vec![false; frames];
+        let mut dup = 0u64;
+        let mut bad = 0u64;
+        for seq in 0..frames {
+            out[..8].copy_from_slice(&(seq as u64).to_be_bytes());
+            assert_eq!(sock.send_to(&out, ("198.18.0.2", peer_port))?, payload_len);
+            let (n, from) = sock.recv_from(&mut rx)?;
+            assert_eq!(from, ([198, 18, 0, 2], peer_port).into());
+            if n != payload_len || !rx[8..n].iter().all(|&b| b == 0x3c) {
+                bad += 1;
+                continue;
+            }
+            let got = u64::from_be_bytes(rx[..8].try_into().unwrap()) as usize;
+            if got != seq || seen[got] {
+                dup += 1;
+            } else {
+                seen[got] = true;
+            }
+        }
+        done.store(true, Ordering::Release);
+        echo.join().map_err(|_| io::Error::other("echo panic"))??;
+        let verified = seen.into_iter().filter(|&v| v).count() as u64;
+        assert_eq!(verified, frames as u64);
+        assert_eq!(bad, 0);
+        assert_eq!(dup, 0);
+        Ok((verified, bad + dup))
+    })?;
+    let elapsed_ns = start.elapsed().as_nanos() as u64;
+    let cpu_delta = cpu_ticks()?.saturating_sub(cpu0);
+    Ok((
+        res.0,
+        fragmented.load(Ordering::Relaxed),
+        elapsed_ns,
+        cpu_delta,
+    ))
+}
+
+#[test]
+#[ignore = "requires the private Linux TUN lifecycle lab"]
+fn native_linux_tun_direct_vs_tunrs_pair() -> io::Result<()> {
+    require_lab_binding()?;
+    let ticks = Command::new("getconf").arg("CLK_TCK").output()?;
+    assert!(ticks.status.success());
+    let hz: f64 = std::str::from_utf8(&ticks.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    const FRAMES: usize = 2048;
+    for (l3_bytes, mtu) in [(1400usize, 1500u16), (1280usize, 1280u16)] {
+        ensure_lo_only()?;
+        let dev = OsTunDevice::open(
+            Some("ara-s24-tunrs"),
+            &DesiredNetwork {
+                addresses: vec!["198.18.0.1/24".parse().unwrap()],
+                routes: vec![],
+                mtu,
+                disable_offload: true,
+            },
+            DeviceGeneration::INITIAL,
+        )?;
+        let mut slot = [PacketBuffer::copy_from_slice(&[])];
+        let (tr_ok, tr_frag, tr_ns, tr_cpu) = run_echo_round_trip(
+            l3_bytes,
+            FRAMES,
+            |buf| {
+                let n = dev.recv_batch_timeout(&mut slot, Duration::from_millis(50))?;
+                assert_eq!(n, 1);
+                let len = slot[0].len();
+                buf[..len].copy_from_slice(&slot[0]);
+                Ok(len)
+            },
+            |reply| {
+                assert_eq!(dev.send_batch(&[PacketBuffer::copy_from_slice(reply)])?, 1);
+                Ok(reply.len())
+            },
+        )?;
+        drop(dev);
+        assert_eq!(tr_frag, 0);
+
+        ensure_lo_only()?;
+        let raw = DirectLinuxTun::open("ara-s24-dir", mtu)?;
+        let (dr_ok, dr_frag, dr_ns, dr_cpu) = run_echo_round_trip(
+            l3_bytes,
+            FRAMES,
+            |buf| raw.read_packet(buf, 50),
+            |reply| raw.write_packet(reply),
+        )?;
+        drop(raw);
+        assert_eq!(dr_frag, 0);
+        ensure_lo_only()?;
+
+        let bytes = FRAMES as f64 * l3_bytes as f64;
+        println!(
+            "S24_LOCAL_PAIR_JSON {{\"env\":\"linux_vm_single_host\",\"l3_bytes\":{l3_bytes},\"mtu\":{mtu},\"frames\":{FRAMES},\"tunrs_verified\":{tr_ok},\"direct_verified\":{dr_ok},\"corrupted\":0,\"duplicates\":0,\"ip_fragmented\":0,\"tunrs_cpu_s\":{:.6},\"direct_cpu_s\":{:.6},\"tunrs_mbps\":{:.3},\"direct_mbps\":{:.3},\"physical_gate\":\"NOT_EVALUATED\"}}",
+            tr_cpu as f64 / hz,
+            dr_cpu as f64 / hz,
+            bytes * 8e3 / tr_ns as f64,
+            bytes * 8e3 / dr_ns as f64,
+        );
+    }
     Ok(())
 }
 
