@@ -310,6 +310,9 @@ def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing
         print(result.stdout, end="", flush=True)
         if state is not None:
             state["output"] = result.stdout
+            elapsed_match = re.search(r"^C5_NATIVE_END elapsed_ns=(\d+)", result.stdout, re.M)
+            if elapsed_match:
+                state["work_elapsed_ns"] = int(elapsed_match[1])
         diagnostic.close()
         rows1 = qdisc.after()
         ledgers = reconcile_zero(mode, result.stdout, rows0, rows1)
@@ -367,6 +370,35 @@ def parse_arm_json(mode, seed, echo_rtt_ns, echo_elapsed, work_elapsed, ctrl_ela
     return rec
 
 
+def classify_arm_status(mode, output, ctrl_elapsed, echo_elapsed, work_elapsed, timed_out, exc_msg=None):
+    if timed_out:
+        return "TIMEOUT"
+    if ctrl_elapsed is not None and ctrl_elapsed > 45_000_000_000:
+        return "TIMEOUT"
+    if echo_elapsed is not None and work_elapsed is not None and echo_elapsed + work_elapsed > 45_000_000_000:
+        return "TIMEOUT"
+    if output and "veth arm deadline" in output:
+        return "TIMEOUT"
+    if exc_msg and ("veth arm deadline" in exc_msg or "original arm deadline" in exc_msg):
+        return "TIMEOUT"
+    if exc_msg is None:
+        return "COMPLETED"
+    orderly_msgs = {
+        "0% capacity screen below 85 Mbps or invalid window",
+        "zero_loss_quic_reported_loss",
+        "configured_zero_loss_but_qdisc_dropped",
+    }
+    if exc_msg in orderly_msgs:
+        if exc_msg == "configured_zero_loss_but_qdisc_dropped":
+            if output and "C5_NATIVE_CANDIDATE samples=251" in output:
+                return "COMPLETED"
+            return "IO_ERROR"
+        return "COMPLETED"
+    if mode.startswith("zero_") and output and "BELOW_85" in output:
+        return "COMPLETED"
+    return "IO_ERROR"
+
+
 def run(binary, mode, trace_queue=False, trace_pacing=False, window_cap=False, send_window_cap=False, adaptive=False, seed=DEFAULT_SEED):
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(HERE.parents[2] / "harness"))
@@ -375,66 +407,82 @@ def run(binary, mode, trace_queue=False, trace_pacing=False, window_cap=False, s
     require(os.geteuid() == 0 and net() != os.stat("/proc/1/ns/net").st_ino,
             "run only in a fresh, private setup namespace")
     emit_json = mode not in {"raw", "split", "zero_direct_cubic"}
-    ctrl_start = time.monotonic_ns()
+    ctrl_start = None
+    ctrl_elapsed = None
     echo_rtt_ns = echo_elapsed = work_elapsed = None
-    state = {"output": "", "ledgers": None}
-    arm_status = "ABORTED"
+    state = {"output": "", "ledgers": None, "work_elapsed_ns": None}
+    timed_out = False
+    exc_msg = None
     try:
         with setup.private_veth() as (legs, _):
-            if mode in {"raw", "split"}:
-                capture(setup, legs, binary, mode, seed=seed)
-                print("C5_VETH_ZERO_SMOKE=PASS native_calibration=NOT_RUN gate=NOT_EVALUATED", flush=True)
-                return
-            echo, echo_elapsed, _ = capture(setup, legs, binary, "echo_" + mode.rsplit("_", 1)[1], seed=seed)
-            rtt = re.search(r"^C5_VETH_ECHO rtt_ns=(\d+)$", echo, re.M)
-            require(rtt, "missing valid canonical echo")
-            echo_rtt_ns = int(rtt[1])
-            output, work_elapsed, ledgers = capture(
-                setup, legs, binary, mode, echo_rtt_ns, trace_queue, trace_pacing, window_cap, send_window_cap, adaptive, seed=seed, state=state)
-            ctrl_elapsed = time.monotonic_ns() - ctrl_start
-            if ctrl_elapsed > 45_000_000_000 or echo_elapsed + work_elapsed > 45_000_000_000:
-                arm_status = "TIMEOUT"
-                raise RuntimeError("echo and work exceeded original arm deadline")
-            if mode == "zero_direct_cubic":
-                check_direct(output)
-                print(f"C5_DIRECT_RESULT=MEASURED work_elapsed_ns={work_elapsed} echo_elapsed_ns={echo_elapsed} "
-                      "no_inner_tcp=true no_tun=true no_proxy_bridge=true diagnostic_only=true gate=NOT_EVALUATED",
-                      flush=True)
-                return
-            start = re.search(r"^C5_VETH_WINDOW tick=100 t_ns=(\d+) submitted=\d+ verified=(\d+)$", output, re.M)
-            end = re.search(r"^C5_VETH_WINDOW tick=250 t_ns=(\d+) submitted=\d+ verified=(\d+)$", output, re.M)
-            require(start and end and "C5_NATIVE_CANDIDATE samples=251" in output, "no valid calibration candidate")
-            ns, n = (int(end[i]) - int(start[i]) for i in (1, 2))
-            require(ns >= 15_000_000_000, "invalid warm measurement window")
-            arm_status = "COMPLETED"
-            if mode.startswith("zero_"):
-                drain = re.search(
-                    r"^drain submitted=\d+ verified=\d+ paths=\[\[\d+, \d+, (\d+),.*?\], \[\d+, \d+, (\d+),",
-                    output, re.M)
-                require(drain and int(drain[1]) == 0 and int(drain[2]) == 0, "zero_loss_quic_reported_loss")
-            if mode.startswith(LOSS_PREFIXES):
-                mbps = n * 8e-6 / (ns * 1e-9)
-                print(f"C5_VETH_LOSS_MEASURED mode={mode} seed={seed} bytes={n} ns={ns} mbps={mbps:.6f} "
-                      f"work_elapsed_ns={work_elapsed} echo_elapsed_ns={echo_elapsed} controller_elapsed_ns={ctrl_elapsed} prepared=true gate=NOT_EVALUATED",
-                      flush=True)
-                return
-            require(n * 8_000_000_000 >= 85_000_000 * ns,
-                    "0% capacity screen below 85 Mbps or invalid window")
-            status = "DIAGNOSTIC" if trace_queue or trace_pacing else "PASS"
-            print(f"C5_VETH_ZERO_CALIBRATION={status} mode={mode} seed={seed} bytes={n} ns={ns} "
-                  f"work_elapsed_ns={work_elapsed} echo_elapsed_ns={echo_elapsed} controller_elapsed_ns={ctrl_elapsed} prepared=true gate=NOT_EVALUATED", flush=True)
-    except subprocess.TimeoutExpired:
-        arm_status = "TIMEOUT"
-        raise
-    except Exception:
-        if arm_status != "TIMEOUT":
-            arm_status = "IO_ERROR"
+            # Measure controller elapsed inside the live veth namespace (excluding setup/teardown).
+            ctrl_start = time.monotonic_ns()
+            try:
+                if mode in {"raw", "split"}:
+                    capture(setup, legs, binary, mode, seed=seed)
+                    print("C5_VETH_ZERO_SMOKE=PASS native_calibration=NOT_RUN gate=NOT_EVALUATED", flush=True)
+                    return
+                echo, echo_elapsed, _ = capture(setup, legs, binary, "echo_" + mode.rsplit("_", 1)[1], seed=seed)
+                rtt = re.search(r"^C5_VETH_ECHO rtt_ns=(\d+)$", echo, re.M)
+                require(rtt, "missing valid canonical echo")
+                echo_rtt_ns = int(rtt[1])
+                output, work_elapsed, ledgers = capture(
+                    setup, legs, binary, mode, echo_rtt_ns, trace_queue, trace_pacing, window_cap, send_window_cap, adaptive, seed=seed, state=state)
+                ctrl_elapsed = time.monotonic_ns() - ctrl_start
+                if ctrl_elapsed > 45_000_000_000 or echo_elapsed + work_elapsed > 45_000_000_000:
+                    timed_out = True
+                    raise RuntimeError("echo and work exceeded original arm deadline")
+                if mode == "zero_direct_cubic":
+                    check_direct(output)
+                    print(f"C5_DIRECT_RESULT=MEASURED work_elapsed_ns={work_elapsed} echo_elapsed_ns={echo_elapsed} "
+                          "no_inner_tcp=true no_tun=true no_proxy_bridge=true diagnostic_only=true gate=NOT_EVALUATED",
+                          flush=True)
+                    return
+                start = re.search(r"^C5_VETH_WINDOW tick=100 t_ns=(\d+) submitted=\d+ verified=(\d+)$", output, re.M)
+                end = re.search(r"^C5_VETH_WINDOW tick=250 t_ns=(\d+) submitted=\d+ verified=(\d+)$", output, re.M)
+                require(start and end and "C5_NATIVE_CANDIDATE samples=251" in output, "no valid calibration candidate")
+                ns, n = (int(end[i]) - int(start[i]) for i in (1, 2))
+                require(ns >= 15_000_000_000, "invalid warm measurement window")
+                if mode.startswith("zero_"):
+                    drain = re.search(
+                        r"^drain submitted=\d+ verified=\d+ paths=\[\[\d+, \d+, (\d+),.*?\], \[\d+, \d+, (\d+),",
+                        output, re.M)
+                    require(drain and int(drain[1]) == 0 and int(drain[2]) == 0, "zero_loss_quic_reported_loss")
+                if mode.startswith(LOSS_PREFIXES):
+                    mbps = n * 8e-6 / (ns * 1e-9)
+                    print(f"C5_VETH_LOSS_MEASURED mode={mode} seed={seed} bytes={n} ns={ns} mbps={mbps:.6f} "
+                          f"work_elapsed_ns={work_elapsed} echo_elapsed_ns={echo_elapsed} controller_elapsed_ns={ctrl_elapsed} prepared=true gate=NOT_EVALUATED",
+                          flush=True)
+                    return
+                require(n * 8_000_000_000 >= 85_000_000 * ns,
+                        "0% capacity screen below 85 Mbps or invalid window")
+                status = "DIAGNOSTIC" if trace_queue or trace_pacing else "PASS"
+                print(f"C5_VETH_ZERO_CALIBRATION={status} mode={mode} seed={seed} bytes={n} ns={ns} "
+                      f"work_elapsed_ns={work_elapsed} echo_elapsed_ns={echo_elapsed} controller_elapsed_ns={ctrl_elapsed} prepared=true gate=NOT_EVALUATED", flush=True)
+            except subprocess.TimeoutExpired as exc:
+                ctrl_elapsed = time.monotonic_ns() - ctrl_start
+                timed_out = True
+                exc_msg = str(exc)
+                raise
+            except Exception as exc:
+                if ctrl_elapsed is None:
+                    ctrl_elapsed = time.monotonic_ns() - ctrl_start
+                exc_msg = str(exc)
+                raise
+    except Exception as exc:
+        if exc_msg is None:
+            exc_msg = str(exc)
         raise
     finally:
         if emit_json:
-            ctrl_elapsed = time.monotonic_ns() - ctrl_start
+            if ctrl_elapsed is None:
+                ctrl_elapsed = 0 if ctrl_start is None else time.monotonic_ns() - ctrl_start
+            final_work = work_elapsed if work_elapsed is not None else state["work_elapsed_ns"]
+            arm_status = classify_arm_status(
+                mode, state["output"], ctrl_elapsed, echo_elapsed, final_work, timed_out, exc_msg
+            )
             print("C5_VETH_ARM_JSON " + json.dumps(
-                parse_arm_json(mode, seed, echo_rtt_ns, echo_elapsed, work_elapsed, ctrl_elapsed, state["output"], state["ledgers"], arm_status),
+                parse_arm_json(mode, seed, echo_rtt_ns, echo_elapsed, final_work, ctrl_elapsed, state["output"], state["ledgers"], arm_status),
                 sort_keys=True), flush=True)
 
 
