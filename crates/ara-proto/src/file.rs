@@ -85,7 +85,12 @@ impl FileMessage {
             return Err(ErrorCode::InvalidLength);
         }
         let message = Self::decode(frame).map_err(|_| ErrorCode::InvalidFrame)?;
-        let valid = match message.body.as_ref().ok_or(ErrorCode::InvalidFrame)? {
+        message.validate_fields()?;
+        Ok(message)
+    }
+
+    pub fn validate_fields(&self) -> Result<(), ErrorCode> {
+        let valid = match self.body.as_ref().ok_or(ErrorCode::InvalidFrame)? {
             File::Offer(offer) => !offer.display_name.is_empty() && offer.sha256.len() == 32,
             File::ManifestPage(page) => {
                 !page.hashes.is_empty()
@@ -112,9 +117,9 @@ impl FileMessage {
             File::Cancel(code) => ErrorCode::try_from(*code).is_ok(),
             _ => true,
         };
-        if message.transfer_id == 0 || !valid {
+        if self.transfer_id == 0 || !valid {
             return Err(ErrorCode::InvalidFrame);
         }
-        Ok(message)
+        Ok(())
     }
 }

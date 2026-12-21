@@ -97,9 +97,7 @@ pub struct TransferSummary {
 }
 
 fn encode_frame(message: &FileMessage) -> Result<Bytes, ErrorCode> {
-    if message.transfer_id == 0 || message.body.is_none() {
-        return Err(ErrorCode::InvalidFrame);
-    }
+    message.validate_fields()?;
     let encoded_len = message.encoded_len();
     if encoded_len == 0 || encoded_len > FileMessage::MAX_LEN {
         return Err(ErrorCode::InvalidLength);
