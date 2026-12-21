@@ -621,7 +621,7 @@ class WeakNetworkHarnessTests(unittest.TestCase):
             manifest = json.loads((run_dirs[0] / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["status"], "PASS")
             self.assertEqual(manifest["mode"], "dry-run")
-            self.assertEqual(manifest["profiles_total"], 6)
+            self.assertEqual(manifest["profiles_total"], 9)
 
     def test_workload_streams_large_output_to_disk_without_memory_capture(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1047,14 +1047,14 @@ class WeakNetworkHarnessTests(unittest.TestCase):
             ],
         )
 
-        # All 6 frozen profiles in profiles.json still pass --dry-run
+        # All 9 frozen profiles in profiles.json pass --dry-run
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "results"
             self.assertEqual(run_matrix.main(["--dry-run", "--out-dir", str(out_dir)]), 0)
             rdir = next(out_dir.iterdir())
             manifest = json.loads((rdir / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["status"], "PASS")
-            self.assertEqual(manifest["profiles_total"], 6)
+            self.assertEqual(manifest["profiles_total"], 9)
 
 
 if __name__ == "__main__":

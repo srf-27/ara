@@ -76,6 +76,57 @@ async fn protocol_limit() {
 }
 
 #[tokio::test]
+async fn protocol_group_transfers_32_live_streams_and_rejects_33rd() {
+    let (a, b) = duplex(4096);
+    let mut client = connection(a, Mode::Client);
+    let mut server = connection(b, Mode::Server);
+    let mut outbound = Vec::with_capacity(MAX_STREAMS);
+    for _ in 0..MAX_STREAMS {
+        outbound.push(
+            poll_fn(|cx| client.poll_new_outbound(cx))
+                .await
+                .unwrap()
+                .compat(),
+        );
+    }
+    // With 32 live outbound streams, the 33rd must be refused by yamux itself.
+    assert!(matches!(
+        poll_fn(|cx| client.poll_new_outbound(cx)).await,
+        Err(ConnectionError::TooManyStreams)
+    ));
+    let (tx, mut rx) = mpsc::channel(MAX_STREAMS);
+    let body = async move {
+        let mut accepted = Vec::with_capacity(MAX_STREAMS);
+        for (idx, stream) in outbound.iter_mut().enumerate() {
+            stream.write_all(&[idx as u8, 0xa5]).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut inc = rx.recv().await.unwrap();
+            let mut buf = [0u8; 2];
+            inc.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, [idx as u8, 0xa5]);
+            accepted.push(inc);
+        }
+        // Verify reverse direction + half-close on one stream while all 32 remain live.
+        half_close(&mut outbound[0], &mut accepted[0]).await;
+    };
+    let mut run = pin!(body);
+    timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                () = &mut run => break,
+                _ = poll_fn(|cx| client.poll_next_inbound(cx)) => panic!("unexpected client event"),
+                next = poll_fn(|cx| server.poll_next_inbound(cx)) => {
+                    let stream = next.unwrap().unwrap().compat();
+                    tx.try_send(stream).expect("protocol group accepts all 32 streams");
+                }
+            }
+        }
+    })
+    .await
+    .expect("yamux 32-stream protocol group stalled");
+}
+
+#[tokio::test]
 async fn inbound_limit_counts_live_streams_not_just_queued_events() {
     exercise(APPLICATION + 2, async |mut senders, mut incoming| {
         let mut live = Vec::new();

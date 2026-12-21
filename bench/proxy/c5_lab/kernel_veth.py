@@ -8,19 +8,23 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 TAG = b"C5_NATIVE_V1"
 IPS = ("198.18.42.1", "198.18.42.2")
 HERE = Path(__file__).resolve()
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C"}
 DEFAULT_SEED = 36053030
-LOSS_PREFIXES = ("loss15_", "loss25_", "burst20_")
+LOSS_PREFIXES = ("loss5_", "loss15_", "loss25j5_", "loss25_", "burst20_", "burst20exp_")
 BASE_MODES = {
     "raw", "split",
     "zero_raw_cubic", "zero_split_cubic", "zero_raw_bbr", "zero_split_bbr", "zero_direct_cubic",
+    "loss5_raw_cubic", "loss5_split_cubic", "loss5_raw_bbr", "loss5_split_bbr",
     "loss15_raw_cubic", "loss15_split_cubic", "loss15_raw_bbr", "loss15_split_bbr",
+    "loss25j5_raw_cubic", "loss25j5_split_cubic", "loss25j5_raw_bbr", "loss25j5_split_bbr",
     "loss25_raw_cubic", "loss25_split_cubic", "loss25_raw_bbr", "loss25_split_bbr",
     "burst20_raw_cubic", "burst20_split_cubic", "burst20_raw_bbr", "burst20_split_bbr",
+    "burst20exp_raw_cubic", "burst20exp_split_cubic", "burst20exp_raw_bbr", "burst20exp_split_bbr",
 }
 DIAGNOSTIC_MODES = {
     ("zero_raw_cubic", "--trace-queue"),
@@ -136,15 +140,17 @@ def reconcile_zero(mode, output, rows0, rows1):
     direct = mode == "zero_direct_cubic"
     loss_mode = mode.startswith(LOSS_PREFIXES)
     observed_drops = []
+    ledger_objs = []
     for i, (before, after) in enumerate(zip(rows0, rows1, strict=True)):
         _, tx, tx_bytes, _, _, invalid = records[i]
         _, _, _, rx, rx_bytes, _ = records[1 - i]
         packets, wire, drops = (after[k] - before[k] for k in ("packets", "bytes", "drops"))
         observed_drops.append(drops)
         settled = not (after["qlen"] or after["backlog"])
+        options_unchanged = before["options"] == after["options"]
         conserved = (tx > 0 and drops >= 0 and tx == packets + drops and rx == packets and tx_bytes >= rx_bytes
                      and wire == rx_bytes + 42 * packets and (drops or tx_bytes == rx_bytes))
-        if invalid or not settled or not conserved or before["options"] != after["options"]:
+        if invalid or not settled or not conserved or not options_unchanged:
             reason = verdict = "udp_qdisc_conservation_failed"
         elif drops:
             if loss_mode and i == 0:
@@ -155,6 +161,19 @@ def reconcile_zero(mode, output, rows0, rows1):
                     reason = verdict
         else:
             verdict = "VALID"
+        ledger_objs.append({
+            "udp_send": tx,
+            "tc_delivered": packets,
+            "tc_drop": drops,
+            "udp_receive": rx,
+            "tx_payload_bytes": tx_bytes,
+            "wire_bytes": wire,
+            "rx_payload_bytes": rx_bytes,
+            "invalid": invalid,
+            "qlen": after["qlen"],
+            "backlog": after["backlog"],
+            "options_unchanged": options_unchanged,
+        })
         print(f"C5_VETH_LEDGER phase={mode} direction={i} udp_send={tx} tc_delivered={packets} "
               f"tc_drop={drops} udp_receive={rx} tx_payload_bytes={tx_bytes} wire_bytes={wire} "
               f"rx_payload_bytes={rx_bytes} invalid={invalid} qlen={after['qlen']} "
@@ -164,6 +183,7 @@ def reconcile_zero(mode, output, rows0, rows1):
     if direct:
         print(f"C5_DIRECT_QDISC direction0_drops={observed_drops[0]} direction1_drops={observed_drops[1]} "
               f"zero_loss_compatible={str(not any(observed_drops)).lower()}", flush=True)
+    return ledger_objs
 
 
 def check_executed_test(test, output):
@@ -205,12 +225,15 @@ def verify_pacing_trace(mode, tx_output, qdisc_output):
           "diagnostic_only=true gate=NOT_EVALUATED", flush=True)
 
 
-def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing=False, window_cap=False, send_window_cap=False, adaptive=False, seed=DEFAULT_SEED):
+def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing=False, window_cap=False, send_window_cap=False, adaptive=False, seed=DEFAULT_SEED, state=None):
     import fcntl
 
     prepared = mode.startswith(("zero_", *LOSS_PREFIXES))
-    profile = ("loss-15-80ms-100m" if mode.startswith("loss15_")
+    profile = ("loss-5-80ms-100m" if mode.startswith("loss5_")
+               else "loss-15-80ms-100m" if mode.startswith("loss15_")
+               else "loss-25-j5-80ms-100m" if mode.startswith("loss25j5_")
                else "loss-25-80ms-100m" if mode.startswith("loss25_")
+               else "burst-gemodel-20-expected" if mode.startswith("burst20exp_")
                else "burst-gemodel-20" if mode.startswith("burst20_")
                else "loss-0-80ms-100m")
     qdisc_output = ""
@@ -285,16 +308,20 @@ def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing
                 setup.snapshot(legs, "watchdog-timeout")
                 raise
         print(result.stdout, end="", flush=True)
+        if state is not None:
+            state["output"] = result.stdout
         diagnostic.close()
         rows1 = qdisc.after()
-        reconcile_zero(mode, result.stdout, rows0, rows1)
+        ledgers = reconcile_zero(mode, result.stdout, rows0, rows1)
+        if state is not None:
+            state["ledgers"] = ledgers
         require(result.returncode == 0, "workload_body_invalid")
         check_executed_test(test, result.stdout)
         if trace_pacing:
             verify_pacing_trace(mode, result.stdout, qdisc_output)
         elapsed = re.search(r"^C5_NATIVE_END elapsed_ns=(\d+)", result.stdout, re.M)
         require(elapsed, "missing native arm elapsed")
-        return result.stdout, int(elapsed[1])
+        return result.stdout, int(elapsed[1]), ledgers
 
 
 def check_direct(output):
@@ -305,6 +332,41 @@ def check_direct(output):
             "direct control missing workload or matching bilateral FIN evidence")
 
 
+def parse_arm_json(mode, seed, echo_rtt_ns, echo_elapsed, work_elapsed, ctrl_elapsed, output, ledgers, status):
+    prof, arm = mode.split("_", 1)
+    ticks = [[int(m[1]), int(m[2]), int(m[3]), int(m[4])] for m in re.finditer(
+        r"^C5_VETH_WINDOW tick=(\d+) t_ns=(\d+) submitted=(\d+) verified=(\d+)$", output, re.M)]
+    drain = re.search(
+        r"^drain submitted=(\d+) verified=(\d+) paths=\[\[\d+, \d+, (\d+),.*?\], \[\d+, \d+, (\d+),",
+        output, re.M)
+    rec = {
+        "kind": "arm",
+        "arm_id": f"{seed}-1-{prof}-{arm}",
+        "env": "linux_veth",
+        "seed": seed,
+        "group": 1,
+        "profile": prof,
+        "arm": arm,
+        "status": status,
+        "controller_elapsed_ns": ctrl_elapsed,
+    }
+    if echo_rtt_ns is not None:
+        rec["echo_rtt_ns"] = echo_rtt_ns
+    if echo_elapsed is not None:
+        rec["echo_elapsed_ns"] = echo_elapsed
+    if work_elapsed is not None:
+        rec["work_elapsed_ns"] = work_elapsed
+    if ticks:
+        rec["ticks"] = ticks
+    if drain:
+        rec["final_submitted"] = int(drain[1])
+        rec["final_verified"] = int(drain[2])
+        rec["quic_lost"] = [int(drain[3]), int(drain[4])]
+    if ledgers is not None:
+        rec["ledgers"] = ledgers
+    return rec
+
+
 def run(binary, mode, trace_queue=False, trace_pacing=False, window_cap=False, send_window_cap=False, adaptive=False, seed=DEFAULT_SEED):
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(HERE.parents[2] / "harness"))
@@ -312,38 +374,68 @@ def run(binary, mode, trace_queue=False, trace_pacing=False, window_cap=False, s
 
     require(os.geteuid() == 0 and net() != os.stat("/proc/1/ns/net").st_ino,
             "run only in a fresh, private setup namespace")
-    with setup.private_veth() as (legs, _):
-        if mode in {"raw", "split"}:
-            capture(setup, legs, binary, mode, seed=seed)
-            print("C5_VETH_ZERO_SMOKE=PASS native_calibration=NOT_RUN gate=NOT_EVALUATED", flush=True)
-            return
-        echo, echo_elapsed = capture(setup, legs, binary, "echo_" + mode.rsplit("_", 1)[1], seed=seed)
-        rtt = re.search(r"^C5_VETH_ECHO rtt_ns=(\d+)$", echo, re.M)
-        require(rtt, "missing valid canonical echo")
-        output, elapsed = capture(setup, legs, binary, mode, int(rtt[1]), trace_queue, trace_pacing, window_cap, send_window_cap, adaptive, seed=seed)
-        require(echo_elapsed + elapsed <= 45_000_000_000, "echo and work exceeded original arm deadline")
-        if mode == "zero_direct_cubic":
-            check_direct(output)
-            print(f"C5_DIRECT_RESULT=MEASURED work_elapsed_ns={elapsed} echo_elapsed_ns={echo_elapsed} "
-                  "no_inner_tcp=true no_tun=true no_proxy_bridge=true diagnostic_only=true gate=NOT_EVALUATED",
-                  flush=True)
-            return
-        start = re.search(r"^C5_VETH_WINDOW tick=100 t_ns=(\d+) submitted=\d+ verified=(\d+)$", output, re.M)
-        end = re.search(r"^C5_VETH_WINDOW tick=250 t_ns=(\d+) submitted=\d+ verified=(\d+)$", output, re.M)
-        require(start and end and "C5_NATIVE_CANDIDATE samples=251" in output, "no valid calibration candidate")
-        ns, n = (int(end[i]) - int(start[i]) for i in (1, 2))
-        require(ns >= 15_000_000_000, "invalid warm measurement window")
-        if mode.startswith(LOSS_PREFIXES):
-            mbps = n * 8e-6 / (ns * 1e-9)
-            print(f"C5_VETH_LOSS_MEASURED mode={mode} seed={seed} bytes={n} ns={ns} mbps={mbps:.6f} "
-                  f"work_elapsed_ns={elapsed} echo_elapsed_ns={echo_elapsed} prepared=true gate=NOT_EVALUATED",
-                  flush=True)
-            return
-        require(n * 8_000_000_000 >= 85_000_000 * ns,
-                "0% capacity screen below 85 Mbps or invalid window")
-        status = "DIAGNOSTIC" if trace_queue or trace_pacing else "PASS"
-        print(f"C5_VETH_ZERO_CALIBRATION={status} mode={mode} seed={seed} bytes={n} ns={ns} "
-              f"work_elapsed_ns={elapsed} echo_elapsed_ns={echo_elapsed} prepared=true gate=NOT_EVALUATED", flush=True)
+    emit_json = mode not in {"raw", "split", "zero_direct_cubic"}
+    ctrl_start = time.monotonic_ns()
+    echo_rtt_ns = echo_elapsed = work_elapsed = None
+    state = {"output": "", "ledgers": None}
+    arm_status = "ABORTED"
+    try:
+        with setup.private_veth() as (legs, _):
+            if mode in {"raw", "split"}:
+                capture(setup, legs, binary, mode, seed=seed)
+                print("C5_VETH_ZERO_SMOKE=PASS native_calibration=NOT_RUN gate=NOT_EVALUATED", flush=True)
+                return
+            echo, echo_elapsed, _ = capture(setup, legs, binary, "echo_" + mode.rsplit("_", 1)[1], seed=seed)
+            rtt = re.search(r"^C5_VETH_ECHO rtt_ns=(\d+)$", echo, re.M)
+            require(rtt, "missing valid canonical echo")
+            echo_rtt_ns = int(rtt[1])
+            output, work_elapsed, ledgers = capture(
+                setup, legs, binary, mode, echo_rtt_ns, trace_queue, trace_pacing, window_cap, send_window_cap, adaptive, seed=seed, state=state)
+            ctrl_elapsed = time.monotonic_ns() - ctrl_start
+            if ctrl_elapsed > 45_000_000_000 or echo_elapsed + work_elapsed > 45_000_000_000:
+                arm_status = "TIMEOUT"
+                raise RuntimeError("echo and work exceeded original arm deadline")
+            if mode == "zero_direct_cubic":
+                check_direct(output)
+                print(f"C5_DIRECT_RESULT=MEASURED work_elapsed_ns={work_elapsed} echo_elapsed_ns={echo_elapsed} "
+                      "no_inner_tcp=true no_tun=true no_proxy_bridge=true diagnostic_only=true gate=NOT_EVALUATED",
+                      flush=True)
+                return
+            start = re.search(r"^C5_VETH_WINDOW tick=100 t_ns=(\d+) submitted=\d+ verified=(\d+)$", output, re.M)
+            end = re.search(r"^C5_VETH_WINDOW tick=250 t_ns=(\d+) submitted=\d+ verified=(\d+)$", output, re.M)
+            require(start and end and "C5_NATIVE_CANDIDATE samples=251" in output, "no valid calibration candidate")
+            ns, n = (int(end[i]) - int(start[i]) for i in (1, 2))
+            require(ns >= 15_000_000_000, "invalid warm measurement window")
+            arm_status = "COMPLETED"
+            if mode.startswith("zero_"):
+                drain = re.search(
+                    r"^drain submitted=\d+ verified=\d+ paths=\[\[\d+, \d+, (\d+),.*?\], \[\d+, \d+, (\d+),",
+                    output, re.M)
+                require(drain and int(drain[1]) == 0 and int(drain[2]) == 0, "zero_loss_quic_reported_loss")
+            if mode.startswith(LOSS_PREFIXES):
+                mbps = n * 8e-6 / (ns * 1e-9)
+                print(f"C5_VETH_LOSS_MEASURED mode={mode} seed={seed} bytes={n} ns={ns} mbps={mbps:.6f} "
+                      f"work_elapsed_ns={work_elapsed} echo_elapsed_ns={echo_elapsed} controller_elapsed_ns={ctrl_elapsed} prepared=true gate=NOT_EVALUATED",
+                      flush=True)
+                return
+            require(n * 8_000_000_000 >= 85_000_000 * ns,
+                    "0% capacity screen below 85 Mbps or invalid window")
+            status = "DIAGNOSTIC" if trace_queue or trace_pacing else "PASS"
+            print(f"C5_VETH_ZERO_CALIBRATION={status} mode={mode} seed={seed} bytes={n} ns={ns} "
+                  f"work_elapsed_ns={work_elapsed} echo_elapsed_ns={echo_elapsed} controller_elapsed_ns={ctrl_elapsed} prepared=true gate=NOT_EVALUATED", flush=True)
+    except subprocess.TimeoutExpired:
+        arm_status = "TIMEOUT"
+        raise
+    except Exception:
+        if arm_status != "TIMEOUT":
+            arm_status = "IO_ERROR"
+        raise
+    finally:
+        if emit_json:
+            ctrl_elapsed = time.monotonic_ns() - ctrl_start
+            print("C5_VETH_ARM_JSON " + json.dumps(
+                parse_arm_json(mode, seed, echo_rtt_ns, echo_elapsed, work_elapsed, ctrl_elapsed, state["output"], state["ledgers"], arm_status),
+                sort_keys=True), flush=True)
 
 
 if __name__ == "__main__":

@@ -328,10 +328,18 @@ macro_rules! loss_arm {
         }
     };
 }
+loss_arm!(loss5_raw_cubic, false, false, 5);
+loss_arm!(loss5_split_cubic, true, false, 5);
+loss_arm!(loss5_raw_bbr, false, true, 5);
+loss_arm!(loss5_split_bbr, true, true, 5);
 loss_arm!(loss15_raw_cubic, false, false, 15);
 loss_arm!(loss15_split_cubic, true, false, 15);
 loss_arm!(loss15_raw_bbr, false, true, 15);
 loss_arm!(loss15_split_bbr, true, true, 15);
+loss_arm!(loss25j5_raw_cubic, false, false, 25);
+loss_arm!(loss25j5_split_cubic, true, false, 25);
+loss_arm!(loss25j5_raw_bbr, false, true, 25);
+loss_arm!(loss25j5_split_bbr, true, true, 25);
 loss_arm!(loss25_raw_cubic, false, false, 25);
 loss_arm!(loss25_split_cubic, true, false, 25);
 loss_arm!(loss25_raw_bbr, false, true, 25);
@@ -340,6 +348,10 @@ loss_arm!(burst20_raw_cubic, false, false, 20);
 loss_arm!(burst20_split_cubic, true, false, 20);
 loss_arm!(burst20_raw_bbr, false, true, 20);
 loss_arm!(burst20_split_bbr, true, true, 20);
+loss_arm!(burst20exp_raw_cubic, false, false, 20);
+loss_arm!(burst20exp_split_cubic, true, false, 20);
+loss_arm!(burst20exp_raw_bbr, false, true, 20);
+loss_arm!(burst20exp_split_bbr, true, true, 20);
 
 #[test]
 #[ignore = "Direct Quinn CUBIC over the private veth, diagnostic only; never a calibration member"]

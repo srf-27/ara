@@ -110,7 +110,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("profile", choices=("loss-15-80ms-100m", "loss-25-80ms-100m"))
+    parser.add_argument(
+        "profile",
+        choices=("loss-5-80ms-100m", "loss-15-80ms-100m", "loss-25-j5-80ms-100m", "loss-25-80ms-100m"),
+    )
     profile = parser.parse_args(argv).profile
     report = {"profile": profile, "scope": "CONFIG_ONLY"}
     try:

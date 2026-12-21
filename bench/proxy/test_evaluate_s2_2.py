@@ -1,0 +1,255 @@
+import json
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import evaluate_s2_2 as ev  # noqa: E402
+
+
+def make_ticks(warm_bytes: int, cold_ns: int = 10_000_000_000, warm_ns: int = 15_000_000_000) -> list[list[int]]:
+    ticks: list[list[int]] = []
+    for i in range(101):
+        t = (i * cold_ns) // 100
+        sub = i * 1_000_000
+        ticks.append([i, t, sub, sub])
+    base_bytes = 100_000_000
+    for j in range(1, 151):
+        t = cold_ns + (j * warm_ns) // 150
+        ver = base_bytes + (j * warm_bytes) // 150
+        ticks.append([100 + j, t, ver, ver])
+    return ticks
+
+
+def make_arm(
+    seed: int,
+    profile: str,
+    arm: str,
+    warm_bytes: int,
+    run_order: int = 0,
+    env: str = "linux_veth",
+    group: int = 1,
+) -> dict[str, object]:
+    ticks = make_ticks(warm_bytes)
+    final_v = ticks[-1][3]
+    rec: dict[str, object] = {
+        "kind": "arm",
+        "arm_id": f"{seed}-{group}-{profile}-{arm}",
+        "env": env,
+        "seed": seed,
+        "group": group,
+        "profile": profile,
+        "arm": arm,
+        "run_order": run_order,
+        "status": "COMPLETED",
+        "echo_rtt_ns": 80_250_000,
+        "echo_elapsed_ns": 1_000_000_000,
+        "work_elapsed_ns": 26_000_000_000,
+        "controller_elapsed_ns": 28_000_000_000,
+        "ticks": ticks,
+        "final_submitted": final_v,
+        "final_verified": final_v,
+        "quic_lost": [0, 0],
+    }
+    if env == "linux_veth":
+        drops0 = 0 if profile == "zero" else 10
+        tx0 = 1000
+        del0 = tx0 - drops0
+        rec["ledgers"] = [
+            {
+                "udp_send": tx0,
+                "tc_delivered": del0,
+                "tc_drop": drops0,
+                "udp_receive": del0,
+                "tx_payload_bytes": tx0 * 1000,
+                "wire_bytes": del0 * 1000 + 42 * del0,
+                "rx_payload_bytes": del0 * 1000,
+                "invalid": 0,
+                "qlen": 0,
+                "backlog": 0,
+                "options_unchanged": True,
+            },
+            {
+                "udp_send": 500,
+                "tc_delivered": 500,
+                "tc_drop": 0,
+                "udp_receive": 500,
+                "tx_payload_bytes": 500_000,
+                "wire_bytes": 500_000 + 42 * 500,
+                "rx_payload_bytes": 500_000,
+                "invalid": 0,
+                "qlen": 0,
+                "backlog": 0,
+                "options_unchanged": True,
+            },
+        ]
+    else:
+        drops = 0 if profile == "zero" else 10
+        rec["software_ledger"] = {"dir0_dropped": drops, "dir1_dropped": drops, "conserved": True}
+    return rec
+
+
+def make_native_dataset() -> tuple[dict[str, object], list[dict[str, object]]]:
+    meta = {
+        "kind": "meta",
+        "plan_id": "s2-2-veth-test",
+        "env": "linux_veth",
+        "commit": "0000000",
+        "cargo_lock_sha256": "deadbeef",
+        "run_id": "r1",
+    }
+    rows: list[dict[str, object]] = []
+    for s_idx, seed in enumerate(ev.NATIVE_SEEDS):
+        rotated = list(ev.ARMS[s_idx:]) + list(ev.ARMS[:s_idx])
+        for prof in ev.NATIVE_PROFILES:
+            for order, arm in enumerate(rotated):
+                if prof == "zero":
+                    wb = 159_375_000  # exactly 85 Mbps over 15 s
+                elif arm == "raw_cubic":
+                    wb = 1_000_000
+                elif arm == "raw_bbr":
+                    wb = 1_200_000
+                elif arm == "split_cubic":
+                    wb = 80_000_000
+                else:
+                    wb = 90_000_000
+                rows.append(make_arm(seed, prof, arm, wb, run_order=order))
+    return meta, rows
+
+
+def run(meta: dict[str, object], rows: list[dict[str, object]]) -> dict[str, object]:
+    return ev.evaluate_lines([json.dumps(meta)] + [json.dumps(r) for r in rows])
+
+
+class EvaluateS22Tests(unittest.TestCase):
+    def test_exact_85_mbps_passes_and_minus_1_byte_fails(self) -> None:
+        meta, rows = make_native_dataset()
+        res = run(meta, rows)
+        self.assertEqual(res["status"], "REVIEW_REQUIRED")
+        self.assertEqual(res["exit_code"], 0)
+        self.assertEqual(res["summary"]["rows_seen"], 84)
+        self.assertEqual(res["summary"]["pairs_pass"], 3 * 6 * 3)
+
+        meta, rows = make_native_dataset()
+        ticks = make_ticks(159_374_999)
+        rows[0]["ticks"] = ticks
+        rows[0]["final_submitted"] = ticks[-1][3]
+        rows[0]["final_verified"] = ticks[-1][3]
+        res = run(meta, rows)
+        self.assertEqual(res["status"], "FAIL")
+        self.assertEqual(res["exit_code"], 1)
+
+    def test_short_warm_window_or_missing_tick_fails_or_invalid(self) -> None:
+        meta, rows = make_native_dataset()
+        # 14.948 s at ~90 Mbps must fail window duration.
+        ticks = make_ticks(168_165_000, warm_ns=14_948_000_000)
+        rows[0]["ticks"] = ticks
+        rows[0]["final_submitted"] = ticks[-1][3]
+        rows[0]["final_verified"] = ticks[-1][3]
+        res = run(meta, rows)
+        self.assertEqual(res["status"], "FAIL")
+
+        meta, rows = make_native_dataset()
+        rows[0]["ticks"] = list(rows[0]["ticks"])[:-1]  # type: ignore[arg-type]
+        res = run(meta, rows)
+        self.assertEqual(res["status"], "INVALID")
+        self.assertEqual(res["exit_code"], 2)
+
+    def test_late_or_early_tick_fails(self) -> None:
+        meta, rows = make_native_dataset()
+        rows[0]["ticks"][50][1] = 5_100_000_000  # type: ignore[index] # exactly +100ms late
+        self.assertEqual(run(meta, rows)["status"], "FAIL")
+
+        meta, rows = make_native_dataset()
+        rows[0]["ticks"][50][1] = 4_999_999_999  # type: ignore[index] # 1 ns early
+        self.assertEqual(run(meta, rows)["status"], "FAIL")
+
+    def test_quic_lost_with_missing_field_prefers_fail_over_invalid(self) -> None:
+        meta, rows = make_native_dataset()
+        rows[0]["quic_lost"] = [1, 0]
+        del rows[0]["echo_elapsed_ns"]
+        res = run(meta, rows)
+        self.assertEqual(res["status"], "FAIL")
+        self.assertEqual(res["exit_code"], 1)
+        self.assertTrue(res["invalids"])
+        self.assertTrue(any("quic_lost" in f for f in res["fails"]))
+
+    def test_tied_loss_pair_fails_strictly_faster(self) -> None:
+        meta, rows = make_native_dataset()
+        target_r = next(r for r in rows if r["seed"] == 36053030 and r["profile"] == "loss5" and r["arm"] == "raw_cubic")
+        target_s = next(r for r in rows if r["seed"] == 36053030 and r["profile"] == "loss5" and r["arm"] == "split_cubic")
+        t_tie = make_ticks(2_000_000)
+        for tgt in (target_r, target_s):
+            tgt["ticks"] = t_tie
+            tgt["final_submitted"] = t_tie[-1][3]
+            tgt["final_verified"] = t_tie[-1][3]
+        res = run(meta, rows)
+        self.assertEqual(res["status"], "FAIL")
+        self.assertTrue(any("not strictly faster" in f for f in res["fails"]))
+
+    def test_timeout_raw_cannot_pass_pair(self) -> None:
+        meta, rows = make_native_dataset()
+        target_r = next(r for r in rows if r["seed"] == 36053030 and r["profile"] == "loss15" and r["arm"] == "raw_bbr")
+        target_r["status"] = "TIMEOUT"
+        target_r["controller_elapsed_ns"] = 45_000_000_001
+        res = run(meta, rows)
+        self.assertEqual(res["status"], "FAIL")
+        pair = next(p for p in res["pairs"] if p["seed"] == 36053030 and p["profile"] == "loss15" and p["pair"] == "matched_rb_sb")
+        self.assertEqual(pair["decision"], "INVALID")
+
+    def test_reverse_drop_and_duplicate_key_rejected(self) -> None:
+        meta, rows = make_native_dataset()
+        target = next(r for r in rows if r["profile"] == "loss15")
+        led1 = target["ledgers"][1]  # type: ignore[index]
+        led1["tc_drop"] = 1
+        led1["udp_send"] = 501
+        self.assertEqual(run(meta, rows)["status"], "FAIL")
+
+        meta, rows = make_native_dataset()
+        dup = json.dumps(meta)[:-1] + ', "env": "linux_veth"}'
+        res = ev.evaluate_lines([dup] + [json.dumps(r) for r in rows])
+        self.assertEqual(res["status"], "INVALID")
+
+    def test_windows_software_52_row_matrix(self) -> None:
+        meta = {
+            "kind": "meta",
+            "plan_id": "s2-2-sw-test",
+            "env": "windows_software",
+            "commit": "0000000",
+            "cargo_lock_sha256": "deadbeef",
+            "run_id": "sw1",
+        }
+        rows: list[dict[str, object]] = []
+        for arm in ev.ARMS:
+            rows.append(make_arm(36053030, "zero", arm, 159_375_000, env="windows_software", group=1))
+        for group in (1, 4):
+            for seed in ev.SW_SEEDS:
+                for prof in ev.SW_PROFILES:
+                    for arm in ev.ARMS:
+                        wb = {"raw_cubic": 1_000_000, "raw_bbr": 1_200_000, "split_cubic": 80_000_000, "split_bbr": 90_000_000}[arm]
+                        rows.append(make_arm(seed, prof, arm, wb, env="windows_software", group=group))
+        res = run(meta, rows)
+        self.assertEqual(res["status"], "REVIEW_REQUIRED")
+        self.assertEqual(res["summary"]["rows_seen"], 52)
+        self.assertEqual(res["summary"]["pairs_pass"], 36)
+
+    def test_strict_int_rotation_and_controller_timeout(self) -> None:
+        meta, rows = make_native_dataset()
+        rows[0]["echo_rtt_ns"] = 80_250_000.0
+        self.assertEqual(run(meta, rows)["status"], "INVALID")
+
+        meta, rows = make_native_dataset()
+        for r in rows:
+            if r["profile"] == "zero":
+                r["run_order"] = ev.ARMS.index(str(r["arm"]))
+        res = run(meta, rows)
+        self.assertEqual(res["status"], "FAIL")
+        self.assertTrue(any("not rotated" in f for f in res["fails"]))
+
+        meta, rows = make_native_dataset()
+        rows[0]["controller_elapsed_ns"] = 45_000_000_001
+        self.assertEqual(run(meta, rows)["status"], "FAIL")
+
+
+if __name__ == "__main__":
+    unittest.main()
