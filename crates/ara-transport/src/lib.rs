@@ -1,9 +1,14 @@
 //! Contract 2. Bounded handoff to a physical path driver.
 
 mod quinn_session;
+pub mod tls_fallback;
 
 pub use quinn_session::{
     BoundQuinnSession, LoopbackQuinnEndpoint, PeerQuinnEndpoint, QuinnSession,
+};
+pub use tls_fallback::{
+    BoundTbSession, BoundTrSession, TB_APP_INBOUND_LIMIT, TB_PROTOCOL_MAX_STREAMS, TbStream,
+    authorize_tls_stream,
 };
 
 use ara_proto::{ErrorCode, PacketBuffer};

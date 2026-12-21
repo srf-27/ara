@@ -1,0 +1,515 @@
+//! S3-4B tests covering P1 redundancy budgets, arrival log, non-additive rescue attribution,
+//! feedback circuit breaker, and UDP/TCP-443 fallback coordinator.
+
+use std::time::{Duration, Instant};
+
+use ara_core::redundancy::{
+    AttributionOutcome, BreakerReason, ClockMapping, CopyRequest, FallbackCoordinator,
+    FeatureSwitches, REDUNDANCY_MAX_PAYLOAD_BYTES, ReceiverArrivalLog, RedundancyBudgetGate,
+    RedundancyController, RedundancyGoal, TransportMode,
+};
+use ara_proto::{
+    ErrorCode, FlowId, PathId, PeerId, TrafficClass,
+    mux::{ControlRecord, DeliveryOutcome, FeedbackEntry, FeedbackPath, VerifyEntry},
+};
+
+fn peer(b: u8) -> PeerId {
+    PeerId([b; 32])
+}
+
+fn valid_clock(now: Instant, max_error: Duration) -> ClockMapping {
+    ClockMapping {
+        epoch: 1,
+        valid_from: now - Duration::from_secs(1),
+        valid_until: now + Duration::from_secs(10),
+        max_error,
+        verified: true,
+    }
+}
+
+#[test]
+fn budget_gate_enforces_payload_rates_clock_and_prop_lower() {
+    let t0 = Instant::now();
+    let mut gate = RedundancyBudgetGate::default();
+    let base = CopyRequest {
+        peer_id: peer(1),
+        flow_id: FlowId(1),
+        class: TrafficClass::Realtime,
+        payload_len: 100,
+        wire_bytes: 120,
+        primary_committed: true,
+        backup_mtu_fits: true,
+        goal: RedundancyGoal::LowLatencyOnTime,
+        shared_fate: false,
+        independent_loss_confirmed: true,
+        backup_prop_lower: Some(Duration::from_millis(10)),
+        clock: Some(valid_clock(t0, Duration::from_millis(1))),
+        now: t0,
+    };
+    assert_eq!(gate.try_admit(base), Ok(()));
+    assert_eq!(
+        gate.try_admit(CopyRequest {
+            payload_len: REDUNDANCY_MAX_PAYLOAD_BYTES + 1,
+            ..base
+        }),
+        Err(ErrorCode::Forbidden)
+    );
+    assert_eq!(
+        gate.try_admit(CopyRequest {
+            backup_prop_lower: Some(Duration::from_millis(21)),
+            ..base
+        }),
+        Err(ErrorCode::Forbidden)
+    );
+    assert_eq!(
+        gate.try_admit(CopyRequest {
+            shared_fate: true,
+            ..base
+        }),
+        Err(ErrorCode::Forbidden)
+    );
+    assert_eq!(
+        gate.try_admit(CopyRequest {
+            clock: None,
+            ..base
+        }),
+        Err(ErrorCode::Expired)
+    );
+    // Per-flow 200 kbps cap rejects oversized bursts cleanly; wire_bytes < payload_len rejected.
+    assert_eq!(
+        gate.try_admit(CopyRequest {
+            wire_bytes: 50,
+            ..base
+        }),
+        Err(ErrorCode::InvalidLength)
+    );
+    assert_eq!(
+        gate.try_admit(CopyRequest {
+            wire_bytes: 30_000,
+            ..base
+        }),
+        Err(ErrorCode::Busy)
+    );
+    // AutoFinalDelivery allows >20ms backup only when independent loss is confirmed.
+    assert_eq!(
+        gate.try_admit(CopyRequest {
+            goal: RedundancyGoal::AutoFinalDelivery,
+            backup_prop_lower: Some(Duration::from_millis(50)),
+            clock: None,
+            ..base
+        }),
+        Ok(())
+    );
+}
+
+#[test]
+fn arrival_log_attribution_clock_uncertainty_and_breaker_recovery() {
+    let t0 = Instant::now();
+    // Default constructor has no tracking_start_ns -> never infers Missed from missing records.
+    let mut conservative = ReceiverArrivalLog::new(1);
+    let cons_reply = conservative
+        .answer_verify_request(
+            FlowId(7),
+            1,
+            1,
+            &[VerifyEntry {
+                primary: PathId(1),
+                backup: PathId(2),
+                planned_ns: 0,
+            }],
+            1_500_000_000,
+            t0 + Duration::from_millis(1500),
+        )
+        .unwrap();
+    let ControlRecord::DeliveryFeedback { items, .. } = cons_reply else {
+        panic!("expected DeliveryFeedback");
+    };
+    assert_eq!(items[0].backup.outcome, DeliveryOutcome::Unknown);
+
+    let mut log = ReceiverArrivalLog::with_tracking_start(1, 0);
+    assert_eq!(
+        log.record_arrival(FlowId(7), 1, PathId(1), 5_000_000, t0),
+        Ok(true)
+    );
+    // Duplicate arrival must NOT overwrite the first valid timestamp.
+    assert_eq!(
+        log.record_arrival(FlowId(7), 1, PathId(1), 99_000_000, t0),
+        Ok(false)
+    );
+    // Before 1 s observation window elapses -> missing backup MUST remain Unknown.
+    let early = log
+        .answer_verify_request(
+            FlowId(7),
+            1,
+            1,
+            &[VerifyEntry {
+                primary: PathId(1),
+                backup: PathId(2),
+                planned_ns: 0,
+            }],
+            500_000_000,
+            t0 + Duration::from_millis(500),
+        )
+        .unwrap();
+    let ControlRecord::DeliveryFeedback { items, .. } = early else {
+        panic!("expected DeliveryFeedback");
+    };
+    assert_eq!(items[0].primary.arrival_ns, 5_000_000);
+    assert_eq!(items[0].backup.outcome, DeliveryOutcome::Unknown);
+
+    // After 1 s observation window (within 4 s retention) with complete tracking -> Missed.
+    let reply = log
+        .answer_verify_request(
+            FlowId(7),
+            1,
+            1,
+            &[VerifyEntry {
+                primary: PathId(1),
+                backup: PathId(2),
+                planned_ns: 0,
+            }],
+            1_500_000_000,
+            t0 + Duration::from_millis(1500),
+        )
+        .unwrap();
+    let ControlRecord::DeliveryFeedback { items, .. } = reply else {
+        panic!("expected DeliveryFeedback");
+    };
+    assert_eq!(items[0].primary.arrival_ns, 5_000_000);
+    assert_eq!(items[0].backup.outcome, DeliveryOutcome::Missed);
+
+    // Clock epoch mismatch -> Unknown; past 4 s retention -> Unknown (never flips Arrived -> Missed).
+    let mismatch = log
+        .answer_verify_request(
+            FlowId(7),
+            1,
+            2,
+            &[VerifyEntry {
+                primary: PathId(1),
+                backup: PathId(2),
+                planned_ns: 0,
+            }],
+            1_500_000_000,
+            t0 + Duration::from_millis(1500),
+        )
+        .unwrap();
+    let ControlRecord::DeliveryFeedback { items, .. } = mismatch else {
+        panic!("expected DeliveryFeedback");
+    };
+    assert_eq!(items[0].primary.outcome, DeliveryOutcome::Unknown);
+    assert_eq!(items[0].backup.outcome, DeliveryOutcome::Unknown);
+
+    let expired = log
+        .answer_verify_request(
+            FlowId(7),
+            1,
+            1,
+            &[VerifyEntry {
+                primary: PathId(1),
+                backup: PathId(2),
+                planned_ns: 0,
+            }],
+            4_500_000_000,
+            t0 + Duration::from_millis(4500),
+        )
+        .unwrap();
+    let ControlRecord::DeliveryFeedback { items, .. } = expired else {
+        panic!("expected DeliveryFeedback");
+    };
+    assert_eq!(items[0].primary.outcome, DeliveryOutcome::Unknown);
+    assert_eq!(items[0].backup.outcome, DeliveryOutcome::Unknown);
+
+    // Incomplete flow tracking yields Unknown even inside the 1..4 s window.
+    log.mark_flow_incomplete(FlowId(7), t0 + Duration::from_millis(1500));
+    let incomplete = log
+        .answer_verify_request(
+            FlowId(7),
+            1,
+            1,
+            &[VerifyEntry {
+                primary: PathId(1),
+                backup: PathId(2),
+                planned_ns: 1_000_000_000,
+            }],
+            2_500_000_000,
+            t0 + Duration::from_millis(2500),
+        )
+        .unwrap();
+    let ControlRecord::DeliveryFeedback { items, .. } = incomplete else {
+        panic!("expected DeliveryFeedback");
+    };
+    assert_eq!(items[0].primary.outcome, DeliveryOutcome::Unknown);
+    assert_eq!(items[0].backup.outcome, DeliveryOutcome::Unknown);
+
+    // Sequence overflow check rejects u64::MAX + 1.
+    assert_eq!(
+        log.answer_verify_request(
+            FlowId(7),
+            u64::MAX,
+            1,
+            &[
+                VerifyEntry {
+                    primary: PathId(1),
+                    backup: PathId(2),
+                    planned_ns: 0,
+                },
+                VerifyEntry {
+                    primary: PathId(1),
+                    backup: PathId(2),
+                    planned_ns: 0,
+                },
+            ],
+            1_500_000_000,
+            t0 + Duration::from_millis(1500),
+        ),
+        Err(ErrorCode::InvalidFrame)
+    );
+
+    // Non-additive attribution & clock uncertainty crossing 20 ms boundary.
+    let fp = |pid: u64, ns: u64, outcome| FeedbackPath {
+        path_id: PathId(pid),
+        arrival_ns: ns,
+        outcome,
+    };
+    // Both on-time -> PrimaryOnTime (NOT rescue!).
+    assert_eq!(
+        RedundancyController::attribute_pair(
+            RedundancyGoal::LowLatencyOnTime,
+            0,
+            1_000_000,
+            FeedbackEntry {
+                primary: fp(1, 10_000_000, DeliveryOutcome::Arrived),
+                backup: fp(2, 5_000_000, DeliveryOutcome::Arrived),
+            }
+        ),
+        AttributionOutcome::PrimaryOnTime
+    );
+    // Primary missed, backup arrived within 20 ms -> OnTimeRescue.
+    assert_eq!(
+        RedundancyController::attribute_pair(
+            RedundancyGoal::LowLatencyOnTime,
+            0,
+            1_000_000,
+            FeedbackEntry {
+                primary: fp(1, 0, DeliveryOutcome::Missed),
+                backup: fp(2, 18_000_000, DeliveryOutcome::Arrived),
+            }
+        ),
+        AttributionOutcome::OnTimeRescue
+    );
+    // Backup arrives at 19.5 ms with 1 ms clock error -> spans 20 ms => Unknown!
+    assert_eq!(
+        RedundancyController::attribute_pair(
+            RedundancyGoal::LowLatencyOnTime,
+            0,
+            1_000_000,
+            FeedbackEntry {
+                primary: fp(1, 0, DeliveryOutcome::Missed),
+                backup: fp(2, 19_500_000, DeliveryOutcome::Arrived),
+            }
+        ),
+        AttributionOutcome::Unknown
+    );
+
+    let clk = valid_clock(t0, Duration::from_millis(1));
+    let on_time_fb = FeedbackEntry {
+        primary: fp(1, 5_000_000, DeliveryOutcome::Arrived),
+        backup: fp(2, 6_000_000, DeliveryOutcome::Arrived),
+    };
+
+    // Empty 1 s window resets zero-gain streak so A(0) -> empty -> B(0) does NOT trip breaker.
+    let mut empty_reset = RedundancyController::new(RedundancyGoal::LowLatencyOnTime);
+    empty_reset
+        .record_sent_pair(
+            FlowId(1),
+            1,
+            PathId(1),
+            PathId(2),
+            t0,
+            0,
+            Duration::from_millis(200),
+            clk,
+        )
+        .unwrap();
+    empty_reset
+        .apply_feedback(FlowId(1), 1, 1, &[on_time_fb])
+        .unwrap();
+    assert_eq!(
+        empty_reset.settle_group(t0 + Duration::from_secs(2)),
+        Some(None)
+    );
+    empty_reset.settle_empty_group();
+    empty_reset
+        .record_sent_pair(
+            FlowId(1),
+            2,
+            PathId(1),
+            PathId(2),
+            t0 + Duration::from_secs(2),
+            0,
+            Duration::from_millis(200),
+            clk,
+        )
+        .unwrap();
+    empty_reset
+        .apply_feedback(FlowId(1), 2, 1, &[on_time_fb])
+        .unwrap();
+    assert_eq!(
+        empty_reset.settle_group(t0 + Duration::from_secs(4)),
+        Some(None)
+    );
+    assert_eq!(empty_reset.breaker(), None);
+
+    // Mid-group set_goal opens a new group ID without relabeling prior pairs.
+    let mut goal_ctrl = RedundancyController::new(RedundancyGoal::LowLatencyOnTime);
+    let g1 = goal_ctrl
+        .record_sent_pair(
+            FlowId(1),
+            10,
+            PathId(1),
+            PathId(2),
+            t0,
+            0,
+            Duration::from_millis(200),
+            clk,
+        )
+        .unwrap();
+    goal_ctrl.set_goal(RedundancyGoal::AutoFinalDelivery);
+    let g2 = goal_ctrl
+        .record_sent_pair(
+            FlowId(1),
+            11,
+            PathId(1),
+            PathId(2),
+            t0,
+            0,
+            Duration::from_millis(200),
+            clk,
+        )
+        .unwrap();
+    assert_ne!(g1, g2);
+    // Retiring group g1 keeps LowLatencyOnTime (35 ms backup misses 20 ms -> 0 rescue).
+    let late_backup_fb = FeedbackEntry {
+        primary: fp(1, 0, DeliveryOutcome::Missed),
+        backup: fp(2, 35_000_000, DeliveryOutcome::Arrived),
+    };
+    goal_ctrl
+        .apply_feedback(FlowId(1), 10, 1, &[late_backup_fb])
+        .unwrap();
+    // Active group g2 uses AutoFinalDelivery (35 ms backup IS FinalDeliveryRescue -> gain = 1).
+    goal_ctrl
+        .apply_feedback(FlowId(1), 11, 1, &[late_backup_fb])
+        .unwrap();
+    assert_eq!(
+        goal_ctrl.settle_group(t0 + Duration::from_secs(2)),
+        Some(None)
+    );
+    assert_eq!(
+        goal_ctrl.settle_group(t0 + Duration::from_secs(2)),
+        Some(None)
+    );
+    assert_eq!(goal_ctrl.breaker(), None);
+
+    // Two consecutive zero-gain observed groups trip ZeroGainTwoGroups.
+    let mut ctrl = RedundancyController::new(RedundancyGoal::LowLatencyOnTime);
+    for seq in [1u64, 2] {
+        ctrl.record_sent_pair(
+            FlowId(1),
+            seq,
+            PathId(1),
+            PathId(2),
+            t0,
+            0,
+            Duration::from_millis(200),
+            clk,
+        )
+        .unwrap();
+        ctrl.apply_feedback(FlowId(1), seq, 1, &[on_time_fb])
+            .unwrap();
+        let _ = ctrl.settle_group(t0 + Duration::from_secs(2));
+    }
+    assert_eq!(ctrl.breaker(), Some(BreakerReason::ZeroGainTwoGroups));
+    assert!(!ctrl.is_copy_allowed());
+
+    // Standalone conflicting feedback trips ConflictingFeedback and returns Replay.
+    let mut conflict_ctrl = RedundancyController::new(RedundancyGoal::LowLatencyOnTime);
+    conflict_ctrl
+        .record_sent_pair(
+            FlowId(1),
+            3,
+            PathId(1),
+            PathId(2),
+            t0,
+            0,
+            Duration::from_millis(200),
+            clk,
+        )
+        .unwrap();
+    conflict_ctrl
+        .apply_feedback(FlowId(1), 3, 1, &[on_time_fb])
+        .unwrap();
+    let conflict = FeedbackEntry {
+        primary: fp(1, 0, DeliveryOutcome::Missed),
+        backup: fp(2, 6_000_000, DeliveryOutcome::Arrived),
+    };
+    assert_eq!(
+        conflict_ctrl.apply_feedback(FlowId(1), 3, 1, &[conflict]),
+        Err(ErrorCode::Replay)
+    );
+    assert_eq!(
+        conflict_ctrl.breaker(),
+        Some(BreakerReason::ConflictingFeedback)
+    );
+
+    // Recovery requires 2 consecutive healthy independent probe windows.
+    assert!(!ctrl.record_probe_window(true, true, true, true));
+    assert!(!ctrl.is_copy_allowed());
+    assert!(ctrl.record_probe_window(true, true, true, true));
+    assert!(ctrl.is_copy_allowed());
+}
+
+#[test]
+fn fallback_coordinator_blocks_auth_bypass_and_preserves_sequence_window() {
+    let mut fb = FallbackCoordinator::new();
+    assert!(fb.accept_packet(FlowId(5), 10));
+    // Auth/security failures on either UDP path MUST fail closed without entering TcpFallback.
+    for code in [
+        ErrorCode::Unauthenticated,
+        ErrorCode::Forbidden,
+        ErrorCode::Rollback,
+        ErrorCode::Expired,
+        ErrorCode::Crypto,
+        ErrorCode::Replay,
+        ErrorCode::UnsupportedVersion,
+    ] {
+        assert_eq!(
+            fb.on_udp_paths_status(Some(code), Some(ErrorCode::NotFound)),
+            Err(code)
+        );
+        assert_eq!(fb.mode(), TransportMode::Udp);
+    }
+    // Both UDP paths unreachable (non-auth) enters TcpFallback.
+    assert_eq!(
+        fb.on_udp_paths_status(Some(ErrorCode::NotFound), Some(ErrorCode::Busy)),
+        Ok(TransportMode::TcpFallback {
+            tr_ready: false,
+            tb_ready: false,
+        })
+    );
+    fb.set_fallback_ready(true, true);
+    fb.set_features(FeatureSwitches {
+        split: false,
+        redundancy: false,
+        qb: false,
+        offload: false,
+    });
+    assert!(!fb.features().split);
+    // UDP recovery requires 2 timely probes and preserves SequenceWindow.
+    assert!(!fb.record_udp_recovery_probe(true));
+    assert!(!fb.record_udp_recovery_probe(false));
+    assert!(!fb.record_udp_recovery_probe(true));
+    assert!(fb.record_udp_recovery_probe(true));
+    assert_eq!(fb.mode(), TransportMode::Udp);
+    assert!(!fb.accept_packet(FlowId(5), 10));
+    assert!(fb.accept_packet(FlowId(5), 11));
+}
