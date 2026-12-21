@@ -5,6 +5,7 @@ use ara_proto::{
 };
 use ara_relay::{
     allocation::{ALLOCATION_TTL, RelayEngine, RelayEngineConfig},
+    egress::EgressScheduler,
     region_pair::{
         InboundPeerRouteInstall, OutboundPeerRouteInstall, RegionBridgeConfig, RegionId,
         RegionPeer, StaticRegionBridge,
@@ -103,6 +104,7 @@ fn static_region_pair_forwards_r1_to_r2_and_forbids_third_hop_chaining() {
             OutboundPeerRouteInstall {
                 source_allocation: alloc_a,
                 dest_region: unknown_region,
+                final_destination: None,
                 incoming_handle: 100,
                 incoming_key: [1; 32],
                 outgoing_handle: 200,
@@ -124,6 +126,7 @@ fn static_region_pair_forwards_r1_to_r2_and_forbids_third_hop_chaining() {
             OutboundPeerRouteInstall {
                 source_allocation: fake_r1_alloc,
                 dest_region: r3_region.clone(),
+                final_destination: None,
                 incoming_handle: 300,
                 incoming_key: [3; 32],
                 outgoing_handle: 301,
@@ -161,6 +164,7 @@ fn static_region_pair_forwards_r1_to_r2_and_forbids_third_hop_chaining() {
             OutboundPeerRouteInstall {
                 source_allocation: alloc_a,
                 dest_region: r2_region,
+                final_destination: Some(client_b_addr),
                 incoming_handle: 11,
                 incoming_key: key_a_r1,
                 outgoing_handle: 22,
@@ -455,4 +459,254 @@ async fn tcp_bridge_enforces_write_timeout_and_capacity_limit() {
     let _ = shutdown_tx.send(true);
     bridge_task.await.unwrap().unwrap();
     stall_server.abort();
+}
+
+#[test]
+fn static_region_pair_r1_r2_real_udp_final_target_and_dual_hop_isolation() {
+    use std::net::UdpSocket;
+
+    let bind = || {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        s
+    };
+    let client_a = bind();
+    let r1_sock = bind();
+    let r2_sock = bind();
+    let client_slow = bind();
+    let client_fast = bind();
+    let a_addr = client_a.local_addr().unwrap();
+    let r1_addr = r1_sock.local_addr().unwrap();
+    let r2_addr = r2_sock.local_addr().unwrap();
+    let slow_addr = client_slow.local_addr().unwrap();
+    let fast_addr = client_fast.local_addr().unwrap();
+
+    let t0 = Instant::now();
+    let r1_region = RegionId::new("r1-bj").unwrap();
+    let r2_region = RegionId::new("r2-sh").unwrap();
+    let mut r1_eng = RelayEngine::new(
+        [0x11; 32],
+        RelayEngineConfig {
+            global_bytes_per_sec: NonZeroU32::new(2_000).unwrap(),
+            ..RelayEngineConfig::default()
+        },
+        t0,
+    )
+    .unwrap();
+    let mut r2_eng = RelayEngine::new([0x22; 32], RelayEngineConfig::default(), t0).unwrap();
+    let alloc_a = verify_alloc(&mut r1_eng, PeerId([1; 32]), a_addr, t0);
+    let alloc_slow = verify_alloc(&mut r2_eng, PeerId([2; 32]), slow_addr, t0);
+    let alloc_fast = verify_alloc(&mut r2_eng, PeerId([3; 32]), fast_addr, t0);
+
+    let mut r1_bridge = StaticRegionBridge::new(
+        r1_region.clone(),
+        vec![RegionPeer {
+            region: r2_region.clone(),
+            addr: r2_addr,
+        }],
+        RegionBridgeConfig {
+            max_routes: 16,
+            global_bytes_per_sec: NonZeroU32::new(2_000).unwrap(),
+        },
+        t0,
+    )
+    .unwrap();
+    let mut r2_bridge = StaticRegionBridge::new(
+        r2_region.clone(),
+        vec![RegionPeer {
+            region: r1_region,
+            addr: r1_addr,
+        }],
+        RegionBridgeConfig::default(),
+        t0,
+    )
+    .unwrap();
+
+    // Atomic dual-budget check on StaticRegionBridge.
+    r1_bridge
+        .install_outbound(
+            &r1_eng,
+            OutboundPeerRouteInstall {
+                source_allocation: alloc_a,
+                dest_region: r2_region.clone(),
+                final_destination: Some(slow_addr),
+                incoming_handle: 10,
+                incoming_key: [10; 32],
+                outgoing_handle: 20,
+                outgoing_key: [20; 32],
+                bytes_per_second: NonZeroU32::new(2_000).unwrap(),
+            },
+            t0,
+        )
+        .unwrap();
+    r1_bridge
+        .install_outbound(
+            &r1_eng,
+            OutboundPeerRouteInstall {
+                source_allocation: alloc_a,
+                dest_region: r2_region,
+                final_destination: Some(fast_addr),
+                incoming_handle: 11,
+                incoming_key: [11; 32],
+                outgoing_handle: 21,
+                outgoing_key: [21; 32],
+                bytes_per_second: NonZeroU32::new(1_600).unwrap(),
+            },
+            t0,
+        )
+        .unwrap();
+    r2_bridge
+        .install_inbound(
+            &r2_eng,
+            InboundPeerRouteInstall {
+                source_region: RegionId::new("r1-bj").unwrap(),
+                dest_allocation: alloc_slow,
+                incoming_handle: 20,
+                incoming_key: [20; 32],
+                outgoing_handle: 30,
+                outgoing_key: [30; 32],
+                bytes_per_second: NonZeroU32::new(10_000_000).unwrap(),
+            },
+            t0,
+        )
+        .unwrap();
+    r2_bridge
+        .install_inbound(
+            &r2_eng,
+            InboundPeerRouteInstall {
+                source_region: RegionId::new("r1-bj").unwrap(),
+                dest_allocation: alloc_fast,
+                incoming_handle: 21,
+                incoming_key: [21; 32],
+                outgoing_handle: 31,
+                outgoing_key: [31; 32],
+                bytes_per_second: NonZeroU32::new(10_000_000).unwrap(),
+            },
+            t0,
+        )
+        .unwrap();
+
+    // Global 2000 B: slow takes 1000 B; fast fails 1200 B on global without leaking its 1600 B budget.
+    let mut g1 = build_frame(&[10; 32], 10, 0, &[1; 972]);
+    assert_eq!(
+        r1_bridge.forward_with_target(&r1_eng, a_addr, &mut g1, t0),
+        Ok((r2_addr, slow_addr))
+    );
+    let mut g2 = build_frame(&[11; 32], 11, 0, &[2; 1172]);
+    assert_eq!(
+        r1_bridge.forward_with_target(&r1_eng, a_addr, &mut g2, t0),
+        Err(ErrorCode::Busy)
+    );
+    let mut g3 = build_frame(&[11; 32], 11, 1, &[3; 1172]);
+    assert_eq!(
+        r1_bridge.forward_with_target(&r1_eng, a_addr, &mut g3, t0 + Duration::from_millis(100)),
+        Ok((r2_addr, fast_addr))
+    );
+
+    // Aggregate shared next-hop cap (32 packets across final_slow + final_fast sharing R2).
+    let mut r1_sched = EgressScheduler::with_default_budgets();
+    let sample = Bytes::from_static(&[0x5a; 64]);
+    for i in 0..32 {
+        let target = if i % 2 == 0 { slow_addr } else { fast_addr };
+        r1_sched
+            .enqueue_target_at(target, r2_addr, sample.clone(), t0)
+            .unwrap();
+    }
+    assert_eq!(
+        r1_sched.enqueue_target_at(fast_addr, r2_addr, sample, t0),
+        Err(ErrorCode::Busy)
+    );
+    assert_eq!(r1_sched.counters().dropped_nexthop_budget, 1);
+    r1_sched.flush_batch_at(64, Duration::from_millis(50), t0, |_, _, _| Ok(()));
+
+    // Real 2-hop UDP forwarding with simultaneous R1 + R2 throttling of `slow_addr` (<=50% quota).
+    let mut r2_sched = EgressScheduler::with_default_budgets();
+    let mut r1_slow_dropped = 0usize;
+    let mut r2_slow_received = 0usize;
+    let mut r2_slow_dropped = 0usize;
+    let mut buf = [0u8; 2048];
+    let t_udp = t0 + Duration::from_secs(2); // refill global budget
+    for seq in 0..4u32 {
+        let slow_pkt = build_frame(&[10; 32], 10, seq + 1, &[0xa0 + seq as u8; 100]);
+        let fast_pkt = build_frame(&[11; 32], 11, seq + 2, &[0xb0 + seq as u8; 100]);
+        client_a.send_to(&slow_pkt, r1_addr).unwrap();
+        client_a.send_to(&fast_pkt, r1_addr).unwrap();
+    }
+    for step in 0..8usize {
+        let (n, from) = r1_sock.recv_from(&mut buf).unwrap();
+        let pkt = &mut buf[..n];
+        let (nh, final_tgt) = r1_bridge
+            .forward_with_target(
+                &r1_eng,
+                from,
+                pkt,
+                t_udp + Duration::from_millis(step as u64 * 100),
+            )
+            .unwrap();
+        r1_sched
+            .enqueue_target_at(final_tgt, nh, Bytes::copy_from_slice(pkt), t_udp)
+            .unwrap();
+    }
+    let mut r1_slow_quota = 2usize; // <= 50% of 4 slow packets
+    r1_sched.flush_batch_at(64, Duration::from_millis(50), t_udp, |target, nh, bytes| {
+        if target == slow_addr {
+            if r1_slow_quota == 0 {
+                r1_slow_dropped += 1;
+                return Err(std::io::Error::other("r1 slow quota"));
+            }
+            r1_slow_quota -= 1;
+        }
+        r1_sock.send_to(bytes, nh).unwrap();
+        Ok(())
+    });
+    assert_eq!(r1_slow_dropped, 2);
+
+    // Receive exact (4 fast + 2 slow = 6) packets at R2 (upstream drops propagate truthfully).
+    for step in 0..6usize {
+        let (n, from) = r2_sock.recv_from(&mut buf).unwrap();
+        let pkt = &mut buf[..n];
+        let (nh, final_tgt) = r2_bridge
+            .forward_with_target(
+                &r2_eng,
+                from,
+                pkt,
+                t_udp + Duration::from_millis(step as u64),
+            )
+            .unwrap();
+        if final_tgt == slow_addr {
+            r2_slow_received += 1;
+        }
+        r2_sched
+            .enqueue_target_at(final_tgt, nh, Bytes::copy_from_slice(pkt), t_udp)
+            .unwrap();
+    }
+    assert_eq!(r2_slow_received, 2);
+    let mut r2_slow_quota = 1usize; // <= 50% of R2's arrived slow demand (2)
+    r2_sched.flush_batch_at(64, Duration::from_millis(50), t_udp, |target, nh, bytes| {
+        if target == slow_addr {
+            if r2_slow_quota == 0 {
+                r2_slow_dropped += 1;
+                return Err(std::io::Error::other("r2 slow quota"));
+            }
+            r2_slow_quota -= 1;
+        }
+        r2_sock.send_to(bytes, nh).unwrap();
+        Ok(())
+    });
+    assert_eq!(r2_slow_dropped, 1);
+
+    // Verify all 4 fast packets + 1 slow packet arrived intact with zero corruption.
+    let mut fast_win = ReplayWindow::new(31, [31; 32]);
+    let mut slow_win = ReplayWindow::new(30, [30; 32]);
+    for _ in 0..4 {
+        let (n, from) = client_fast.recv_from(&mut buf).unwrap();
+        assert_eq!(from, r2_addr);
+        let hdr = RelayHeader::decode(&buf[..RelayHeader::LEN]).unwrap();
+        fast_win.verify(&hdr, &buf[RelayHeader::LEN..n]).unwrap();
+    }
+    let (n, from) = client_slow.recv_from(&mut buf).unwrap();
+    assert_eq!(from, r2_addr);
+    let hdr = RelayHeader::decode(&buf[..RelayHeader::LEN]).unwrap();
+    slow_win.verify(&hdr, &buf[RelayHeader::LEN..n]).unwrap();
 }

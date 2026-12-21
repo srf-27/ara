@@ -18,8 +18,8 @@ type HmacSha256 = Hmac<Sha256>;
 pub const ALLOCATION_TTL: Duration = Duration::from_secs(120);
 pub const ROUTE_TTL: Duration = Duration::from_secs(60);
 pub const CHALLENGE_TTL: Duration = Duration::from_secs(15);
-pub const DEFAULT_MAX_ALLOCATIONS: usize = 65_536;
-pub const DEFAULT_MAX_ROUTES: usize = 131_072;
+pub const DEFAULT_MAX_ALLOCATIONS: usize = 100_000;
+pub const DEFAULT_MAX_ROUTES: usize = 500_000;
 
 #[derive(Clone, Copy, Debug)]
 pub struct RelayEngineConfig {
@@ -76,6 +76,18 @@ pub struct RouteLease {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RelayStats {
+    pub forwarded: u64,
+    pub rejected_invalid_len: u64,
+    pub rejected_not_found: u64,
+    pub rejected_forbidden: u64,
+    pub rejected_expired: u64,
+    pub rejected_unauthenticated: u64,
+    pub rejected_replay: u64,
+    pub rejected_busy: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SweepStats {
     pub expired_allocations: usize,
     pub expired_routes: usize,
@@ -112,6 +124,7 @@ pub struct RelayEngine {
     routes: HashMap<u64, DynamicRoute>,
     active_handles: HashSet<u64>,
     global_budget: ByteBudget,
+    stats: RelayStats,
 }
 
 impl RelayEngine {
@@ -136,6 +149,7 @@ impl RelayEngine {
             routes: HashMap::new(),
             active_handles: HashSet::new(),
             global_budget: ByteBudget::new(config.global_bytes_per_sec, now),
+            stats: RelayStats::default(),
             config,
         })
     }
@@ -146,6 +160,10 @@ impl RelayEngine {
 
     pub fn route_count(&self) -> usize {
         self.routes.len()
+    }
+
+    pub fn stats(&self) -> RelayStats {
+        self.stats
     }
 
     /// Look up the verified socket address and expiry of a live or recorded allocation.
@@ -409,6 +427,34 @@ impl RelayEngine {
         Ok(new_expiry)
     }
 
+    /// Revoke a live allocation and immediately evict all dependent routes and handles.
+    pub fn revoke_allocation(&mut self, allocation_id: u64) -> bool {
+        if self.allocations.remove(&allocation_id).is_none() {
+            return false;
+        }
+        let active_handles = &mut self.active_handles;
+        self.routes.retain(|&in_handle, route| {
+            let keep =
+                route.source_allocation != allocation_id && route.dest_allocation != allocation_id;
+            if !keep {
+                active_handles.remove(&in_handle);
+                active_handles.remove(&route.outgoing_handle);
+            }
+            keep
+        });
+        true
+    }
+
+    /// Revoke one live route immediately and release its inbound/outbound handles.
+    pub fn revoke_route(&mut self, incoming_handle: u64) -> bool {
+        let Some(route) = self.routes.remove(&incoming_handle) else {
+            return false;
+        };
+        self.active_handles.remove(&incoming_handle);
+        self.active_handles.remove(&route.outgoing_handle);
+        true
+    }
+
     /// Authenticate, replay-check, meter, and re-sign one 28 B relay datagram in place.
     pub fn forward(
         &mut self,
@@ -417,16 +463,24 @@ impl RelayEngine {
         now: Instant,
     ) -> Result<SocketAddr, ErrorCode> {
         if !(RelayHeader::LEN + 1..=MAX_FRAME).contains(&frame.len()) {
+            self.stats.rejected_invalid_len += 1;
             return Err(ErrorCode::InvalidLength);
         }
         let len = frame.len() as u32;
         let (head, payload) = frame.split_at_mut(RelayHeader::LEN);
-        let incoming = RelayHeader::decode(head)?;
-        let route = self
-            .routes
-            .get_mut(&incoming.route_handle)
-            .ok_or(ErrorCode::NotFound)?;
+        let incoming = match RelayHeader::decode(head) {
+            Ok(header) => header,
+            Err(err) => {
+                self.stats.rejected_invalid_len += 1;
+                return Err(err);
+            }
+        };
+        let Some(route) = self.routes.get_mut(&incoming.route_handle) else {
+            self.stats.rejected_not_found += 1;
+            return Err(ErrorCode::NotFound);
+        };
         if from != route.source {
+            self.stats.rejected_forbidden += 1;
             return Err(ErrorCode::Forbidden);
         }
         let src_live = self
@@ -438,15 +492,24 @@ impl RelayEngine {
             .get(&route.dest_allocation)
             .is_some_and(|a| now < a.expires_at);
         if !src_live || !dst_live || now >= route.expires_at || route.outgoing_counter == u32::MAX {
+            self.stats.rejected_expired += 1;
             return Err(ErrorCode::Expired);
         }
-        route.incoming.verify(&incoming, payload)?;
-        if !route.budget.take(len, now) || !self.global_budget.take(len, now) {
+        if let Err(err) = route.incoming.verify(&incoming, payload) {
+            match err {
+                ErrorCode::Replay => self.stats.rejected_replay += 1,
+                _ => self.stats.rejected_unauthenticated += 1,
+            }
+            return Err(err);
+        }
+        if !ByteBudget::take_pair(&mut route.budget, &mut self.global_budget, len, now) {
+            self.stats.rejected_busy += 1;
             return Err(ErrorCode::Busy);
         }
         let outgoing = route.outgoing.sign(route.outgoing_counter, payload);
         route.outgoing_counter += 1;
         head.copy_from_slice(&outgoing.encode());
+        self.stats.forwarded += 1;
         Ok(route.destination)
     }
 
@@ -475,5 +538,51 @@ impl RelayEngine {
             live
         });
         stats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ara_identity::sign_relay;
+
+    #[test]
+    fn outgoing_counter_exhaustion_rejects_without_wraparound_or_renewal() {
+        let t0 = Instant::now();
+        let mut engine = RelayEngine::new([0x21; 32], RelayEngineConfig::default(), t0).unwrap();
+        let peer_a = PeerId([1; 32]);
+        let peer_b = PeerId([2; 32]);
+        let addr_a = SocketAddr::from(([198, 51, 100, 1], 40001));
+        let addr_b = SocketAddr::from(([198, 51, 100, 2], 40002));
+        let ca = engine.issue_challenge(peer_a, addr_a, t0).unwrap();
+        let aa = engine.confirm_allocation(peer_a, addr_a, &ca, t0).unwrap();
+        let cb = engine.issue_challenge(peer_b, addr_b, t0).unwrap();
+        let ab = engine.confirm_allocation(peer_b, addr_b, &cb, t0).unwrap();
+        engine
+            .install_route(
+                RouteInstall {
+                    source_allocation: aa.allocation_id,
+                    dest_allocation: ab.allocation_id,
+                    incoming_handle: 7,
+                    incoming_key: [0x11; 32],
+                    outgoing_handle: 8,
+                    outgoing_key: [0x22; 32],
+                    bytes_per_second: NonZeroU32::new(100_000).unwrap(),
+                },
+                t0,
+            )
+            .unwrap();
+        engine.routes.get_mut(&7).unwrap().outgoing_counter = u32::MAX;
+        assert_eq!(engine.renew_route(7, t0), Err(ErrorCode::Expired));
+        let payload = b"exhaust";
+        let mut frame = sign_relay(&[0x11; 32], 7, 0, payload).encode().to_vec();
+        frame.extend_from_slice(payload);
+        assert_eq!(
+            engine.forward(addr_a, &mut frame, t0),
+            Err(ErrorCode::Expired)
+        );
+        assert_eq!(engine.routes.get(&7).unwrap().outgoing_counter, u32::MAX);
+        assert_eq!(engine.stats().rejected_expired, 1);
+        assert_eq!(engine.stats().forwarded, 0);
     }
 }

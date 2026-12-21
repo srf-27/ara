@@ -53,15 +53,33 @@ impl ByteBudget {
         }
     }
 
-    pub(crate) fn take(&mut self, bytes: u32, now: Instant) -> bool {
+    fn refill(&mut self, now: Instant) {
         let elapsed = now
             .saturating_duration_since(self.at)
             .min(Duration::from_secs(1));
         self.at = self.at.max(now);
         self.credit =
             (self.credit + self.rate * elapsed.as_nanos() as u64).min(self.rate * Self::SCALE);
+    }
+
+    pub(crate) fn take(&mut self, bytes: u32, now: Instant) -> bool {
+        self.refill(now);
         if let Some(remaining) = self.credit.checked_sub(u64::from(bytes) * Self::SCALE) {
             self.credit = remaining;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn take_pair(a: &mut Self, b: &mut Self, bytes: u32, now: Instant) -> bool {
+        a.refill(now);
+        b.refill(now);
+        let cost = u64::from(bytes) * Self::SCALE;
+        if let (Some(rem_a), Some(rem_b)) = (a.credit.checked_sub(cost), b.credit.checked_sub(cost))
+        {
+            a.credit = rem_a;
+            b.credit = rem_b;
             true
         } else {
             false
@@ -178,5 +196,46 @@ mod tests {
             assert!(budget.take(rate, idle));
             assert!(!budget.take(1, idle));
         }
+    }
+
+    #[test]
+    fn byte_quota_pair_is_atomic() {
+        let start = Instant::now();
+        let mut route = ByteBudget::new(NonZeroU32::new(2_000).unwrap(), start);
+        let mut global = ByteBudget::new(NonZeroU32::new(1_500).unwrap(), start);
+        // Global insufficient: route budget must remain untouched.
+        assert!(!ByteBudget::take_pair(
+            &mut route,
+            &mut global,
+            1_600,
+            start
+        ));
+        assert!(route.take(2_000, start));
+        assert!(global.take(1_500, start));
+
+        let mut route2 = ByteBudget::new(NonZeroU32::new(1_500).unwrap(), start);
+        let mut global2 = ByteBudget::new(NonZeroU32::new(2_000).unwrap(), start);
+        // Route insufficient: global budget must remain untouched.
+        assert!(!ByteBudget::take_pair(
+            &mut route2,
+            &mut global2,
+            1_600,
+            start
+        ));
+        assert!(global2.take(2_000, start));
+        assert!(route2.take(1_500, start));
+
+        let mut route3 = ByteBudget::new(NonZeroU32::new(2_000).unwrap(), start);
+        let mut global3 = ByteBudget::new(NonZeroU32::new(2_000).unwrap(), start);
+        assert!(ByteBudget::take_pair(
+            &mut route3,
+            &mut global3,
+            1_200,
+            start
+        ));
+        assert!(route3.take(800, start));
+        assert!(!route3.take(1, start));
+        assert!(global3.take(800, start));
+        assert!(!global3.take(1, start));
     }
 }

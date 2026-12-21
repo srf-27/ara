@@ -3,7 +3,10 @@ use ara_proto::{ErrorCode, PeerId, RelayHeader};
 use ara_relay::{
     MAX_FRAME,
     allocation::{ALLOCATION_TTL, ROUTE_TTL, RelayEngine, RelayEngineConfig, RouteInstall},
-    egress::EgressScheduler,
+    egress::{
+        DEFAULT_BATCH_MAX_ATTEMPTS, DEFAULT_DEST_QUEUE_BYTES, DEFAULT_DEST_QUEUE_PACKETS,
+        DEFAULT_GLOBAL_PENDING_BYTES, EgressScheduler,
+    },
 };
 use bytes::Bytes;
 use std::{
@@ -199,4 +202,253 @@ fn egress_enforces_hard_global_budget_and_isolates_slow_destinations() {
     // Slow destination's 2 frames remain queued intact.
     assert_eq!(sched.counters().pending_packets, 2);
     assert_eq!(sched.counters().pending_bytes, 2 * MAX_FRAME);
+}
+
+#[test]
+fn egress_enforces_32_packet_cap_64_kib_cap_and_20ms_expiry() {
+    assert_eq!(DEFAULT_GLOBAL_PENDING_BYTES, 256 * 1024 * 1024);
+    assert_eq!(DEFAULT_DEST_QUEUE_BYTES, 64 * 1024);
+    assert_eq!(DEFAULT_DEST_QUEUE_PACKETS, 32);
+    assert_eq!(DEFAULT_BATCH_MAX_ATTEMPTS, 64);
+
+    let t0 = Instant::now();
+    let dst_pkt = SocketAddr::from(([198, 51, 100, 20], 7000));
+    let mut sched = EgressScheduler::with_default_budgets();
+    let small = Bytes::from(vec![0x11; 64]);
+    for _ in 0..32 {
+        assert!(sched.enqueue_at(dst_pkt, small.clone(), t0).is_ok());
+    }
+    assert_eq!(
+        sched.enqueue_at(dst_pkt, small.clone(), t0),
+        Err(ErrorCode::Busy)
+    );
+    assert_eq!(sched.counters().pending_packets, 32);
+    assert_eq!(sched.counters().peak_pending_packets, 32);
+    assert_eq!(sched.counters().dropped_dest_packets, 1);
+
+    // Byte cap (64 KiB) triggers before a higher packet limit.
+    let dst_byte = SocketAddr::from(([198, 51, 100, 21], 7001));
+    let mut byte_sched =
+        EgressScheduler::with_limits(256 * 1024, 64 * 1024, 128, Duration::from_millis(20))
+            .unwrap();
+    let large = Bytes::from(vec![0x22; MAX_FRAME]); // 1428 B => 45 fit (64,260 B)
+    for _ in 0..45 {
+        assert!(byte_sched.enqueue_at(dst_byte, large.clone(), t0).is_ok());
+    }
+    assert_eq!(
+        byte_sched.enqueue_at(dst_byte, large, t0),
+        Err(ErrorCode::Busy)
+    );
+    assert_eq!(byte_sched.counters().dropped_dest_budget, 1);
+
+    // Exact 20 ms age is still eligible; > 20 ms expires without invoking send.
+    let s_live = sched.flush_batch_at(
+        4,
+        Duration::from_millis(50),
+        t0 + Duration::from_millis(20),
+        |_, _, _| Ok(()),
+    );
+    assert_eq!(s_live.sent_packets, 4);
+    assert_eq!(s_live.expired_packets, 0);
+
+    let mut called = 0usize;
+    let s_exp = sched.flush_batch_at(
+        64,
+        Duration::from_millis(50),
+        t0 + Duration::from_millis(21),
+        |_, _, _| {
+            called += 1;
+            Ok(())
+        },
+    );
+    assert_eq!(called, 0);
+    assert_eq!(s_exp.expired_packets, 28);
+    assert_eq!(s_exp.attempts, 28);
+    assert_eq!(sched.counters().pending_packets, 0);
+    assert_eq!(sched.counters().pending_bytes, 0);
+    assert_eq!(sched.counters().dropped_expired, 28);
+}
+
+#[test]
+fn egress_batch_caps_attempts_and_recovers_after_throttle_lift() {
+    let t0 = Instant::now();
+    let mut sched = EgressScheduler::with_default_budgets();
+    let slow = SocketAddr::from(([198, 51, 100, 30], 8000));
+    let broken = SocketAddr::from(([198, 51, 100, 31], 8001));
+    let healthy = SocketAddr::from(([198, 51, 100, 32], 8002));
+    let frame = Bytes::from(vec![0x33; 128]);
+
+    for _ in 0..10 {
+        sched.enqueue_at(slow, frame.clone(), t0).unwrap();
+        sched.enqueue_at(broken, frame.clone(), t0).unwrap();
+        sched.enqueue_at(healthy, frame.clone(), t0).unwrap();
+    }
+
+    let stats = sched.flush_batch_at(8, Duration::from_millis(50), t0, |target, _, _| {
+        if target == slow {
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        } else if target == broken {
+            Err(io::Error::other("unreachable"))
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(stats.attempts, 8);
+    assert!(stats.would_block >= 1 && stats.send_errors >= 1 && stats.sent_packets >= 1);
+
+    // Slow target remains queued under throttle while healthy drains completely; then lift throttle.
+    let mut slow_sent = 0usize;
+    let mut healthy_sent = 0usize;
+    let drain = sched.flush_batch_at(64, Duration::from_millis(50), t0, |target, _, _| {
+        if target == slow {
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        } else if target == healthy {
+            healthy_sent += 1;
+            Ok(())
+        } else {
+            Ok(())
+        }
+    });
+    assert!(drain.would_block >= 1);
+    assert!(healthy_sent >= 1);
+    // Lift throttle: all queued packets for slow target now drain cleanly.
+    let recovered = sched.flush_batch_at(64, Duration::from_millis(50), t0, |target, _, _| {
+        if target == slow {
+            slow_sent += 1;
+        }
+        Ok(())
+    });
+    assert_eq!(slow_sent, 10);
+    assert_eq!(recovered.sent_packets, 10);
+    assert_eq!(sched.counters().pending_packets, 0);
+}
+
+#[test]
+fn relay_engine_atomic_dual_budget_per_stage_stats_and_revocation() {
+    let t0 = Instant::now();
+    let cfg = RelayEngineConfig {
+        global_bytes_per_sec: NonZeroU32::new(2_000).unwrap(),
+        control_ops_per_sec: NonZeroU32::new(16).unwrap(),
+        ..RelayEngineConfig::default()
+    };
+    let mut engine = RelayEngine::new([0x7a; 32], cfg, t0).unwrap();
+    let peer_a = PeerId([1; 32]);
+    let peer_b = PeerId([2; 32]);
+    let addr_a = SocketAddr::from(([198, 51, 100, 1], 40001));
+    let addr_b = SocketAddr::from(([198, 51, 100, 2], 40002));
+    let ca = engine.issue_challenge(peer_a, addr_a, t0).unwrap();
+    // Stateless challenge payload (nonce 8 B + token 16 B = 24 B) cannot amplify >=29 B requests.
+    assert!(size_of_val(&ca.nonce) + ca.token.len() <= RelayHeader::LEN + 1);
+    let aa = engine.confirm_allocation(peer_a, addr_a, &ca, t0).unwrap();
+    let cb = engine.issue_challenge(peer_b, addr_b, t0).unwrap();
+    let ab = engine.confirm_allocation(peer_b, addr_b, &cb, t0).unwrap();
+
+    engine
+        .install_route(
+            RouteInstall {
+                source_allocation: aa.allocation_id,
+                dest_allocation: ab.allocation_id,
+                incoming_handle: 100,
+                incoming_key: [1; 32],
+                outgoing_handle: 101,
+                outgoing_key: [2; 32],
+                bytes_per_second: NonZeroU32::new(2_000).unwrap(),
+            },
+            t0,
+        )
+        .unwrap();
+    engine
+        .install_route(
+            RouteInstall {
+                source_allocation: ab.allocation_id,
+                dest_allocation: aa.allocation_id,
+                incoming_handle: 200,
+                incoming_key: [3; 32],
+                outgoing_handle: 201,
+                outgoing_key: [4; 32],
+                bytes_per_second: NonZeroU32::new(1_600).unwrap(),
+            },
+            t0,
+        )
+        .unwrap();
+
+    // Global 2000 B: route 100 takes 1000 B (global=1000). Route 200 fails 1200 B on global
+    // and MUST keep its 1600 B route budget untouched.
+    let mut f_a = build_frame(&[1; 32], 100, 0, &[0xaa; 972]); // 1000 B
+    assert_eq!(engine.forward(addr_a, &mut f_a, t0), Ok(addr_b));
+    let mut f_b_fail = build_frame(&[3; 32], 200, 0, &[0xbb; 1172]); // 1200 B
+    assert_eq!(
+        engine.forward(addr_b, &mut f_b_fail, t0),
+        Err(ErrorCode::Busy)
+    );
+    // After 100 ms, global refills +200 -> 1200. If route 200 had leaked, it would only have 560 B.
+    let mut f_b_ok = build_frame(&[3; 32], 200, 1, &[0xcc; 1172]);
+    assert_eq!(
+        engine.forward(addr_b, &mut f_b_ok, t0 + Duration::from_millis(100)),
+        Ok(addr_a)
+    );
+    let out_hdr = RelayHeader::decode(&f_b_ok[..RelayHeader::LEN]).unwrap();
+    assert_eq!(out_hdr.counter, 0);
+
+    // Renewal preserves replay window and outgoing counter.
+    let t_ren = t0 + Duration::from_secs(10);
+    assert!(
+        engine
+            .renew_allocation(aa.allocation_id, peer_a, addr_a, t_ren)
+            .is_ok()
+    );
+    assert!(engine.renew_route(100, t_ren).is_ok());
+    assert_eq!(
+        engine.forward(
+            addr_a,
+            &mut build_frame(&[1; 32], 100, 0, &[0xaa; 972]),
+            t_ren
+        ),
+        Err(ErrorCode::Replay)
+    );
+    let mut f_a2 = build_frame(&[1; 32], 100, 1, b"after-renew");
+    assert_eq!(engine.forward(addr_a, &mut f_a2, t_ren), Ok(addr_b));
+    assert_eq!(
+        RelayHeader::decode(&f_a2[..RelayHeader::LEN])
+            .unwrap()
+            .counter,
+        1
+    );
+
+    // Per-stage counters isolate every negative class.
+    assert_eq!(
+        engine.forward(addr_a, &mut [0; 4], t_ren),
+        Err(ErrorCode::InvalidLength)
+    );
+    assert_eq!(
+        engine.forward(addr_a, &mut build_frame(&[9; 32], 999, 0, b"x"), t_ren),
+        Err(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        engine.forward(addr_b, &mut build_frame(&[1; 32], 100, 2, b"x"), t_ren),
+        Err(ErrorCode::Forbidden)
+    );
+    let mut bad_tag = build_frame(&[1; 32], 100, 2, b"tamper");
+    bad_tag[RelayHeader::LEN] ^= 1;
+    assert_eq!(
+        engine.forward(addr_a, &mut bad_tag, t_ren),
+        Err(ErrorCode::Unauthenticated)
+    );
+
+    // Revoking an allocation immediately drops dependent routes and stops forwarding.
+    assert!(engine.revoke_allocation(aa.allocation_id));
+    assert_eq!(engine.route_count(), 0);
+    assert_eq!(engine.allocation_count(), 1);
+    assert_eq!(
+        engine.forward(addr_a, &mut build_frame(&[1; 32], 100, 3, b"gone"), t_ren),
+        Err(ErrorCode::NotFound)
+    );
+    let st = engine.stats();
+    assert_eq!(st.forwarded, 3);
+    assert_eq!(st.rejected_busy, 1);
+    assert_eq!(st.rejected_replay, 1);
+    assert_eq!(st.rejected_invalid_len, 1);
+    assert_eq!(st.rejected_not_found, 2);
+    assert_eq!(st.rejected_forbidden, 1);
+    assert_eq!(st.rejected_unauthenticated, 1);
 }

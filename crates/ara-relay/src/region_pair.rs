@@ -70,6 +70,7 @@ impl Default for RegionBridgeConfig {
 pub struct OutboundPeerRouteInstall {
     pub source_allocation: u64,
     pub dest_region: RegionId,
+    pub final_destination: Option<SocketAddr>,
     pub incoming_handle: u64,
     pub incoming_key: [u8; 32],
     pub outgoing_handle: u64,
@@ -111,6 +112,7 @@ struct CrossRegionRoute {
     local_allocation: u64,
     source: SocketAddr,
     destination: SocketAddr,
+    final_destination: Option<SocketAddr>,
     incoming: ReplayWindow,
     outgoing_handle: u64,
     outgoing: RelaySigner,
@@ -206,12 +208,16 @@ impl StaticRegionBridge {
         if source_addr == dest_relay || self.peer_addrs.contains(&source_addr) {
             return Err(ErrorCode::Forbidden);
         }
+        if req.final_destination.is_some_and(|addr| addr.port() == 0) {
+            return Err(ErrorCode::InvalidFrame);
+        }
         let expires_at = (now + ROUTE_TTL).min(alloc_exp);
         self.insert_route(
             CrossRegionLeg::ClientToPeerRelay,
             req.source_allocation,
             source_addr,
             dest_relay,
+            req.final_destination,
             req.incoming_handle,
             req.incoming_key,
             req.outgoing_handle,
@@ -258,6 +264,7 @@ impl StaticRegionBridge {
             req.dest_allocation,
             source_relay,
             dest_addr,
+            None,
             req.incoming_handle,
             req.incoming_key,
             req.outgoing_handle,
@@ -306,6 +313,7 @@ impl StaticRegionBridge {
         local_allocation: u64,
         source: SocketAddr,
         destination: SocketAddr,
+        final_destination: Option<SocketAddr>,
         incoming_handle: u64,
         incoming_key: [u8; 32],
         outgoing_handle: u64,
@@ -323,6 +331,7 @@ impl StaticRegionBridge {
                 local_allocation,
                 source,
                 destination,
+                final_destination,
                 incoming: ReplayWindow::new(incoming_handle, incoming_key),
                 outgoing_handle,
                 outgoing: RelaySigner::new(outgoing_handle, outgoing_key),
@@ -348,6 +357,19 @@ impl StaticRegionBridge {
         frame: &mut [u8],
         now: Instant,
     ) -> Result<SocketAddr, ErrorCode> {
+        self.forward_with_target(engine, from, frame, now)
+            .map(|(next_hop, _)| next_hop)
+    }
+
+    /// Forward one frame and return `(next_hop, final_target)` so R1 can isolate slow final
+    /// destinations sharing the same peer relay address without inspecting inner payloads.
+    pub fn forward_with_target(
+        &mut self,
+        engine: &RelayEngine,
+        from: SocketAddr,
+        frame: &mut [u8],
+        now: Instant,
+    ) -> Result<(SocketAddr, SocketAddr), ErrorCode> {
         if !(RelayHeader::LEN + 1..=MAX_FRAME).contains(&frame.len()) {
             return Err(ErrorCode::InvalidLength);
         }
@@ -381,13 +403,19 @@ impl StaticRegionBridge {
             return Err(ErrorCode::Expired);
         }
         route.incoming.verify(&incoming, payload)?;
-        if !route.budget.take(len, now) || !self.global_budget.take(len, now) {
+        if !ByteBudget::take_pair(&mut route.budget, &mut self.global_budget, len, now) {
             return Err(ErrorCode::Busy);
         }
         let outgoing = route.outgoing.sign(route.outgoing_counter, payload);
         route.outgoing_counter += 1;
         head.copy_from_slice(&outgoing.encode());
-        Ok(route.destination)
+        let final_target = match route.leg {
+            CrossRegionLeg::ClientToPeerRelay => {
+                route.final_destination.unwrap_or(route.destination)
+            }
+            CrossRegionLeg::PeerRelayToClient => route.destination,
+        };
+        Ok((route.destination, final_target))
     }
 
     /// Evict expired or orphaned cross-region routes and free their handles.
