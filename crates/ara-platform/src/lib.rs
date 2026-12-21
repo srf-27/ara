@@ -25,6 +25,7 @@ use tun_rs::{DeviceBuilder, InterruptEvent, Layer, SyncDevice};
 
 /// Experimental, not a new frozen device contract.
 pub mod batch_bench;
+pub mod coordinator;
 #[cfg(target_os = "linux")]
 pub mod linux_route;
 pub mod recovery;
