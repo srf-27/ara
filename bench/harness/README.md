@@ -92,26 +92,25 @@ WSL2 with `netns` can exercise the Linux shaping profiles. Native Windows smoke 
 ### Option B: Native Windows Host via Clumsy `0.3` (WinDivert)
 When testing two native Windows processes or Windows-outbound traffic with [Clumsy 0.3](https://jagt.github.io/clumsy/):
 
-1. **WinDivert Filter (Avoid Loopback Double-Shaping)**:
-   - Across two hosts (`<PEER_IP>`): `udp and (ip.DstAddr == <PEER_IP> or ip.SrcAddr == <PEER_IP>)`
-   - Local loopback (`127.0.0.1`, server on `<PORT>`): WinDivert captures loopback packets once per socket traversal; filter strictly by port (`udp and (udp.DstPort == <PORT> or udp.SrcPort == <PORT>)`) and verify with a UDP Echo RTT probe that delay is not applied 2x before benchmarking.
-2. **Profile Parameter Mapping (`profiles.json` -> Clumsy)**:
-   | `profiles.json` Field | Clumsy Module | Direction & Value Mapping |
-   | :--- | :--- | :--- |
-   | `delay_ms` / `target_rtt_ms` | **Lag** | Enable `Inbound` + `Outbound` with `Time = delay_ms` (e.g., `40 ms` each way -> `80 ms` RTT), **or** `Outbound` only with `Time = target_rtt_ms` (`80 ms`) |
-   | `loss_pct` | **Drop** | Enable **`Outbound` only** (uncheck `Inbound`), `Chance = loss_pct` (e.g., `15.0%`, prevents `27.75%` bidirectional compounding) |
-   | `rate_mbit` | **Bandwidth** | Enable `Inbound` + `Outbound`, `Limit = rate_mbit * 125 KB/s` (`100 Mbps -> 12500 KB/s`, `50 Mbps -> 6250 KB/s`, `10 Mbps -> 1250 KB/s`) |
-   | `jitter_ms` / `burst_gemodel` | Unsupported here | Use Linux `tc/netem` for the configured jitter and two-state Gilbert–Elliott profiles |
-3. **Calibration on Windows (UDP Echo RTT Probe — Never Use ICMP `ping`)**:
-   - For an isolated loopback observation, `python -B bench/harness/calibrate_udp.py --loopback 47836` binds only 127.0.0.1 ports 47836 and 47837. Reserve both ports. Restrict the test filter to both loopback addresses and the exact pair in both directions. Run once without shaping and once with the approved no-loss delay. Save both outputs and the separate filter hit and cleanup records. Each invocation emits 40 RTTs per origin in nanoseconds and fails on missing or mismatched echoes. It cannot attest to driver configuration or compare two invocations by itself.
-   - Because the WinDivert filters above match **`udp` only**, ICMP `ping` packets do not match the filter and **must not** be used as calibration evidence for Windows Clumsy runs.
-   - Use a UDP Echo RTT probe (for example, a small Python `socket.SOCK_DGRAM` echo responder + 30-sample RTT probe) whose target IP, UDP port, and both request/response directions match the active filter:
-     - **Two-host setup (`<PEER_IP>`)**: run the UDP echo responder on `<PEER_IP>:<PORT>` and probe from the Windows host so requests (`ip.DstAddr == <PEER_IP>`) and replies (`ip.SrcAddr == <PEER_IP>`) both hit `udp and (ip.DstAddr == <PEER_IP> or ip.SrcAddr == <PEER_IP>)`.
-     - **Local loopback (`127.0.0.1`, server on `<PORT>`)**: bind the UDP echo responder on `127.0.0.1:<PORT>` and probe `127.0.0.1:<PORT>` so requests (`udp.DstPort == <PORT>`) and replies (`udp.SrcPort == <PORT>`) both hit `udp and (udp.DstPort == <PORT> or udp.SrcPort == <PORT>)`; verify single-pass vs double-pass RTT behavior before running workloads.
-   - **Calibration steps & tolerance**:
-     1. With `Lag` and `Drop` disabled, run the UDP Echo RTT probe (at least 30 samples) and record the unloaded baseline mean RTT (`baseline_rtt_ms`).
-     2. Enable `Lag` on both `Inbound` and `Outbound` with `Time = delay_ms` (e.g., `40 ms` each way) while keeping `Drop` temporarily disabled, re-run the same UDP Echo RTT probe, and verify mean RTT increases by `target_rtt_ms` (`2 * delay_ms`, e.g., `~80 ms`) relative to `baseline_rtt_ms` within `±3 ms` (or `±5%` on high-jitter profiles).
-     3. Only after UDP RTT calibration passes, enable `Drop` (`Outbound` only) and start the workload.
+Use this procedure only on an isolated Windows test host. Keep management traffic outside the filter. Reserve both UDP ports for the entire observation. For the loopback example use exactly this pair.
+
+```text
+udp and ip.SrcAddr == 127.0.0.1 and ip.DstAddr == 127.0.0.1 and ((udp.SrcPort == 47836 and udp.DstPort == 47837) or (udp.SrcPort == 47837 and udp.DstPort == 47836))
+```
+
+For two hosts replace each direction with the corresponding exact source and destination address **and** port tuple. Never select a whole peer or a single shared port. Record filter and driver versions, actual settings, packet counts in each direction and cleanup. A UDP filter cannot be calibrated with ICMP.
+
+[WinDivert](https://reqrypt.org/windivert-doc.html) classifies both legs of a local exchange as outbound. The [Clumsy manual](https://jagt.github.io/clumsy/manual.html) explains the effect on lag. With the filter above, 40 ms outbound delays the request and reply by 40 ms each. Setting 80 ms outbound adds about 160 ms to the round trip. Two physical hosts using one injector need 40 ms inbound and 40 ms outbound for this profile, subject to the measured baseline and the path requirements.
+
+1. Disable Lag and Drop. Run `python -B bench/harness/calibrate_udp.py --loopback 47836` and archive all 40 raw echoes per origin. This command binds only the two local endpoints above.
+2. Enable only the specified lag, repeat the probe and retain every attempt. Require 40 complete echoes per origin. Check both the unloaded mean RTT and the increase over baseline against 80 ±3 ms separately for each origin. Verify 80 matched datagrams per port direction per shaped phase. The probe alone cannot prove filter hits or release.
+3. Stop the injector and verify filter removal before releasing the reserved pair. Archive loss, min/mean/max/deviation and any timeouts. A successful observation does not qualify workload impairment or throughput.
+
+Save each probe's complete stdout as a separate UTF-8 file. Run `python -B bench/harness/compare_udp.py 47836 baseline.log shaped.log` to check the two observations. It recomputes the means from raw integer sums, checks the summaries and reports both input hashes. Exit 1 indicates an RTT miss and 2 indicates invalid input. Exit 0 covers only the two RTT checks per origin. The files do not authenticate the host, phase or driver state. Keep a separate run index linking them to the filter evidence.
+
+For decimal KB/s the nominal conversion is `rate_mbit * 125` (100 Mbps gives 12500 KB/s). Confirm the tool's actual unit, including whether it uses 1024 bytes per KB, before configuring Bandwidth.
+
+For workloads follow the [per-arm requirements](../../docs/architecture/acceptance.md). With the bidirectional loopback filter, outbound Drop affects **both** legs. At independent 15% loss per leg, an echo can fail with probability `1 - 0.85² = 27.75%`. Do not infer one-way loss from echo failures or change the prescribed per-leg loss. A single bandwidth setting cannot by itself prove separate per-direction budgets. Verify actual rates and accounting units. Keep high-jitter calibration within ±5% of its target and use the specified netem environment for jitter and Gilbert–Elliott profiles.
 
 ## Archive Layout
 Each run creates a separate, gitignored directory under `bench/harness/results/<run_id>/` with `exist_ok=False`.
