@@ -2,11 +2,16 @@ use std::{collections::HashSet, path::Path, str::FromStr, sync::Arc};
 
 use ara_identity::DeviceKey;
 use ara_proto::{ErrorCode, Message, PeerId, control::SignedSnapshot};
+use axum::http::StatusCode;
 use bytes::Bytes;
 use ipnet::IpNet;
 use sqlx::{PgConnection, PgPool, Row, postgres::PgPoolOptions};
 
 use crate::{
+    idempotency::{
+        IdempotencyKey, IdempotentContext, IdempotentOutcome, StoredIdempotency, advisory_lock_key,
+        encode_json_bounded, opt_str_bytes, opt_u64_bytes,
+    },
     model::{
         AclRuleDto, BootstrapDirectoryConfig, CandidateEndpoint, CandidateLeaseDto, ControlError,
         CreateRoomRequest, CreateRoomResponse, DEFAULT_OFFLINE_GRACE_SECS,
@@ -15,8 +20,9 @@ use crate::{
         PublishedSnapshot, RedactedRoomCode, RegisterDeviceResponse, RelayDirectoryEntry,
         RelayInterconnectPolicy, SnapshotEnvelopeDto, SnapshotMemberInput, UpsertCandidatesRequest,
         allocate_virtual_ip, compute_device_token, compute_room_code_mac, default_room_subnet,
-        format_virtual_ip, i64_from_u64, mint_and_verify_snapshot, parse_peer_id, random_bytes,
-        validate_peer_public_key, validate_snapshot_windows, validate_subnet, verify_device_token,
+        format_virtual_ip, i64_from_u64, mint_and_verify_snapshot, parse_network_id, parse_peer_id,
+        random_bytes, validate_peer_public_key, validate_snapshot_windows, validate_subnet,
+        verify_device_token,
     },
     store::{validate_candidates_req, validate_display_name, validate_room_name},
 };
@@ -251,7 +257,7 @@ impl PgStore {
         tx.commit().await.map_err(db_err)
     }
 
-    pub async fn register_device(
+    pub async fn register_device_idempotent(
         &self,
         peer_id: PeerId,
         display_name: &str,
@@ -259,12 +265,20 @@ impl PgStore {
         authority_id: PeerId,
         hmac_secret: &[u8; 32],
         now: u64,
-    ) -> Result<RegisterDeviceResponse, ControlError> {
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<RegisterDeviceResponse>, ControlError> {
         validate_peer_public_key(peer_id, authority_id)?;
-        let display_name = validate_display_name(display_name)?;
+        let display_name = validate_display_name(display_name)?.to_owned();
         let now_i64 = i64_from_u64(now)?;
+        let scope = hex::encode(peer_id.0);
+        let ctx = idem_key.map(|k| {
+            IdempotentContext::new(k, "register_device", &scope, &[display_name.as_bytes()])
+        });
 
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        if let Some(ref c) = ctx {
+            acquire_pg_idem_lock(&mut tx, peer_id, c.key).await?;
+        }
         claim_role(&mut tx, peer_id, "device").await?;
         let existing = sqlx::query(
             "SELECT credential_nonce, registered_at_unix_secs, revoked_at_unix_secs
@@ -290,23 +304,54 @@ impl PgStore {
                 ));
             };
             verify_device_token(hmac_secret, peer_id, &nonce, tag)?;
+            if let Some(ref c) = ctx
+                && let Some(stored) = check_pg_idem(&mut tx, peer_id, c).await?
+            {
+                let mut resp: RegisterDeviceResponse = stored.decode_json()?;
+                resp.auth_token = hex::encode(compute_device_token(hmac_secret, peer_id, &nonce));
+                tx.commit().await.map_err(db_err)?;
+                return Ok(IdempotentOutcome::replayed(resp));
+            }
             sqlx::query("UPDATE devices SET display_name = $2 WHERE peer_id = $1")
                 .bind(&peer_id.0[..])
-                .bind(display_name)
+                .bind(&display_name)
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
             let reg_at = u64_from_i64(row.try_get("registered_at_unix_secs").map_err(db_err)?)?;
-            tx.commit().await.map_err(db_err)?;
             let token = compute_device_token(hmac_secret, peer_id, &nonce);
-            return Ok(RegisterDeviceResponse {
-                peer_id: hex::encode(peer_id.0),
+            let resp = RegisterDeviceResponse {
+                peer_id: scope.clone(),
                 auth_token: hex::encode(token),
                 authority_peer_id: hex::encode(authority_id.0),
                 registered_at_unix_secs: reg_at,
-            });
+            };
+            if let Some(ref c) = ctx {
+                let mut stored_resp = resp.clone();
+                stored_resp.auth_token.clear();
+                save_pg_idem(
+                    &mut tx,
+                    peer_id,
+                    c,
+                    201,
+                    &encode_json_bounded(&stored_resp)?,
+                    now_i64,
+                )
+                .await?;
+            }
+            tx.commit().await.map_err(db_err)?;
+            return Ok(IdempotentOutcome::fresh(resp));
         }
 
+        if let Some(ref c) = ctx
+            && check_pg_idem(&mut tx, peer_id, c).await?.is_some()
+        {
+            return Err(ControlError::new(
+                ErrorCode::Replay,
+                StatusCode::CONFLICT,
+                "idempotency key already bound to missing device",
+            ));
+        }
         let nonce = random_bytes::<16>()?;
         sqlx::query(
             "INSERT INTO devices (peer_id, credential_nonce, display_name, registered_at_unix_secs)
@@ -314,20 +359,57 @@ impl PgStore {
         )
         .bind(&peer_id.0[..])
         .bind(&nonce[..])
-        .bind(display_name)
+        .bind(&display_name)
         .bind(now_i64)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
 
         let token = compute_device_token(hmac_secret, peer_id, &nonce);
-        Ok(RegisterDeviceResponse {
-            peer_id: hex::encode(peer_id.0),
+        let resp = RegisterDeviceResponse {
+            peer_id: scope.clone(),
             auth_token: hex::encode(token),
             authority_peer_id: hex::encode(authority_id.0),
             registered_at_unix_secs: now,
-        })
+        };
+        if let Some(ref c) = ctx {
+            let mut stored_resp = resp.clone();
+            stored_resp.auth_token.clear();
+            save_pg_idem(
+                &mut tx,
+                peer_id,
+                c,
+                201,
+                &encode_json_bounded(&stored_resp)?,
+                now_i64,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(IdempotentOutcome::fresh(resp))
+    }
+
+    pub async fn register_device(
+        &self,
+        peer_id: PeerId,
+        display_name: &str,
+        presented_token: Option<&[u8]>,
+        authority_id: PeerId,
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<RegisterDeviceResponse, ControlError> {
+        Ok(self
+            .register_device_idempotent(
+                peer_id,
+                display_name,
+                presented_token,
+                authority_id,
+                hmac_secret,
+                now,
+                None,
+            )
+            .await?
+            .value)
     }
 
     pub async fn authenticate_device(
@@ -356,14 +438,15 @@ impl PgStore {
         verify_device_token(hmac_secret, peer_id, &nonce, presented_token)
     }
 
-    pub async fn create_room(
+    pub async fn create_room_idempotent(
         &self,
         owner: PeerId,
         req: CreateRoomRequest,
         authority_key: &DeviceKey,
         hmac_secret: &[u8; 32],
         now: u64,
-    ) -> Result<CreateRoomResponse, ControlError> {
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<CreateRoomResponse>, ControlError> {
         let room_name = validate_room_name(&req.room_name)?.to_owned();
         let ttl_secs = req.snapshot_ttl_secs.unwrap_or(DEFAULT_SNAPSHOT_TTL_SECS);
         let grace_secs = req.offline_grace_secs.unwrap_or(DEFAULT_OFFLINE_GRACE_SECS);
@@ -372,21 +455,42 @@ impl PgStore {
             .room_code_ttl_secs
             .unwrap_or(DEFAULT_ROOM_CODE_TTL_SECS)
             .clamp(30, 86_400);
-
-        let network_id = random_bytes::<16>()?;
-        let subnet = match &req.subnet_cidr {
+        let explicit_subnet = match &req.subnet_cidr {
             Some(raw) => {
                 let parsed = IpNet::from_str(raw.trim()).map_err(|_| {
                     ControlError::bad_request(ErrorCode::InvalidFrame, "invalid subnet_cidr")
                 })?;
-                validate_subnet(parsed)?
+                Some(validate_subnet(parsed)?)
             }
-            None => default_room_subnet(&network_id),
+            None => None,
         };
+        let ctx = idem_key.map(|k| {
+            let sub_b = opt_str_bytes(req.subnet_cidr.as_deref());
+            let ttl_b = opt_u64_bytes(req.snapshot_ttl_secs);
+            let grace_b = opt_u64_bytes(req.offline_grace_secs);
+            let cttl_b = opt_u64_bytes(req.room_code_ttl_secs);
+            IdempotentContext::new(
+                k,
+                "create_room",
+                "",
+                &[room_name.as_bytes(), sub_b, &ttl_b, &grace_b, &cttl_b],
+            )
+        });
 
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        if let Some(ref c) = ctx {
+            acquire_pg_idem_lock(&mut tx, owner, c.key).await?;
+        }
         ensure_active_device_tx(&mut tx, owner).await?;
+        if let Some(ref c) = ctx
+            && let Some(stored) = check_pg_idem(&mut tx, owner, c).await?
+        {
+            tx.commit().await.map_err(db_err)?;
+            return Ok(IdempotentOutcome::replayed(stored.decode_json()?));
+        }
 
+        let network_id = random_bytes::<16>()?;
+        let subnet = explicit_subnet.unwrap_or_else(|| default_room_subnet(&network_id));
         let occupied = HashSet::new();
         let (owner_ip, next_offset) = allocate_virtual_ip(subnet, 1, &occupied)?;
         let owner_ip_str = format_virtual_ip(&owner_ip)?.to_string();
@@ -446,7 +550,7 @@ impl PgStore {
         }
         let code = found_code.ok_or_else(|| {
             ControlError::busy(
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::SERVICE_UNAVAILABLE,
                 "room code allocation saturated",
             )
         })?;
@@ -464,9 +568,7 @@ impl PgStore {
         .map_err(db_err)?;
 
         insert_snapshot_tx(&mut tx, &published).await?;
-        tx.commit().await.map_err(db_err)?;
-
-        Ok(CreateRoomResponse {
+        let resp = CreateRoomResponse {
             network_id: hex::encode(network_id),
             room_name,
             room_code: code.expose_once().to_owned(),
@@ -474,21 +576,75 @@ impl PgStore {
             subnet_cidr: subnet_str,
             virtual_ip: owner_ip_str,
             snapshot: SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id()),
-        })
+        };
+        if let Some(ref c) = ctx {
+            // Never persist plaintext room_code (0001_control_schema.sql invariant #1).
+            let mut stored_resp = resp.clone();
+            stored_resp.room_code.clear();
+            save_pg_idem(
+                &mut tx,
+                owner,
+                c,
+                201,
+                &encode_json_bounded(&stored_resp)?,
+                i64_from_u64(now)?,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(IdempotentOutcome::fresh(resp))
     }
 
-    pub async fn join_room(
+    pub async fn create_room(
+        &self,
+        owner: PeerId,
+        req: CreateRoomRequest,
+        authority_key: &DeviceKey,
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<CreateRoomResponse, ControlError> {
+        Ok(self
+            .create_room_idempotent(owner, req, authority_key, hmac_secret, now, None)
+            .await?
+            .value)
+    }
+
+    pub async fn join_room_idempotent(
         &self,
         peer: PeerId,
         code: &RedactedRoomCode,
         authority_key: &DeviceKey,
         hmac_secret: &[u8; 32],
         now: u64,
-    ) -> Result<JoinRoomResponse, ControlError> {
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<JoinRoomResponse>, ControlError> {
         let code_mac = compute_room_code_mac(hmac_secret, code);
+        let ctx = idem_key.map(|k| IdempotentContext::new(k, "join_room", "", &[&code_mac[..]]));
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        if let Some(ref c) = ctx {
+            acquire_pg_idem_lock(&mut tx, peer, c.key).await?;
+        }
 
         ensure_active_device_tx(&mut tx, peer).await?;
+        if let Some(ref c) = ctx
+            && let Some(stored) = check_pg_idem(&mut tx, peer, c).await?
+        {
+            let replay: JoinRoomResponse = stored.decode_json()?;
+            let nid = parse_network_id(&replay.network_id)
+                .map_err(|_| ControlError::internal("corrupt stored idempotency response"))?;
+            let room_exists: Option<i32> =
+                sqlx::query_scalar("SELECT 1 FROM rooms WHERE network_id = $1 FOR SHARE")
+                    .bind(&nid[..])
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            if room_exists.is_none() {
+                return Err(ControlError::not_found("room no longer exists"));
+            }
+            ensure_active_member_tx(&mut tx, nid, peer).await?;
+            tx.commit().await.map_err(db_err)?;
+            return Ok(IdempotentOutcome::replayed(replay));
+        }
         // Row-level `FOR UPDATE` serializes concurrent IP allocations and snapshot version bumps per room.
         let room_row = sqlx::query(
             "SELECT network_id, room_name, room_code_expires_at_unix_secs,
@@ -548,13 +704,25 @@ impl PgStore {
             let current =
                 refresh_if_stale_tx(&mut tx, latest, authority_key, (ttl_secs, grace_secs), now)
                     .await?;
-            tx.commit().await.map_err(db_err)?;
-            return Ok(JoinRoomResponse {
+            let resp = JoinRoomResponse {
                 network_id: hex::encode(network_id),
                 room_name,
                 virtual_ip: vip_str,
                 snapshot: SnapshotEnvelopeDto::from_published(&current, authority_key.peer_id()),
-            });
+            };
+            if let Some(ref c) = ctx {
+                save_pg_idem(
+                    &mut tx,
+                    peer,
+                    c,
+                    200,
+                    &encode_json_bounded(&resp)?,
+                    i64_from_u64(now)?,
+                )
+                .await?;
+            }
+            tx.commit().await.map_err(db_err)?;
+            return Ok(IdempotentOutcome::fresh(resp));
         }
 
         let occupied_rows =
@@ -615,26 +783,74 @@ impl PgStore {
         }
 
         insert_snapshot_tx(&mut tx, &published).await?;
-        tx.commit().await.map_err(db_err)?;
-
-        Ok(JoinRoomResponse {
+        let resp = JoinRoomResponse {
             network_id: hex::encode(network_id),
             room_name,
             virtual_ip: assigned_ip_str,
             snapshot: SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id()),
-        })
+        };
+        if let Some(ref c) = ctx {
+            save_pg_idem(
+                &mut tx,
+                peer,
+                c,
+                200,
+                &encode_json_bounded(&resp)?,
+                i64_from_u64(now)?,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(IdempotentOutcome::fresh(resp))
     }
 
-    pub async fn publish_snapshot(
+    pub async fn join_room(
+        &self,
+        peer: PeerId,
+        code: &RedactedRoomCode,
+        authority_key: &DeviceKey,
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<JoinRoomResponse, ControlError> {
+        Ok(self
+            .join_room_idempotent(peer, code, authority_key, hmac_secret, now, None)
+            .await?
+            .value)
+    }
+
+    async fn publish_snapshot_inner(
         &self,
         caller: PeerId,
         network_id: [u8; 16],
         req: PublishSnapshotRequest,
         authority_key: &DeviceKey,
         now: u64,
-    ) -> Result<PublishedSnapshot, ControlError> {
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<
+        (
+            Option<PublishedSnapshot>,
+            IdempotentOutcome<SnapshotEnvelopeDto>,
+        ),
+        ControlError,
+    > {
+        let scope = hex::encode(network_id);
+        let ctx = idem_key.map(|k| {
+            let v_b = opt_u64_bytes(req.version);
+            let t_b = opt_u64_bytes(req.snapshot_ttl_secs);
+            let g_b = opt_u64_bytes(req.offline_grace_secs);
+            IdempotentContext::new(k, "publish_snapshot", &scope, &[&v_b, &t_b, &g_b])
+        });
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        if let Some(ref c) = ctx {
+            acquire_pg_idem_lock(&mut tx, caller, c.key).await?;
+        }
         let room_meta = lock_room_and_check_member_tx(&mut tx, network_id, caller).await?;
+        if let Some(ref c) = ctx
+            && let Some(stored) = check_pg_idem(&mut tx, caller, c).await?
+        {
+            tx.commit().await.map_err(db_err)?;
+            return Ok((None, IdempotentOutcome::replayed(stored.decode_json()?)));
+        }
 
         if (req.version.is_some()
             || req.snapshot_ttl_secs.is_some()
@@ -688,8 +904,50 @@ impl PgStore {
         }
 
         insert_snapshot_tx(&mut tx, &published).await?;
+        let dto = SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id());
+        if let Some(ref c) = ctx {
+            save_pg_idem(
+                &mut tx,
+                caller,
+                c,
+                200,
+                &encode_json_bounded(&dto)?,
+                i64_from_u64(now)?,
+            )
+            .await?;
+        }
         tx.commit().await.map_err(db_err)?;
-        Ok(published)
+        Ok((Some(published), IdempotentOutcome::fresh(dto)))
+    }
+
+    pub async fn publish_snapshot_envelope_idempotent(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: PublishSnapshotRequest,
+        authority_key: &DeviceKey,
+        now: u64,
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<SnapshotEnvelopeDto>, ControlError> {
+        Ok(self
+            .publish_snapshot_inner(caller, network_id, req, authority_key, now, idem_key)
+            .await?
+            .1)
+    }
+
+    pub async fn publish_snapshot(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: PublishSnapshotRequest,
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<PublishedSnapshot, ControlError> {
+        Ok(self
+            .publish_snapshot_inner(caller, network_id, req, authority_key, now, None)
+            .await?
+            .0
+            .expect("fresh publish returns snapshot"))
     }
 
     pub async fn get_latest_snapshot(
@@ -719,13 +977,14 @@ impl PgStore {
         Ok(current)
     }
 
-    pub async fn set_acl_rule(
+    pub async fn set_acl_rule_idempotent(
         &self,
         caller: PeerId,
         network_id: [u8; 16],
         rule: AclRuleDto,
         now: u64,
-    ) -> Result<(), ControlError> {
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<()>, ControlError> {
         let src = parse_peer_id(&rule.src_peer_id)?;
         let dst = parse_peer_id(&rule.dst_peer_id)?;
         if src == dst {
@@ -734,15 +993,30 @@ impl PgStore {
                 "acl src_peer_id and dst_peer_id must differ",
             ));
         }
+        let scope = hex::encode(network_id);
+        let allow_b = [u8::from(rule.allow_network)];
+        let ctx = idem_key.map(|k| {
+            IdempotentContext::new(k, "set_acl_rule", &scope, &[&src.0, &dst.0, &allow_b])
+        });
 
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        if let Some(ref c) = ctx {
+            acquire_pg_idem_lock(&mut tx, caller, c.key).await?;
+        }
         let room_meta = lock_room_and_check_member_tx(&mut tx, network_id, caller).await?;
         if room_meta.owner_peer_id != caller {
             return Err(ControlError::forbidden("room owner privilege required"));
         }
+        if let Some(ref c) = ctx
+            && check_pg_idem(&mut tx, caller, c).await?.is_some()
+        {
+            tx.commit().await.map_err(db_err)?;
+            return Ok(IdempotentOutcome::replayed(()));
+        }
         ensure_active_member_tx(&mut tx, network_id, src).await?;
         ensure_active_member_tx(&mut tx, network_id, dst).await?;
 
+        let now_i64 = i64_from_u64(now)?;
         sqlx::query(
             "INSERT INTO room_acl_rules (network_id, src_peer_id, dst_peer_id, allow_network, updated_by_peer_id, updated_at_unix_secs)
              VALUES ($1, $2, $3, $4, $5, $6)
@@ -756,11 +1030,28 @@ impl PgStore {
         .bind(&dst.0[..])
         .bind(rule.allow_network)
         .bind(&caller.0[..])
-        .bind(i64_from_u64(now)?)
+        .bind(now_i64)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)
+        if let Some(ref c) = ctx {
+            save_pg_idem(&mut tx, caller, c, 204, &[], now_i64).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(IdempotentOutcome::fresh(()))
+    }
+
+    pub async fn set_acl_rule(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        rule: AclRuleDto,
+        now: u64,
+    ) -> Result<(), ControlError> {
+        Ok(self
+            .set_acl_rule_idempotent(caller, network_id, rule, now, None)
+            .await?
+            .value)
     }
 
     pub async fn list_acl_rules(
@@ -796,14 +1087,21 @@ impl PgStore {
         Ok(out)
     }
 
-    pub async fn set_file_grant(
+    async fn set_file_grant_inner(
         &self,
         caller: PeerId,
         network_id: [u8; 16],
         req: FileGrantRequest,
         authority_key: &DeviceKey,
         now: u64,
-    ) -> Result<PublishedSnapshot, ControlError> {
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<
+        (
+            Option<PublishedSnapshot>,
+            IdempotentOutcome<SnapshotEnvelopeDto>,
+        ),
+        ControlError,
+    > {
         let target = parse_peer_id(&req.target_peer_id)?;
         let expires_at = if req.allow_files {
             if req.expires_at_unix_secs.is_some_and(|exp| exp <= now) {
@@ -815,11 +1113,26 @@ impl PgStore {
         } else {
             None
         };
+        let scope = hex::encode(network_id);
+        let allow_b = [u8::from(req.allow_files)];
+        let exp_b = opt_u64_bytes(req.expires_at_unix_secs);
+        let ctx = idem_key.map(|k| {
+            IdempotentContext::new(k, "set_file_grant", &scope, &[&target.0, &allow_b, &exp_b])
+        });
 
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        if let Some(ref c) = ctx {
+            acquire_pg_idem_lock(&mut tx, caller, c.key).await?;
+        }
         let room_meta = lock_room_and_check_member_tx(&mut tx, network_id, caller).await?;
         if room_meta.owner_peer_id != caller {
             return Err(ControlError::forbidden("room owner privilege required"));
+        }
+        if let Some(ref c) = ctx
+            && let Some(stored) = check_pg_idem(&mut tx, caller, c).await?
+        {
+            tx.commit().await.map_err(db_err)?;
+            return Ok((None, IdempotentOutcome::replayed(stored.decode_json()?)));
         }
         ensure_active_member_tx(&mut tx, network_id, target).await?;
 
@@ -837,6 +1150,7 @@ impl PgStore {
         .await
         .map_err(db_err)?;
 
+        let now_i64 = i64_from_u64(now)?;
         sqlx::query(
             "INSERT INTO room_file_grants (network_id, target_peer_id, granted_by_peer_id, allow_files, expires_at_unix_secs, updated_at_unix_secs)
              VALUES ($1, $2, $3, $4, $5, $6)
@@ -851,7 +1165,7 @@ impl PgStore {
         .bind(&caller.0[..])
         .bind(req.allow_files)
         .bind(exp_i64)
-        .bind(i64_from_u64(now)?)
+        .bind(now_i64)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
@@ -868,27 +1182,89 @@ impl PgStore {
         )?;
         advance_room_version_tx(&mut tx, network_id, room_meta.snapshot_version, next_ver).await?;
         insert_snapshot_tx(&mut tx, &published).await?;
+        let dto = SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id());
+        if let Some(ref c) = ctx {
+            save_pg_idem(
+                &mut tx,
+                caller,
+                c,
+                200,
+                &encode_json_bounded(&dto)?,
+                now_i64,
+            )
+            .await?;
+        }
         tx.commit().await.map_err(db_err)?;
-        Ok(published)
+        Ok((Some(published), IdempotentOutcome::fresh(dto)))
     }
 
-    pub async fn revoke_member(
+    pub async fn set_file_grant_envelope_idempotent(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: FileGrantRequest,
+        authority_key: &DeviceKey,
+        now: u64,
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<SnapshotEnvelopeDto>, ControlError> {
+        Ok(self
+            .set_file_grant_inner(caller, network_id, req, authority_key, now, idem_key)
+            .await?
+            .1)
+    }
+
+    pub async fn set_file_grant(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: FileGrantRequest,
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<PublishedSnapshot, ControlError> {
+        Ok(self
+            .set_file_grant_inner(caller, network_id, req, authority_key, now, None)
+            .await?
+            .0
+            .expect("fresh file grant returns snapshot"))
+    }
+
+    async fn revoke_member_inner(
         &self,
         caller: PeerId,
         network_id: [u8; 16],
         target: PeerId,
         authority_key: &DeviceKey,
         now: u64,
-    ) -> Result<PublishedSnapshot, ControlError> {
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<
+        (
+            Option<PublishedSnapshot>,
+            IdempotentOutcome<SnapshotEnvelopeDto>,
+        ),
+        ControlError,
+    > {
+        let scope = hex::encode(network_id);
+        let ctx =
+            idem_key.map(|k| IdempotentContext::new(k, "revoke_member", &scope, &[&target.0]));
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        if let Some(ref c) = ctx {
+            acquire_pg_idem_lock(&mut tx, caller, c.key).await?;
+        }
         let room_meta = lock_room_and_check_member_tx(&mut tx, network_id, caller).await?;
         if room_meta.owner_peer_id != caller {
             return Err(ControlError::forbidden("room owner privilege required"));
+        }
+        if let Some(ref c) = ctx
+            && let Some(stored) = check_pg_idem(&mut tx, caller, c).await?
+        {
+            tx.commit().await.map_err(db_err)?;
+            return Ok((None, IdempotentOutcome::replayed(stored.decode_json()?)));
         }
         if target == room_meta.owner_peer_id {
             return Err(ControlError::forbidden("room owner cannot be revoked"));
         }
 
+        let now_i64 = i64_from_u64(now)?;
         let updated = sqlx::query(
             "UPDATE room_members
              SET revoked_at_unix_secs = $3, allow_files = FALSE, file_grant_expires_at_unix_secs = NULL
@@ -896,7 +1272,7 @@ impl PgStore {
         )
         .bind(&network_id[..])
         .bind(&target.0[..])
-        .bind(i64_from_u64(now)?)
+        .bind(now_i64)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
@@ -911,7 +1287,7 @@ impl PgStore {
         )
         .bind(&network_id[..])
         .bind(&target.0[..])
-        .bind(i64_from_u64(now)?)
+        .bind(now_i64)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
@@ -935,20 +1311,85 @@ impl PgStore {
         )?;
         advance_room_version_tx(&mut tx, network_id, room_meta.snapshot_version, next_ver).await?;
         insert_snapshot_tx(&mut tx, &published).await?;
+        let dto = SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id());
+        if let Some(ref c) = ctx {
+            save_pg_idem(
+                &mut tx,
+                caller,
+                c,
+                200,
+                &encode_json_bounded(&dto)?,
+                now_i64,
+            )
+            .await?;
+        }
         tx.commit().await.map_err(db_err)?;
-        Ok(published)
+        Ok((Some(published), IdempotentOutcome::fresh(dto)))
     }
 
-    pub async fn upsert_candidates(
+    pub async fn revoke_member_envelope_idempotent(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        target: PeerId,
+        authority_key: &DeviceKey,
+        now: u64,
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<SnapshotEnvelopeDto>, ControlError> {
+        Ok(self
+            .revoke_member_inner(caller, network_id, target, authority_key, now, idem_key)
+            .await?
+            .1)
+    }
+
+    pub async fn revoke_member(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        target: PeerId,
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<PublishedSnapshot, ControlError> {
+        Ok(self
+            .revoke_member_inner(caller, network_id, target, authority_key, now, None)
+            .await?
+            .0
+            .expect("fresh revoke returns snapshot"))
+    }
+
+    pub async fn upsert_candidates_idempotent(
         &self,
         caller: PeerId,
         network_id: [u8; 16],
         req: UpsertCandidatesRequest,
         now: u64,
-    ) -> Result<CandidateLeaseDto, ControlError> {
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<CandidateLeaseDto>, ControlError> {
         validate_candidates_req(&req)?;
+        let scope = hex::encode(network_id);
+        let cand_json = serde_json::to_vec(&req.candidates)
+            .map_err(|_| ControlError::internal("failed to serialize candidates"))?;
+        let gen_b = req.generation.to_le_bytes();
+        let ttl_b = req.ttl_secs.to_le_bytes();
+        let ctx = idem_key.map(|k| {
+            IdempotentContext::new(
+                k,
+                "upsert_candidates",
+                &scope,
+                &[&gen_b, &ttl_b, &cand_json],
+            )
+        });
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        if let Some(ref c) = ctx {
+            acquire_pg_idem_lock(&mut tx, caller, c.key).await?;
+        }
         let _ = lock_room_and_check_member_tx(&mut tx, network_id, caller).await?;
+        if let Some(ref c) = ctx
+            && let Some(stored) = check_pg_idem(&mut tx, caller, c).await?
+        {
+            tx.commit().await.map_err(db_err)?;
+            return Ok(IdempotentOutcome::replayed(stored.decode_json()?));
+        }
 
         let existing = sqlx::query(
             "SELECT generation, lease_expires_at_unix_secs
@@ -975,6 +1416,7 @@ impl PgStore {
         let expires = now.checked_add(req.ttl_secs).ok_or_else(|| {
             ControlError::bad_request(ErrorCode::InvalidFrame, "timestamp overflow")
         })?;
+        let now_i64 = i64_from_u64(now)?;
         let json_str = serde_json::to_string(&req.candidates)
             .map_err(|_| ControlError::internal("failed to serialize candidates"))?;
         sqlx::query(
@@ -992,18 +1434,43 @@ impl PgStore {
         .bind(i64_from_u64(req.generation)?)
         .bind(&json_str)
         .bind(i64_from_u64(expires)?)
-        .bind(i64_from_u64(now)?)
+        .bind(now_i64)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
 
-        tx.commit().await.map_err(db_err)?;
-        Ok(CandidateLeaseDto {
+        let dto = CandidateLeaseDto {
             peer_id: hex::encode(caller.0),
             generation: req.generation,
             lease_expires_at_unix_secs: expires,
             candidates: req.candidates,
-        })
+        };
+        if let Some(ref c) = ctx {
+            save_pg_idem(
+                &mut tx,
+                caller,
+                c,
+                200,
+                &encode_json_bounded(&dto)?,
+                now_i64,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(IdempotentOutcome::fresh(dto))
+    }
+
+    pub async fn upsert_candidates(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: UpsertCandidatesRequest,
+        now: u64,
+    ) -> Result<CandidateLeaseDto, ControlError> {
+        Ok(self
+            .upsert_candidates_idempotent(caller, network_id, req, now, None)
+            .await?
+            .value)
     }
 
     pub async fn list_candidates(
@@ -1191,6 +1658,88 @@ struct LockedRoomMeta {
     snapshot_version: u64,
     ttl_secs: u64,
     grace_secs: u64,
+}
+
+async fn acquire_pg_idem_lock(
+    conn: &mut PgConnection,
+    operator: PeerId,
+    key: &IdempotencyKey,
+) -> Result<(), ControlError> {
+    let lock = advisory_lock_key(operator, key);
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(lock)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
+    if !acquired {
+        return Err(ControlError::busy(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "idempotent request already in flight",
+        ));
+    }
+    Ok(())
+}
+
+async fn check_pg_idem(
+    conn: &mut PgConnection,
+    operator: PeerId,
+    ctx: &IdempotentContext<'_>,
+) -> Result<Option<StoredIdempotency>, ControlError> {
+    let row = sqlx::query(
+        "SELECT operation, scope_key, request_digest, response_status, response_body
+         FROM control_write_idempotency
+         WHERE operator_peer_id = $1 AND request_id = $2",
+    )
+    .bind(&operator.0[..])
+    .bind(ctx.key.as_str())
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let digest_vec: Vec<u8> = row.try_get("request_digest").map_err(db_err)?;
+    let digest: [u8; 32] = digest_vec
+        .try_into()
+        .map_err(|_| ControlError::internal("corrupt idempotency digest"))?;
+    let status_i32: i32 = row.try_get("response_status").map_err(db_err)?;
+    let status = u16::try_from(status_i32).map_err(|_| ControlError::internal("corrupt status"))?;
+    let stored = StoredIdempotency {
+        operation: row.try_get("operation").map_err(db_err)?,
+        scope_key: row.try_get("scope_key").map_err(db_err)?,
+        request_digest: digest,
+        response_status: status,
+        response_body: row.try_get("response_body").map_err(db_err)?,
+    };
+    stored.verify_match(ctx)?;
+    Ok(Some(stored))
+}
+
+async fn save_pg_idem(
+    conn: &mut PgConnection,
+    operator: PeerId,
+    ctx: &IdempotentContext<'_>,
+    status: u16,
+    body: &[u8],
+    now_i64: i64,
+) -> Result<(), ControlError> {
+    sqlx::query(
+        "INSERT INTO control_write_idempotency
+         (operator_peer_id, request_id, operation, scope_key, request_digest, response_status, response_body, created_at_unix_secs)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(&operator.0[..])
+    .bind(ctx.key.as_str())
+    .bind(ctx.operation)
+    .bind(ctx.scope_key)
+    .bind(&ctx.digest[..])
+    .bind(i32::from(status))
+    .bind(body)
+    .bind(now_i64)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
 }
 
 async fn lock_room_and_check_member_tx(

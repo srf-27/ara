@@ -26,11 +26,12 @@ use serde::Serialize;
 use tracing::{info, warn};
 
 use crate::{
+    idempotency::{HEADER_IDEMPOTENCY_REPLAYED, extract_idempotency_key},
     model::{
-        AclRuleDto, CandidateLeaseDto, ControlError, CreateRoomRequest, CreateRoomResponse,
-        DirectoryResponse, FileGrantRequest, JoinRoomRequest, PublishSnapshotRequest,
-        RegisterDeviceRequest, RegisterDeviceResponse, SnapshotEnvelopeDto,
-        UpsertCandidatesRequest, parse_hex_fixed, parse_network_id, parse_peer_id,
+        AclRuleDto, CandidateLeaseDto, ControlError, CreateRoomRequest, DirectoryResponse,
+        FileGrantRequest, JoinRoomRequest, PublishSnapshotRequest, RegisterDeviceRequest,
+        SnapshotEnvelopeDto, UpsertCandidatesRequest, parse_hex_fixed, parse_network_id,
+        parse_peer_id,
     },
     store::{Clock, Store, system_clock},
     transport::Connection,
@@ -528,11 +529,22 @@ async fn scrape_metrics(State(state): State<ControlState>) -> Response {
     }
 }
 
+fn with_replay_header(mut resp: Response, replayed: bool) -> Response {
+    if replayed {
+        resp.headers_mut().insert(
+            HEADER_IDEMPOTENCY_REPLAYED,
+            HeaderValue::from_static("true"),
+        );
+    }
+    resp
+}
+
 async fn register_device(
     State(state): State<ControlState>,
     credentials: Credentials,
     Json(req): Json<RegisterDeviceRequest>,
-) -> Result<(StatusCode, Json<RegisterDeviceResponse>), ControlError> {
+) -> Result<Response, ControlError> {
+    let idem_key = extract_idempotency_key(&credentials.headers)?;
     let peer_id = parse_peer_id(&req.peer_id)?;
     if let Some(connection) = &credentials.connection {
         connection
@@ -542,49 +554,62 @@ async fn register_device(
     }
     let presented = extract_optional_bearer(&credentials.headers)?;
     let now = state.now();
-    let resp = state
+    let outcome = state
         .inner
         .store
-        .register_device(
+        .register_device_idempotent(
             peer_id,
             &req.display_name,
             presented.as_ref().map(|t| &t[..]),
             state.authority_peer_id(),
             &state.inner.hmac_secret,
             now,
+            idem_key.as_ref(),
         )
         .await?;
-    info!(peer_id = %resp.peer_id, region = %state.inner.region, "device registered");
-    Ok((StatusCode::CREATED, Json(resp)))
+    if !outcome.replayed {
+        info!(peer_id = %outcome.value.peer_id, region = %state.inner.region, "device registered");
+    }
+    Ok(with_replay_header(
+        (StatusCode::CREATED, Json(outcome.value)).into_response(),
+        outcome.replayed,
+    ))
 }
 
 async fn create_room(
     State(state): State<ControlState>,
     credentials: Credentials,
     Json(req): Json<CreateRoomRequest>,
-) -> Result<(StatusCode, Json<CreateRoomResponse>), ControlError> {
+) -> Result<Response, ControlError> {
+    let idem_key = extract_idempotency_key(&credentials.headers)?;
     let caller = authenticate_caller(&state, &credentials).await?;
     let now = state.now();
-    let resp = state
+    let outcome = state
         .inner
         .store
-        .create_room(
+        .create_room_idempotent(
             caller,
             req,
             &state.inner.authority_key,
             &state.inner.hmac_secret,
             now,
+            idem_key.as_ref(),
         )
         .await?;
-    counter!("ara_control_snapshots_published_total").increment(1);
-    // Security invariant: room_code is intentionally omitted from structured logs.
-    info!(
-        network_id = %resp.network_id,
-        owner_peer_id = %hex::encode(caller.0),
-        version = resp.snapshot.version,
-        "room created"
-    );
-    Ok((StatusCode::CREATED, Json(resp)))
+    if !outcome.replayed {
+        counter!("ara_control_snapshots_published_total").increment(1);
+        // Security invariant: room_code is intentionally omitted from structured logs.
+        info!(
+            network_id = %outcome.value.network_id,
+            owner_peer_id = %hex::encode(caller.0),
+            version = outcome.value.snapshot.version,
+            "room created"
+        );
+    }
+    Ok(with_replay_header(
+        (StatusCode::CREATED, Json(outcome.value)).into_response(),
+        outcome.replayed,
+    ))
 }
 
 async fn join_room(
@@ -600,6 +625,7 @@ async fn join_room(
             "invalid room join request",
         )
     })?;
+    let idem_key = extract_idempotency_key(&credentials.headers)?;
     let caller = authenticate_caller(&state, &credentials).await?;
     // Bound connections already paid the peer quota in join_rate_limit_middleware.
     if credentials.connection.is_none()
@@ -610,15 +636,16 @@ async fn join_room(
     }
     let now = state.now();
     // Security invariant: `req.room_code` implements redacted Debug/Display and is never logged.
-    let resp = state
+    let outcome = state
         .inner
         .store
-        .join_room(
+        .join_room_idempotent(
             caller,
             &req.room_code,
             &state.inner.authority_key,
             &state.inner.hmac_secret,
             now,
+            idem_key.as_ref(),
         )
         .await
         .inspect_err(|err| {
@@ -628,15 +655,20 @@ async fn join_room(
                 "room join rejected"
             );
         })?;
-    counter!("ara_control_snapshots_published_total").increment(1);
-    info!(
-        network_id = %resp.network_id,
-        peer_id = %hex::encode(caller.0),
-        virtual_ip = %resp.virtual_ip,
-        version = resp.snapshot.version,
-        "member joined room"
-    );
-    Ok(Json(resp).into_response())
+    if !outcome.replayed {
+        counter!("ara_control_snapshots_published_total").increment(1);
+        info!(
+            network_id = %outcome.value.network_id,
+            peer_id = %hex::encode(caller.0),
+            virtual_ip = %outcome.value.virtual_ip,
+            version = outcome.value.snapshot.version,
+            "member joined room"
+        );
+    }
+    Ok(with_replay_header(
+        Json(outcome.value).into_response(),
+        outcome.replayed,
+    ))
 }
 
 async fn publish_snapshot(
@@ -644,21 +676,31 @@ async fn publish_snapshot(
     credentials: Credentials,
     Path(network_id_hex): Path<String>,
     body: Option<Json<PublishSnapshotRequest>>,
-) -> Result<Json<SnapshotEnvelopeDto>, ControlError> {
+) -> Result<Response, ControlError> {
+    let idem_key = extract_idempotency_key(&credentials.headers)?;
     let caller = authenticate_caller(&state, &credentials).await?;
     let network_id = parse_network_id(&network_id_hex)?;
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let now = state.now();
-    let published = state
+    let outcome = state
         .inner
         .store
-        .publish_snapshot(caller, network_id, req, &state.inner.authority_key, now)
+        .publish_snapshot_envelope_idempotent(
+            caller,
+            network_id,
+            req,
+            &state.inner.authority_key,
+            now,
+            idem_key.as_ref(),
+        )
         .await?;
-    counter!("ara_control_snapshots_published_total").increment(1);
-    Ok(Json(SnapshotEnvelopeDto::from_published(
-        &published,
-        state.authority_peer_id(),
-    )))
+    if !outcome.replayed {
+        counter!("ara_control_snapshots_published_total").increment(1);
+    }
+    Ok(with_replay_header(
+        Json(outcome.value).into_response(),
+        outcome.replayed,
+    ))
 }
 
 async fn get_latest_snapshot(
@@ -706,16 +748,20 @@ async fn set_acl_rule(
     credentials: Credentials,
     Path(network_id_hex): Path<String>,
     Json(rule): Json<AclRuleDto>,
-) -> Result<StatusCode, ControlError> {
+) -> Result<Response, ControlError> {
+    let idem_key = extract_idempotency_key(&credentials.headers)?;
     let caller = authenticate_caller(&state, &credentials).await?;
     let network_id = parse_network_id(&network_id_hex)?;
     let now = state.now();
-    state
+    let outcome = state
         .inner
         .store
-        .set_acl_rule(caller, network_id, rule, now)
+        .set_acl_rule_idempotent(caller, network_id, rule, now, idem_key.as_ref())
         .await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(with_replay_header(
+        StatusCode::NO_CONTENT.into_response(),
+        outcome.replayed,
+    ))
 }
 
 async fn list_acl_rules(
@@ -734,41 +780,61 @@ async fn set_file_grant(
     credentials: Credentials,
     Path(network_id_hex): Path<String>,
     Json(req): Json<FileGrantRequest>,
-) -> Result<Json<SnapshotEnvelopeDto>, ControlError> {
+) -> Result<Response, ControlError> {
+    let idem_key = extract_idempotency_key(&credentials.headers)?;
     let caller = authenticate_caller(&state, &credentials).await?;
     let network_id = parse_network_id(&network_id_hex)?;
     let now = state.now();
-    let published = state
+    let outcome = state
         .inner
         .store
-        .set_file_grant(caller, network_id, req, &state.inner.authority_key, now)
+        .set_file_grant_envelope_idempotent(
+            caller,
+            network_id,
+            req,
+            &state.inner.authority_key,
+            now,
+            idem_key.as_ref(),
+        )
         .await?;
-    counter!("ara_control_snapshots_published_total").increment(1);
-    Ok(Json(SnapshotEnvelopeDto::from_published(
-        &published,
-        state.authority_peer_id(),
-    )))
+    if !outcome.replayed {
+        counter!("ara_control_snapshots_published_total").increment(1);
+    }
+    Ok(with_replay_header(
+        Json(outcome.value).into_response(),
+        outcome.replayed,
+    ))
 }
 
 async fn revoke_member(
     State(state): State<ControlState>,
     credentials: Credentials,
     Path((network_id_hex, target_peer_hex)): Path<(String, String)>,
-) -> Result<Json<SnapshotEnvelopeDto>, ControlError> {
+) -> Result<Response, ControlError> {
+    let idem_key = extract_idempotency_key(&credentials.headers)?;
     let caller = authenticate_caller(&state, &credentials).await?;
     let network_id = parse_network_id(&network_id_hex)?;
     let target = parse_peer_id(&target_peer_hex)?;
     let now = state.now();
-    let published = state
+    let outcome = state
         .inner
         .store
-        .revoke_member(caller, network_id, target, &state.inner.authority_key, now)
+        .revoke_member_envelope_idempotent(
+            caller,
+            network_id,
+            target,
+            &state.inner.authority_key,
+            now,
+            idem_key.as_ref(),
+        )
         .await?;
-    counter!("ara_control_snapshots_published_total").increment(1);
-    Ok(Json(SnapshotEnvelopeDto::from_published(
-        &published,
-        state.authority_peer_id(),
-    )))
+    if !outcome.replayed {
+        counter!("ara_control_snapshots_published_total").increment(1);
+    }
+    Ok(with_replay_header(
+        Json(outcome.value).into_response(),
+        outcome.replayed,
+    ))
 }
 
 async fn upsert_candidates(
@@ -776,16 +842,20 @@ async fn upsert_candidates(
     credentials: Credentials,
     Path(network_id_hex): Path<String>,
     Json(req): Json<UpsertCandidatesRequest>,
-) -> Result<Json<CandidateLeaseDto>, ControlError> {
+) -> Result<Response, ControlError> {
+    let idem_key = extract_idempotency_key(&credentials.headers)?;
     let caller = authenticate_caller(&state, &credentials).await?;
     let network_id = parse_network_id(&network_id_hex)?;
     let now = state.now();
-    let lease = state
+    let outcome = state
         .inner
         .store
-        .upsert_candidates(caller, network_id, req, now)
+        .upsert_candidates_idempotent(caller, network_id, req, now, idem_key.as_ref())
         .await?;
-    Ok(Json(lease))
+    Ok(with_replay_header(
+        Json(outcome.value).into_response(),
+        outcome.replayed,
+    ))
 }
 
 async fn list_candidates(
