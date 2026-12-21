@@ -13,6 +13,8 @@ pub const REASSEMBLY_PEER_MAX_BYTES: usize = 256 * 1024;
 pub const REASSEMBLY_GLOBAL_MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const REASSEMBLY_TTL: Duration = Duration::from_millis(500);
 pub const MAX_FRAGMENTS: usize = 4;
+pub const REASSEMBLY_ENTRY_OVERHEAD_BYTES: usize =
+    std::mem::size_of::<ReassemblyScope>() + std::mem::size_of::<Partial>() + 32;
 
 /// Encode an IP packet into 1 unfragmented or 2..=4 fragmented Overlay frames for `datagram_cap`.
 pub fn encode_overlay(
@@ -133,6 +135,7 @@ impl Partial {
 #[derive(Default)]
 pub struct ReassemblyTable {
     partial: HashMap<ReassemblyScope, Partial>,
+    by_peer: HashMap<PeerId, (usize, usize)>,
     reserved: usize,
     expired_frames: u64,
     oldest_hint: Option<Instant>,
@@ -141,6 +144,16 @@ pub struct ReassemblyTable {
 impl ReassemblyTable {
     pub fn reserved_bytes(&self) -> usize {
         self.reserved
+    }
+
+    pub fn overhead_bytes(&self) -> usize {
+        self.partial
+            .len()
+            .saturating_mul(REASSEMBLY_ENTRY_OVERHEAD_BYTES)
+    }
+
+    pub fn total_memory_bytes(&self) -> usize {
+        self.reserved.saturating_add(self.overhead_bytes())
     }
 
     pub fn pending_entries(&self) -> usize {
@@ -156,7 +169,20 @@ impl ReassemblyTable {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.reserved == 0 && self.partial.is_empty() && self.oldest_hint.is_none()
+        self.reserved == 0
+            && self.partial.is_empty()
+            && self.by_peer.is_empty()
+            && self.oldest_hint.is_none()
+    }
+
+    fn dec_peer(by_peer: &mut HashMap<PeerId, (usize, usize)>, peer_id: PeerId, charge: usize) {
+        if let Some(entry) = by_peer.get_mut(&peer_id) {
+            entry.0 -= 1;
+            entry.1 -= charge;
+            if *entry == (0, 0) {
+                by_peer.remove(&peer_id);
+            }
+        }
     }
 
     fn recompute_oldest_hint(&mut self) {
@@ -165,7 +191,9 @@ impl ReassemblyTable {
 
     fn remove_partial(&mut self, scope: &ReassemblyScope) -> Partial {
         let removed = self.partial.remove(scope).unwrap();
-        self.reserved -= Partial::charge(removed.data.len());
+        let charge = Partial::charge(removed.data.len());
+        self.reserved -= charge;
+        Self::dec_peer(&mut self.by_peer, scope.peer_id, charge);
         if self.partial.is_empty() {
             self.oldest_hint = None;
         } else if self.oldest_hint == Some(removed.start) {
@@ -182,13 +210,15 @@ impl ReassemblyTable {
             return;
         }
         self.oldest_hint = None;
-        self.partial.retain(|_, p| {
+        self.partial.retain(|scope, p| {
             if now.saturating_duration_since(p.start) < REASSEMBLY_TTL {
                 self.oldest_hint = Some(self.oldest_hint.unwrap_or(p.start).min(p.start));
                 return true;
             }
+            let charge = Partial::charge(p.data.len());
             self.expired_frames = self.expired_frames.saturating_add(p.filled_slots());
-            self.reserved -= Partial::charge(p.data.len());
+            self.reserved -= charge;
+            Self::dec_peer(&mut self.by_peer, scope.peer_id, charge);
             false
         });
     }
@@ -197,7 +227,9 @@ impl ReassemblyTable {
         let mut removed = 0usize;
         self.partial.retain(|scope, p| {
             if scope.network_id == network_id && scope.peer_id == peer_id {
-                self.reserved -= Partial::charge(p.data.len());
+                let charge = Partial::charge(p.data.len());
+                self.reserved -= charge;
+                Self::dec_peer(&mut self.by_peer, scope.peer_id, charge);
                 removed += 1;
                 false
             } else {
@@ -222,7 +254,9 @@ impl ReassemblyTable {
                 && scope.peer_id == peer_id
                 && scope.generation == generation
             {
-                self.reserved -= Partial::charge(p.data.len());
+                let charge = Partial::charge(p.data.len());
+                self.reserved -= charge;
+                Self::dec_peer(&mut self.by_peer, scope.peer_id, charge);
                 removed += 1;
                 false
             } else {
@@ -258,15 +292,8 @@ impl ReassemblyTable {
         if !self.partial.contains_key(&scope) {
             let len = usize::from(f.total_len);
             let charge = Partial::charge(len);
-            // Count per peer_id across all generations/networks so rotating generation cannot bypass caps.
-            let mut peer_entries = 0usize;
-            let mut peer_bytes = 0usize;
-            for (s, p) in &self.partial {
-                if s.peer_id == peer_id {
-                    peer_entries += 1;
-                    peer_bytes += Partial::charge(p.data.len());
-                }
-            }
+            // Count per peer_id in O(1) across all generations/networks so rotation cannot bypass caps.
+            let (peer_entries, peer_bytes) = self.by_peer.get(&peer_id).copied().unwrap_or((0, 0));
             if peer_entries >= REASSEMBLY_PEER_MAX_ENTRIES
                 || peer_bytes + charge > REASSEMBLY_PEER_MAX_BYTES
                 || self.reserved + charge > REASSEMBLY_GLOBAL_MAX_BYTES
@@ -283,6 +310,9 @@ impl ReassemblyTable {
                     data: vec![0; len],
                 },
             );
+            let entry = self.by_peer.entry(peer_id).or_default();
+            entry.0 += 1;
+            entry.1 += charge;
             self.reserved += charge;
             self.oldest_hint = Some(self.oldest_hint.unwrap_or(now).min(now));
         }
@@ -613,5 +643,65 @@ mod tests {
             Err(ErrorCode::Busy)
         );
         assert_eq!(table.pending_entries(), 4);
+        assert!(table.total_memory_bytes() > table.reserved_bytes());
+    }
+
+    #[test]
+    fn enforces_global_16mib_cap_and_reclaims_gap_and_overlap() {
+        let now = Instant::now();
+        let mut table = ReassemblyTable::default();
+        let net = [1u8; 16];
+        // Test gap/overlap rejection reclaims immediately.
+        let pkt = mk_pkt(30);
+        let frags = encode_overlay(&pkt, 1, OverlayHeader::LEN + FragmentHeader::LEN + 10).unwrap();
+        assert_eq!(
+            table.receive(net, PeerId([1; 32]), 1, frags[0].clone(), now),
+            Ok(None)
+        );
+        // Gap: index 1 starts at offset 11 (leaves byte 10 missing after index 0 [0..10)).
+        let mut gap = frags[1][..OverlayHeader::LEN + FragmentHeader::LEN + 9].to_vec();
+        gap[2..4].copy_from_slice(&((FragmentHeader::LEN + 9) as u16).to_be_bytes());
+        gap[OverlayHeader::LEN + 2..OverlayHeader::LEN + 4].copy_from_slice(&11u16.to_be_bytes());
+        gap[OverlayHeader::LEN + 4..OverlayHeader::LEN + 6].copy_from_slice(&9u16.to_be_bytes());
+        assert_eq!(
+            table.receive(net, PeerId([1; 32]), 1, Bytes::from(gap), now),
+            Err(ErrorCode::InvalidFrame)
+        );
+        assert!(table.is_empty());
+
+        // Overlap: index 1 overlaps index 0 (offset 9, len 10 vs [0..10)).
+        assert_eq!(
+            table.receive(net, PeerId([1; 32]), 1, frags[0].clone(), now),
+            Ok(None)
+        );
+        let mut overlap = frags[1].to_vec();
+        overlap[OverlayHeader::LEN + 2..OverlayHeader::LEN + 4]
+            .copy_from_slice(&9u16.to_be_bytes());
+        assert_eq!(
+            table.receive(net, PeerId([1; 32]), 1, Bytes::from(overlap), now),
+            Err(ErrorCode::InvalidFrame)
+        );
+        assert!(table.is_empty());
+
+        // Global 16 MiB cap: 64 peers * 4 * 65535 = 16_776_960 B (fits), next 4096 B fails Busy.
+        let big = mk_pkt(u16::MAX as usize);
+        let big_f = encode_overlay(&big, 1, 20_000).unwrap();
+        for p in 0..64u8 {
+            for g in 0..4u64 {
+                assert_eq!(
+                    table.receive(net, PeerId([p; 32]), g, big_f[0].clone(), now),
+                    Ok(None)
+                );
+            }
+        }
+        assert_eq!(table.reserved_bytes(), 64 * 4 * (u16::MAX as usize));
+        let small = mk_pkt(4096);
+        let small_f = encode_overlay(&small, 1, 2000).unwrap();
+        assert_eq!(
+            table.receive(net, PeerId([99; 32]), 1, small_f[0].clone(), now),
+            Err(ErrorCode::Busy)
+        );
+        table.expire(now + REASSEMBLY_TTL);
+        assert!(table.is_empty());
     }
 }
