@@ -276,6 +276,92 @@ fn ipc_response_golden_frames() {
 }
 
 #[test]
+fn ipc_snapshot_nested_fields_have_distinct_wire_values() {
+    use ara_proto::ipc::{Mode, PathKind, PeerStatus, TransferState, TransferStatus};
+
+    let snapshot = Snapshot {
+        sequence: 1,
+        room_name: Some("R".into()),
+        peers: vec![PeerStatus {
+            peer_id: vec![0xaa; 32].into(),
+            path_id: 2,
+            path: PathKind::RelayPair as i32,
+            rtt_ms: 41,
+            jitter_ms: 5,
+            loss_ppm: 1_000_000,
+        }],
+        transfers: vec![TransferStatus {
+            transfer_id: 4,
+            peer_id: vec![0xbb; 32].into(),
+            display_name: "F".into(),
+            size: 100,
+            persisted: 63,
+            bytes_per_sec: 7,
+            incoming: true,
+            state: TransferState::Paused as i32,
+        }],
+        preferred: Some(Policy {
+            mode: Mode::LowLatency as i32,
+            tcp_split: true,
+            redundancy: false,
+            file_bytes_per_sec: 7,
+            disable_offload: true,
+        }),
+        effective: Some(Policy {
+            mode: Mode::Throughput as i32,
+            tcp_split: false,
+            redundancy: true,
+            file_bytes_per_sec: 6,
+            disable_offload: true,
+        }),
+        tx_bytes_per_sec: 9,
+        game_p99_ms: 17,
+    };
+    let encode = |s| {
+        Envelope {
+            version: 1,
+            request_id: 1,
+            body: Some(Body::Snapshot(s)),
+        }
+        .encode_to_vec()
+    };
+    let frame = encode(snapshot.clone());
+    let golden = format!(
+        "00000087080110013280010801120152\
+         1a2e0a20{}100218032029280530c0843d\
+         223108041220{}1a01462064283f300738014002\
+         2a0808011001200728013208080218012006280138094011",
+        "aa".repeat(32),
+        "bb".repeat(32)
+    );
+    check_ipc_frame(&frame, &golden);
+    assert_eq!(
+        Envelope::decode_response(&frame),
+        Ok((1, Body::Snapshot(snapshot.clone())))
+    );
+    assert!(Envelope::decode_request(&frame).is_err());
+
+    let reject = |change: fn(&mut Snapshot)| {
+        let mut invalid = snapshot.clone();
+        change(&mut invalid);
+        assert_eq!(
+            Envelope::decode_response(&encode(invalid)),
+            Err(ErrorCode::InvalidFrame)
+        );
+    };
+    reject(|s| s.sequence = 0);
+    reject(|s| s.peers[0].peer_id.truncate(31));
+    reject(|s| s.peers[0].path = 5);
+    reject(|s| s.peers[0].loss_ppm = 1_000_001);
+    reject(|s| s.transfers[0].transfer_id = 0);
+    reject(|s| s.transfers[0].peer_id.truncate(31));
+    reject(|s| s.transfers[0].persisted = 101);
+    reject(|s| s.transfers[0].state = 6);
+    reject(|s| s.preferred.as_mut().unwrap().mode = 3);
+    reject(|s| s.effective.as_mut().unwrap().mode = 3);
+}
+
+#[test]
 fn ipc_rejects_unrecognized_duplicate_or_invalid_commands() {
     for frame in [
         vec![8, 1, 16, 1, 26, 3, 0xd2, 1, 0],
