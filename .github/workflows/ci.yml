@@ -104,6 +104,9 @@ jobs:
       - name: Run weak-network harness regression tests
         run: python3 -m unittest discover -s bench/harness -p "test_*.py" -v
 
+      - name: Run S2-1 evaluator counterexample tests
+        run: python3 -m unittest discover -s bench/transport -p "test_*.py" -v
+
       - name: Verify weak-network harness dry-run
         run: python3 bench/harness/run_matrix.py --dry-run --out-dir "${RUNNER_TEMP}/ara-bench-dryrun"
 
@@ -213,6 +216,10 @@ jobs:
       - name: Run weak-network harness regression tests (Windows)
         shell: pwsh
         run: python -m unittest discover -s bench/harness -p "test_*.py" -v
+
+      - name: Run S2-1 evaluator counterexample tests (Windows)
+        shell: pwsh
+        run: python -m unittest discover -s bench/transport -p "test_*.py" -v
 
       - name: Verify weak-network harness dry-run (Windows)
         shell: pwsh

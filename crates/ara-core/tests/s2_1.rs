@@ -1,4 +1,6 @@
 //! S2-1 tests are experiments, not production routing or fallback policies.
+#[path = "s2_1/auto.rs"]
+mod auto;
 #[path = "../../../bench/transport/fragments.rs"]
 mod fragments;
 #[path = "../../../bench/transport/hop.rs"]
