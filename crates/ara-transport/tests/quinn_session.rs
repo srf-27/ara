@@ -1,6 +1,6 @@
 use ara_identity::{BindContext, DeviceKey, SnapshotVerifier};
 use ara_proto::{
-    ErrorCode, PathId, SessionId,
+    ErrorCode, PathId, PeerId, SessionId,
     control::{Member, NetworkSnapshot},
 };
 use ara_transport::QuinnSession;
@@ -28,9 +28,7 @@ async fn session_bind_makes_progress_with_small_stream_credit() {
     exercise_bound_path(true).await;
 }
 
-async fn exercise_bound_path(small_credit: bool) {
-    let client = DeviceKey::generate().unwrap();
-    let server = DeviceKey::generate().unwrap();
+fn endpoints(client: &DeviceKey, server: &DeviceKey, small_credit: bool) -> (Endpoint, Endpoint) {
     let (cc, ck) = client.tls_identity().unwrap();
     let (sc, sk) = server.tls_identity().unwrap();
     let mut client_roots = RootCertStore::empty();
@@ -71,21 +69,15 @@ async fn exercise_bound_path(small_credit: bool) {
         client_config.transport_config(transport);
     }
     let listener = Endpoint::server(server_config, addr).unwrap();
-    let dialer = Endpoint::client(addr).unwrap();
-    let dial = dialer
-        .connect_with(client_config, listener.local_addr().unwrap(), "peer.ara")
-        .unwrap();
-    let (c, s) = tokio::time::timeout(Duration::from_secs(5), async {
-        let accept = listener.accept().await.unwrap().accept().unwrap();
-        tokio::try_join!(
-            QuinnSession::establish(dial),
-            QuinnSession::establish(accept)
-        )
-    })
-    .await
-    .unwrap()
-    .unwrap();
+    let mut dialer = Endpoint::client(addr).unwrap();
+    dialer.set_default_client_config(client_config);
+    (dialer, listener)
+}
 
+fn membership(
+    client: &DeviceKey,
+    server: &DeviceKey,
+) -> (BindContext, SnapshotVerifier, u64, PeerId) {
     let context = BindContext {
         network_id: [1; 16],
         session_id: SessionId([2; 16]),
@@ -119,8 +111,73 @@ async fn exercise_bound_path(small_credit: bool) {
     trust
         .apply(&authority.sign_snapshot(&snapshot).unwrap(), now)
         .unwrap();
+    (context, trust, now, authority.peer_id())
+}
+
+#[tokio::test]
+async fn malformed_bind_streams_close_the_connection() {
+    let client = DeviceKey::generate().unwrap();
+    let server = DeviceKey::generate().unwrap();
+    let (dialer, listener) = endpoints(&client, &server, false);
+    let (context, trust, _, _) = membership(&client, &server);
+    let timeout = Duration::from_secs(5);
+    for (declared, wire_len) in [
+        (153u32, 3),
+        (0, 4),
+        (65537, 4),
+        (153, 156),
+        (153, 158),
+        (154, 157),
+    ] {
+        tokio::time::timeout(timeout, async {
+            let dial = dialer
+                .connect(listener.local_addr().unwrap(), "peer.ara")
+                .unwrap();
+            let accept = listener.accept().await.unwrap().accept().unwrap();
+            let (session, raw) = tokio::try_join!(QuinnSession::establish(dial), accept).unwrap();
+            let peer = async {
+                let (mut tx, mut rx) = raw.accept_bi().await.unwrap();
+                let mut frame = rx.read_to_end(157).await.unwrap();
+                assert_eq!(frame.len(), 157);
+                assert_eq!(&frame[..10], &[0, 0, 0, 153, 10, 150, 1, 10, 129, 1]);
+                frame[..4].copy_from_slice(&declared.to_be_bytes());
+                frame.resize(wire_len, 0);
+                tx.write_all(&frame).await.unwrap();
+                tx.finish().unwrap();
+                assert!(matches!(
+                    raw.closed().await,
+                    quinn::ConnectionError::ApplicationClosed(close) if close.reason == b"session bind rejected"[..]
+                ));
+            };
+            let (result, ()) =
+                tokio::join!(session.authorize(&client, context, &trust, timeout), peer);
+            assert!(matches!(result, Err(ErrorCode::InvalidLength)));
+        })
+        .await
+        .unwrap();
+    }
+}
+
+async fn exercise_bound_path(small_credit: bool) {
+    let client = DeviceKey::generate().unwrap();
+    let server = DeviceKey::generate().unwrap();
+    let (dialer, listener) = endpoints(&client, &server, small_credit);
+    let dial = dialer
+        .connect(listener.local_addr().unwrap(), "peer.ara")
+        .unwrap();
+    let (c, s) = tokio::time::timeout(Duration::from_secs(5), async {
+        let accept = listener.accept().await.unwrap().accept().unwrap();
+        tokio::try_join!(
+            QuinnSession::establish(dial),
+            QuinnSession::establish(accept)
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let (context, trust, now, authority) = membership(&client, &server);
     let wrong_peer = BindContext {
-        server: authority.peer_id(),
+        server: authority,
         ..context
     };
     assert!(matches!(

@@ -1,7 +1,7 @@
 use ara_identity::{BindContext, DeviceKey, SnapshotVerifier, TlsSession};
 use ara_proto::{
-    ErrorCode, PathId, SessionId,
-    control::{Member, NetworkSnapshot},
+    ErrorCode, Message, PathId, SessionId,
+    control::{Member, NetworkSnapshot, SignedSnapshot},
 };
 use bytes::Bytes;
 use rustls::{
@@ -27,6 +27,49 @@ fn snapshot(version: u64, keys: &[&DeviceKey]) -> NetworkSnapshot {
             })
             .collect(),
     }
+}
+
+#[test]
+fn signed_snapshot_matches_independent_ed25519_vector_at_u64_max() {
+    let authority = DeviceKey::from_seed(&[7; 32]);
+    let device = DeviceKey::from_seed(&[8; 32]);
+    let mut config = snapshot(u64::MAX, &[&device]);
+    config.expires_at_unix_secs = u64::MAX;
+    config.members[0].allow_files = true;
+
+    // Manual protobuf layout and Python cryptography Ed25519, independent of Prost and Dalek.
+    let hex = concat!(
+        "0a54",
+        "0a10",
+        "01010101010101010101010101010101",
+        "10ffffffffffffffffff01",
+        "18ffffffffffffffffff01",
+        "222a0a20",
+        "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca",
+        "12040a0000011801",
+        "1240",
+        "202e5f4798c078d55bf263a1de4124e861431ac311cb0b5714107eba0238d652",
+        "d30435ad26d9f79f0e7cbd9f14917026a14b1a7f71a6c0d9dca20ec3ccb5550f",
+    );
+    let frame: Vec<_> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    assert_eq!(
+        authority.sign_snapshot(&config).unwrap().encode_to_vec(),
+        frame
+    );
+    for end in 0..frame.len() {
+        assert!(SignedSnapshot::decode_frame(Bytes::copy_from_slice(&frame[..end])).is_err());
+    }
+    let signed = SignedSnapshot::decode_frame(frame.into()).unwrap();
+    let mut verifier = SnapshotVerifier::new(authority.peer_id(), [1; 16], u64::MAX - 1).unwrap();
+    assert_eq!(verifier.apply(&signed, u64::MAX - 1), Ok(&config));
+    assert_eq!(
+        verifier.apply(&signed, u64::MAX - 1),
+        Err(ErrorCode::Rollback)
+    );
+    assert_eq!(verifier.current(u64::MAX), Err(ErrorCode::Expired));
 }
 
 #[test]

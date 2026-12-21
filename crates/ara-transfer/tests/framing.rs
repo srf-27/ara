@@ -47,6 +47,24 @@ async fn invalid_fields_never_reach_the_stream() {
 }
 
 #[tokio::test]
+async fn maximum_transfer_id_preserves_the_next_frame_boundary() {
+    let message = FileMessage {
+        transfer_id: u64::MAX,
+        body: Some(File::Accept(())),
+    };
+    let expected = [
+        0, 0, 0, 13, 8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 0x1a, 0,
+    ];
+    let mut out = Vec::new();
+    write_file_frame(&mut out, &message).await.unwrap();
+    assert_eq!(out, expected);
+    out.extend_from_slice(&expected);
+    let mut reader = out.as_slice();
+    assert_eq!(read_file_frame(&mut reader).await, Ok(Some(message)));
+    assert_eq!(reader, expected);
+}
+
+#[tokio::test]
 async fn c1_file_frames_match_both_directions() {
     let hash = "ab".repeat(32);
     for (body, hex) in [
