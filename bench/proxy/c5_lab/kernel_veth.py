@@ -130,7 +130,7 @@ def receive_udp(i, prefix, stack, prepared):
         return words, fds
 
 
-def reconcile_zero(mode, output, rows0, rows1):
+def reconcile_zero(mode, output, rows0, rows1, state=None):
     records = [tuple(map(int, m)) for m in re.findall(
         r"^C5_VETH_UDP side=(\d+) sent_packets=(\d+) sent_bytes=(\d+) "
         r"recv_packets=(\d+) recv_bytes=(\d+) invalid=(\d+)$", output, re.M)]
@@ -179,6 +179,8 @@ def reconcile_zero(mode, output, rows0, rows1):
               f"rx_payload_bytes={rx_bytes} invalid={invalid} qlen={after['qlen']} "
               f"backlog={after['backlog']} conserved={str(bool(conserved)).lower()} verdict={verdict}",
               flush=True)
+    if state is not None:
+        state["ledgers"] = ledger_objs
     require(reason is None, reason)
     if direct:
         print(f"C5_DIRECT_QDISC direction0_drops={observed_drops[0]} direction1_drops={observed_drops[1]} "
@@ -304,7 +306,10 @@ def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing
                                         timeout=52 if prepared else 30)
             except subprocess.TimeoutExpired as exc:
                 if exc.stdout:
-                    print(exc.stdout.decode(errors="replace"), end="", flush=True)
+                    out = exc.stdout.decode(errors="replace")
+                    if state is not None:
+                        state["output"] = out
+                    print(out, end="", flush=True)
                 setup.snapshot(legs, "watchdog-timeout")
                 raise
         print(result.stdout, end="", flush=True)
@@ -315,7 +320,7 @@ def capture(setup, legs, binary, mode, rtt_ns=0, trace_queue=False, trace_pacing
                 state["work_elapsed_ns"] = int(elapsed_match[1])
         diagnostic.close()
         rows1 = qdisc.after()
-        ledgers = reconcile_zero(mode, result.stdout, rows0, rows1)
+        ledgers = reconcile_zero(mode, result.stdout, rows0, rows1, state=state)
         if state is not None:
             state["ledgers"] = ledgers
         require(result.returncode == 0, "workload_body_invalid")
@@ -447,7 +452,8 @@ def run(binary, mode, trace_queue=False, trace_pacing=False, window_cap=False, s
                     drain = re.search(
                         r"^drain submitted=\d+ verified=\d+ paths=\[\[\d+, \d+, (\d+),.*?\], \[\d+, \d+, (\d+),",
                         output, re.M)
-                    require(drain and int(drain[1]) == 0 and int(drain[2]) == 0, "zero_loss_quic_reported_loss")
+                    require(drain, "missing_drain_summary")
+                    require(int(drain[1]) == 0 and int(drain[2]) == 0, "zero_loss_quic_reported_loss")
                 if mode.startswith(LOSS_PREFIXES):
                     mbps = n * 8e-6 / (ns * 1e-9)
                     print(f"C5_VETH_LOSS_MEASURED mode={mode} seed={seed} bytes={n} ns={ns} mbps={mbps:.6f} "
