@@ -119,6 +119,7 @@ struct CrossRegionRoute {
     outgoing_counter: u32,
     budget: ByteBudget,
     expires_at: Instant,
+    generation: u64,
 }
 
 /// Static region-pair bridge enforcing single-hop `R1 -> R2` forwarding and zero re-relaying.
@@ -128,6 +129,7 @@ pub struct StaticRegionBridge {
     peer_addrs: HashSet<SocketAddr>,
     routes: HashMap<u64, CrossRegionRoute>,
     active_handles: HashSet<u64>,
+    next_generation: u64,
     global_budget: ByteBudget,
     max_routes: usize,
 }
@@ -160,6 +162,7 @@ impl StaticRegionBridge {
             peer_addrs,
             routes: HashMap::new(),
             active_handles: HashSet::new(),
+            next_generation: 1,
             global_budget: ByteBudget::new(config.global_bytes_per_sec, now),
             max_routes: config.max_routes,
         })
@@ -175,6 +178,47 @@ impl StaticRegionBridge {
 
     pub fn is_peer_relay_addr(&self, addr: SocketAddr) -> bool {
         self.peer_addrs.contains(&addr)
+    }
+
+    pub fn has_handle(&self, handle: u64) -> bool {
+        self.active_handles.contains(&handle)
+    }
+
+    pub fn route_generation(&self, incoming_handle: u64) -> Option<u64> {
+        self.routes.get(&incoming_handle).map(|r| r.generation)
+    }
+
+    pub fn is_route_live(
+        &self,
+        incoming_handle: u64,
+        generation: u64,
+        engine: &RelayEngine,
+        now: Instant,
+    ) -> bool {
+        let Some(route) = self.routes.get(&incoming_handle) else {
+            return false;
+        };
+        if route.generation != generation || now >= route.expires_at {
+            return false;
+        }
+        engine
+            .allocation_info(route.local_allocation)
+            .is_some_and(|(addr, exp)| {
+                now < exp
+                    && match route.leg {
+                        CrossRegionLeg::ClientToPeerRelay => addr == route.source,
+                        CrossRegionLeg::PeerRelayToClient => addr == route.destination,
+                    }
+            })
+    }
+
+    pub fn revoke_route(&mut self, incoming_handle: u64) -> bool {
+        let Some(route) = self.routes.remove(&incoming_handle) else {
+            return false;
+        };
+        self.active_handles.remove(&incoming_handle);
+        self.active_handles.remove(&route.outgoing_handle);
+        true
     }
 
     /// Install an `R1 -> R2` leg from a verified local client allocation to an allowed peer region.
@@ -322,6 +366,8 @@ impl StaticRegionBridge {
         expires_at: Instant,
         now: Instant,
     ) -> Result<CrossRegionRouteLease, ErrorCode> {
+        let generation = self.next_generation;
+        self.next_generation = generation.checked_add(1).ok_or(ErrorCode::Busy)?;
         self.active_handles.insert(incoming_handle);
         self.active_handles.insert(outgoing_handle);
         self.routes.insert(
@@ -338,6 +384,7 @@ impl StaticRegionBridge {
                 outgoing_counter: 0,
                 budget: ByteBudget::new(bytes_per_second, now),
                 expires_at,
+                generation,
             },
         );
         Ok(CrossRegionRouteLease {
@@ -370,6 +417,18 @@ impl StaticRegionBridge {
         frame: &mut [u8],
         now: Instant,
     ) -> Result<(SocketAddr, SocketAddr), ErrorCode> {
+        self.forward_with_meta(engine, from, frame, now)
+            .map(|(nh, final_target, _, _)| (nh, final_target))
+    }
+
+    /// Same as `forward_with_target`, returning `(next_hop, final_target, incoming_handle, generation)`.
+    pub fn forward_with_meta(
+        &mut self,
+        engine: &RelayEngine,
+        from: SocketAddr,
+        frame: &mut [u8],
+        now: Instant,
+    ) -> Result<(SocketAddr, SocketAddr, u64, u64), ErrorCode> {
         if !(RelayHeader::LEN + 1..=MAX_FRAME).contains(&frame.len()) {
             return Err(ErrorCode::InvalidLength);
         }
@@ -415,7 +474,12 @@ impl StaticRegionBridge {
             }
             CrossRegionLeg::PeerRelayToClient => route.destination,
         };
-        Ok((route.destination, final_target))
+        Ok((
+            route.destination,
+            final_target,
+            incoming.route_handle,
+            route.generation,
+        ))
     }
 
     /// Evict expired or orphaned cross-region routes and free their handles.

@@ -33,6 +33,7 @@ struct Route {
     expires: Instant,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct ByteBudget {
     rate: u64,
     credit: u64,

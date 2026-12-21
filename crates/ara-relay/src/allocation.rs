@@ -93,10 +93,21 @@ pub struct SweepStats {
     pub expired_routes: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct RouteKeyRotation {
+    pub old_incoming_handle: u64,
+    pub new_incoming_handle: u64,
+    pub new_incoming_key: [u8; 32],
+    pub new_outgoing_handle: u64,
+    pub new_outgoing_key: [u8; 32],
+}
+
 struct Allocation {
     peer: PeerId,
     verified_addr: SocketAddr,
     expires_at: Instant,
+    auth_expires_at: Option<Instant>,
+    generation: u64,
 }
 
 struct DynamicRoute {
@@ -104,12 +115,16 @@ struct DynamicRoute {
     dest_allocation: u64,
     source: SocketAddr,
     destination: SocketAddr,
+    incoming_key: [u8; 32],
+    outgoing_key: [u8; 32],
     incoming: ReplayWindow,
     outgoing_handle: u64,
     outgoing: RelaySigner,
     outgoing_counter: u32,
     budget: ByteBudget,
     expires_at: Instant,
+    auth_expires_at: Option<Instant>,
+    generation: u64,
 }
 
 /// Stateful relay engine enforcing address validation before any forwarding.
@@ -118,6 +133,7 @@ pub struct RelayEngine {
     epoch_origin: Instant,
     next_nonce: u64,
     next_allocation_id: u64,
+    next_generation: u64,
     config: RelayEngineConfig,
     control_limiter: DefaultKeyedRateLimiter<IpAddr>,
     allocations: HashMap<u64, Allocation>,
@@ -144,6 +160,7 @@ impl RelayEngine {
             epoch_origin: now,
             next_nonce: 1,
             next_allocation_id: 1,
+            next_generation: 1,
             control_limiter: RateLimiter::keyed(Quota::per_second(config.control_ops_per_sec)),
             allocations: HashMap::new(),
             routes: HashMap::new(),
@@ -171,6 +188,42 @@ impl RelayEngine {
         self.allocations
             .get(&allocation_id)
             .map(|a| (a.verified_addr, a.expires_at))
+    }
+
+    pub fn allocation_generation(&self, allocation_id: u64) -> Option<u64> {
+        self.allocations.get(&allocation_id).map(|a| a.generation)
+    }
+
+    pub fn route_generation(&self, incoming_handle: u64) -> Option<u64> {
+        self.routes.get(&incoming_handle).map(|r| r.generation)
+    }
+
+    pub fn has_handle(&self, handle: u64) -> bool {
+        self.active_handles.contains(&handle)
+    }
+
+    pub fn is_route_live(&self, incoming_handle: u64, generation: u64, now: Instant) -> bool {
+        let Some(route) = self.routes.get(&incoming_handle) else {
+            return false;
+        };
+        if route.generation != generation || now >= route.expires_at {
+            return false;
+        }
+        let src_live = self
+            .allocations
+            .get(&route.source_allocation)
+            .is_some_and(|a| now < a.expires_at);
+        let dst_live = self
+            .allocations
+            .get(&route.dest_allocation)
+            .is_some_and(|a| now < a.expires_at);
+        src_live && dst_live
+    }
+
+    fn alloc_generation(&mut self) -> Result<u64, ErrorCode> {
+        let route_gen = self.next_generation;
+        self.next_generation = route_gen.checked_add(1).ok_or(ErrorCode::Busy)?;
+        Ok(route_gen)
     }
 
     fn compute_token(
@@ -239,13 +292,25 @@ impl RelayEngine {
         challenge: &AddressChallenge,
         now: Instant,
     ) -> Result<AllocationLease, ErrorCode> {
+        self.confirm_allocation_with_expiry(peer, observed_addr, challenge, None, now)
+    }
+
+    /// Same as `confirm_allocation`, additionally capping the lease at `auth_expires_at`.
+    pub fn confirm_allocation_with_expiry(
+        &mut self,
+        peer: PeerId,
+        observed_addr: SocketAddr,
+        challenge: &AddressChallenge,
+        auth_expires_at: Option<Instant>,
+        now: Instant,
+    ) -> Result<AllocationLease, ErrorCode> {
         if observed_addr.port() == 0 {
             return Err(ErrorCode::InvalidFrame);
         }
         if self.control_limiter.check_key(&observed_addr.ip()).is_err() {
             return Err(ErrorCode::Busy);
         }
-        if now >= challenge.expires_at {
+        if now >= challenge.expires_at || auth_expires_at.is_some_and(|lim| now >= lim) {
             return Err(ErrorCode::Expired);
         }
         let expected =
@@ -273,13 +338,17 @@ impl RelayEngine {
             .next_allocation_id
             .checked_add(1)
             .ok_or(ErrorCode::Busy)?;
-        let expires_at = now + ALLOCATION_TTL;
+        let generation = self.alloc_generation()?;
+        let expires_at =
+            auth_expires_at.map_or(now + ALLOCATION_TTL, |lim| (now + ALLOCATION_TTL).min(lim));
         self.allocations.insert(
             allocation_id,
             Allocation {
                 peer,
                 verified_addr: observed_addr,
                 expires_at,
+                auth_expires_at,
+                generation,
             },
         );
         Ok(AllocationLease {
@@ -298,6 +367,18 @@ impl RelayEngine {
         observed_addr: SocketAddr,
         now: Instant,
     ) -> Result<Instant, ErrorCode> {
+        self.renew_allocation_with_expiry(allocation_id, peer, observed_addr, None, now)
+    }
+
+    /// Renew an existing live allocation, re-verifying peer/address and capping at authorization expiry.
+    pub fn renew_allocation_with_expiry(
+        &mut self,
+        allocation_id: u64,
+        peer: PeerId,
+        observed_addr: SocketAddr,
+        auth_expires_at: Option<Instant>,
+        now: Instant,
+    ) -> Result<Instant, ErrorCode> {
         if self.control_limiter.check_key(&observed_addr.ip()).is_err() {
             return Err(ErrorCode::Busy);
         }
@@ -305,13 +386,16 @@ impl RelayEngine {
             .allocations
             .get_mut(&allocation_id)
             .ok_or(ErrorCode::NotFound)?;
-        if now >= alloc.expires_at {
+        let effective_auth = auth_expires_at.or(alloc.auth_expires_at);
+        if now >= alloc.expires_at || effective_auth.is_some_and(|lim| now >= lim) {
             return Err(ErrorCode::Expired);
         }
         if alloc.peer != peer || alloc.verified_addr != observed_addr {
             return Err(ErrorCode::Forbidden);
         }
-        alloc.expires_at = now + ALLOCATION_TTL;
+        alloc.auth_expires_at = effective_auth;
+        alloc.expires_at =
+            effective_auth.map_or(now + ALLOCATION_TTL, |lim| (now + ALLOCATION_TTL).min(lim));
         Ok(alloc.expires_at)
     }
 
@@ -319,6 +403,16 @@ impl RelayEngine {
     pub fn install_route(
         &mut self,
         req: RouteInstall,
+        now: Instant,
+    ) -> Result<RouteLease, ErrorCode> {
+        self.install_route_with_expiry(req, None, now)
+    }
+
+    /// Same as `install_route`, additionally capping the lease at `auth_expires_at`.
+    pub fn install_route_with_expiry(
+        &mut self,
+        req: RouteInstall,
+        auth_expires_at: Option<Instant>,
         now: Instant,
     ) -> Result<RouteLease, ErrorCode> {
         if req.source_allocation == req.dest_allocation
@@ -338,7 +432,7 @@ impl RelayEngine {
             .get(&req.dest_allocation)
             .map(|a| (a.verified_addr, a.expires_at))
             .ok_or(ErrorCode::Unauthenticated)?;
-        if now >= src_exp || now >= dst_exp {
+        if now >= src_exp || now >= dst_exp || auth_expires_at.is_some_and(|lim| now >= lim) {
             return Err(ErrorCode::Expired);
         }
         if source == destination {
@@ -356,7 +450,9 @@ impl RelayEngine {
             return Err(ErrorCode::InvalidFrame);
         }
 
-        let expires_at = (now + ROUTE_TTL).min(src_exp).min(dst_exp);
+        let generation = self.alloc_generation()?;
+        let base_exp = (now + ROUTE_TTL).min(src_exp).min(dst_exp);
+        let expires_at = auth_expires_at.map_or(base_exp, |lim| base_exp.min(lim));
         self.active_handles.insert(req.incoming_handle);
         self.active_handles.insert(req.outgoing_handle);
         self.routes.insert(
@@ -366,12 +462,16 @@ impl RelayEngine {
                 dest_allocation: req.dest_allocation,
                 source,
                 destination,
+                incoming_key: req.incoming_key,
+                outgoing_key: req.outgoing_key,
                 incoming: ReplayWindow::new(req.incoming_handle, req.incoming_key),
                 outgoing_handle: req.outgoing_handle,
                 outgoing: RelaySigner::new(req.outgoing_handle, req.outgoing_key),
                 outgoing_counter: 0,
                 budget: ByteBudget::new(req.bytes_per_second, now),
                 expires_at,
+                auth_expires_at,
+                generation,
             },
         );
         Ok(RouteLease {
@@ -388,7 +488,17 @@ impl RelayEngine {
         incoming_handle: u64,
         now: Instant,
     ) -> Result<Instant, ErrorCode> {
-        let (src_id, dst_id, counter) = {
+        self.renew_route_with_expiry(incoming_handle, None, now)
+    }
+
+    /// Renew a route preserving its replay window and outgoing counter, capped at auth expiry.
+    pub fn renew_route_with_expiry(
+        &mut self,
+        incoming_handle: u64,
+        auth_expires_at: Option<Instant>,
+        now: Instant,
+    ) -> Result<Instant, ErrorCode> {
+        let (src_id, dst_id, old_auth) = {
             let route = self
                 .routes
                 .get(&incoming_handle)
@@ -399,10 +509,11 @@ impl RelayEngine {
             (
                 route.source_allocation,
                 route.dest_allocation,
-                route.outgoing_counter,
+                route.auth_expires_at,
             )
         };
-        if counter == u32::MAX {
+        let effective_auth = auth_expires_at.or(old_auth);
+        if effective_auth.is_some_and(|lim| now >= lim) {
             return Err(ErrorCode::Expired);
         }
         let src_exp = self
@@ -418,13 +529,121 @@ impl RelayEngine {
         if now >= src_exp || now >= dst_exp {
             return Err(ErrorCode::Expired);
         }
-        let new_expiry = (now + ROUTE_TTL).min(src_exp).min(dst_exp);
+        let base_exp = (now + ROUTE_TTL).min(src_exp).min(dst_exp);
+        let new_expiry = effective_auth.map_or(base_exp, |lim| base_exp.min(lim));
         let route = self
             .routes
             .get_mut(&incoming_handle)
             .ok_or(ErrorCode::NotFound)?;
+        route.auth_expires_at = effective_auth;
         route.expires_at = new_expiry;
         Ok(new_expiry)
+    }
+
+    /// Atomically replace a route with fresh handles, keys, replay window, and counter 0,
+    /// retiring the old route immediately without reusing old key/counter state.
+    pub fn rotate_route_keys(
+        &mut self,
+        req: RouteKeyRotation,
+        auth_expires_at: Option<Instant>,
+        now: Instant,
+    ) -> Result<RouteLease, ErrorCode> {
+        if req.new_incoming_handle == req.new_outgoing_handle
+            || req.new_incoming_key == req.new_outgoing_key
+            || self.active_handles.contains(&req.new_incoming_handle)
+            || self.active_handles.contains(&req.new_outgoing_handle)
+        {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let (src_id, dst_id, source, destination, budget, old_auth, old_in_key, old_out_key) = {
+            let old = self
+                .routes
+                .get(&req.old_incoming_handle)
+                .ok_or(ErrorCode::NotFound)?;
+            if now >= old.expires_at {
+                return Err(ErrorCode::Expired);
+            }
+            (
+                old.source_allocation,
+                old.dest_allocation,
+                old.source,
+                old.destination,
+                old.budget,
+                old.auth_expires_at,
+                old.incoming_key,
+                old.outgoing_key,
+            )
+        };
+        if req.new_incoming_key == old_in_key
+            || req.new_incoming_key == old_out_key
+            || req.new_outgoing_key == old_in_key
+            || req.new_outgoing_key == old_out_key
+        {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let effective_auth = auth_expires_at.or(old_auth);
+        let src_exp = self
+            .allocations
+            .get(&src_id)
+            .ok_or(ErrorCode::Expired)?
+            .expires_at;
+        let dst_exp = self
+            .allocations
+            .get(&dst_id)
+            .ok_or(ErrorCode::Expired)?
+            .expires_at;
+        if now >= src_exp || now >= dst_exp || effective_auth.is_some_and(|lim| now >= lim) {
+            return Err(ErrorCode::Expired);
+        }
+        let generation = self.alloc_generation()?;
+        let base_exp = (now + ROUTE_TTL).min(src_exp).min(dst_exp);
+        let expires_at = effective_auth.map_or(base_exp, |lim| base_exp.min(lim));
+        let old = self
+            .routes
+            .remove(&req.old_incoming_handle)
+            .expect("old route verified above");
+        self.active_handles.remove(&req.old_incoming_handle);
+        self.active_handles.remove(&old.outgoing_handle);
+
+        self.active_handles.insert(req.new_incoming_handle);
+        self.active_handles.insert(req.new_outgoing_handle);
+        self.routes.insert(
+            req.new_incoming_handle,
+            DynamicRoute {
+                source_allocation: src_id,
+                dest_allocation: dst_id,
+                source,
+                destination,
+                incoming_key: req.new_incoming_key,
+                outgoing_key: req.new_outgoing_key,
+                incoming: ReplayWindow::new(req.new_incoming_handle, req.new_incoming_key),
+                outgoing_handle: req.new_outgoing_handle,
+                outgoing: RelaySigner::new(req.new_outgoing_handle, req.new_outgoing_key),
+                outgoing_counter: 0,
+                budget,
+                expires_at,
+                auth_expires_at: effective_auth,
+                generation,
+            },
+        );
+        Ok(RouteLease {
+            incoming_handle: req.new_incoming_handle,
+            source,
+            destination,
+            expires_at,
+        })
+    }
+
+    /// Revoke an allocation only when `generation` matches so stale cleanup never deletes a newer mapping.
+    pub fn revoke_allocation_generation(&mut self, allocation_id: u64, generation: u64) -> bool {
+        if self
+            .allocations
+            .get(&allocation_id)
+            .is_none_or(|a| a.generation != generation)
+        {
+            return false;
+        }
+        self.revoke_allocation(allocation_id)
     }
 
     /// Revoke a live allocation and immediately evict all dependent routes and handles.
@@ -445,6 +664,18 @@ impl RelayEngine {
         true
     }
 
+    /// Revoke a route only when `generation` matches so stale cleanup never deletes a newer mapping.
+    pub fn revoke_route_generation(&mut self, incoming_handle: u64, generation: u64) -> bool {
+        if self
+            .routes
+            .get(&incoming_handle)
+            .is_none_or(|r| r.generation != generation)
+        {
+            return false;
+        }
+        self.revoke_route(incoming_handle)
+    }
+
     /// Revoke one live route immediately and release its inbound/outbound handles.
     pub fn revoke_route(&mut self, incoming_handle: u64) -> bool {
         let Some(route) = self.routes.remove(&incoming_handle) else {
@@ -462,6 +693,17 @@ impl RelayEngine {
         frame: &mut [u8],
         now: Instant,
     ) -> Result<SocketAddr, ErrorCode> {
+        self.forward_with_meta(from, frame, now)
+            .map(|(destination, _, _)| destination)
+    }
+
+    /// Same as `forward`, returning `(destination, incoming_handle, generation)` for egress re-validation.
+    pub fn forward_with_meta(
+        &mut self,
+        from: SocketAddr,
+        frame: &mut [u8],
+        now: Instant,
+    ) -> Result<(SocketAddr, u64, u64), ErrorCode> {
         if !(RelayHeader::LEN + 1..=MAX_FRAME).contains(&frame.len()) {
             self.stats.rejected_invalid_len += 1;
             return Err(ErrorCode::InvalidLength);
@@ -510,7 +752,7 @@ impl RelayEngine {
         route.outgoing_counter += 1;
         head.copy_from_slice(&outgoing.encode());
         self.stats.forwarded += 1;
-        Ok(route.destination)
+        Ok((route.destination, incoming.route_handle, route.generation))
     }
 
     /// Evict expired allocations and any expired or orphaned routes.
@@ -584,5 +826,17 @@ mod tests {
         assert_eq!(engine.routes.get(&7).unwrap().outgoing_counter, u32::MAX);
         assert_eq!(engine.stats().rejected_expired, 1);
         assert_eq!(engine.stats().forwarded, 0);
+
+        // Signing the last valid packet at u32::MAX - 1 advances counter to u32::MAX;
+        // is_route_live must stay true so egress does NOT falsely drop that valid packet.
+        let g = engine.route_generation(7).unwrap();
+        engine.routes.get_mut(&7).unwrap().outgoing_counter = u32::MAX - 1;
+        let mut last = sign_relay(&[0x11; 32], 7, 1, payload).encode().to_vec();
+        last.extend_from_slice(payload);
+        let (_, h, rg) = engine.forward_with_meta(addr_a, &mut last, t0).unwrap();
+        assert_eq!((h, rg), (7, g));
+        assert_eq!(engine.routes.get(&7).unwrap().outgoing_counter, u32::MAX);
+        assert!(engine.is_route_live(7, g, t0));
+        assert_eq!(engine.renew_route(7, t0), Err(ErrorCode::Expired));
     }
 }

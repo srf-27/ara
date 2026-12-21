@@ -25,6 +25,7 @@ pub struct FlushStats {
     pub sent_packets: usize,
     pub sent_bytes: usize,
     pub expired_packets: usize,
+    pub revoked_packets: usize,
     pub would_block: usize,
     pub send_errors: usize,
 }
@@ -41,10 +42,12 @@ pub struct EgressCounters {
     pub dropped_dest_packets: u64,
     pub dropped_nexthop_budget: u64,
     pub dropped_expired: u64,
+    pub dropped_revoked: u64,
 }
 
 struct QueuedPacket {
     next_hop: SocketAddr,
+    tag: Option<(u64, u64)>,
     bytes: Bytes,
     enqueued_at: Instant,
 }
@@ -81,6 +84,7 @@ pub struct EgressScheduler {
     dropped_dest_packets: u64,
     dropped_nexthop_budget: u64,
     dropped_expired: u64,
+    dropped_revoked: u64,
     queues: HashMap<SocketAddr, DestQueue>,
     nexthop_usage: HashMap<SocketAddr, (usize, usize)>,
     ready: VecDeque<SocketAddr>,
@@ -124,6 +128,7 @@ impl EgressScheduler {
             dropped_dest_packets: 0,
             dropped_nexthop_budget: 0,
             dropped_expired: 0,
+            dropped_revoked: 0,
             queues: HashMap::new(),
             nexthop_usage: HashMap::new(),
             ready: VecDeque::new(),
@@ -152,6 +157,7 @@ impl EgressScheduler {
             dropped_dest_packets: self.dropped_dest_packets,
             dropped_nexthop_budget: self.dropped_nexthop_budget,
             dropped_expired: self.dropped_expired,
+            dropped_revoked: self.dropped_revoked,
         }
     }
 
@@ -176,6 +182,30 @@ impl EgressScheduler {
         &mut self,
         final_target: SocketAddr,
         next_hop: SocketAddr,
+        packet: Bytes,
+        now: Instant,
+    ) -> Result<(), ErrorCode> {
+        self.enqueue_inner(final_target, next_hop, None, packet, now)
+    }
+
+    /// Same as `enqueue_target_at`, attaching `(route_handle, generation)` so dequeue
+    /// re-verifies route liveness/authorization before sending (revocation wins over expiry).
+    pub fn enqueue_tagged_at(
+        &mut self,
+        final_target: SocketAddr,
+        next_hop: SocketAddr,
+        tag: (u64, u64),
+        packet: Bytes,
+        now: Instant,
+    ) -> Result<(), ErrorCode> {
+        self.enqueue_inner(final_target, next_hop, Some(tag), packet, now)
+    }
+
+    fn enqueue_inner(
+        &mut self,
+        final_target: SocketAddr,
+        next_hop: SocketAddr,
+        tag: Option<(u64, u64)>,
         packet: Bytes,
         now: Instant,
     ) -> Result<(), ErrorCode> {
@@ -211,6 +241,7 @@ impl EgressScheduler {
         queue.bytes += len;
         queue.packets.push_back(QueuedPacket {
             next_hop,
+            tag,
             bytes: packet,
             enqueued_at: now,
         });
@@ -265,7 +296,7 @@ impl EgressScheduler {
         )
     }
 
-    /// Flush round-robin until `max_attempts` (counting ok, expired, send error, and WouldBlock)
+    /// Flush round-robin until `max_attempts` (counting ok, expired, revoked, send error, and WouldBlock)
     /// or `max_duration` is reached. Expired packets (> `max_packet_age`) are reclaimed without
     /// calling `send`. A `WouldBlock` target yields for the rest of this batch.
     pub fn flush_batch_at(
@@ -273,6 +304,19 @@ impl EgressScheduler {
         max_attempts: usize,
         max_duration: Duration,
         now: Instant,
+        send: impl FnMut(SocketAddr, SocketAddr, &[u8]) -> io::Result<()>,
+    ) -> FlushStats {
+        self.flush_batch_validated(max_attempts, max_duration, now, |_| true, send)
+    }
+
+    /// Same as `flush_batch_at`, invoking `is_live((route_handle, generation))` before sending
+    /// tagged packets so revoked/rotated routes never transmit queued stale frames.
+    pub fn flush_batch_validated(
+        &mut self,
+        max_attempts: usize,
+        max_duration: Duration,
+        now: Instant,
+        mut is_live: impl FnMut((u64, u64)) -> bool,
         mut send: impl FnMut(SocketAddr, SocketAddr, &[u8]) -> io::Result<()>,
     ) -> FlushStats {
         let mut stats = FlushStats::default();
@@ -288,7 +332,7 @@ impl EgressScheduler {
             let Some(target) = self.ready.pop_front() else {
                 break;
             };
-            let (next_hop, enqueued_at, is_expired) = {
+            let (next_hop, tag, is_expired) = {
                 let Some(queue) = self.queues.get_mut(&target) else {
                     continue;
                 };
@@ -299,11 +343,18 @@ impl EgressScheduler {
                 };
                 (
                     front.next_hop,
-                    front.enqueued_at,
+                    front.tag,
                     now.saturating_duration_since(front.enqueued_at) > self.max_packet_age,
                 )
             };
-            let _ = enqueued_at;
+            // Revocation takes precedence over readiness and expiry (services.md:35).
+            if tag.is_some_and(|t| !is_live(t)) {
+                self.release_front(target);
+                self.dropped_revoked += 1;
+                stats.revoked_packets += 1;
+                stats.attempts += 1;
+                continue;
+            }
             if is_expired {
                 self.release_front(target);
                 self.dropped_expired += 1;
