@@ -175,6 +175,66 @@ class EvaluateS24Tests(unittest.TestCase):
         self.assertEqual(res["exit_code"], 1)
         self.assertTrue(res["invalids"])
 
+    def test_unsupported_evidence_queue_offload_and_whitespace_binding_bypass_blocked(self) -> None:
+        # B1: unsupported_capability_evidence cannot mask corrupted/fragmented errors.
+        meta, rows = make_dataset()
+        mq = next(r for r in rows if r["kind"] == "throughput" and r["mode"] == "multi_q_no_offload")
+        mq["unsupported_capability_evidence"] = "x"
+        mq["corrupted_packets"] = 5
+        self.assertEqual(run(meta, rows)["status"], "FAIL")
+
+        # B2: unsupported_capability_evidence cannot coexist with offload_claimed_supported=True.
+        meta, rows = make_dataset()
+        off = next(r for r in rows if r["kind"] == "throughput" and r["mode"] == "multi_q_offload")
+        off["unsupported_capability_evidence"] = "x"
+        off["offload_actual"] = False
+        off["aggregated_segments"] = 0
+        self.assertEqual(run(meta, rows)["status"], "FAIL")
+
+        # B3/B4: queues=0 and multi_q with queues=1 must fail.
+        meta, rows = make_dataset()
+        mq = next(r for r in rows if r["kind"] == "throughput" and r["mode"] == "multi_q_no_offload")
+        mq["queues"] = 0
+        mq["per_queue_packets"] = []
+        self.assertEqual(run(meta, rows)["status"], "FAIL")
+
+        meta, rows = make_dataset()
+        mq = next(r for r in rows if r["kind"] == "throughput" and r["mode"] == "multi_q_no_offload")
+        mq["queues"] = 1
+        mq["per_queue_packets"] = [1000]
+        self.assertEqual(run(meta, rows)["status"], "FAIL")
+
+        # B5/B7: mode/offload_requested and offload_actual mismatches must fail.
+        meta, rows = make_dataset()
+        off = next(r for r in rows if r["kind"] == "throughput" and r["mode"] == "multi_q_offload")
+        off["offload_requested"] = False
+        off["offload_actual"] = False
+        off["aggregated_segments"] = 0
+        self.assertEqual(run(meta, rows)["status"], "FAIL")
+
+        meta, rows = make_dataset()
+        sq = next(r for r in rows if r["kind"] == "throughput" and r["mode"] == "single_q_no_offload")
+        sq["offload_actual"] = True
+        self.assertEqual(run(meta, rows)["status"], "FAIL")
+
+        # B6: whitespace/case-only binding difference must fail as self-comparison.
+        meta, rows = make_dataset()
+        cand = next(r for r in rows if r["kind"] == "cpu_pair")
+        cand["candidate_binding"] = "tun-rs"
+        cand["baseline_binding"] = " TUN-RS "
+        self.assertEqual(run(meta, rows)["status"], "FAIL")
+
+        # INVALID > BLOCKED and Infinity / bool integer rejection.
+        meta, rows = make_dataset(env="linux_vm")
+        rows[0]["queues"] = True
+        res = run(meta, rows)
+        self.assertEqual(res["status"], "INVALID")
+        self.assertEqual(res["exit_code"], 2)
+
+        meta, rows = make_dataset()
+        inf_line = json.dumps(rows[0]).replace('"verified_unique_bytes": 6375000000', '"verified_unique_bytes": Infinity')
+        self.assertEqual(ev.evaluate_lines([json.dumps(meta), inf_line] + [json.dumps(r) for r in rows[1:]])["status"], "INVALID")
+
 
 if __name__ == "__main__":
     unittest.main()

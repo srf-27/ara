@@ -87,6 +87,13 @@ def _check_throughput(rec: dict[str, Any], fails: list[str], invalids: list[str]
     mode = rec.get("mode")
     ev_str = rec.get("unsupported_capability_evidence")
     if ev_str is not None:
+        # Never short-circuit hard failures (FAIL > INVALID > BLOCKED).
+        for k in ("corrupted_packets", "duplicate_packets", "unexplained_loss", "ip_fragmented"):
+            v = rec.get(k)
+            if _is_nonneg_int(v) and v != 0:
+                fails.append(f"throughput {aid}: {k}={v} != 0 on unsupported row")
+        if rec.get("offload_claimed_supported") is True or rec.get("offload_actual") is True:
+            fails.append(f"throughput {aid}: unsupported_capability_evidence conflicts with supported/active offload")
         if mode == "single_q_no_offload":
             fails.append(f"throughput {aid}: single_q_no_offload cannot be marked unsupported")
             return
@@ -112,6 +119,13 @@ def _check_throughput(rec: dict[str, Any], fails: list[str], invalids: list[str]
             fails.append(f"throughput {aid}: round-trip below 850 Mbps ({vbytes} B / {window} ns)")
 
     queues = rec.get("queues")
+    if _is_nonneg_int(queues):
+        if queues == 0:
+            fails.append(f"throughput {aid}: queues must be >= 1")
+        elif mode == "single_q_no_offload" and queues != 1:
+            fails.append(f"throughput {aid}: single_q_no_offload requires queues=1 (got {queues})")
+        elif mode in ("multi_q_no_offload", "multi_q_offload") and queues < 2:
+            fails.append(f"throughput {aid}: {mode} requires queues>=2 (got {queues})")
     pq = rec.get("per_queue_packets")
     if not isinstance(pq, list) or not all(_is_nonneg_int(x) for x in pq):
         invalids.append(f"throughput {aid}: missing/invalid per_queue_packets")
@@ -124,20 +138,29 @@ def _check_throughput(rec: dict[str, Any], fails: list[str], invalids: list[str]
     off_req = rec.get("offload_requested")
     if type(off_req) is not bool:
         invalids.append(f"throughput {aid}: missing/invalid bool offload_requested")
-    elif off_req:
-        claimed = rec.get("offload_claimed_supported")
-        if type(claimed) is not bool:
-            invalids.append(f"throughput {aid}: missing/invalid bool offload_claimed_supported")
-        elif claimed:
-            if rec.get("offload_actual") is not True:
-                fails.append(f"throughput {aid}: offload claimed supported but offload_actual={rec.get('offload_actual')!r}")
-            agg = rec.get("aggregated_segments")
-            if not _is_pos_int(agg):
-                fails.append(f"throughput {aid}: offload active without aggregated_segments > 0 (got {agg!r})")
+    else:
+        expect_off = mode == "multi_q_offload"
+        if mode in MODES and off_req != expect_off:
+            fails.append(f"throughput {aid}: mode={mode} conflicts with offload_requested={off_req}")
+        if not off_req:
+            if rec.get("offload_actual") is True:
+                fails.append(f"throughput {aid}: offload_actual=true when offload_requested=false")
         else:
-            cap_ev = rec.get("capability_evidence")
-            if not isinstance(cap_ev, str) or not cap_ev.strip():
-                invalids.append(f"throughput {aid}: unsupported offload missing capability_evidence")
+            claimed = rec.get("offload_claimed_supported")
+            if type(claimed) is not bool:
+                invalids.append(f"throughput {aid}: missing/invalid bool offload_claimed_supported")
+            elif claimed:
+                if rec.get("offload_actual") is not True:
+                    fails.append(f"throughput {aid}: offload claimed supported but offload_actual={rec.get('offload_actual')!r}")
+                agg = rec.get("aggregated_segments")
+                if not _is_pos_int(agg):
+                    fails.append(f"throughput {aid}: offload active without aggregated_segments > 0 (got {agg!r})")
+            else:
+                if rec.get("offload_actual") is True:
+                    fails.append(f"throughput {aid}: offload_actual=true when offload_claimed_supported=false")
+                cap_ev = rec.get("capability_evidence")
+                if not isinstance(cap_ev, str) or not cap_ev.strip():
+                    invalids.append(f"throughput {aid}: unsupported offload missing capability_evidence")
 
 
 def _check_cpu_record(rec: dict[str, Any], label: str, fails: list[str], invalids: list[str]) -> bool:
@@ -269,16 +292,24 @@ def evaluate_lines(lines: list[str]) -> dict[str, Any]:
         if cell not in tp_rows:
             invalids.append(f"missing throughput cell {cell}")
 
+    cpu_pair_names: dict[tuple[str, int, int], tuple[str, str]] = {}
     for cell5, rec in cpu_rows.items():
         if cell5 not in REQUIRED_CPU:
             invalids.append(f"unexpected extra cpu_pair cell {cell5}")
         label = f"cpu_pair {cell5}"
         _check_cpu_record(rec, label, fails, invalids)
         cb, bb = rec.get("candidate_binding"), rec.get("baseline_binding")
-        if not isinstance(cb, str) or not cb or not isinstance(bb, str) or not bb:
-            invalids.append(f"{label}: missing candidate_binding/baseline_binding")
-        elif cb == bb:
-            fails.append(f"{label}: self-comparison candidate_binding == baseline_binding ({cb!r})")
+        if not isinstance(cb, str) or not cb.strip() or not isinstance(bb, str) or not bb.strip():
+            invalids.append(f"{label}: missing/blank candidate_binding/baseline_binding")
+        else:
+            pair_norm = (cb.strip().lower(), bb.strip().lower())
+            if pair_norm[0] == pair_norm[1]:
+                fails.append(f"{label}: self-comparison candidate_binding == baseline_binding ({cb.strip()!r})")
+            group_key = cell5[:3]
+            if group_key not in cpu_pair_names:
+                cpu_pair_names[group_key] = pair_norm
+            elif cpu_pair_names[group_key] != pair_norm:
+                fails.append(f"{label}: inconsistent binding pair {pair_norm} != {cpu_pair_names[group_key]}")
     for cell5 in REQUIRED_CPU:
         if cell5 not in cpu_rows:
             invalids.append(f"missing cpu_pair cell {cell5}")
