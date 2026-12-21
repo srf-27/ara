@@ -11,8 +11,9 @@ use ara_relay::{
         RegionPeer, StaticRegionBridge,
     },
     tcp_bridge::{
-        MAX_BUFFER_BYTES, MAX_WRITE_TIMEOUT, MIN_BUFFER_BYTES, MIN_WRITE_TIMEOUT, TcpBridgeConfig,
-        TcpBridgeServer,
+        BRIDGE_TICKET_LEN, BridgeTicket, MAX_BUFFER_BYTES, MAX_WRITE_TIMEOUT, MIN_BUFFER_BYTES,
+        MIN_WRITE_TIMEOUT, PairRole, PairedTcpBridgeConfig, PairedTcpBridgeServer, TcpBridgeConfig,
+        TcpBridgeServer, TicketKind,
     },
 };
 use bytes::Bytes;
@@ -709,4 +710,471 @@ fn static_region_pair_r1_r2_real_udp_final_target_and_dual_hop_isolation() {
     assert_eq!(from, r2_addr);
     let hdr = RelayHeader::decode(&buf[..RelayHeader::LEN]).unwrap();
     slow_win.verify(&hdr, &buf[RelayHeader::LEN..n]).unwrap();
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[tokio::test]
+async fn paired_bridge_ticket_security_and_end_to_end_tls13() {
+    let secret = [0x5c; 32];
+    let mut cfg = PairedTcpBridgeConfig::new(secret);
+    cfg.write_timeout = MIN_WRITE_TIMEOUT;
+    cfg.handshake_timeout = MIN_WRITE_TIMEOUT;
+    let server = PairedTcpBridgeServer::bind("127.0.0.1:0".parse().unwrap(), cfg)
+        .await
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let boot_id = server.boot_id();
+    let metrics = server.metrics();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(async move { server.serve(shutdown_rx).await });
+
+    let now = unix_now();
+    // 1. Ticket verification rejections: tampered MAC, expired, wrong boot_id.
+    let valid = BridgeTicket::sign(
+        &secret,
+        boot_id,
+        TicketKind::BridgeTr,
+        PairRole::SideA,
+        [1; 16],
+        now + 30,
+    )
+    .unwrap();
+    let mut tampered = valid.encode();
+    tampered[BRIDGE_TICKET_LEN - 1] ^= 1;
+    assert_eq!(
+        BridgeTicket::verify(&secret, boot_id, now, &tampered),
+        Err(ErrorCode::Unauthenticated)
+    );
+    assert_eq!(
+        BridgeTicket::verify(&secret, boot_id.wrapping_add(1), now, &valid.encode()),
+        Err(ErrorCode::Unauthenticated)
+    );
+    assert_eq!(
+        BridgeTicket::verify(&secret, boot_id, now + 30, &valid.encode()),
+        Err(ErrorCode::Expired)
+    );
+
+    // 2. Duplicate role (SideA + SideA) rejected with conflict status 0x03.
+    let mut dup1 = TcpStream::connect(addr).await.unwrap();
+    let mut dup2 = TcpStream::connect(addr).await.unwrap();
+    let t_dup_a = BridgeTicket::sign(
+        &secret,
+        boot_id,
+        TicketKind::BridgeTr,
+        PairRole::SideA,
+        [2; 16],
+        now + 30,
+    )
+    .unwrap();
+    dup1.write_all(&t_dup_a.encode()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    dup2.write_all(&t_dup_a.encode()).await.unwrap();
+    let mut st = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(2), dup2.read(&mut st))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n == 0 || st[0] == 0x03);
+    drop((dup1, dup2));
+
+    // 3. Purpose swap (Tr + Tb) rejected with conflict status 0x03.
+    let mut sw1 = TcpStream::connect(addr).await.unwrap();
+    let mut sw2 = TcpStream::connect(addr).await.unwrap();
+    let t_tr = BridgeTicket::sign(
+        &secret,
+        boot_id,
+        TicketKind::BridgeTr,
+        PairRole::SideA,
+        [3; 16],
+        now + 30,
+    )
+    .unwrap();
+    let t_tb = BridgeTicket::sign(
+        &secret,
+        boot_id,
+        TicketKind::BridgeTb,
+        PairRole::SideB,
+        [3; 16],
+        now + 30,
+    )
+    .unwrap();
+    sw1.write_all(&t_tr.encode()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sw2.write_all(&t_tb.encode()).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(2), sw2.read(&mut st))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n == 0 || st[0] == 0x03);
+    drop((sw1, sw2));
+
+    // 4. End-to-end TLS 1.3 through paired bridge without bridge holding TLS keys.
+    let client_key = DeviceKey::from_seed(&[0x31; 32]);
+    let server_key = DeviceKey::from_seed(&[0x32; 32]);
+    let (cc, ck) = client_key.tls_identity().unwrap();
+    let (sc, sk) = server_key.tls_identity().unwrap();
+    let mut c_roots = RootCertStore::empty();
+    c_roots.add(sc.clone()).unwrap();
+    let mut s_roots = RootCertStore::empty();
+    s_roots.add(cc.clone()).unwrap();
+    #[expect(deprecated, reason = "the workspace pins rustls to ring")]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let c_cfg = Arc::new(
+        ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
+            .with_root_certificates(c_roots)
+            .with_client_auth_cert(vec![cc], ck)
+            .unwrap(),
+    );
+    let s_cfg = Arc::new(
+        ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
+            .with_client_cert_verifier(
+                WebPkiClientVerifier::builder_with_provider(Arc::new(s_roots), provider)
+                    .build()
+                    .unwrap(),
+            )
+            .with_single_cert(vec![sc], sk)
+            .unwrap(),
+    );
+
+    let mut raw_a = TcpStream::connect(addr).await.unwrap();
+    let mut raw_b = TcpStream::connect(addr).await.unwrap();
+    let ta = BridgeTicket::sign(
+        &secret,
+        boot_id,
+        TicketKind::BridgeTb,
+        PairRole::SideA,
+        [4; 16],
+        now + 30,
+    )
+    .unwrap();
+    let tb = BridgeTicket::sign(
+        &secret,
+        boot_id,
+        TicketKind::BridgeTb,
+        PairRole::SideB,
+        [4; 16],
+        now + 30,
+    )
+    .unwrap();
+    raw_a.write_all(&ta.encode()).await.unwrap();
+    raw_b.write_all(&tb.encode()).await.unwrap();
+    let mut ack_a = [0u8; 1];
+    let mut ack_b = [0u8; 1];
+    raw_a.read_exact(&mut ack_a).await.unwrap();
+    raw_b.read_exact(&mut ack_b).await.unwrap();
+    assert_eq!((ack_a[0], ack_b[0]), (0, 0));
+
+    let connector = TlsConnector::from(c_cfg);
+    let acceptor = TlsAcceptor::from(s_cfg);
+    let (mut c_tls, mut s_tls) = tokio::try_join!(
+        connector.connect(ServerName::try_from("peer.ara").unwrap(), raw_a),
+        acceptor.accept(raw_b),
+    )
+    .unwrap();
+    // Independent half-close: client writes + shuts down write half while server replies cleanly.
+    c_tls.write_all(b"half-req").await.unwrap();
+    c_tls.shutdown().await.unwrap();
+    let mut req = Vec::new();
+    s_tls.read_to_end(&mut req).await.unwrap();
+    assert_eq!(req, b"half-req");
+    s_tls.write_all(b"half-resp").await.unwrap();
+    s_tls.shutdown().await.unwrap();
+    let mut resp = Vec::new();
+    c_tls.read_to_end(&mut resp).await.unwrap();
+    assert_eq!(resp, b"half-resp");
+    drop((c_tls, s_tls));
+
+    // 5. Replaying already-paired pair_id MUST be rejected.
+    let mut replay = TcpStream::connect(addr).await.unwrap();
+    replay.write_all(&ta.encode()).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(2), replay.read(&mut st))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n == 0 || st[0] == 0x03);
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let snap = metrics.snapshot();
+    assert_eq!(snap.active_bridges, 0);
+    assert!(snap.rejected_replay_or_conflict >= 3);
+    assert!(snap.bytes_a_to_b > 0 && snap.bytes_b_to_a > 0);
+
+    let _ = shutdown_tx.send(true);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn paired_bridge_independent_caps_and_asymmetric_slow_write_timeout() {
+    let secret = [0x7e; 32];
+    let mut cfg = PairedTcpBridgeConfig::new(secret);
+    cfg.buffer_bytes = MIN_BUFFER_BYTES;
+    cfg.write_timeout = MIN_WRITE_TIMEOUT;
+    cfg.handshake_timeout = MIN_WRITE_TIMEOUT;
+    cfg.max_handshakes = 2;
+    cfg.max_control_conns = 1;
+    cfg.max_bridges = 1;
+    let server = PairedTcpBridgeServer::bind("127.0.0.1:0".parse().unwrap(), cfg)
+        .await
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let boot_id = server.boot_id();
+    let metrics = server.metrics();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(async move { server.serve(shutdown_rx).await });
+    let now = unix_now();
+
+    // 0. Handshake cap = 2: 2 idle connections saturate handshake slots; 3rd is rejected immediately.
+    let h1 = TcpStream::connect(addr).await.unwrap();
+    let h2 = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let mut h3 = TcpStream::connect(addr).await.unwrap();
+    let mut hs_probe = [0u8; 1];
+    let hs_res = tokio::time::timeout(Duration::from_millis(500), h3.read(&mut hs_probe)).await;
+    assert!(matches!(hs_res, Ok(Ok(0)) | Ok(Err(_))));
+    assert!(metrics.snapshot().rejected_handshake_cap >= 1);
+    drop((h1, h2, h3));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // 1. Control cap = 1 (handshake permit released once promoted to control).
+    let mut c1 = TcpStream::connect(addr).await.unwrap();
+    let tc1 = BridgeTicket::sign(
+        &secret,
+        boot_id,
+        TicketKind::Control,
+        PairRole::Control,
+        [10; 16],
+        now + 30,
+    )
+    .unwrap();
+    c1.write_all(&tc1.encode()).await.unwrap();
+    let mut ok = [0u8; 1];
+    c1.read_exact(&mut ok).await.unwrap();
+    assert_eq!(ok[0], 0);
+    let mut c2 = TcpStream::connect(addr).await.unwrap();
+    c2.write_all(&tc1.encode()).await.unwrap();
+    let mut st = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(2), c2.read(&mut st))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n == 0 || st[0] == 0x02);
+    drop(c2);
+
+    // 2. Establish 1 active bridge; test asymmetric slow write (A->B stalls while B->A streams!).
+    let mut ba = TcpStream::connect(addr).await.unwrap();
+    let mut bb = TcpStream::connect(addr).await.unwrap();
+    let ta = BridgeTicket::sign(
+        &secret,
+        boot_id,
+        TicketKind::BridgeTr,
+        PairRole::SideA,
+        [20; 16],
+        now + 30,
+    )
+    .unwrap();
+    let tb = BridgeTicket::sign(
+        &secret,
+        boot_id,
+        TicketKind::BridgeTr,
+        PairRole::SideB,
+        [20; 16],
+        now + 30,
+    )
+    .unwrap();
+    ba.write_all(&ta.encode()).await.unwrap();
+    bb.write_all(&tb.encode()).await.unwrap();
+    ba.read_exact(&mut ok).await.unwrap();
+    bb.read_exact(&mut ok).await.unwrap();
+
+    // Existing control connection still responds while bridge is active.
+    c1.write_all(b"ping").await.unwrap();
+    let mut pong = [0u8; 4];
+    c1.read_exact(&mut pong).await.unwrap();
+    assert_eq!(&pong, b"ping");
+
+    // 2nd bridge rejected by max_bridges = 1.
+    let mut ba2 = TcpStream::connect(addr).await.unwrap();
+    let mut bb2 = TcpStream::connect(addr).await.unwrap();
+    let ta2 = BridgeTicket::sign(
+        &secret,
+        boot_id,
+        TicketKind::BridgeTr,
+        PairRole::SideA,
+        [21; 16],
+        now + 30,
+    )
+    .unwrap();
+    let tb2 = BridgeTicket::sign(
+        &secret,
+        boot_id,
+        TicketKind::BridgeTr,
+        PairRole::SideB,
+        [21; 16],
+        now + 30,
+    )
+    .unwrap();
+    ba2.write_all(&ta2.encode()).await.unwrap();
+    bb2.write_all(&tb2.encode()).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(2), bb2.read(&mut st))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n == 0 || st[0] == 0x02);
+    drop((ba2, bb2));
+
+    // Asymmetric stall: SideB never reads (stalling A->B), while SideB keeps sending B->A every 100 ms.
+    let (mut ba_r, mut ba_w) = ba.into_split();
+    let (_bb_r, mut bb_w) = bb.into_split();
+    let drain_a = tokio::spawn(async move {
+        let mut sink = [0u8; 1024];
+        while let Ok(n) = ba_r.read(&mut sink).await {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+    let rev_b = tokio::spawn(async move {
+        let pulse = [0x99u8; 64];
+        for _ in 0..45 {
+            if bb_w.write_all(&pulse).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let start = Instant::now();
+    let chunk = vec![0x44u8; 64 * 1024];
+    loop {
+        if ba_w.write_all(&chunk).await.is_err() {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            panic!("asymmetric stalled A->B was kept alive by reverse B->A traffic!");
+        }
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(1500) && elapsed <= Duration::from_secs(5),
+        "unexpected asymmetric timeout duration: {elapsed:?}"
+    );
+    let _ = drain_a.await;
+    let _ = rev_b.await;
+    drop(c1);
+
+    // Confirm resources/gauges return to 0 and fresh bridge admission works again.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let snap = metrics.snapshot();
+    assert_eq!(snap.active_bridges, 0);
+    assert_eq!(snap.active_control, 0);
+    assert!(snap.rejected_control_cap >= 1);
+    assert!(snap.rejected_bridge_cap >= 1);
+    assert!(snap.write_timeouts >= 1);
+    assert!(snap.bytes_b_to_a > 0);
+
+    let mut fresh_a = TcpStream::connect(addr).await.unwrap();
+    let mut fresh_b = TcpStream::connect(addr).await.unwrap();
+    fresh_a.write_all(&ta2.encode()).await.unwrap();
+    fresh_b.write_all(&tb2.encode()).await.unwrap();
+    fresh_a.read_exact(&mut ok).await.unwrap();
+    fresh_b.read_exact(&mut ok).await.unwrap();
+    assert_eq!(ok[0], 0);
+    drop((fresh_a, fresh_b));
+
+    let _ = shutdown_tx.send(true);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn paired_bridge_reserves_tombstone_capacity_for_waiting_pairs() {
+    let secret = [0x91; 32];
+    let mut cfg = PairedTcpBridgeConfig::new(secret);
+    cfg.write_timeout = MIN_WRITE_TIMEOUT;
+    cfg.handshake_timeout = MIN_WRITE_TIMEOUT;
+    cfg.max_handshakes = 4;
+    cfg.max_control_conns = 1;
+    cfg.max_bridges = 2;
+    cfg.max_tombstones = 1; // Only 1 pair may be waiting/tombstoned at once.
+    let server = PairedTcpBridgeServer::bind("127.0.0.1:0".parse().unwrap(), cfg)
+        .await
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let boot_id = server.boot_id();
+    let metrics = server.metrics();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(async move { server.serve(shutdown_rx).await });
+    let now = unix_now();
+
+    let mut a1 = TcpStream::connect(addr).await.unwrap();
+    let ta1 = BridgeTicket::sign(
+        &secret,
+        boot_id,
+        TicketKind::BridgeTr,
+        PairRole::SideA,
+        [31; 16],
+        now + 30,
+    )
+    .unwrap();
+    let tb1 = BridgeTicket::sign(
+        &secret,
+        boot_id,
+        TicketKind::BridgeTr,
+        PairRole::SideB,
+        [31; 16],
+        now + 30,
+    )
+    .unwrap();
+    a1.write_all(&ta1.encode()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Second distinct pair while pair 31 is waiting must be refused so pair 31 always gets its tombstone.
+    let mut a2 = TcpStream::connect(addr).await.unwrap();
+    let ta2 = BridgeTicket::sign(
+        &secret,
+        boot_id,
+        TicketKind::BridgeTr,
+        PairRole::SideA,
+        [32; 16],
+        now + 30,
+    )
+    .unwrap();
+    a2.write_all(&ta2.encode()).await.unwrap();
+    let mut st = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(2), a2.read(&mut st))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n == 0 || st[0] == 0x02);
+    drop(a2);
+
+    // Pair 31 completes and consumes the reserved tombstone; replaying ta1 is rejected!
+    let mut b1 = TcpStream::connect(addr).await.unwrap();
+    b1.write_all(&tb1.encode()).await.unwrap();
+    let mut ack = [0u8; 1];
+    a1.read_exact(&mut ack).await.unwrap();
+    b1.read_exact(&mut ack).await.unwrap();
+    assert_eq!(ack[0], 0);
+    drop((a1, b1));
+
+    let mut replay = TcpStream::connect(addr).await.unwrap();
+    replay.write_all(&ta1.encode()).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(2), replay.read(&mut st))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n == 0 || st[0] == 0x03);
+    assert!(metrics.snapshot().rejected_bridge_cap >= 1);
+    assert!(metrics.snapshot().rejected_replay_or_conflict >= 1);
+
+    let _ = shutdown_tx.send(true);
+    task.await.unwrap().unwrap();
 }

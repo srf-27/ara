@@ -4,22 +4,25 @@
 //! 16-32 KiB per-direction buffers, 2-5 s write timeouts, bounded concurrency, and
 //! per-IP connection rate limiting.
 
+use ara_identity::{hmac_sha256_128, verify_hmac_sha256_128};
 use ara_proto::ErrorCode;
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
+use rustls::crypto::ring;
 use std::{
-    io,
+    collections::HashMap,
+    fmt, io,
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
     time::timeout,
 };
 
@@ -32,6 +35,17 @@ pub const MAX_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 pub const DEFAULT_MAX_CONNECTIONS: usize = 4096;
+
+pub const DEFAULT_MAX_HANDSHAKES: usize = 256;
+pub const DEFAULT_MAX_CONTROL_CONNS: usize = 20_000;
+pub const DEFAULT_MAX_BRIDGES: usize = 10_000;
+pub const DEFAULT_MAX_TOMBSTONES: usize = 65_536;
+pub const BRIDGE_TICKET_LEN: usize = 1 + 1 + 1 + 8 + 16 + 8 + 16; // 51 B
+const TICKET_VERSION: u8 = 1;
+const TICKET_DOMAIN: &[u8] = b"Ara-Tcp-Bridge-Ticket-v1\0";
+const STATUS_OK: u8 = 0x00;
+const STATUS_CAPACITY: u8 = 0x02;
+const STATUS_CONFLICT: u8 = 0x03;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TcpBridgeConfig {
@@ -268,7 +282,7 @@ async fn bridge_pair(
 async fn copy_with_write_timeout<R, W>(
     reader: &mut R,
     writer: &mut W,
-    buf_len: usize,
+    max_buf_len: usize,
     write_timeout: Duration,
     byte_counter: &AtomicU64,
     timeout_counter: &AtomicU64,
@@ -277,25 +291,765 @@ where
     R: AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
 {
-    let mut buf = vec![0u8; buf_len];
+    // Reserve 16 KiB per direction initially; borrow up to max_buf_len (<=32 KiB) only under load.
+    let initial = MIN_BUFFER_BYTES.min(max_buf_len);
+    let mut buf = vec![0u8; initial];
     loop {
         let n = reader.read(&mut buf).await?;
         if n == 0 {
             let _ = timeout(write_timeout, writer.shutdown()).await;
             return Ok(());
         }
-        match timeout(write_timeout, writer.write_all(&buf[..n])).await {
-            Ok(Ok(())) => {
-                byte_counter.fetch_add(n as u64, Ordering::Relaxed);
-            }
-            Ok(Err(err)) => return Err(err),
-            Err(_) => {
-                timeout_counter.fetch_add(1, Ordering::Relaxed);
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "tcp bridge write timed out",
-                ));
+        let mut written = 0usize;
+        while written < n {
+            // Reset the slow-write timer ONLY on positive write progress in this direction.
+            match timeout(write_timeout, writer.write(&buf[written..n])).await {
+                Ok(Ok(0)) => {
+                    return Err(io::Error::from(io::ErrorKind::WriteZero));
+                }
+                Ok(Ok(w)) => {
+                    written += w;
+                    byte_counter.fetch_add(w as u64, Ordering::Relaxed);
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {
+                    timeout_counter.fetch_add(1, Ordering::Relaxed);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "tcp bridge write timed out",
+                    ));
+                }
             }
         }
+        if n == buf.len() && buf.len() < max_buf_len {
+            let next = (buf.len().saturating_mul(2)).min(max_buf_len);
+            buf.resize(next, 0);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BridgePurpose {
+    Tr = 1,
+    Tb = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TicketKind {
+    Control = 0,
+    BridgeTr = 1,
+    BridgeTb = 2,
+}
+
+impl TicketKind {
+    fn from_byte(b: u8) -> Result<Self, ErrorCode> {
+        match b {
+            0 => Ok(Self::Control),
+            1 => Ok(Self::BridgeTr),
+            2 => Ok(Self::BridgeTb),
+            _ => Err(ErrorCode::InvalidFrame),
+        }
+    }
+
+    pub fn purpose(self) -> Option<BridgePurpose> {
+        match self {
+            Self::Control => None,
+            Self::BridgeTr => Some(BridgePurpose::Tr),
+            Self::BridgeTb => Some(BridgePurpose::Tb),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PairRole {
+    Control = 0,
+    SideA = 1,
+    SideB = 2,
+}
+
+impl PairRole {
+    fn from_byte(b: u8) -> Result<Self, ErrorCode> {
+        match b {
+            0 => Ok(Self::Control),
+            1 => Ok(Self::SideA),
+            2 => Ok(Self::SideB),
+            _ => Err(ErrorCode::InvalidFrame),
+        }
+    }
+}
+
+/// Authenticated fixed-size ticket bound to a single bridge process `boot_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BridgeTicket {
+    pub kind: TicketKind,
+    pub role: PairRole,
+    pub boot_id: u64,
+    pub pair_id: [u8; 16],
+    pub expires_at_unix_secs: u64,
+    pub mac: [u8; 16],
+}
+
+impl BridgeTicket {
+    pub fn sign(
+        secret: &[u8; 32],
+        boot_id: u64,
+        kind: TicketKind,
+        role: PairRole,
+        pair_id: [u8; 16],
+        expires_at_unix_secs: u64,
+    ) -> Result<Self, ErrorCode> {
+        Self::validate_fields(kind, role, boot_id, &pair_id)?;
+        let mut prefix = [0u8; BRIDGE_TICKET_LEN - 16];
+        prefix[0] = kind as u8;
+        prefix[1] = role as u8;
+        prefix[2] = TICKET_VERSION;
+        prefix[3..11].copy_from_slice(&boot_id.to_be_bytes());
+        prefix[11..27].copy_from_slice(&pair_id);
+        prefix[27..35].copy_from_slice(&expires_at_unix_secs.to_be_bytes());
+        let mac = hmac_sha256_128(secret, &[TICKET_DOMAIN, &prefix]);
+        Ok(Self {
+            kind,
+            role,
+            boot_id,
+            pair_id,
+            expires_at_unix_secs,
+            mac,
+        })
+    }
+
+    pub fn encode(&self) -> [u8; BRIDGE_TICKET_LEN] {
+        let mut out = [0u8; BRIDGE_TICKET_LEN];
+        out[0] = self.kind as u8;
+        out[1] = self.role as u8;
+        out[2] = TICKET_VERSION;
+        out[3..11].copy_from_slice(&self.boot_id.to_be_bytes());
+        out[11..27].copy_from_slice(&self.pair_id);
+        out[27..35].copy_from_slice(&self.expires_at_unix_secs.to_be_bytes());
+        out[35..51].copy_from_slice(&self.mac);
+        out
+    }
+
+    pub fn verify(
+        secret: &[u8; 32],
+        expected_boot_id: u64,
+        now_unix_secs: u64,
+        wire: &[u8; BRIDGE_TICKET_LEN],
+    ) -> Result<Self, ErrorCode> {
+        let prefix = &wire[..BRIDGE_TICKET_LEN - 16];
+        let mac: [u8; 16] = wire[BRIDGE_TICKET_LEN - 16..].try_into().expect("16 bytes");
+        verify_hmac_sha256_128(secret, &[TICKET_DOMAIN, prefix], &mac)?;
+        if prefix[2] != TICKET_VERSION {
+            return Err(ErrorCode::UnsupportedVersion);
+        }
+        let kind = TicketKind::from_byte(prefix[0])?;
+        let role = PairRole::from_byte(prefix[1])?;
+        let boot_id = u64::from_be_bytes(prefix[3..11].try_into().expect("8 bytes"));
+        let mut pair_id = [0u8; 16];
+        pair_id.copy_from_slice(&prefix[11..27]);
+        let expires_at_unix_secs = u64::from_be_bytes(prefix[27..35].try_into().expect("8 bytes"));
+        Self::validate_fields(kind, role, boot_id, &pair_id)?;
+        if boot_id != expected_boot_id {
+            return Err(ErrorCode::Unauthenticated);
+        }
+        if now_unix_secs >= expires_at_unix_secs {
+            return Err(ErrorCode::Expired);
+        }
+        Ok(Self {
+            kind,
+            role,
+            boot_id,
+            pair_id,
+            expires_at_unix_secs,
+            mac,
+        })
+    }
+
+    fn validate_fields(
+        kind: TicketKind,
+        role: PairRole,
+        boot_id: u64,
+        pair_id: &[u8; 16],
+    ) -> Result<(), ErrorCode> {
+        if boot_id == 0 || pair_id.iter().all(|&b| b == 0) {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        match (kind, role) {
+            (TicketKind::Control, PairRole::Control)
+            | (TicketKind::BridgeTr | TicketKind::BridgeTb, PairRole::SideA | PairRole::SideB) => {
+                Ok(())
+            }
+            _ => Err(ErrorCode::InvalidFrame),
+        }
+    }
+}
+
+fn unix_secs_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn random_nonzero_boot_id() -> io::Result<u64> {
+    let mut buf = [0u8; 8];
+    #[expect(deprecated, reason = "workspace pins rustls to ring")]
+    let provider = ring::default_provider();
+    loop {
+        provider
+            .secure_random
+            .fill(&mut buf)
+            .map_err(|_| io::Error::other("OS secure random failed"))?;
+        let val = u64::from_be_bytes(buf);
+        if val != 0 {
+            return Ok(val);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct PairedTcpBridgeConfig {
+    pub buffer_bytes: usize,
+    pub write_timeout: Duration,
+    pub handshake_timeout: Duration,
+    pub max_handshakes: usize,
+    pub max_control_conns: usize,
+    pub max_bridges: usize,
+    pub max_tombstones: usize,
+    pub ticket_secret: [u8; 32],
+    pub boot_id: Option<u64>,
+}
+
+impl fmt::Debug for PairedTcpBridgeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairedTcpBridgeConfig")
+            .field("buffer_bytes", &self.buffer_bytes)
+            .field("write_timeout", &self.write_timeout)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("max_handshakes", &self.max_handshakes)
+            .field("max_control_conns", &self.max_control_conns)
+            .field("max_bridges", &self.max_bridges)
+            .field("max_tombstones", &self.max_tombstones)
+            .field("ticket_secret", &"[redacted]")
+            .field("boot_id", &self.boot_id)
+            .finish()
+    }
+}
+
+impl PairedTcpBridgeConfig {
+    pub fn new(ticket_secret: [u8; 32]) -> Self {
+        Self {
+            buffer_bytes: DEFAULT_BUFFER_BYTES,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+            handshake_timeout: DEFAULT_CONNECT_TIMEOUT,
+            max_handshakes: DEFAULT_MAX_HANDSHAKES,
+            max_control_conns: DEFAULT_MAX_CONTROL_CONNS,
+            max_bridges: DEFAULT_MAX_BRIDGES,
+            max_tombstones: DEFAULT_MAX_TOMBSTONES,
+            ticket_secret,
+            boot_id: None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ErrorCode> {
+        if !(MIN_BUFFER_BYTES..=MAX_BUFFER_BYTES).contains(&self.buffer_bytes)
+            || self.write_timeout < MIN_WRITE_TIMEOUT
+            || self.write_timeout > MAX_WRITE_TIMEOUT
+            || self.handshake_timeout < MIN_WRITE_TIMEOUT
+            || self.handshake_timeout > MAX_WRITE_TIMEOUT
+            || self.max_handshakes == 0
+            || self.max_control_conns == 0
+            || self.max_bridges == 0
+            || self.max_tombstones == 0
+            || self.boot_id == Some(0)
+        {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PairedTcpBridgeStatsSnapshot {
+    pub active_handshakes: usize,
+    pub active_control: usize,
+    pub active_bridges: usize,
+    pub waiting_pairs: usize,
+    pub rejected_handshake_cap: u64,
+    pub rejected_control_cap: u64,
+    pub rejected_bridge_cap: u64,
+    pub rejected_ticket: u64,
+    pub rejected_replay_or_conflict: u64,
+    pub write_timeouts: u64,
+    pub bytes_a_to_b: u64,
+    pub bytes_b_to_a: u64,
+}
+
+#[derive(Default)]
+struct PairedTcpBridgeStats {
+    active_handshakes: AtomicUsize,
+    active_control: AtomicUsize,
+    active_bridges: AtomicUsize,
+    waiting_pairs: AtomicUsize,
+    rejected_handshake_cap: AtomicU64,
+    rejected_control_cap: AtomicU64,
+    rejected_bridge_cap: AtomicU64,
+    rejected_ticket: AtomicU64,
+    rejected_replay_or_conflict: AtomicU64,
+    write_timeouts: AtomicU64,
+    bytes_a_to_b: AtomicU64,
+    bytes_b_to_a: AtomicU64,
+}
+
+impl PairedTcpBridgeStats {
+    fn snapshot(&self) -> PairedTcpBridgeStatsSnapshot {
+        PairedTcpBridgeStatsSnapshot {
+            active_handshakes: self.active_handshakes.load(Ordering::Relaxed),
+            active_control: self.active_control.load(Ordering::Relaxed),
+            active_bridges: self.active_bridges.load(Ordering::Relaxed),
+            waiting_pairs: self.waiting_pairs.load(Ordering::Relaxed),
+            rejected_handshake_cap: self.rejected_handshake_cap.load(Ordering::Relaxed),
+            rejected_control_cap: self.rejected_control_cap.load(Ordering::Relaxed),
+            rejected_bridge_cap: self.rejected_bridge_cap.load(Ordering::Relaxed),
+            rejected_ticket: self.rejected_ticket.load(Ordering::Relaxed),
+            rejected_replay_or_conflict: self.rejected_replay_or_conflict.load(Ordering::Relaxed),
+            write_timeouts: self.write_timeouts.load(Ordering::Relaxed),
+            bytes_a_to_b: self.bytes_a_to_b.load(Ordering::Relaxed),
+            bytes_b_to_a: self.bytes_b_to_a.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct PairedTcpBridgeMetrics {
+    stats: Arc<PairedTcpBridgeStats>,
+}
+
+impl PairedTcpBridgeMetrics {
+    pub fn snapshot(&self) -> PairedTcpBridgeStatsSnapshot {
+        self.stats.snapshot()
+    }
+}
+
+struct WaitingSlot {
+    role: PairRole,
+    purpose: BridgePurpose,
+    expires_at: u64,
+    stream: TcpStream,
+    _hs_permit: OwnedSemaphorePermit,
+}
+
+struct PairingTable {
+    waiting: HashMap<[u8; 16], WaitingSlot>,
+    // Stores expires_at_unix_secs so expired tombstones are pruned safely without opening replay.
+    tombstones: HashMap<[u8; 16], u64>,
+    max_waiting: usize,
+    max_tombstones: usize,
+}
+
+enum PairAction {
+    Wait,
+    Paired {
+        stream_a: TcpStream,
+        stream_b: TcpStream,
+        hs_a: OwnedSemaphorePermit,
+        hs_b: OwnedSemaphorePermit,
+        bridge_permit: OwnedSemaphorePermit,
+    },
+    Conflict(TcpStream, Option<WaitingSlot>),
+    Capacity(TcpStream, Option<WaitingSlot>),
+}
+
+impl PairingTable {
+    fn new(max_waiting: usize, max_tombstones: usize) -> Self {
+        Self {
+            waiting: HashMap::new(),
+            tombstones: HashMap::new(),
+            max_waiting,
+            max_tombstones,
+        }
+    }
+
+    fn prune(&mut self, now_unix: u64) -> usize {
+        self.tombstones.retain(|_, &mut exp| now_unix < exp);
+        let before = self.waiting.len();
+        self.waiting.retain(|_, slot| now_unix < slot.expires_at);
+        before - self.waiting.len()
+    }
+
+    fn step(
+        &mut self,
+        ticket: BridgeTicket,
+        purpose: BridgePurpose,
+        stream: TcpStream,
+        hs_permit: OwnedSemaphorePermit,
+        bridge_permits: &Arc<Semaphore>,
+        now_unix: u64,
+    ) -> (PairAction, usize) {
+        self.prune(now_unix);
+        if self.tombstones.contains_key(&ticket.pair_id) {
+            return (PairAction::Conflict(stream, None), self.waiting.len());
+        }
+        if let Some(existing) = self.waiting.remove(&ticket.pair_id) {
+            if existing.role == ticket.role || existing.purpose != purpose {
+                let exp = existing.expires_at.max(ticket.expires_at_unix_secs);
+                if self.tombstones.len() < self.max_tombstones {
+                    self.tombstones.insert(ticket.pair_id, exp);
+                }
+                return (
+                    PairAction::Conflict(stream, Some(existing)),
+                    self.waiting.len(),
+                );
+            }
+            let Ok(bridge_permit) = Arc::clone(bridge_permits).try_acquire_owned() else {
+                return (
+                    PairAction::Capacity(stream, Some(existing)),
+                    self.waiting.len(),
+                );
+            };
+            let exp = existing.expires_at.max(ticket.expires_at_unix_secs);
+            if self.tombstones.len() < self.max_tombstones {
+                self.tombstones.insert(ticket.pair_id, exp);
+            }
+            let (stream_a, stream_b, hs_a, hs_b) = if existing.role == PairRole::SideA {
+                (existing.stream, stream, existing._hs_permit, hs_permit)
+            } else {
+                (stream, existing.stream, hs_permit, existing._hs_permit)
+            };
+            return (
+                PairAction::Paired {
+                    stream_a,
+                    stream_b,
+                    hs_a,
+                    hs_b,
+                    bridge_permit,
+                },
+                self.waiting.len(),
+            );
+        }
+        if self.waiting.len() >= self.max_waiting
+            || self.waiting.len().saturating_add(self.tombstones.len()) >= self.max_tombstones
+        {
+            return (PairAction::Capacity(stream, None), self.waiting.len());
+        }
+        self.waiting.insert(
+            ticket.pair_id,
+            WaitingSlot {
+                role: ticket.role,
+                purpose,
+                expires_at: ticket.expires_at_unix_secs,
+                stream,
+                _hs_permit: hs_permit,
+            },
+        );
+        (PairAction::Wait, self.waiting.len())
+    }
+}
+
+/// Decrements an `AtomicUsize` gauge unconditionally on exit/cancel.
+struct GaugeGuard<'a>(&'a AtomicUsize);
+
+impl<'a> GaugeGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for GaugeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Ticket-paired transparent TCP 443 bridge with separate handshake, control, and bridge caps.
+pub struct PairedTcpBridgeServer {
+    listener: TcpListener,
+    config: PairedTcpBridgeConfig,
+    boot_id: u64,
+    handshake_permits: Arc<Semaphore>,
+    control_permits: Arc<Semaphore>,
+    bridge_permits: Arc<Semaphore>,
+    table: Arc<Mutex<PairingTable>>,
+    stats: Arc<PairedTcpBridgeStats>,
+}
+
+impl PairedTcpBridgeServer {
+    pub async fn bind(bind_addr: SocketAddr, config: PairedTcpBridgeConfig) -> io::Result<Self> {
+        config.validate().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid paired TCP bridge configuration",
+            )
+        })?;
+        let boot_id = match config.boot_id {
+            Some(id) => id,
+            None => random_nonzero_boot_id()?,
+        };
+        let listener = TcpListener::bind(bind_addr).await?;
+        let max_waiting = config.max_bridges.min(config.max_handshakes);
+        Ok(Self {
+            listener,
+            config: config.clone(),
+            boot_id,
+            handshake_permits: Arc::new(Semaphore::new(config.max_handshakes)),
+            control_permits: Arc::new(Semaphore::new(config.max_control_conns)),
+            bridge_permits: Arc::new(Semaphore::new(config.max_bridges)),
+            table: Arc::new(Mutex::new(PairingTable::new(
+                max_waiting,
+                config.max_tombstones,
+            ))),
+            stats: Arc::new(PairedTcpBridgeStats::default()),
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    pub fn boot_id(&self) -> u64 {
+        self.boot_id
+    }
+
+    pub fn metrics(&self) -> PairedTcpBridgeMetrics {
+        PairedTcpBridgeMetrics {
+            stats: Arc::clone(&self.stats),
+        }
+    }
+
+    pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> io::Result<()> {
+        let mut sweep = tokio::time::interval(Duration::from_millis(500));
+        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let accepted = tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                _ = sweep.tick() => {
+                    let expired_slots = {
+                        let mut guard = self.table.lock().expect("pairing table mutex poisoned");
+                        guard.prune(unix_secs_now());
+                        guard.waiting.len()
+                    };
+                    self.stats.waiting_pairs.store(expired_slots, Ordering::Relaxed);
+                    continue;
+                }
+                res = self.listener.accept() => res,
+            };
+            let (mut stream, _) = match accepted {
+                Ok(pair) => pair,
+                Err(_) => continue,
+            };
+            let Ok(hs_permit) = Arc::clone(&self.handshake_permits).try_acquire_owned() else {
+                self.stats
+                    .rejected_handshake_cap
+                    .fetch_add(1, Ordering::Relaxed);
+                drop(stream);
+                continue;
+            };
+            let _ = stream.set_nodelay(true);
+            let config = self.config.clone();
+            let boot_id = self.boot_id;
+            let control_permits = Arc::clone(&self.control_permits);
+            let bridge_permits = Arc::clone(&self.bridge_permits);
+            let table = Arc::clone(&self.table);
+            let stats = Arc::clone(&self.stats);
+            let mut conn_shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                let mut hs_guard = Some(GaugeGuard::enter(&stats.active_handshakes));
+                let mut ticket_buf = [0u8; BRIDGE_TICKET_LEN];
+                let read_res =
+                    timeout(config.handshake_timeout, stream.read_exact(&mut ticket_buf)).await;
+                let Ok(Ok(_)) = read_res else {
+                    stats.rejected_ticket.fetch_add(1, Ordering::Relaxed);
+                    drop(hs_guard.take());
+                    drop(hs_permit);
+                    return;
+                };
+                let now_unix = unix_secs_now();
+                let Ok(ticket) =
+                    BridgeTicket::verify(&config.ticket_secret, boot_id, now_unix, &ticket_buf)
+                else {
+                    stats.rejected_ticket.fetch_add(1, Ordering::Relaxed);
+                    drop(hs_guard.take());
+                    drop(hs_permit);
+                    return;
+                };
+                match ticket.kind.purpose() {
+                    None => {
+                        let Ok(ctrl_permit) = control_permits.try_acquire_owned() else {
+                            stats.rejected_control_cap.fetch_add(1, Ordering::Relaxed);
+                            let _ = timeout(
+                                Duration::from_millis(250),
+                                stream.write_all(&[STATUS_CAPACITY]),
+                            )
+                            .await;
+                            drop(hs_guard.take());
+                            drop(hs_permit);
+                            return;
+                        };
+                        // Transition out of handshake slot before serving control traffic.
+                        drop(hs_permit);
+                        drop(hs_guard.take());
+                        let _ctrl_permit = ctrl_permit;
+                        let _ctrl_guard = GaugeGuard::enter(&stats.active_control);
+                        if timeout(config.handshake_timeout, stream.write_all(&[STATUS_OK]))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let mut buf = [0u8; 256];
+                        loop {
+                            let n = tokio::select! {
+                                _ = async {
+                                    while !*conn_shutdown.borrow() {
+                                        if conn_shutdown.changed().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                } => break,
+                                r = timeout(config.write_timeout, stream.read(&mut buf)) => match r {
+                                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                                    Ok(Ok(n)) => n,
+                                },
+                            };
+                            if timeout(config.write_timeout, stream.write_all(&buf[..n]))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Some(purpose) => {
+                        let (action, waiting_len) = {
+                            let mut guard = table.lock().expect("pairing table mutex poisoned");
+                            guard.step(
+                                ticket,
+                                purpose,
+                                stream,
+                                hs_permit,
+                                &bridge_permits,
+                                now_unix,
+                            )
+                        };
+                        stats.waiting_pairs.store(waiting_len, Ordering::Relaxed);
+                        match action {
+                            PairAction::Wait => {
+                                // `hs_permit` and `stream` are owned by `PairingTable::waiting`
+                                // until paired, swept on expiry, or dropped on shutdown.
+                                drop(hs_guard.take());
+                            }
+                            PairAction::Conflict(mut rejected, existing) => {
+                                stats
+                                    .rejected_replay_or_conflict
+                                    .fetch_add(1, Ordering::Relaxed);
+                                let _ = timeout(
+                                    Duration::from_millis(250),
+                                    rejected.write_all(&[STATUS_CONFLICT]),
+                                )
+                                .await;
+                                drop(rejected);
+                                if let Some(mut slot) = existing {
+                                    let _ = timeout(
+                                        Duration::from_millis(250),
+                                        slot.stream.write_all(&[STATUS_CONFLICT]),
+                                    )
+                                    .await;
+                                    drop(slot);
+                                }
+                                drop(hs_guard.take());
+                            }
+                            PairAction::Capacity(mut rejected, existing) => {
+                                stats.rejected_bridge_cap.fetch_add(1, Ordering::Relaxed);
+                                let _ = timeout(
+                                    Duration::from_millis(250),
+                                    rejected.write_all(&[STATUS_CAPACITY]),
+                                )
+                                .await;
+                                drop(rejected);
+                                if let Some(mut slot) = existing {
+                                    let _ = timeout(
+                                        Duration::from_millis(250),
+                                        slot.stream.write_all(&[STATUS_CAPACITY]),
+                                    )
+                                    .await;
+                                    drop(slot);
+                                }
+                                drop(hs_guard.take());
+                            }
+                            PairAction::Paired {
+                                mut stream_a,
+                                mut stream_b,
+                                hs_a,
+                                hs_b,
+                                bridge_permit,
+                            } => {
+                                // Both handshake permits are released before entering steady bridge mode.
+                                drop(hs_a);
+                                drop(hs_b);
+                                drop(hs_guard.take());
+                                let _bridge_permit = bridge_permit;
+                                let _bridge_guard = GaugeGuard::enter(&stats.active_bridges);
+                                let ack = timeout(config.handshake_timeout, async {
+                                    tokio::try_join!(
+                                        stream_a.write_all(&[STATUS_OK]),
+                                        stream_b.write_all(&[STATUS_OK]),
+                                    )
+                                })
+                                .await;
+                                if !matches!(ack, Ok(Ok(((), ())))) {
+                                    return;
+                                }
+                                let (mut a_read, mut a_write) = stream_a.into_split();
+                                let (mut b_read, mut b_write) = stream_b.into_split();
+                                let a2b = copy_with_write_timeout(
+                                    &mut a_read,
+                                    &mut b_write,
+                                    config.buffer_bytes,
+                                    config.write_timeout,
+                                    &stats.bytes_a_to_b,
+                                    &stats.write_timeouts,
+                                );
+                                let b2a = copy_with_write_timeout(
+                                    &mut b_read,
+                                    &mut a_write,
+                                    config.buffer_bytes,
+                                    config.write_timeout,
+                                    &stats.bytes_b_to_a,
+                                    &stats.write_timeouts,
+                                );
+                                tokio::select! {
+                                    _ = async { let _ = tokio::try_join!(a2b, b2a); } => {}
+                                    _ = async {
+                                        while !*conn_shutdown.borrow() {
+                                            if conn_shutdown.changed().await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    } => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        // Release any waiting streams and permits immediately on shutdown.
+        let waiting_len = {
+            let mut guard = self.table.lock().expect("pairing table mutex poisoned");
+            guard.waiting.clear();
+            guard.waiting.len()
+        };
+        self.stats
+            .waiting_pairs
+            .store(waiting_len, Ordering::Relaxed);
+        Ok(())
     }
 }
