@@ -2,8 +2,9 @@ use ara_identity::{BindContext, DeviceKey, SnapshotVerifier};
 use ara_proto::{
     ErrorCode, PathId, PeerId, SessionId,
     control::{Member, NetworkSnapshot},
+    mux::ALPN_PEER_V2,
 };
-use ara_transport::QuinnSession;
+use ara_transport::{PeerQuinnEndpoint, QuinnSession};
 use bytes::Bytes;
 use quinn::{
     Endpoint,
@@ -233,4 +234,153 @@ async fn exercise_bound_path(small_credit: bool) {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn peer_quinn_endpoint_negotiates_alpn_and_exposes_stats() {
+    let client = DeviceKey::generate().unwrap();
+    let server = DeviceKey::generate().unwrap();
+    let (cc, ck) = client.tls_identity().unwrap();
+    let (sc, sk) = server.tls_identity().unwrap();
+    let mut client_roots = RootCertStore::empty();
+    client_roots.add(sc.clone()).unwrap();
+    let mut server_roots = RootCertStore::empty();
+    server_roots.add(cc.clone()).unwrap();
+    #[expect(deprecated, reason = "the workspace pins rustls to ring")]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut client_tls = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&TLS13])
+        .unwrap()
+        .with_root_certificates(client_roots)
+        .with_client_auth_cert(vec![cc], ck)
+        .unwrap();
+    client_tls.alpn_protocols = vec![ALPN_PEER_V2.to_vec()];
+    let mut server_tls = ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&TLS13])
+        .unwrap()
+        .with_client_cert_verifier(
+            WebPkiClientVerifier::builder_with_provider(server_roots.into(), provider)
+                .build()
+                .unwrap(),
+        )
+        .with_single_cert(vec![sc], sk)
+        .unwrap();
+    server_tls.alpn_protocols = vec![ALPN_PEER_V2.to_vec()];
+
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let server_ep = PeerQuinnEndpoint::server(
+        addr,
+        quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_tls).unwrap())),
+    )
+    .unwrap();
+    let client_ep = PeerQuinnEndpoint::client(
+        addr,
+        quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_tls).unwrap())),
+    )
+    .unwrap();
+    let (context, trust, _, _) = membership(&client, &server);
+    let timeout = Duration::from_secs(5);
+    let (cs, ss) = tokio::try_join!(
+        client_ep.connect(server_ep.local_addr().unwrap(), timeout),
+        server_ep.accept(timeout),
+    )
+    .unwrap();
+    let (c, s) = tokio::try_join!(
+        cs.authorize(&client, context, &trust, timeout),
+        ss.authorize(&server, context, &trust, timeout),
+    )
+    .unwrap();
+    assert_eq!(c.require_alpn(ALPN_PEER_V2), Ok(()));
+    assert_eq!(s.require_alpn(ALPN_PEER_V2), Ok(()));
+    assert_eq!(
+        c.require_alpn(b"ara-peer/1"),
+        Err(ErrorCode::UnsupportedVersion)
+    );
+    assert_eq!(
+        c.try_send_datagram(Bytes::from(vec![0u8; 64 * 1024])),
+        Err(ErrorCode::InvalidLength)
+    );
+    let stats = c.stats_snapshot();
+    assert!(stats.cwnd > 0);
+    assert!(c.remote_address().is_ipv4());
+    let _ = c.rtt();
+    c.close(ErrorCode::NotFound);
+    s.close(ErrorCode::NotFound);
+    client_ep.close(ErrorCode::NotFound);
+    server_ep.close(ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn try_send_datagram_returns_busy_without_evicting_queued_packet() {
+    let client = DeviceKey::generate().unwrap();
+    let server = DeviceKey::generate().unwrap();
+    let (cc, ck) = client.tls_identity().unwrap();
+    let (sc, sk) = server.tls_identity().unwrap();
+    let mut client_roots = RootCertStore::empty();
+    client_roots.add(sc.clone()).unwrap();
+    let mut server_roots = RootCertStore::empty();
+    server_roots.add(cc.clone()).unwrap();
+    #[expect(deprecated, reason = "the workspace pins rustls to ring")]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut client_tls = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&TLS13])
+        .unwrap()
+        .with_root_certificates(client_roots)
+        .with_client_auth_cert(vec![cc], ck)
+        .unwrap();
+    client_tls.alpn_protocols = vec![ALPN_PEER_V2.to_vec()];
+    let mut server_tls = ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&TLS13])
+        .unwrap()
+        .with_client_cert_verifier(
+            WebPkiClientVerifier::builder_with_provider(server_roots.into(), provider)
+                .build()
+                .unwrap(),
+        )
+        .with_single_cert(vec![sc], sk)
+        .unwrap();
+    server_tls.alpn_protocols = vec![ALPN_PEER_V2.to_vec()];
+
+    let mut transport = quinn::TransportConfig::default();
+    // Each queued Bytes header adds size_of::<Datagram>() (32 B on 64-bit): 40 B fits once, not twice.
+    transport.datagram_send_buffer_size(96);
+    let mut client_cfg =
+        quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_tls).unwrap()));
+    client_cfg.transport_config(Arc::new(transport));
+
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let server_ep = PeerQuinnEndpoint::server(
+        addr,
+        quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_tls).unwrap())),
+    )
+    .unwrap();
+    let client_ep = PeerQuinnEndpoint::client(addr, client_cfg).unwrap();
+    let (context, trust, _, _) = membership(&client, &server);
+    let timeout = Duration::from_secs(5);
+    let (cs, ss) = tokio::try_join!(
+        client_ep.connect(server_ep.local_addr().unwrap(), timeout),
+        server_ep.accept(timeout),
+    )
+    .unwrap();
+    let (c, s) = tokio::try_join!(
+        cs.authorize(&client, context, &trust, timeout),
+        ss.authorize(&server, context, &trust, timeout),
+    )
+    .unwrap();
+
+    let first = Bytes::from(vec![0x11u8; 40]);
+    let second = Bytes::from(vec![0x22u8; 40]);
+    assert_eq!(c.try_send_datagram(first.clone()), Ok(()));
+    assert_eq!(c.try_send_datagram(second), Err(ErrorCode::Busy));
+
+    let received = tokio::time::timeout(timeout, s.read_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received, first);
+
+    c.close(ErrorCode::NotFound);
+    s.close(ErrorCode::NotFound);
+    client_ep.close(ErrorCode::NotFound);
+    server_ep.close(ErrorCode::NotFound);
 }

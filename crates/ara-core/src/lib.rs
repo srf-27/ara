@@ -2,6 +2,7 @@
 
 mod direct_quinn;
 mod file_quinn;
+pub mod fragment;
 pub mod path_probe;
 
 use ara_proto::{ErrorCode, IpPacket, PathId, PeerId, SessionId};

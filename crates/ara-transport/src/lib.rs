@@ -2,14 +2,30 @@
 
 mod quinn_session;
 
-pub use quinn_session::{BoundQuinnSession, LoopbackQuinnEndpoint, QuinnSession};
+pub use quinn_session::{
+    BoundQuinnSession, LoopbackQuinnEndpoint, PeerQuinnEndpoint, QuinnSession,
+};
 
 use ara_proto::{ErrorCode, PacketBuffer};
-use std::io::{self, ErrorKind};
+use std::{
+    io::{self, ErrorKind},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite, Join, duplex, join},
     sync::mpsc::{self, error::TrySendError},
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransportStatsSnapshot {
+    pub rtt: Duration,
+    pub udp_tx_datagrams: u64,
+    pub udp_tx_bytes: u64,
+    pub udp_rx_datagrams: u64,
+    pub udp_rx_bytes: u64,
+    pub lost_packets: u64,
+    pub cwnd: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
