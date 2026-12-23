@@ -4,12 +4,13 @@
 use crate::storage::TransferTaskKey;
 use ara_proto::{ErrorCode, file::BLOCK_SIZE, file_v2::MAX_LANES};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     sync::{Arc, Mutex},
 };
 use tokio::sync::Notify;
 
 pub const MAX_ACTIVE_MULTISTREAM_TASKS: usize = 4;
+pub const MAX_FAIR_WAITERS: usize = 256;
 pub const DEFAULT_FILE_MEMORY_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_MANIFEST_HASH_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_STREAM_PERMITS: usize = 32;
@@ -35,12 +36,85 @@ impl Default for BudgetConfig {
     }
 }
 
+struct FairWaiter {
+    id: u64,
+    task_id: u64,
+    lane: u8,
+    remaining_bytes: u64,
+    granted_bytes: u64,
+    notify: Arc<Notify>,
+}
+
 struct BudgetState {
     active_tasks: HashSet<TransferTaskKey>,
+    next_scheduler_task_id: u64,
     memory_used: u64,
     manifest_hash_used: u64,
     disk_reserved: u64,
     stream_permits_used: usize,
+    next_waiter_id: u64,
+    scheduler: FairCreditScheduler,
+    fair_waiters: VecDeque<FairWaiter>,
+}
+
+impl BudgetState {
+    /// Run `FairCreditScheduler` over registered waiters and charge granted bytes into
+    /// `memory_used` under lock. Returns wakers to notify strictly after releasing the lock.
+    fn dispatch_fair_locked(&mut self, max_mem: u64) -> Vec<Arc<Notify>> {
+        if self.fair_waiters.is_empty() || max_mem <= self.memory_used {
+            return Vec::new();
+        }
+        let mut task_order: Vec<u64> = Vec::new();
+        let mut demands: Vec<TaskDemand> = Vec::new();
+        for w in &self.fair_waiters {
+            if w.remaining_bytes == 0 {
+                continue;
+            }
+            let t_pos = if let Some(pos) = task_order.iter().position(|&id| id == w.task_id) {
+                pos
+            } else {
+                task_order.push(w.task_id);
+                demands.push(TaskDemand {
+                    task_id: w.task_id,
+                    lanes: Vec::new(),
+                });
+                demands.len() - 1
+            };
+            if let Some(existing) = demands[t_pos].lanes.iter_mut().find(|l| l.lane == w.lane) {
+                existing.remaining_bytes =
+                    existing.remaining_bytes.saturating_add(w.remaining_bytes);
+            } else {
+                demands[t_pos].lanes.push(LaneDemand {
+                    lane: w.lane,
+                    remaining_bytes: w.remaining_bytes,
+                    paused: false,
+                });
+            }
+        }
+        if demands.is_empty() {
+            return Vec::new();
+        }
+        let available = max_mem - self.memory_used;
+        let grants = self.scheduler.schedule_pass(&mut demands, available);
+        let mut wakers = Vec::new();
+        for grant in grants {
+            let mut left = grant.bytes;
+            for w in &mut self.fair_waiters {
+                if left == 0 {
+                    break;
+                }
+                if w.task_id == grant.task_id && w.lane == grant.lane && w.remaining_bytes > 0 {
+                    let take = left.min(w.remaining_bytes);
+                    w.remaining_bytes -= take;
+                    w.granted_bytes = w.granted_bytes.saturating_add(take);
+                    self.memory_used = self.memory_used.saturating_add(take);
+                    left -= take;
+                    wakers.push(w.notify.clone());
+                }
+            }
+        }
+        wakers
+    }
 }
 
 pub struct DeviceTransferBudget {
@@ -55,10 +129,14 @@ impl DeviceTransferBudget {
             config,
             state: Mutex::new(BudgetState {
                 active_tasks: HashSet::new(),
+                next_scheduler_task_id: 1,
                 memory_used: 0,
                 manifest_hash_used: 0,
                 disk_reserved: 0,
                 stream_permits_used: 0,
+                next_waiter_id: 1,
+                scheduler: FairCreditScheduler::new(),
+                fair_waiters: VecDeque::new(),
             }),
             notify: Notify::new(),
         })
@@ -106,9 +184,12 @@ impl DeviceTransferBudget {
             return Err(ErrorCode::Busy);
         }
         state.active_tasks.insert(task_key);
+        let scheduler_task_id = state.next_scheduler_task_id;
+        state.next_scheduler_task_id = state.next_scheduler_task_id.wrapping_add(1).max(1);
         Ok(TaskSlotGuard {
             budget: self.clone(),
             task_key,
+            scheduler_task_id,
         })
     }
 
@@ -204,11 +285,135 @@ impl DeviceTransferBudget {
             count,
         })
     }
+
+    /// Register a bounded fair-scheduler waiter for `(task_id, lane)` credit.
+    /// Grants bytes immediately when budget is available and otherwise queues the waiter
+    /// for two-level round-robin dispatch on every release. Dropping an unclaimed ticket
+    /// automatically returns reserved bytes to the remaining waiters.
+    pub fn register_fair_waiter(
+        self: &Arc<Self>,
+        task_id: u64,
+        lane: u8,
+        wanted_bytes: u64,
+    ) -> Result<FairCreditTicket, ErrorCode> {
+        if wanted_bytes == 0 {
+            return Err(ErrorCode::InvalidLength);
+        }
+        let notify = Arc::new(Notify::new());
+        let (waiter_id, wakers) = {
+            let mut state = self.state.lock().map_err(|_| ErrorCode::Busy)?;
+            if state.fair_waiters.len() >= MAX_FAIR_WAITERS {
+                return Err(ErrorCode::Busy);
+            }
+            let id = state.next_waiter_id;
+            state.next_waiter_id = state.next_waiter_id.wrapping_add(1).max(1);
+            state.fair_waiters.push_back(FairWaiter {
+                id,
+                task_id,
+                lane,
+                remaining_bytes: wanted_bytes,
+                granted_bytes: 0,
+                notify: notify.clone(),
+            });
+            let wakers = state.dispatch_fair_locked(self.config.memory_budget_bytes);
+            (id, wakers)
+        };
+        for w in wakers {
+            w.notify_one();
+        }
+        Ok(FairCreditTicket {
+            budget: self.clone(),
+            waiter_id,
+            notify,
+            finished: false,
+        })
+    }
+}
+
+pub struct FairCreditTicket {
+    budget: Arc<DeviceTransferBudget>,
+    waiter_id: u64,
+    notify: Arc<Notify>,
+    finished: bool,
+}
+
+impl FairCreditTicket {
+    pub fn notify_handle(&self) -> Arc<Notify> {
+        self.notify.clone()
+    }
+
+    /// Claim bytes already reserved in `DeviceTransferBudget::memory_used` directly into `ledger`
+    /// without double-charging or risking forgery/overflow leaks.
+    pub fn claim_into(&mut self, ledger: &mut LaneCreditLedger) -> Result<u64, ErrorCode> {
+        if !Arc::ptr_eq(&self.budget, &ledger.reservation.budget) {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        if self.finished {
+            return Ok(0);
+        }
+        let mut state = self.budget.state.lock().map_err(|_| ErrorCode::Busy)?;
+        let Some(pos) = state
+            .fair_waiters
+            .iter()
+            .position(|w| w.id == self.waiter_id)
+        else {
+            self.finished = true;
+            return Ok(0);
+        };
+        let granted = state.fair_waiters[pos].granted_bytes;
+        if granted == 0 {
+            return Ok(0);
+        }
+        ledger.adopt_fair_credit(granted)?;
+        state.fair_waiters[pos].granted_bytes = 0;
+        if state.fair_waiters[pos].remaining_bytes == 0 {
+            state.fair_waiters.remove(pos);
+            self.finished = true;
+        }
+        Ok(granted)
+    }
+}
+
+impl Drop for FairCreditTicket {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let wakers = {
+            let Ok(mut state) = self.budget.state.lock() else {
+                return;
+            };
+            if let Some(pos) = state
+                .fair_waiters
+                .iter()
+                .position(|w| w.id == self.waiter_id)
+                && let Some(removed) = state.fair_waiters.remove(pos)
+                && removed.granted_bytes > 0
+            {
+                state.memory_used = state.memory_used.saturating_sub(removed.granted_bytes);
+                state.dispatch_fair_locked(self.budget.config.memory_budget_bytes)
+            } else {
+                Vec::new()
+            }
+        };
+        for w in wakers {
+            w.notify_one();
+        }
+        self.budget.notify.notify_waiters();
+    }
 }
 
 pub struct TaskSlotGuard {
     budget: Arc<DeviceTransferBudget>,
     task_key: TransferTaskKey,
+    scheduler_task_id: u64,
+}
+
+impl TaskSlotGuard {
+    /// Device-unique fair-scheduler identity distinguishing identical `transfer_id`s across peers/networks.
+    pub fn scheduler_task_id(&self) -> u64 {
+        self.scheduler_task_id
+    }
 }
 
 impl Drop for TaskSlotGuard {
@@ -236,13 +441,19 @@ impl MemoryReservationGuard {
         if delta == 0 {
             return;
         }
-        if let Ok(mut state) = self.budget.state.lock() {
+        let wakers = if let Ok(mut state) = self.budget.state.lock() {
             state.memory_used = state.memory_used.saturating_sub(delta);
             if self.is_manifest {
                 state.manifest_hash_used = state.manifest_hash_used.saturating_sub(delta);
             }
-        }
+            state.dispatch_fair_locked(self.budget.config.memory_budget_bytes)
+        } else {
+            Vec::new()
+        };
         self.bytes -= delta;
+        for w in wakers {
+            w.notify_one();
+        }
         self.budget.notify.notify_waiters();
     }
 
@@ -276,11 +487,17 @@ impl Drop for MemoryReservationGuard {
         if self.bytes == 0 {
             return;
         }
-        if let Ok(mut state) = self.budget.state.lock() {
+        let wakers = if let Ok(mut state) = self.budget.state.lock() {
             state.memory_used = state.memory_used.saturating_sub(self.bytes);
             if self.is_manifest {
                 state.manifest_hash_used = state.manifest_hash_used.saturating_sub(self.bytes);
             }
+            state.dispatch_fair_locked(self.budget.config.memory_budget_bytes)
+        } else {
+            Vec::new()
+        };
+        for w in wakers {
+            w.notify_one();
         }
         self.budget.notify.notify_waiters();
     }
@@ -423,6 +640,26 @@ impl LaneCreditLedger {
         let next = self.high_water.checked_add(bytes).ok_or(ErrorCode::Busy)?;
         self.reservation.try_grow(bytes)?;
         self.high_water = next;
+        Ok(self.high_water)
+    }
+
+    /// Adopt bytes already reserved by `FairCreditTicket::claim_into` without double-charging.
+    fn adopt_fair_credit(&mut self, bytes: u64) -> Result<u64, ErrorCode> {
+        if bytes == 0 {
+            return Ok(self.high_water);
+        }
+        let next = self
+            .high_water
+            .checked_add(bytes)
+            .ok_or(ErrorCode::InvalidLength)?;
+        let next_res = self
+            .reservation
+            .bytes
+            .checked_add(bytes)
+            .ok_or(ErrorCode::InvalidLength)?;
+        self.reservation.bytes = next_res;
+        self.high_water = next;
+        self.paused = false;
         Ok(self.high_water)
     }
 
