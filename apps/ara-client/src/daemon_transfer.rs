@@ -1,0 +1,986 @@
+//! Live daemon C6 v2 multi-stream file transfer coordinator running directly over `PeerMesh`'s
+//! authenticated `Arc<BoundQuinnSession>` (`ALPN_PEER_V2`) links, driven by C7 IPC grants & controls.
+//!
+//! Enforces strict bounds, single shared `DeviceTransferBudget`, zero locks across `.await`,
+//! live `SnapshotVerifier::authorize_file` checks, source `FileIdentity` anti-TOCTOU verification,
+//! and fail-closed teardown on decline, cancel, room leave, or ACL revocation.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use ara_identity::{AuthenticatedPeer, fill_secure_random};
+use ara_proto::{
+    ErrorCode, PeerId,
+    file::{File, FileMessage, Offer},
+    file_v2::{CoordFrame, CoordStreamHeader, DataStreamHeader, MAX_LANES},
+    ipc::{TransferState, TransferStatus},
+    mux::{ALPN_PEER_V2, StreamHeader},
+};
+use ara_transfer::{
+    LanePreference, MultistreamConfig, MultistreamReceiver, MultistreamSender, MultistreamSource,
+    MultistreamTarget, ReceiveOutcome,
+    budget::{BudgetConfig, DeviceTransferBudget},
+    multistream::{ControlSignal, MultistreamTransport},
+    storage::{LocalPrincipalBinding, TransferTaskKey, file_identity, sha256_opened_file_and_len},
+};
+use ara_transport::{BoundQuinnSession, ReliableStream};
+use bytes::Bytes;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, join},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+};
+
+use crate::{
+    control_client::ControlBridge,
+    daemon::{PeerMesh, SharedDaemonService},
+    ipc::grants::RedeemedGrant,
+};
+
+pub const MAX_CONCURRENT_DAEMON_TRANSFERS: usize = 4;
+pub const MAX_PENDING_INCOMING_OFFERS: usize = 32;
+pub const MAX_STREAM_PEEK_TASKS: usize = 32;
+pub const MAX_PER_PEER_PEEK_TASKS: usize = 8;
+pub const STREAM_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+pub const INCOMING_OFFER_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_DAEMON_LANES: u8 = 4;
+pub const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(250);
+pub const TRANSFER_EVENT_QUEUE_CAP: usize = 64;
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn fresh_wire_transfer_id() -> Result<u64, ErrorCode> {
+    let mut raw = [0u8; 8];
+    fill_secure_random(&mut raw)?;
+    // Keep non-zero 63-bit ID to avoid collisions across daemon restarts.
+    Ok((u64::from_be_bytes(raw) & 0x7fff_ffff_ffff_ffff).max(1))
+}
+
+async fn write_coord_cancel<W: tokio::io::AsyncWrite + Unpin>(
+    tx: &mut W,
+    transfer_id: u64,
+    code: ErrorCode,
+) {
+    let frame = CoordFrame::V1(FileMessage {
+        transfer_id,
+        body: Some(File::Cancel(code as i32)),
+    });
+    let Ok(prefixed) = frame.encode_prefixed() else {
+        return;
+    };
+    let _ = tx.write_all(&[0u8]).await;
+    let _ = tx.write_all(&prefixed).await;
+    let _ = tx.shutdown().await;
+}
+
+/// Control event sent synchronously from `DaemonBackend` C7 handlers to `DaemonTransferCoordinator`.
+pub enum DaemonTransferEvent {
+    StartSend {
+        transfer_id: u64,
+        peer_id: PeerId,
+        grant: RedeemedGrant,
+        display_name: String,
+        size: u64,
+        ctrl_rx: mpsc::Receiver<ControlSignal>,
+    },
+    AcceptIncoming {
+        transfer_id: u64,
+        grant: RedeemedGrant,
+        ctrl_rx: mpsc::Receiver<ControlSignal>,
+    },
+    DeclineIncoming {
+        transfer_id: u64,
+    },
+}
+
+enum IncomingOfferDecision {
+    Accept {
+        grant: RedeemedGrant,
+        ctrl_rx: mpsc::Receiver<ControlSignal>,
+    },
+    Decline,
+}
+
+struct BoundedStreamQueue {
+    items: StdMutex<VecDeque<ReliableStream>>,
+    closed: AtomicBool,
+    notify: Notify,
+    cap: usize,
+}
+
+impl BoundedStreamQueue {
+    fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            items: StdMutex::new(VecDeque::with_capacity(cap.min(16))),
+            closed: AtomicBool::new(false),
+            notify: Notify::new(),
+            cap: cap.max(1),
+        })
+    }
+
+    fn try_push(&self, stream: ReliableStream) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let pushed = {
+            let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= self.cap {
+                false
+            } else {
+                guard.push_back(stream);
+                true
+            }
+        };
+        if pushed {
+            self.notify.notify_one();
+        }
+        pushed
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.items.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.notify.notify_waiters();
+    }
+
+    async fn recv(&self) -> Result<ReliableStream, ErrorCode> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(stream) = self
+                .items
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+            {
+                return Ok(stream);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return Err(ErrorCode::NotFound);
+            }
+            notified.await;
+        }
+    }
+}
+
+struct PreopenedSessionTransport {
+    session: Arc<BoundQuinnSession>,
+    first_coord: StdMutex<Option<ReliableStream>>,
+    data_queue: Arc<BoundedStreamQueue>,
+}
+
+impl MultistreamTransport for PreopenedSessionTransport {
+    fn peer(&self) -> &AuthenticatedPeer {
+        self.session.peer()
+    }
+
+    fn require_v2(&self) -> Result<(), ErrorCode> {
+        self.session.require_alpn(ALPN_PEER_V2)
+    }
+
+    async fn open_stream(&self) -> Result<ReliableStream, ErrorCode> {
+        self.session
+            .open_stream()
+            .await
+            .map_err(|_| ErrorCode::NotFound)
+    }
+
+    async fn accept_stream(&self) -> Result<ReliableStream, ErrorCode> {
+        let first = self
+            .first_coord
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(stream) = first {
+            return Ok(stream);
+        }
+        self.data_queue.recv().await
+    }
+}
+
+struct SessionStreamRouter {
+    data_routes: StdMutex<HashMap<(u64, u64), Arc<BoundedStreamQueue>>>,
+    peek_sem: Arc<Semaphore>,
+}
+
+impl SessionStreamRouter {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            data_routes: StdMutex::new(HashMap::new()),
+            peek_sem: Arc::new(Semaphore::new(MAX_PER_PEER_PEEK_TASKS)),
+        })
+    }
+
+    fn close_all(&self) {
+        let queues: Vec<Arc<BoundedStreamQueue>> = self
+            .data_routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, q)| q)
+            .collect();
+        for q in queues {
+            q.close();
+        }
+    }
+}
+
+struct DataRouteGuard {
+    router: Arc<SessionStreamRouter>,
+    key: (u64, u64),
+    queue: Arc<BoundedStreamQueue>,
+}
+
+impl Drop for DataRouteGuard {
+    fn drop(&mut self) {
+        self.queue.close();
+        self.router
+            .data_routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+struct PendingOfferGuard {
+    offers: Arc<StdMutex<HashMap<u64, oneshot::Sender<IncomingOfferDecision>>>>,
+    local_id: u64,
+}
+
+impl Drop for PendingOfferGuard {
+    fn drop(&mut self) {
+        self.offers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.local_id);
+    }
+}
+
+type RouterKey = (PeerId, u64, u64);
+type RouterMap = Arc<StdMutex<HashMap<RouterKey, Arc<SessionStreamRouter>>>>;
+
+struct RouterGuard {
+    routers: RouterMap,
+    key: RouterKey,
+    router: Arc<SessionStreamRouter>,
+}
+
+impl Drop for RouterGuard {
+    fn drop(&mut self) {
+        self.router.close_all();
+        self.routers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+fn spawn_progress_pump(
+    service: SharedDaemonService,
+    local_id: u64,
+    size: u64,
+    progress: Arc<AtomicU64>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(PROGRESS_POLL_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_bytes = 0u64;
+        let mut last_at = Instant::now();
+        loop {
+            interval.tick().await;
+            let cur = progress.load(Ordering::Relaxed).min(size);
+            let now = Instant::now();
+            let elapsed_ms = now.duration_since(last_at).as_millis() as u64;
+            let bps = cur
+                .saturating_sub(last_bytes)
+                .saturating_mul(1000)
+                .checked_div(elapsed_ms)
+                .unwrap_or(0);
+            last_bytes = cur;
+            last_at = now;
+            let mut svc = service.lock().await;
+            svc.backend_mut()
+                .update_transfer_bytes_only(local_id, cur, bps);
+        }
+    })
+}
+
+/// Shared coordinator managing live C6 v2 file transfers over `PeerMesh` QUIC sessions.
+pub struct DaemonTransferCoordinator {
+    service: SharedDaemonService,
+    control: Arc<ControlBridge>,
+    mesh: Arc<PeerMesh>,
+    budget: Arc<DeviceTransferBudget>,
+    transfers_state_dir: PathBuf,
+    transfer_sem: Arc<Semaphore>,
+    peek_sem: Arc<Semaphore>,
+    pending_offers: Arc<StdMutex<HashMap<u64, oneshot::Sender<IncomingOfferDecision>>>>,
+    routers: RouterMap,
+}
+
+impl DaemonTransferCoordinator {
+    pub fn new(
+        service: SharedDaemonService,
+        control: Arc<ControlBridge>,
+        mesh: Arc<PeerMesh>,
+        transfers_state_dir: PathBuf,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            service,
+            control,
+            mesh,
+            budget: DeviceTransferBudget::new(BudgetConfig::default()),
+            transfers_state_dir,
+            transfer_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_TRANSFERS)),
+            peek_sem: Arc::new(Semaphore::new(MAX_STREAM_PEEK_TASKS)),
+            pending_offers: Arc::new(StdMutex::new(HashMap::new())),
+            routers: Arc::new(StdMutex::new(HashMap::new())),
+        })
+    }
+
+    pub fn budget(&self) -> Arc<DeviceTransferBudget> {
+        self.budget.clone()
+    }
+
+    /// Attach a callback to `PeerMesh` so every new live `BoundQuinnSession` spawns one stream router.
+    pub fn attach_to_mesh(self: &Arc<Self>) {
+        let coord = Arc::downgrade(self);
+        self.mesh.set_session_attached_hook(Arc::new(
+            move |peer_id, room_epoch, path_id, session| {
+                if let Some(c) = coord.upgrade() {
+                    c.spawn_session_router(peer_id, room_epoch, path_id, session);
+                }
+            },
+        ));
+    }
+
+    fn spawn_session_router(
+        self: &Arc<Self>,
+        peer_id: PeerId,
+        room_epoch: u64,
+        path_id: u64,
+        session: Arc<BoundQuinnSession>,
+    ) {
+        let router = SessionStreamRouter::new();
+        let key = (peer_id, room_epoch, path_id);
+        let prev = self
+            .routers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, router.clone());
+        if let Some(old) = prev {
+            old.close_all();
+        }
+        let guard = RouterGuard {
+            routers: self.routers.clone(),
+            key,
+            router: router.clone(),
+        };
+        let coord = self.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            loop {
+                let Ok(stream) = session.accept_stream().await else {
+                    break;
+                };
+                let Ok(peer_peek_permit) = router.peek_sem.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let Ok(global_peek_permit) = coord.peek_sem.clone().try_acquire_owned() else {
+                    drop(peer_peek_permit);
+                    drop(stream);
+                    continue;
+                };
+                let coord_c = coord.clone();
+                let router_c = router.clone();
+                let sess_c = session.clone();
+                tokio::spawn(async move {
+                    coord_c
+                        .handle_incoming_stream(
+                            peer_id,
+                            room_epoch,
+                            sess_c,
+                            router_c,
+                            stream,
+                            peer_peek_permit,
+                            global_peek_permit,
+                        )
+                        .await;
+                });
+            }
+        });
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn handle_incoming_stream(
+        self: Arc<Self>,
+        peer_id: PeerId,
+        room_epoch: u64,
+        session: Arc<BoundQuinnSession>,
+        router: Arc<SessionStreamRouter>,
+        stream: ReliableStream,
+        peer_peek_permit: OwnedSemaphorePermit,
+        global_peek_permit: OwnedSemaphorePermit,
+    ) {
+        enum ParsedIncoming {
+            FileData([u8; 18]),
+            FileCoord {
+                hdr_bytes: [u8; 18],
+                hdr: CoordStreamHeader,
+                len_buf: [u8; 4],
+                body: Bytes,
+            },
+            InvalidCoord {
+                transfer_id: u64,
+                code: ErrorCode,
+            },
+            Ignore,
+        }
+
+        let (mut rx, mut tx) = stream.into_inner();
+        let parsed = tokio::time::timeout(STREAM_HEADER_READ_TIMEOUT, async {
+            let mut lead = [0u8; 1];
+            if rx.read_exact(&mut lead).await.is_err() {
+                return ParsedIncoming::Ignore;
+            }
+            match StreamHeader::decode(lead[0]) {
+                Ok(StreamHeader::FileData) => {
+                    let mut rest = [0u8; 17];
+                    if rx.read_exact(&mut rest).await.is_err() {
+                        return ParsedIncoming::Ignore;
+                    }
+                    let mut dhdr_bytes = [0u8; 18];
+                    dhdr_bytes[0] = lead[0];
+                    dhdr_bytes[1..].copy_from_slice(&rest);
+                    ParsedIncoming::FileData(dhdr_bytes)
+                }
+                Ok(StreamHeader::FileCoord) => {
+                    let mut rest = [0u8; 17];
+                    if rx.read_exact(&mut rest).await.is_err() {
+                        return ParsedIncoming::Ignore;
+                    }
+                    let mut hdr_bytes = [0u8; 18];
+                    hdr_bytes[0] = lead[0];
+                    hdr_bytes[1..].copy_from_slice(&rest);
+                    let Ok(hdr) = CoordStreamHeader::decode(&hdr_bytes) else {
+                        return ParsedIncoming::Ignore;
+                    };
+                    let mut len_buf = [0u8; 4];
+                    if rx.read_exact(&mut len_buf).await.is_err() {
+                        return ParsedIncoming::Ignore;
+                    }
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    if !(1..=FileMessage::MAX_LEN).contains(&len) {
+                        return ParsedIncoming::InvalidCoord {
+                            transfer_id: hdr.transfer_id,
+                            code: ErrorCode::InvalidLength,
+                        };
+                    }
+                    let mut body = vec![0u8; len];
+                    if rx.read_exact(&mut body).await.is_err() {
+                        return ParsedIncoming::Ignore;
+                    }
+                    ParsedIncoming::FileCoord {
+                        hdr_bytes,
+                        hdr,
+                        len_buf,
+                        body: Bytes::from(body),
+                    }
+                }
+                _ => ParsedIncoming::Ignore,
+            }
+        })
+        .await;
+        // Release peek permits immediately once header/offer reading completes so idle pending offers
+        // and active transfers never starve peeking of new incoming streams.
+        drop((peer_peek_permit, global_peek_permit));
+
+        let Ok(parsed) = parsed else {
+            return;
+        };
+        match parsed {
+            ParsedIncoming::FileData(dhdr_bytes) => {
+                let Ok(dhdr) = DataStreamHeader::decode(&dhdr_bytes) else {
+                    return;
+                };
+                let queue = router
+                    .data_routes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&(dhdr.transfer_id, dhdr.attempt))
+                    .cloned();
+                if let Some(q) = queue {
+                    let chained: Box<dyn AsyncRead + Send + Unpin> =
+                        Box::new(io::Cursor::new(dhdr_bytes.to_vec()).chain(rx));
+                    let _ = q.try_push(join(chained, tx));
+                }
+            }
+            ParsedIncoming::InvalidCoord { transfer_id, code } => {
+                write_coord_cancel(&mut tx, transfer_id, code).await;
+            }
+            ParsedIncoming::FileCoord {
+                hdr_bytes,
+                hdr,
+                len_buf,
+                body,
+            } => {
+                let Ok(CoordFrame::V1(msg)) = CoordFrame::decode_body(body.clone(), false) else {
+                    write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::InvalidFrame).await;
+                    return;
+                };
+                let offer = match msg {
+                    FileMessage {
+                        transfer_id,
+                        body: Some(File::Offer(offer)),
+                    } if transfer_id == hdr.transfer_id
+                        && !offer.display_name.is_empty()
+                        && !offer.display_name.contains('\0')
+                        && offer.sha256.len() == 32 =>
+                    {
+                        offer
+                    }
+                    _ => {
+                        write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::InvalidFrame).await;
+                        return;
+                    }
+                };
+                let Ok(expected_sha256): Result<[u8; 32], _> = offer.sha256.as_ref().try_into()
+                else {
+                    write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::InvalidFrame).await;
+                    return;
+                };
+
+                let Some(ctx) = self
+                    .control
+                    .active_room_mesh_context()
+                    .filter(|c| c.epoch == room_epoch)
+                else {
+                    write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Forbidden).await;
+                    return;
+                };
+                let allowed = ctx
+                    .verifier
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .authorize_file(session.peer(), unix_now_secs())
+                    .is_ok();
+                if !allowed {
+                    write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Forbidden).await;
+                    return;
+                }
+
+                // Register the Offered transfer and insert its decision channel while holding
+                // `self.service` so an immediate AcceptFile/DeclineFile/CancelTransfer cannot miss
+                // `pending_offers`. Lock order is strictly `service -> pending_offers` (acyclic).
+                let (decision_tx, decision_rx) = oneshot::channel::<IncomingOfferDecision>();
+                let reg_res = {
+                    let mut svc = self.service.lock().await;
+                    let mut offers = self
+                        .pending_offers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if offers.len() >= MAX_PENDING_INCOMING_OFFERS {
+                        Err(ErrorCode::Busy)
+                    } else {
+                        match svc.backend_mut().register_transfer(
+                            TransferStatus {
+                                transfer_id: 0,
+                                peer_id: Bytes::copy_from_slice(&peer_id.0),
+                                display_name: offer.display_name.clone(),
+                                size: offer.size,
+                                persisted: 0,
+                                bytes_per_sec: 0,
+                                incoming: true,
+                                state: TransferState::Offered as i32,
+                            },
+                            None,
+                            None,
+                        ) {
+                            Ok(id) => {
+                                offers.insert(id, decision_tx);
+                                Ok(id)
+                            }
+                            Err(code) => Err(code),
+                        }
+                    }
+                };
+                let Ok(local_id) = reg_res else {
+                    write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Busy).await;
+                    return;
+                };
+                let _offer_guard = PendingOfferGuard {
+                    offers: self.pending_offers.clone(),
+                    local_id,
+                };
+
+                let decision = tokio::select! {
+                    biased;
+                    res = decision_rx => res.unwrap_or(IncomingOfferDecision::Decline),
+                    _ = session.closed() => IncomingOfferDecision::Decline,
+                    _ = tokio::time::sleep(INCOMING_OFFER_TIMEOUT) => IncomingOfferDecision::Decline,
+                };
+                drop(_offer_guard);
+
+                let (grant, ctrl_rx) = match decision {
+                    IncomingOfferDecision::Accept { grant, ctrl_rx } => (grant, ctrl_rx),
+                    IncomingOfferDecision::Decline => {
+                        write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Forbidden).await;
+                        let mut svc = self.service.lock().await;
+                        svc.backend_mut()
+                            .finish_transfer(local_id, 0, TransferState::Cancelled);
+                        return;
+                    }
+                };
+
+                let Ok(_permit) = self.transfer_sem.clone().try_acquire_owned() else {
+                    write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Busy).await;
+                    let mut svc = self.service.lock().await;
+                    svc.backend_mut()
+                        .finish_transfer(local_id, 0, TransferState::Failed);
+                    return;
+                };
+
+                let route_key = (hdr.transfer_id, hdr.attempt);
+                let data_queue = BoundedStreamQueue::new(usize::from(MAX_LANES).max(8));
+                let route_inserted = {
+                    let mut routes = router.data_routes.lock().unwrap_or_else(|e| e.into_inner());
+                    if let std::collections::hash_map::Entry::Vacant(slot) = routes.entry(route_key)
+                    {
+                        slot.insert(data_queue.clone());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !route_inserted {
+                    write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Busy).await;
+                    let mut svc = self.service.lock().await;
+                    svc.backend_mut()
+                        .finish_transfer(local_id, 0, TransferState::Failed);
+                    return;
+                }
+                let _route_guard = DataRouteGuard {
+                    router: router.clone(),
+                    key: route_key,
+                    queue: data_queue.clone(),
+                };
+
+                let mut prefixed = Vec::with_capacity(18 + 4 + body.len());
+                prefixed.extend_from_slice(&hdr_bytes);
+                prefixed.extend_from_slice(&len_buf);
+                prefixed.extend_from_slice(&body);
+                let coord_rx: Box<dyn AsyncRead + Send + Unpin> =
+                    Box::new(io::Cursor::new(prefixed).chain(rx));
+                let transport = PreopenedSessionTransport {
+                    session: session.clone(),
+                    first_coord: StdMutex::new(Some(join(coord_rx, tx))),
+                    data_queue,
+                };
+
+                let target_name_hash = *blake3::hash(
+                    grant
+                        .path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .as_bytes(),
+                )
+                .as_bytes();
+                let principal = LocalPrincipalBinding {
+                    local_user_id: grant.user_id_hash,
+                    target_dir_id: grant.dir_identity_hash,
+                    target_name_hash,
+                };
+                let task_key = TransferTaskKey {
+                    network_id: ctx.network_id,
+                    sender: peer_id,
+                    receiver: self.control.self_peer_id(),
+                    transfer_id: hdr.transfer_id,
+                };
+                let progress = Arc::new(AtomicU64::new(0));
+                let pump = spawn_progress_pump(
+                    self.service.clone(),
+                    local_id,
+                    offer.size,
+                    progress.clone(),
+                );
+                let receiver = MultistreamReceiver::new(
+                    self.budget.clone(),
+                    MultistreamConfig {
+                        lanes: LanePreference {
+                            requested: DEFAULT_DAEMON_LANES,
+                            require_exact: false,
+                        },
+                        idle_timeout: TRANSFER_IDLE_TIMEOUT,
+                        ..Default::default()
+                    },
+                )
+                .with_progress_counter(progress.clone());
+                let verifier = ctx.verifier.clone();
+                let sess_auth = session.clone();
+                let res = receiver
+                    .receive_attempt(
+                        &transport,
+                        MultistreamTarget {
+                            task_key,
+                            size: offer.size,
+                            sha256: expected_sha256,
+                            principal,
+                            state_dir: self.transfers_state_dir.clone(),
+                            dest_path: grant.path,
+                            lane_pref: LanePreference {
+                                requested: DEFAULT_DAEMON_LANES,
+                                require_exact: false,
+                            },
+                        },
+                        move || {
+                            verifier
+                                .read()
+                                .map_err(|_| ErrorCode::Forbidden)?
+                                .authorize_file(sess_auth.peer(), unix_now_secs())
+                        },
+                        Some(ctrl_rx),
+                        None,
+                    )
+                    .await;
+                pump.abort();
+                let mut svc = self.service.lock().await;
+                match res {
+                    Ok(ReceiveOutcome::Completed(_) | ReceiveOutcome::AlreadyPublished) => {
+                        svc.backend_mut().finish_transfer(
+                            local_id,
+                            offer.size,
+                            TransferState::Complete,
+                        );
+                    }
+                    Err(err) => {
+                        tracing::debug!(local_id, code = ?err, "daemon receive failed");
+                        let cur = progress.load(Ordering::Relaxed).min(offer.size);
+                        svc.backend_mut()
+                            .finish_transfer(local_id, cur, TransferState::Failed);
+                    }
+                }
+            }
+            ParsedIncoming::Ignore => {}
+        }
+    }
+
+    pub async fn run_event_loop(self: Arc<Self>, mut rx: mpsc::Receiver<DaemonTransferEvent>) {
+        while let Some(event) = rx.recv().await {
+            match event {
+                DaemonTransferEvent::AcceptIncoming {
+                    transfer_id,
+                    grant,
+                    ctrl_rx,
+                } => {
+                    let tx = self
+                        .pending_offers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&transfer_id);
+                    if let Some(sender) = tx {
+                        let _ = sender.send(IncomingOfferDecision::Accept { grant, ctrl_rx });
+                    } else {
+                        let mut svc = self.service.lock().await;
+                        svc.backend_mut()
+                            .finish_transfer(transfer_id, 0, TransferState::Failed);
+                    }
+                }
+                DaemonTransferEvent::DeclineIncoming { transfer_id } => {
+                    let tx = self
+                        .pending_offers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&transfer_id);
+                    if let Some(sender) = tx {
+                        let _ = sender.send(IncomingOfferDecision::Decline);
+                    }
+                }
+                DaemonTransferEvent::StartSend {
+                    transfer_id,
+                    peer_id,
+                    grant,
+                    display_name,
+                    size,
+                    ctrl_rx,
+                } => {
+                    let Ok(permit) = self.transfer_sem.clone().try_acquire_owned() else {
+                        let mut svc = self.service.lock().await;
+                        svc.backend_mut()
+                            .finish_transfer(transfer_id, 0, TransferState::Failed);
+                        continue;
+                    };
+                    let coord = self.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        coord
+                            .run_send(transfer_id, peer_id, grant, display_name, size, ctrl_rx)
+                            .await;
+                    });
+                }
+            }
+        }
+    }
+
+    async fn run_send(
+        self: Arc<Self>,
+        local_id: u64,
+        peer_id: PeerId,
+        grant: RedeemedGrant,
+        display_name: String,
+        size: u64,
+        ctrl_rx: mpsc::Receiver<ControlSignal>,
+    ) {
+        let Some(ctx) = self.control.active_room_mesh_context() else {
+            let mut svc = self.service.lock().await;
+            svc.backend_mut()
+                .finish_transfer(local_id, 0, TransferState::Failed);
+            return;
+        };
+        let Some(bound) = self.mesh.session(&peer_id) else {
+            let mut svc = self.service.lock().await;
+            svc.backend_mut()
+                .finish_transfer(local_id, 0, TransferState::Failed);
+            return;
+        };
+        let allowed = ctx
+            .verifier
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .authorize_file(bound.peer(), unix_now_secs())
+            .is_ok();
+        if !allowed {
+            let mut svc = self.service.lock().await;
+            svc.backend_mut()
+                .finish_transfer(local_id, 0, TransferState::Failed);
+            return;
+        }
+        let Ok(wire_transfer_id) = fresh_wire_transfer_id() else {
+            let mut svc = self.service.lock().await;
+            svc.backend_mut()
+                .finish_transfer(local_id, 0, TransferState::Failed);
+            return;
+        };
+
+        let Some(expected_id) = grant.file_identity else {
+            let mut svc = self.service.lock().await;
+            svc.backend_mut()
+                .finish_transfer(local_id, 0, TransferState::Failed);
+            return;
+        };
+        let src_path = grant.path.clone();
+        let hash_res = tokio::task::spawn_blocking(move || -> Result<[u8; 32], ErrorCode> {
+            let link_meta =
+                std::fs::symlink_metadata(&src_path).map_err(|_| ErrorCode::NotFound)?;
+            if !link_meta.file_type().is_file() {
+                return Err(ErrorCode::Forbidden);
+            }
+            let mut file = std::fs::File::open(&src_path).map_err(|_| ErrorCode::NotFound)?;
+            let live_id = file_identity(&file).map_err(|_| ErrorCode::Unspecified)?;
+            if live_id != expected_id {
+                return Err(ErrorCode::Forbidden);
+            }
+            let (actual_len, digest) =
+                sha256_opened_file_and_len(&mut file).map_err(|_| ErrorCode::Unspecified)?;
+            if actual_len != size {
+                return Err(ErrorCode::InvalidLength);
+            }
+            Ok(digest)
+        })
+        .await;
+        let Ok(Ok(sha256)) = hash_res else {
+            let mut svc = self.service.lock().await;
+            svc.backend_mut()
+                .finish_transfer(local_id, 0, TransferState::Failed);
+            return;
+        };
+
+        let activated = {
+            let mut svc = self.service.lock().await;
+            svc.backend_mut().mark_transfer_active_if_offered(local_id)
+        };
+        if !activated {
+            return;
+        }
+
+        let task_key = TransferTaskKey {
+            network_id: ctx.network_id,
+            sender: self.control.self_peer_id(),
+            receiver: peer_id,
+            transfer_id: wire_transfer_id,
+        };
+        let progress = Arc::new(AtomicU64::new(0));
+        let pump = spawn_progress_pump(self.service.clone(), local_id, size, progress.clone());
+        let sender = MultistreamSender::new(
+            self.budget.clone(),
+            MultistreamConfig {
+                lanes: LanePreference {
+                    requested: DEFAULT_DAEMON_LANES,
+                    require_exact: false,
+                },
+                idle_timeout: TRANSFER_IDLE_TIMEOUT,
+                ..Default::default()
+            },
+        )
+        .with_progress_counter(progress.clone())
+        .with_expected_source_identity(expected_id);
+        let verifier = ctx.verifier.clone();
+        let bound_auth = bound.clone();
+        let res = sender
+            .send_attempt(
+                &bound,
+                MultistreamSource {
+                    task_key,
+                    attempt: 1,
+                    offer: Offer {
+                        display_name,
+                        size,
+                        sha256: Bytes::copy_from_slice(&sha256),
+                    },
+                    source_path: grant.path,
+                    allow_receipt_shortcut: false,
+                    lane_pref: LanePreference {
+                        requested: DEFAULT_DAEMON_LANES,
+                        require_exact: false,
+                    },
+                },
+                move || {
+                    verifier
+                        .read()
+                        .map_err(|_| ErrorCode::Forbidden)?
+                        .authorize_file(bound_auth.peer(), unix_now_secs())
+                },
+                Some(ctrl_rx),
+            )
+            .await;
+        pump.abort();
+        let mut svc = self.service.lock().await;
+        match res {
+            Ok(_) => {
+                svc.backend_mut()
+                    .finish_transfer(local_id, size, TransferState::Complete);
+            }
+            Err(err) => {
+                tracing::debug!(local_id, code = ?err, "daemon send failed");
+                let cur = progress.load(Ordering::Relaxed).min(size);
+                svc.backend_mut()
+                    .finish_transfer(local_id, cur, TransferState::Failed);
+            }
+        }
+    }
+}

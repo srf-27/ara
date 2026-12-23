@@ -67,6 +67,10 @@ impl Store {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "idempotent device registration passes explicit auth and replay fields"
+    )]
     pub async fn register_device_idempotent(
         &self,
         peer_id: PeerId,
@@ -299,10 +303,9 @@ impl Store {
         rule: AclRuleDto,
         now: u64,
     ) -> Result<(), ControlError> {
-        Ok(self
-            .set_acl_rule_idempotent(caller, network_id, rule, now, None)
-            .await?
-            .value)
+        self.set_acl_rule_idempotent(caller, network_id, rule, now, None)
+            .await?;
+        Ok(())
     }
 
     pub async fn list_acl_rules(
@@ -775,6 +778,10 @@ impl MemStore {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "idempotent device registration passes explicit auth and replay fields"
+    )]
     pub fn register_device_idempotent(
         &self,
         peer_id: PeerId,
@@ -1415,9 +1422,8 @@ impl MemStore {
         rule: AclRuleDto,
         now: u64,
     ) -> Result<(), ControlError> {
-        Ok(self
-            .set_acl_rule_idempotent(caller, network_id, rule, now, None)?
-            .value)
+        self.set_acl_rule_idempotent(caller, network_id, rule, now, None)?;
+        Ok(())
     }
 
     pub fn list_acl_rules(

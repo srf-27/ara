@@ -57,12 +57,13 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
-fn sign_frame(
+fn sign_frame_acl(
     authority: &DeviceKey,
     network_id: [u8; 16],
     version: u64,
     expires_at: u64,
     members: Vec<(PeerId, [u8; 4])>,
+    allow_files: bool,
 ) -> Vec<u8> {
     let snap = NetworkSnapshot {
         network_id: Bytes::copy_from_slice(&network_id),
@@ -73,11 +74,21 @@ fn sign_frame(
             .map(|(id, ip)| Member {
                 peer_id: Bytes::copy_from_slice(&id.0),
                 virtual_ip: Bytes::copy_from_slice(&ip),
-                allow_files: true,
+                allow_files,
             })
             .collect(),
     };
     authority.sign_snapshot(&snap).unwrap().encode_to_vec()
+}
+
+fn sign_frame(
+    authority: &DeviceKey,
+    network_id: [u8; 16],
+    version: u64,
+    expires_at: u64,
+    members: Vec<(PeerId, [u8; 4])>,
+) -> Vec<u8> {
+    sign_frame_acl(authority, network_id, version, expires_at, members, true)
 }
 
 struct StubState {
@@ -696,6 +707,7 @@ struct MeshStubState {
     tokens: std::collections::HashMap<PeerId, [u8; 16]>,
     candidates: std::collections::HashMap<PeerId, serde_json::Value>,
     allow_revoked_poll: bool,
+    allow_files: bool,
 }
 
 async fn spawn_mesh_stub(
@@ -785,12 +797,13 @@ async fn spawn_mesh_stub(
                                             .enumerate()
                                             .map(|(i, p)| (*p, [100, 64, 0, i as u8 + 1]))
                                             .collect();
-                                        let frame = sign_frame(
+                                        let frame = sign_frame_acl(
                                             g.authority.as_ref().unwrap(),
                                             g.network_id,
                                             g.room_version,
                                             unix_now() + 300,
                                             members,
+                                            g.allow_files,
                                         );
                                         let payload = serde_json::json!({
                                             "network_id": hex::encode(g.network_id),
@@ -833,12 +846,13 @@ async fn spawn_mesh_stub(
                                                 .enumerate()
                                                 .map(|(i, p)| (*p, [100, 64, 0, i as u8 + 1]))
                                                 .collect();
-                                            let frame = sign_frame(
+                                            let frame = sign_frame_acl(
                                                 g.authority.as_ref().unwrap(),
                                                 g.network_id,
                                                 g.room_version,
                                                 unix_now() + 300,
                                                 members,
+                                                g.allow_files,
                                             );
                                             let payload = serde_json::json!({
                                                 "network_id": hex::encode(g.network_id),
@@ -867,12 +881,13 @@ async fn spawn_mesh_stub(
                                                 .enumerate()
                                                 .map(|(i, p)| (*p, [100, 64, 0, i as u8 + 1]))
                                                 .collect();
-                                            let frame = sign_frame(
+                                            let frame = sign_frame_acl(
                                                 g.authority.as_ref().unwrap(),
                                                 g.network_id,
                                                 g.room_version,
                                                 unix_now() + 300,
                                                 members,
+                                                g.allow_files,
                                             );
                                             (200u16, "application/octet-stream", frame)
                                         }
@@ -948,6 +963,7 @@ async fn two_daemons_establish_direct_quic_mesh_and_handle_revocation_and_leave(
         network_id: net_id,
         room_code: "654321".to_owned(),
         allow_revoked_poll: true,
+        allow_files: true,
         ..Default::default()
     }));
     let (addr, stub_task) = spawn_mesh_stub(stub.clone()).await;
@@ -1152,4 +1168,518 @@ async fn two_daemons_establish_direct_quic_mesh_and_handle_revocation_and_leave(
     stub_task.abort();
     let _ = fs::remove_dir_all(dir_a);
     let _ = fs::remove_dir_all(dir_b);
+}
+
+#[tokio::test]
+async fn two_daemons_transfer_decline_and_enforce_acl_over_live_quic_mesh() {
+    use ara_client::{
+        daemon::{PeerMesh, run_control_sync_loop, run_mesh_accept_loop},
+        daemon_transfer::{DaemonTransferCoordinator, TRANSFER_EVENT_QUEUE_CAP},
+        ipc::grants::FileGrantPurpose,
+    };
+    use ara_proto::ipc::{AcceptFile, SendFile, TransferState};
+    use std::time::{Duration, Instant};
+
+    let dir_a = temp_state_dir("xfer-a");
+    let dir_b = temp_state_dir("xfer-b");
+    let files_a = temp_state_dir("xfer-files-a");
+    let files_b = temp_state_dir("xfer-files-b");
+    let authority = DeviceKey::from_seed(&[0x41; 32]);
+    let authority_id = authority.peer_id();
+    let net_id = [0x99; 16];
+    let stub = Arc::new(Mutex::new(MeshStubState {
+        authority: Some(authority),
+        network_id: net_id,
+        room_code: "112233".to_owned(),
+        allow_revoked_poll: true,
+        allow_files: true,
+        ..Default::default()
+    }));
+    let (addr, stub_task) = spawn_mesh_stub(stub.clone()).await;
+    let endpoint = ControlEndpoint::parse(&format!("http://{addr}")).unwrap();
+
+    let bridge_a = Arc::new(
+        ControlBridge::connect(&dir_a, endpoint.clone(), "xfer-node-a", Some(authority_id))
+            .await
+            .unwrap(),
+    );
+    let bridge_b = Arc::new(
+        ControlBridge::connect(&dir_b, endpoint, "xfer-node-b", Some(authority_id))
+            .await
+            .unwrap(),
+    );
+    let peer_a = bridge_a.self_peer_id();
+    let peer_b = bridge_b.self_peer_id();
+
+    let (svc_a, principal_a) = open_daemon_service(&dir_a).unwrap();
+    let (svc_b, principal_b) = open_daemon_service(&dir_b).unwrap();
+    let mesh_a = PeerMesh::bind_for_control(&bridge_a).unwrap();
+    let mesh_b = PeerMesh::bind_for_control(&bridge_b).unwrap();
+
+    let (tx_a, rx_a) = tokio::sync::mpsc::channel(TRANSFER_EVENT_QUEUE_CAP);
+    let (tx_b, rx_b) = tokio::sync::mpsc::channel(TRANSFER_EVENT_QUEUE_CAP);
+    svc_a
+        .lock()
+        .await
+        .backend_mut()
+        .attach_transfer_events(tx_a);
+    svc_b
+        .lock()
+        .await
+        .backend_mut()
+        .attach_transfer_events(tx_b);
+
+    let coord_a = DaemonTransferCoordinator::new(
+        svc_a.clone(),
+        bridge_a.clone(),
+        mesh_a.clone(),
+        dir_a.join("transfers"),
+    );
+    let coord_b = DaemonTransferCoordinator::new(
+        svc_b.clone(),
+        bridge_b.clone(),
+        mesh_b.clone(),
+        dir_b.join("transfers"),
+    );
+    coord_a.attach_to_mesh();
+    coord_b.attach_to_mesh();
+
+    let sess_a = SessionId([0xa1; 16]);
+    let sess_b = SessionId([0xb2; 16]);
+    let (mut ipc_a, srv_a) = tokio::io::duplex(64 * 1024);
+    let (mut ipc_b, srv_b) = tokio::io::duplex(64 * 1024);
+
+    let (svc_a_ipc, bridge_a_ipc) = (svc_a.clone(), bridge_a.clone());
+    let (svc_b_ipc, bridge_b_ipc) = (svc_b.clone(), bridge_b.clone());
+    let tasks = vec![
+        tokio::spawn(run_mesh_accept_loop(mesh_a.clone(), bridge_a.clone())),
+        tokio::spawn(run_mesh_accept_loop(mesh_b.clone(), bridge_b.clone())),
+        tokio::spawn(run_control_sync_loop(
+            svc_a.clone(),
+            bridge_a.clone(),
+            mesh_a.clone(),
+        )),
+        tokio::spawn(run_control_sync_loop(
+            svc_b.clone(),
+            bridge_b.clone(),
+            mesh_b.clone(),
+        )),
+        tokio::spawn(coord_a.clone().run_event_loop(rx_a)),
+        tokio::spawn(coord_b.clone().run_event_loop(rx_b)),
+        tokio::spawn(async move {
+            let _ = serve_daemon_connection(srv_a, svc_a_ipc, principal_a, sess_a, 1, bridge_a_ipc)
+                .await;
+        }),
+        tokio::spawn(async move {
+            let _ = serve_daemon_connection(srv_b, svc_b_ipc, principal_b, sess_b, 1, bridge_b_ipc)
+                .await;
+        }),
+    ];
+
+    // Establish room & live Direct QUIC mesh.
+    let req_ca = encode_c7_request(1, Command::CreateRoom("Transfer Room".to_owned())).unwrap();
+    write_c7_frame(&mut ipc_a, &req_ca, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_response(&mut ipc_a).await.unwrap(),
+        (1, Body::RoomCode("112233".to_owned()))
+    );
+    let req_jb = encode_c7_request(1, Command::JoinRoom("112233".to_owned())).unwrap();
+    write_c7_frame(&mut ipc_b, &req_jb, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_response(&mut ipc_b).await.unwrap(),
+        (1, Body::Success(()))
+    );
+
+    let mesh_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < mesh_deadline {
+        if mesh_a.session(&peer_b).is_some() && mesh_b.session(&peer_a).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(mesh_a.session(&peer_b).is_some() && mesh_b.session(&peer_a).is_some());
+
+    // 1. Live 2.5 MiB transfer over Direct QUIC mesh with SHA-256 verification.
+    let payload: Vec<u8> = (0..(2 * 1024 * 1024 + 512 * 1024 + 37))
+        .map(|i| ((i * 31) ^ (i >> 7)) as u8)
+        .collect();
+    let src_1 = files_a.join("sample-2_5m.bin");
+    let dst_1 = files_b.join("recv-2_5m.bin");
+    fs::write(&src_1, &payload).unwrap();
+
+    let grant_send_1 = svc_a
+        .lock()
+        .await
+        .grants_mut()
+        .issue(
+            principal_a,
+            sess_a,
+            FileGrantPurpose::SendSource,
+            src_1.clone(),
+            Duration::from_secs(30),
+            Instant::now(),
+        )
+        .unwrap();
+    let req_send_1 = encode_c7_request(
+        2,
+        Command::SendFile(SendFile {
+            peer_id: Bytes::copy_from_slice(&peer_b.0),
+            source_grant: Bytes::copy_from_slice(&grant_send_1.token),
+        }),
+    )
+    .unwrap();
+    write_c7_frame(&mut ipc_a, &req_send_1, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (id_s1, Body::TransferId(sender_tid_1)) = read_c7_response(&mut ipc_a).await.unwrap()
+    else {
+        panic!("expected TransferId for SendFile 1");
+    };
+    assert_eq!(id_s1, 2);
+
+    let offer_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let recv_tid_1 = loop {
+        let snap = svc_b.lock().await.backend_mut().snapshot();
+        if let Some(t) = snap.transfers.iter().find(|t| {
+            t.incoming
+                && t.display_name == "sample-2_5m.bin"
+                && t.state == TransferState::Offered as i32
+        }) {
+            break t.transfer_id;
+        }
+        assert!(
+            tokio::time::Instant::now() < offer_deadline,
+            "receiver did not observe incoming offer 1"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+
+    let grant_recv_1 = svc_b
+        .lock()
+        .await
+        .grants_mut()
+        .issue(
+            principal_b,
+            sess_b,
+            FileGrantPurpose::ReceiveDestination,
+            dst_1.clone(),
+            Duration::from_secs(30),
+            Instant::now(),
+        )
+        .unwrap();
+    let req_acc_1 = encode_c7_request(
+        2,
+        Command::AcceptFile(AcceptFile {
+            transfer_id: recv_tid_1,
+            destination_grant: Bytes::copy_from_slice(&grant_recv_1.token),
+        }),
+    )
+    .unwrap();
+    write_c7_frame(&mut ipc_b, &req_acc_1, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_response(&mut ipc_b).await.unwrap(),
+        (2, Body::Success(()))
+    );
+
+    let xfer_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let sa = svc_a.lock().await.backend_mut().snapshot();
+        let sb = svc_b.lock().await.backend_mut().snapshot();
+        let ta = sa
+            .transfers
+            .iter()
+            .find(|t| t.transfer_id == sender_tid_1)
+            .unwrap();
+        let tb = sb
+            .transfers
+            .iter()
+            .find(|t| t.transfer_id == recv_tid_1)
+            .unwrap();
+        if ta.state == TransferState::Complete as i32 && tb.state == TransferState::Complete as i32
+        {
+            assert_eq!(ta.persisted, payload.len() as u64);
+            assert_eq!(tb.persisted, payload.len() as u64);
+            break;
+        }
+        assert!(
+            ta.state != TransferState::Failed as i32 && tb.state != TransferState::Failed as i32,
+            "transfer failed unexpectedly: A={ta:?} B={tb:?}"
+        );
+        assert!(
+            tokio::time::Instant::now() < xfer_deadline,
+            "transfer did not complete in time: A={ta:?} B={tb:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(fs::read(&dst_1).unwrap(), payload);
+
+    // 2. Receiver DeclineFile flow cancels cleanly without accepting any destination grant.
+    let small_payload = vec![0x5a_u8; 64 * 1024];
+    let src_2 = files_a.join("declined.bin");
+    fs::write(&src_2, &small_payload).unwrap();
+    let grant_send_2 = svc_a
+        .lock()
+        .await
+        .grants_mut()
+        .issue(
+            principal_a,
+            sess_a,
+            FileGrantPurpose::SendSource,
+            src_2,
+            Duration::from_secs(30),
+            Instant::now(),
+        )
+        .unwrap();
+    let req_send_2 = encode_c7_request(
+        3,
+        Command::SendFile(SendFile {
+            peer_id: Bytes::copy_from_slice(&peer_b.0),
+            source_grant: Bytes::copy_from_slice(&grant_send_2.token),
+        }),
+    )
+    .unwrap();
+    write_c7_frame(&mut ipc_a, &req_send_2, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (id_s2, Body::TransferId(sender_tid_2)) = read_c7_response(&mut ipc_a).await.unwrap()
+    else {
+        panic!("expected TransferId for SendFile 2");
+    };
+    assert_eq!(id_s2, 3);
+
+    let decline_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let recv_tid_2 = loop {
+        let snap = svc_b.lock().await.backend_mut().snapshot();
+        if let Some(t) = snap.transfers.iter().find(|t| {
+            t.incoming
+                && t.display_name == "declined.bin"
+                && t.state == TransferState::Offered as i32
+        }) {
+            break t.transfer_id;
+        }
+        assert!(tokio::time::Instant::now() < decline_deadline);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let req_dec = encode_c7_request(3, Command::DeclineFile(recv_tid_2)).unwrap();
+    write_c7_frame(&mut ipc_b, &req_dec, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_response(&mut ipc_b).await.unwrap(),
+        (3, Body::Success(()))
+    );
+    let dec_done = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        let sa = svc_a.lock().await.backend_mut().snapshot();
+        let sb = svc_b.lock().await.backend_mut().snapshot();
+        let ta = sa
+            .transfers
+            .iter()
+            .find(|t| t.transfer_id == sender_tid_2)
+            .unwrap();
+        let tb = sb
+            .transfers
+            .iter()
+            .find(|t| t.transfer_id == recv_tid_2)
+            .unwrap();
+        if matches!(
+            TransferState::try_from(ta.state),
+            Ok(TransferState::Cancelled | TransferState::Failed)
+        ) && tb.state == TransferState::Cancelled as i32
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < dec_done,
+            "decline did not settle: A={ta:?} B={tb:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 2b. Receiver CancelTransfer on an incoming Offered transfer emits DeclineIncoming and settles.
+    let src_2b = files_a.join("cancelled-offer.bin");
+    fs::write(&src_2b, &small_payload).unwrap();
+    let grant_send_2b = svc_a
+        .lock()
+        .await
+        .grants_mut()
+        .issue(
+            principal_a,
+            sess_a,
+            FileGrantPurpose::SendSource,
+            src_2b,
+            Duration::from_secs(30),
+            Instant::now(),
+        )
+        .unwrap();
+    let req_send_2b = encode_c7_request(
+        4,
+        Command::SendFile(SendFile {
+            peer_id: Bytes::copy_from_slice(&peer_b.0),
+            source_grant: Bytes::copy_from_slice(&grant_send_2b.token),
+        }),
+    )
+    .unwrap();
+    write_c7_frame(&mut ipc_a, &req_send_2b, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (id_s2b, Body::TransferId(sender_tid_2b)) = read_c7_response(&mut ipc_a).await.unwrap()
+    else {
+        panic!("expected TransferId for SendFile 2b");
+    };
+    assert_eq!(id_s2b, 4);
+
+    let cancel_offer_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let recv_tid_2b = loop {
+        let snap = svc_b.lock().await.backend_mut().snapshot();
+        if let Some(t) = snap.transfers.iter().find(|t| {
+            t.incoming
+                && t.display_name == "cancelled-offer.bin"
+                && t.state == TransferState::Offered as i32
+        }) {
+            break t.transfer_id;
+        }
+        assert!(tokio::time::Instant::now() < cancel_offer_deadline);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let req_cancel = encode_c7_request(4, Command::CancelTransfer(recv_tid_2b)).unwrap();
+    write_c7_frame(&mut ipc_b, &req_cancel, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_response(&mut ipc_b).await.unwrap(),
+        (4, Body::Success(()))
+    );
+    let cancel_done = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        let sa = svc_a.lock().await.backend_mut().snapshot();
+        let sb = svc_b.lock().await.backend_mut().snapshot();
+        let ta = sa
+            .transfers
+            .iter()
+            .find(|t| t.transfer_id == sender_tid_2b)
+            .unwrap();
+        let tb = sb
+            .transfers
+            .iter()
+            .find(|t| t.transfer_id == recv_tid_2b)
+            .unwrap();
+        if matches!(
+            TransferState::try_from(ta.state),
+            Ok(TransferState::Cancelled | TransferState::Failed)
+        ) && tb.state == TransferState::Cancelled as i32
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < cancel_done,
+            "cancel on incoming offer did not settle: A={ta:?} B={tb:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 3. Live ACL revocation (allow_files = false) blocks new transfer fail-closed.
+    {
+        let mut g = stub.lock().unwrap();
+        g.allow_files = false;
+        g.room_version = g.room_version.saturating_add(1);
+    }
+    let acl_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < acl_deadline {
+        let a_ok = bridge_a.active_room_mesh_context().is_some_and(|c| {
+            let s = mesh_a.session(&peer_b).unwrap();
+            c.verifier
+                .read()
+                .unwrap()
+                .authorize_file(s.peer(), unix_now())
+                .is_err()
+        });
+        let b_ok = bridge_b.active_room_mesh_context().is_some_and(|c| {
+            let s = mesh_b.session(&peer_a).unwrap();
+            c.verifier
+                .read()
+                .unwrap()
+                .authorize_file(s.peer(), unix_now())
+                .is_err()
+        });
+        if a_ok && b_ok {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let src_3 = files_a.join("blocked-acl.bin");
+    fs::write(&src_3, &small_payload).unwrap();
+    let grant_send_3 = svc_a
+        .lock()
+        .await
+        .grants_mut()
+        .issue(
+            principal_a,
+            sess_a,
+            FileGrantPurpose::SendSource,
+            src_3,
+            Duration::from_secs(30),
+            Instant::now(),
+        )
+        .unwrap();
+    let req_send_3 = encode_c7_request(
+        5,
+        Command::SendFile(SendFile {
+            peer_id: Bytes::copy_from_slice(&peer_b.0),
+            source_grant: Bytes::copy_from_slice(&grant_send_3.token),
+        }),
+    )
+    .unwrap();
+    write_c7_frame(&mut ipc_a, &req_send_3, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (id_s3, Body::TransferId(sender_tid_3)) = read_c7_response(&mut ipc_a).await.unwrap()
+    else {
+        panic!("expected TransferId for SendFile 3");
+    };
+    assert_eq!(id_s3, 5);
+    let acl_fail_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let sa = svc_a.lock().await.backend_mut().snapshot();
+        let ta = sa
+            .transfers
+            .iter()
+            .find(|t| t.transfer_id == sender_tid_3)
+            .unwrap();
+        if ta.state == TransferState::Failed as i32 {
+            assert_eq!(ta.persisted, 0);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < acl_fail_deadline,
+            "ACL-revoked send must fail closed: {ta:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let sb_final = svc_b.lock().await.backend_mut().snapshot();
+    assert!(
+        !sb_final
+            .transfers
+            .iter()
+            .any(|t| t.display_name == "blocked-acl.bin")
+    );
+
+    drop(ipc_a);
+    drop(ipc_b);
+    for t in tasks {
+        t.abort();
+    }
+    mesh_a.shutdown();
+    mesh_b.shutdown();
+    stub_task.abort();
+    let _ = fs::remove_dir_all(dir_a);
+    let _ = fs::remove_dir_all(dir_b);
+    let _ = fs::remove_dir_all(files_a);
+    let _ = fs::remove_dir_all(files_b);
 }

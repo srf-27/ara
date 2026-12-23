@@ -26,6 +26,7 @@ use tokio::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransportStatsSnapshot {
     pub rtt: Duration,
+    pub sent_packets: u64,
     pub udp_tx_datagrams: u64,
     pub udp_tx_bytes: u64,
     pub udp_rx_datagrams: u64,

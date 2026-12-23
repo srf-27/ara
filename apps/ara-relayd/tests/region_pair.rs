@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{IpAddr, SocketAddr, TcpStream, UdpSocket},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -45,12 +45,7 @@ fn temp_key_file(tag: &str, key: &[u8; 32]) -> PathBuf {
     path
 }
 
-fn spawn_region(
-    key_path: &PathBuf,
-    bind: &str,
-    region: &str,
-    peer_regions: &[String],
-) -> RelayProc {
+fn spawn_region(key_path: &Path, bind: &str, region: &str, peer_regions: &[String]) -> RelayProc {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ara-relayd"));
     cmd.args([
         "--dynamic",

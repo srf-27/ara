@@ -257,6 +257,10 @@ impl PgStore {
         tx.commit().await.map_err(db_err)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "idempotent device registration passes explicit auth and replay fields"
+    )]
     pub async fn register_device_idempotent(
         &self,
         peer_id: PeerId,
@@ -1048,10 +1052,9 @@ impl PgStore {
         rule: AclRuleDto,
         now: u64,
     ) -> Result<(), ControlError> {
-        Ok(self
-            .set_acl_rule_idempotent(caller, network_id, rule, now, None)
-            .await?
-            .value)
+        self.set_acl_rule_idempotent(caller, network_id, rule, now, None)
+            .await?;
+        Ok(())
     }
 
     pub async fn list_acl_rules(

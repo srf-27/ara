@@ -294,12 +294,12 @@ async fn run_send(args: FileSendArgs) -> io::Result<()> {
     let stats = match send_res {
         Ok(stats) => {
             bound.close(ErrorCode::NotFound);
-            tokio::task::yield_now().await;
+            let _ = tokio::time::timeout(Duration::from_millis(100), ep.wait_idle()).await;
             stats
         }
         Err(err) => {
             bound.close(err);
-            tokio::task::yield_now().await;
+            let _ = tokio::time::timeout(Duration::from_millis(100), ep.wait_idle()).await;
             return Err(map_proto_err(err));
         }
     };
