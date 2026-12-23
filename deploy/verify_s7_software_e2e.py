@@ -611,6 +611,8 @@ def decode_c7_v1_response(frame: bytes) -> tuple[int, str, object]:
             body_kind, body_val = "room_code", bytes(val).decode("utf-8")
         elif tag == 8 and wt == 0:
             body_kind, body_val = "transfer_id", int(val)
+        elif tag == 9 and wt == 2:
+            body_kind, body_val = "diagnostics_grant", bytes(val)
         elif tag == 6 and wt == 2:
             room_name: str | None = None
             peers: list[tuple[str, int, int]] = []
@@ -868,7 +870,7 @@ def verify_two_daemons_with_control(
         _, r_kind, r_val = cli_a.call_v2(rel_rid, encode_issue_grant(1, "relative/file.bin"))
         assert r_kind == "error" and r_val == 3, (r_kind, r_val)
 
-        # Platform-specific negative check: symlink rejected on POSIX, existing dest rejected on Windows.
+        # Negative checks: symlink source rejected on POSIX; existing destination rejected on both OSes.
         symlink_rejected = False
         existing_dest_rejected = False
         if os.name == "posix":

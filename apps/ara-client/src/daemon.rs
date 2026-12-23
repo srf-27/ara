@@ -563,7 +563,7 @@ impl C7Backend for DaemonBackend {
             return Err(ErrorCode::Busy);
         }
         if let Some(tx) = &self.transfer_tx
-            && tx.capacity() == 0
+            && (tx.is_closed() || tx.capacity() == 0)
         {
             return Err(ErrorCode::Busy);
         }
@@ -580,7 +580,7 @@ impl C7Backend for DaemonBackend {
             return Err(ErrorCode::InvalidFrame);
         }
         if let Some(tx) = &self.transfer_tx
-            && tx.capacity() == 0
+            && (tx.is_closed() || tx.capacity() == 0)
         {
             return Err(ErrorCode::Busy);
         }
@@ -2079,5 +2079,45 @@ mod tests {
         let entry = backend.transfers.get(&tid).unwrap();
         assert!(entry.grant.is_none());
         assert_eq!(entry.status.state, TransferState::Cancelled as i32);
+    }
+
+    #[test]
+    fn can_send_and_accept_reject_closed_coordinator_channel() {
+        let (mut backend, rx) = test_backend();
+        let peer_id = [8u8; 32];
+        backend
+            .upsert_peer(
+                PeerId(peer_id),
+                PeerStatus {
+                    peer_id: Bytes::copy_from_slice(&peer_id),
+                    path_id: 1,
+                    path: PathKind::Direct as i32,
+                    rtt_ms: 1,
+                    jitter_ms: 0,
+                    loss_ppm: 0,
+                },
+            )
+            .unwrap();
+        let tid = backend
+            .register_transfer(
+                TransferStatus {
+                    transfer_id: 0,
+                    peer_id: Bytes::copy_from_slice(&peer_id),
+                    display_name: "incoming.bin".to_owned(),
+                    size: 16,
+                    persisted: 0,
+                    bytes_per_sec: 0,
+                    incoming: true,
+                    state: TransferState::Offered as i32,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(backend.can_send_file(peer_id), Ok(()));
+        assert_eq!(backend.can_accept_file(tid), Ok(()));
+        drop(rx);
+        assert_eq!(backend.can_send_file(peer_id), Err(ErrorCode::Busy));
+        assert_eq!(backend.can_accept_file(tid), Err(ErrorCode::Busy));
     }
 }

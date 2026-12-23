@@ -115,6 +115,10 @@ impl SnapshotVerifier {
         PeerId(self.authority.to_bytes())
     }
 
+    pub fn highest_version(&self) -> u64 {
+        self.highest_version
+    }
+
     pub fn current(&self, now: u64) -> Result<&NetworkSnapshot, ErrorCode> {
         let snapshot = self.current.as_ref().ok_or(ErrorCode::Forbidden)?;
         if snapshot.expires_at_unix_secs <= now {

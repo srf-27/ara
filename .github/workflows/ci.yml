@@ -100,6 +100,9 @@ jobs:
       - name: Run S8 software loopback concurrency stress verifier
         run: python3 deploy/verify_s8_software_stress.py --release-dir target/x86_64-unknown-linux-gnu/debug
 
+      - name: Run S7-2 fault injection and S8-1 security/interop verifier
+        run: python3 deploy/verify_s7_2_s8_1_fault_security.py --release-dir target/x86_64-unknown-linux-gnu/debug
+
       - name: Verify weak-network harness dry-run
         run: python3 bench/harness/run_matrix.py --dry-run --out-dir "${RUNNER_TEMP}/ara-bench-dryrun"
 
@@ -194,6 +197,10 @@ jobs:
       - name: Run S8 software loopback concurrency stress verifier (Windows)
         shell: pwsh
         run: python deploy/verify_s8_software_stress.py --release-dir target/debug
+
+      - name: Run S7-2 fault injection and S8-1 security/interop verifier (Windows)
+        shell: pwsh
+        run: python deploy/verify_s7_2_s8_1_fault_security.py --release-dir target/debug
 
       - name: Verify weak-network harness dry-run (Windows)
         shell: pwsh
