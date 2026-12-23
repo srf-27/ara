@@ -9,7 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $log = 'docs/benchmarks/raw/s2-2-loss.log'
 New-Item -ItemType Directory -Path (Split-Path $log) -Force | Out-Null
-$env:CARGO_TARGET_DIR = 'target/codex'
+$env:CARGO_TARGET_DIR = 'target'
 if ($ConfirmLoss) {
     $cold, $warm, $seeds, $losses = 10, 15, (36053030,36053031), (15,25)
 } else {

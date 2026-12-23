@@ -17,7 +17,7 @@ Linux 夹具区分[内核 TCP/TUN 与软件丢包](../../docs/benchmarks/reports
 从工作区根目录运行，使用 Rust 1.95.0。长测使用 release，计时期间单独运行一组实验。保留整个输出以便复核。
 
 ```powershell
-$env:CARGO_TARGET_DIR='target/codex'
+$env:CARGO_TARGET_DIR='target'
 New-Item -ItemType Directory -Force docs/benchmarks/raw | Out-Null
 cargo +1.95.0 test --locked -p ara-proxy -p ara-transport
 ./bench/proxy/measure.ps1 -Seconds 1800

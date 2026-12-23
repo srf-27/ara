@@ -4,7 +4,7 @@ Run from the repository root, without elevated network permissions. All sockets 
 `127.0.0.1:0`; nothing changes a host route, interface, firewall, or VPN.
 
 ```powershell
-$env:CARGO_TARGET_DIR = 'target/codex'
+$env:CARGO_TARGET_DIR = 'target'
 cargo +1.95.0 test --locked -p ara-transport -p ara-core
 cargo +1.95.0 test --locked --release -p ara-core --test s2_1 gate2_1000 -- --ignored --exact --nocapture
 ```
@@ -66,7 +66,7 @@ Run the hardened 1,000-switch automatic detection matrix (`500` hot + `500` cold
 output independently:
 
 ```powershell
-$env:CARGO_TARGET_DIR = 'target/codex'
+$env:CARGO_TARGET_DIR = 'target'
 $env:ARA_S2_1_JSONL = 'D:\repo-REPO\ara\docs\benchmarks\raw\s2-1-auto\events-win-final.jsonl'
 cargo +1.95.0 test --locked --release -p ara-core --test s2_1 auto::gate2_s2_1_auto_1000 -- --ignored --exact --nocapture
 python -B bench/transport/evaluate_s2_1.py docs/benchmarks/raw/s2-1-auto/events-win-final.jsonl

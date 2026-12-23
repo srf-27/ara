@@ -8,7 +8,7 @@ test "$$" -eq 1 || test "$#" -eq 2
 test "$#" -eq 1 || { test "$#" -eq 2 && test "$1" = --inner; }
 worker=$1
 if test "$#" -eq 2; then worker=$2; fi
-printf '%s\n' "$worker" | grep -Eq '^target/codex/native-linux/(debug|release)/deps/prearranged_process-[0-9a-f]{16}$'
+printf '%s\n' "$worker" | grep -Eq '^target/native-linux/(debug|release)/deps/prearranged_process-[0-9a-f]{16}$'
 canonical="$(pwd -P)/$worker"
 test -f "$canonical"; test -x "$canonical"
 # Equality against the expected absolute path rejects symlink escapes and aliases

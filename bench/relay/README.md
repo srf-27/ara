@@ -5,7 +5,7 @@
 单独复跑切换诊断：`sudo unshare --net --mount -- python3 -B bench/mixed/netns.py <s2_3a_mixed测试二进制> switch <s2_3a测试二进制>`。固定 1 Mbps 设备预算，要求实际认证中继；JSON 记录两路唯一收发、旧路关闭与新路首包，以及双端独立 QUIC 连接校验。不计入 S2-3B 正式门禁。
 
 ```powershell
-$env:CARGO_TARGET_DIR = "target/codex"
+$env:CARGO_TARGET_DIR = "target"
 $log = "docs/benchmarks/raw/s2-3a.log"
 New-Item -ItemType Directory -Force docs/benchmarks/raw | Out-Null
 cargo +1.95.0 test --locked -p ara-relay -p ara-core *>> $log

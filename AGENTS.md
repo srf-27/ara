@@ -8,7 +8,7 @@
 ## Ara
 
 - [设计](docs/architecture/design.md) 定义目标，[契约](docs/contracts/) 定义边界，[验收](docs/architecture/acceptance.md) 定义放行条件。只在清单更新阶段状态，数据放 [报告](docs/benchmarks/reports/)。
-- Rust 1.95.0，构建和测试用 `--locked`，只格式化相关包。共享树用 `target/codex` 或 `target/antigravity`，Linux 原生加 `/native-linux`。
+- Rust 1.95.0，构建和测试用 `--locked`，只格式化相关包。共享树默认直接用 `target/`，Linux 原生加 `/native-linux`。
 - 先查工作区和锁文件。协议、密码、解析、定时和限流用成熟库。禁用 `quinn-udp 0.6`、`aws-lc-rs`、`iroh`，`netstack-smoltcp` 仅作对照。
 - 队列、任务、字节均有上限。禁止跨 `.await` 持锁、逐包起任务。长度按实际编码计。
 - 分开记录实现、实测与签收。写清环境和层级，保留全部失败。夹具、模拟和云主机不能代替指定硬件。正式条件变更须用户授权或已批准设计，禁止事后改口径。
