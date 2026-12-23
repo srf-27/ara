@@ -24,15 +24,47 @@ use ara_platform::{
     recovery::RouteOwner,
 };
 use ara_proto::{
-    ErrorCode, PeerId,
+    ErrorCode, PeerId, VERSION,
     ipc::{
-        Body, Command, MAX_REQUEST_LEN, Mode, PathKind, PeerStatus, Policy, TransferState,
-        TransferStatus,
-        v2::{BodyV2, CommandV2, OpState, RequestRange, SetPolicyCas},
+        Body, Command, Envelope, MAX_REQUEST_LEN, MAX_RESPONSE_LEN, Mode, PathKind, PeerStatus,
+        Policy, Snapshot, TransferState, TransferStatus,
+        v2::{
+            BodyV2, CommandV2, EnvelopeV2, OpState, RequestRange, SetPolicyCas, VERSION_V2,
+            peek_version,
+        },
     },
 };
 use ara_transfer::multistream::{ControlSignal, MultistreamHandle};
 use bytes::Bytes;
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+async fn read_v2_keeping_telemetry<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    sub_id: u64,
+    deferred_snap: &mut Option<Snapshot>,
+) -> (u64, BodyV2) {
+    loop {
+        let size = reader.read_u32().await.unwrap() as usize;
+        assert!((1..=MAX_RESPONSE_LEN).contains(&size));
+        let mut frame = vec![0u8; size];
+        reader.read_exact(&mut frame).await.unwrap();
+        let ver = peek_version(&frame).unwrap();
+        if ver == u32::from(VERSION) {
+            let (id, body) = Envelope::decode_response(&frame).unwrap();
+            assert_eq!(id, sub_id, "unexpected v1 frame on multiplexed UI stream");
+            let Body::Snapshot(snap) = body else {
+                panic!("expected telemetry Snapshot push, got {body:?}");
+            };
+            assert!(
+                deferred_snap.replace(snap).is_none(),
+                "expected at most one unacked telemetry push"
+            );
+            continue;
+        }
+        assert_eq!(ver, VERSION_V2);
+        return EnvelopeV2::decode_response(&frame).unwrap();
+    }
+}
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -297,6 +329,8 @@ async fn concurrent_os_authenticated_ipc_multiplexes_v1_v2_and_rejects_stale_cas
     assert_eq!(st1.effective, Some(pol_low.clone()));
 
     // 4. UI attempts stale CAS with expected_revision=1 -> Rollback (no silent overwrite!).
+    // A loaded runner may deliver a coalesced v1 telemetry push ahead of the v2 reply.
+    let mut deferred_snap: Option<Snapshot> = None;
     let pol_tp = Policy {
         mode: Mode::Throughput as i32,
         ..default_policy()
@@ -313,7 +347,7 @@ async fn concurrent_os_authenticated_ipc_multiplexes_v1_v2_and_rejects_stale_cas
         .await
         .unwrap();
     assert_eq!(
-        read_c7_v2_response(&mut ui).await.unwrap(),
+        read_v2_keeping_telemetry(&mut ui, 101, &mut deferred_snap).await,
         (102, BodyV2::Error(ErrorCode::Rollback as i32))
     );
 
@@ -351,7 +385,7 @@ async fn concurrent_os_authenticated_ipc_multiplexes_v1_v2_and_rejects_stale_cas
     write_c7_frame(&mut ui, &query, MAX_REQUEST_LEN)
         .await
         .unwrap();
-    let (qid, qbody) = read_c7_v2_response(&mut ui).await.unwrap();
+    let (qid, qbody) = read_v2_keeping_telemetry(&mut ui, 101, &mut deferred_snap).await;
     assert_eq!(qid, 103);
     let BodyV2::OperationStatus(op) = qbody else {
         panic!("expected OperationStatus");
@@ -398,14 +432,19 @@ async fn concurrent_os_authenticated_ipc_multiplexes_v1_v2_and_rejects_stale_cas
     // (acknowledge any earlier pre-room snapshot if a loaded host fired a tick mid-test).
     let mut ack_id = 150u64;
     let snap = loop {
-        let (push_id, push_body) =
-            tokio::time::timeout(Duration::from_secs(3), read_c7_response(&mut ui))
-                .await
-                .unwrap()
-                .unwrap();
-        assert_eq!(push_id, 101);
-        let Body::Snapshot(snap) = push_body else {
-            panic!("expected telemetry snapshot push");
+        let snap = if let Some(saved) = deferred_snap.take() {
+            saved
+        } else {
+            let (push_id, push_body) =
+                tokio::time::timeout(Duration::from_secs(3), read_c7_response(&mut ui))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(push_id, 101);
+            let Body::Snapshot(snap) = push_body else {
+                panic!("expected telemetry snapshot push");
+            };
+            snap
         };
         if snap.room_name.as_deref() == Some("Live Room") {
             break snap;
@@ -426,7 +465,7 @@ async fn concurrent_os_authenticated_ipc_multiplexes_v1_v2_and_rejects_stale_cas
     drop(ui);
     accept_task.await.unwrap();
     // Wait for spawned IPC handler tasks to finish dropping their cloned Arc before reopening lock files.
-    let drop_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let drop_deadline = std::time::Instant::now() + Duration::from_secs(4);
     while std::sync::Arc::strong_count(&service) > 1 {
         assert!(
             std::time::Instant::now() < drop_deadline,
