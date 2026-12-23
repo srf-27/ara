@@ -106,6 +106,15 @@ pub struct DaemonBackend {
 
 impl DaemonBackend {
     pub fn new(principal: [u8; 32], state_dir: PathBuf, initial_policy: Policy) -> Self {
+        Self::new_with_policies(principal, state_dir, initial_policy.clone(), initial_policy)
+    }
+
+    pub fn new_with_policies(
+        principal: [u8; 32],
+        state_dir: PathBuf,
+        preferred_policy: Policy,
+        effective_policy: Policy,
+    ) -> Self {
         let diagnostics_dir = state_dir.join("diagnostics");
         let journal_path = state_dir.join("platform").join("intent.journal");
         Self {
@@ -116,8 +125,8 @@ impl DaemonBackend {
             sequence: 1,
             room_name: None,
             room_code: None,
-            preferred_policy: initial_policy.clone(),
-            effective_policy: initial_policy,
+            preferred_policy,
+            effective_policy,
             peers: BTreeMap::new(),
             transfers: BTreeMap::new(),
             next_transfer_id: 1,
@@ -491,15 +500,26 @@ pub fn open_daemon_service(state_dir: &Path) -> Result<(SharedDaemonService, [u8
     let range_allocator = RequestRangeAllocator::open(state_dir.to_path_buf())?;
     let writes = WriteDedupeTable::open(state_dir.to_path_buf(), MAX_WRITE_ENTRIES)?;
     let grants = FileGrantStore::default();
-    let initial = default_policy();
-    let backend = DaemonBackend::new(principal, state_dir.to_path_buf(), initial.clone());
+    let (preferred, effective) = policy_store
+        .persisted_policies()
+        .map(|(p, e)| (p.clone(), e.clone()))
+        .unwrap_or_else(|| {
+            let d = default_policy();
+            (d.clone(), d)
+        });
+    let backend = DaemonBackend::new_with_policies(
+        principal,
+        state_dir.to_path_buf(),
+        preferred.clone(),
+        effective,
+    );
     let service = C7Service::with_stores(
         ServiceCapabilities::full(),
         policy_store,
         range_allocator,
         writes,
         grants,
-        initial,
+        preferred,
         backend,
     );
     Ok((Arc::new(Mutex::new(service)), principal))

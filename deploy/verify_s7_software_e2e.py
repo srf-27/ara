@@ -14,18 +14,28 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import queue
 import secrets
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
+
+PEER_A_HEX = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+PEER_B_HEX = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+CTRL_REQ_DOMAIN = b"Ara-Relay-Ctrl-Req-v1\0"
+CTRL_RESP_DOMAIN = b"Ara-Relay-Ctrl-Resp-v1\0"
+UDP_CTRL_MAGIC = b"ARACTRL1"
+TICKET_DOMAIN = b"Ara-Tcp-Bridge-Ticket-v1\0"
 
 BIN_NAMES = [
     "ara-client",
@@ -152,6 +162,233 @@ def tcp_reachable(addr: str, timeout_s: float = 5.0) -> bool:
     return False
 
 
+def recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError(f"unexpected EOF after {len(buf)}/{n} bytes")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def http_json(
+    method: str,
+    url: str,
+    body: dict | None = None,
+    headers: dict[str, str] | None = None,
+    timeout_s: float = 5.0,
+) -> tuple[int, dict]:
+    req_headers = dict(headers or {})
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        req_headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            return resp.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace").strip()
+        try:
+            payload = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            payload = {"raw": raw}
+        return exc.code, payload
+
+
+def verify_control_room_flow(ctrl_addr: str) -> dict:
+    base = f"http://{ctrl_addr}"
+    st_a, dev_a = http_json("POST", f"{base}/v1/devices", {"peer_id": PEER_A_HEX, "display_name": "s7-a"})
+    assert st_a == 201, (st_a, dev_a)
+    st_b, dev_b = http_json("POST", f"{base}/v1/devices", {"peer_id": PEER_B_HEX, "display_name": "s7-b"})
+    assert st_b == 201, (st_b, dev_b)
+    hdr_a = {"x-ara-peer-id": PEER_A_HEX, "Authorization": f"Bearer {dev_a['auth_token']}"}
+    hdr_b = {"x-ara-peer-id": PEER_B_HEX, "Authorization": f"Bearer {dev_b['auth_token']}"}
+
+    st_room, room = http_json("POST", f"{base}/v1/rooms", {"room_name": "S7 Loopback Room"}, headers=hdr_a)
+    assert st_room == 201, (st_room, room)
+    net_id = room["network_id"]
+    room_code = room["room_code"]
+    wrong_code = "000000" if room_code != "000000" else "999999"
+
+    st_unauth, _ = http_json("GET", f"{base}/v1/rooms/{net_id}/snapshots/latest")
+    assert st_unauth == 401, st_unauth
+    st_bad_join, _ = http_json("POST", f"{base}/v1/rooms/join", {"room_code": wrong_code}, headers=hdr_b)
+    assert 400 <= st_bad_join < 500, st_bad_join
+
+    st_join, joined = http_json("POST", f"{base}/v1/rooms/join", {"room_code": room_code}, headers=hdr_b)
+    assert st_join == 200 and joined["snapshot"]["version"] == 2, (st_join, joined)
+    st_snap, snap = http_json("GET", f"{base}/v1/rooms/{net_id}/snapshots/latest", headers=hdr_b)
+    assert st_snap == 200 and snap["version"] == 2 and len(snap["signed_snapshot_hex"]) > 0, (st_snap, snap)
+    return {
+        "devices_registered": 2,
+        "unauth_rejected": st_unauth,
+        "bad_room_code_rejected": st_bad_join,
+        "snapshot_version": snap["version"],
+        "signed_snapshot_bytes": len(snap["signed_snapshot_hex"]) // 2,
+    }
+
+
+def relay_control_rpc(ctrl_addr: str, admin_key: bytes, nonce: int, body: bytes) -> tuple[int, bytes]:
+    host, port_s = ctrl_addr.rsplit(":", 1)
+    with socket.create_connection((host, int(port_s)), timeout=5.0) as sock:
+        sock.settimeout(5.0)
+        boot_id = recv_exact(sock, 16)
+        nonce_b = struct.pack(">Q", nonce)
+        mac = hmac.new(admin_key, CTRL_REQ_DOMAIN + boot_id + nonce_b + body, hashlib.sha256).digest()[:16]
+        frame = boot_id + nonce_b + body + mac
+        sock.sendall(struct.pack(">I", len(frame)) + frame)
+        rlen = struct.unpack(">I", recv_exact(sock, 4))[0]
+        assert 16 + 8 + 1 + 16 <= rlen <= 4096, f"unexpected relay response length: {rlen}"
+        rframe = recv_exact(sock, rlen)
+        assert len(rframe) >= 16 + 8 + 1 + 16, len(rframe)
+        r_boot, r_nonce, r_payload, r_mac = rframe[:16], rframe[16:24], rframe[24:-16], rframe[-16:]
+        assert r_boot == boot_id and r_nonce == nonce_b
+        expected = hmac.new(admin_key, CTRL_RESP_DOMAIN + r_boot + r_nonce + r_payload, hashlib.sha256).digest()[:16]
+        assert hmac.compare_digest(r_mac, expected), "relay control response MAC mismatch"
+        return r_payload[0], r_payload[1:]
+
+
+def verify_relay_dynamic_flow(udp_addr: str, ctrl_addr: str, admin_key: bytes) -> dict:
+    st0, stats0 = relay_control_rpc(ctrl_addr, admin_key, 1, b"\x09")
+    assert st0 == 0 and len(stats0) == 96, (st0, len(stats0))
+    alloc0 = struct.unpack(">Q", stats0[:8])[0]
+    assert alloc0 == 0, alloc0
+
+    st_rep, _ = relay_control_rpc(ctrl_addr, admin_key, 1, b"\x09")
+    assert st_rep != 0, "expected control nonce replay rejection"
+
+    host, port_s = udp_addr.rsplit(":", 1)
+    peer = bytes.fromhex(PEER_A_HEX)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.settimeout(5.0)
+        chal_req = UDP_CTRL_MAGIC + b"\x01" + peer
+        assert len(chal_req) == 41
+        udp.sendto(chal_req, (host, int(port_s)))
+        chal_resp, _ = udp.recvfrom(2048)
+        assert len(chal_resp) == 41 and chal_resp[:9] == UDP_CTRL_MAGIC + b"\x81", len(chal_resp)
+        nonce, expiry_ms, token = struct.unpack(">QQ16s", chal_resp[9:41])
+
+        conf_req = UDP_CTRL_MAGIC + b"\x02" + peer + struct.pack(">QQ", nonce, expiry_ms) + token
+        assert len(conf_req) == 73
+        udp.sendto(conf_req, (host, int(port_s)))
+        conf_resp, _ = udp.recvfrom(2048)
+        assert len(conf_resp) == 25 and conf_resp[:9] == UDP_CTRL_MAGIC + b"\x82", len(conf_resp)
+        alloc_id, ttl_ms = struct.unpack(">QQ", conf_resp[9:25])
+        assert alloc_id > 0 and ttl_ms > 0, (alloc_id, ttl_ms)
+
+    st1, stats1 = relay_control_rpc(ctrl_addr, admin_key, 2, b"\x09")
+    assert st1 == 0 and len(stats1) == 96
+    alloc1 = struct.unpack(">Q", stats1[:8])[0]
+    assert alloc1 == 1, alloc1
+    return {
+        "control_replay_rejected_code": st_rep,
+        "udp_challenge_non_amplifying": len(chal_resp) <= len(chal_req),
+        "udp_confirm_non_amplifying": len(conf_resp) <= len(conf_req),
+        "allocations_after_confirm": alloc1,
+        "allocation_id": alloc_id,
+    }
+
+
+def sign_bridge_ticket(secret: bytes, kind: int, role: int, boot_id: int, pair_id: bytes, expires_at: int) -> bytes:
+    prefix = struct.pack(">BBB", kind, role, 1) + struct.pack(">Q", boot_id) + pair_id + struct.pack(">Q", expires_at)
+    mac = hmac.new(secret, TICKET_DOMAIN + prefix, hashlib.sha256).digest()[:16]
+    return prefix + mac
+
+
+def verify_tcp_bridge_flow(bridge_addr: str, boot_id: int, ticket_key: bytes) -> dict:
+    host, port_s = bridge_addr.rsplit(":", 1)
+    port = int(port_s)
+    now = int(time.time())
+
+    # Negative: tampered MAC and expired ticket must both fail without 0x00 OK.
+    bad_pair = secrets.token_bytes(16)
+    tampered = bytearray(sign_bridge_ticket(ticket_key, 1, 1, boot_id, bad_pair, now + 60))
+    tampered[-1] ^= 0xFF
+    with socket.create_connection((host, port), timeout=5.0) as s:
+        s.settimeout(3.0)
+        s.sendall(bytes(tampered))
+        resp = s.recv(1)
+        assert resp != b"\x00", f"tampered ticket accepted: {resp!r}"
+
+    expired = sign_bridge_ticket(ticket_key, 1, 1, boot_id, secrets.token_bytes(16), now - 10)
+    with socket.create_connection((host, port), timeout=5.0) as s:
+        s.settimeout(3.0)
+        s.sendall(expired)
+        resp = s.recv(1)
+        assert resp != b"\x00", f"expired ticket accepted: {resp!r}"
+
+    # Positive: pair SideA & SideB, relay 256 KiB concurrently each way with half-close.
+    pair_id = secrets.token_bytes(16)
+    ticket_a = sign_bridge_ticket(ticket_key, 1, 1, boot_id, pair_id, now + 60)
+    ticket_b = sign_bridge_ticket(ticket_key, 1, 2, boot_id, pair_id, now + 60)
+    payload_ab = secrets.token_bytes(256 * 1024)
+    payload_ba = secrets.token_bytes(256 * 1024)
+    received: dict[str, bytes] = {}
+    errors: list[Exception] = []
+
+    with socket.create_connection((host, port), timeout=5.0) as sa, socket.create_connection((host, port), timeout=5.0) as sb:
+        sa.settimeout(10.0)
+        sb.settimeout(10.0)
+        sa.sendall(ticket_a)
+        sb.sendall(ticket_b)
+        assert recv_exact(sa, 1) == b"\x00"
+        assert recv_exact(sb, 1) == b"\x00"
+
+        def pump(name: str, sock: socket.socket, out_data: bytes) -> None:
+            try:
+                def sender() -> None:
+                    try:
+                        sock.sendall(out_data)
+                        sock.shutdown(socket.SHUT_WR)
+                    except Exception as exc:
+                        errors.append(exc)
+
+                st = threading.Thread(target=sender, daemon=True)
+                st.start()
+                chunks = []
+                while True:
+                    data = sock.recv(16384)
+                    if not data:
+                        break
+                    chunks.append(data)
+                st.join(timeout=5.0)
+                if st.is_alive():
+                    errors.append(TimeoutError(f"{name} sender thread did not finish"))
+                received[name] = b"".join(chunks)
+            except Exception as exc:
+                errors.append(exc)
+
+        ta = threading.Thread(target=pump, args=("a", sa, payload_ab), daemon=True)
+        tb = threading.Thread(target=pump, args=("b", sb, payload_ba), daemon=True)
+        ta.start()
+        tb.start()
+        ta.join(timeout=15.0)
+        tb.join(timeout=15.0)
+        assert not ta.is_alive() and not tb.is_alive(), "tcp bridge pump thread timed out"
+        assert not errors, errors
+
+    assert hashlib.sha256(received["b"]).hexdigest() == hashlib.sha256(payload_ab).hexdigest()
+    assert hashlib.sha256(received["a"]).hexdigest() == hashlib.sha256(payload_ba).hexdigest()
+
+    # Reuse of tombstoned pair_id must be rejected with STATUS_CONFLICT (0x03).
+    with socket.create_connection((host, port), timeout=5.0) as s:
+        s.settimeout(3.0)
+        s.sendall(ticket_a)
+        assert recv_exact(s, 1) == b"\x03"
+
+    return {
+        "bytes_a_to_b": len(payload_ab),
+        "bytes_b_to_a": len(payload_ba),
+        "half_close_sha256_verified": True,
+        "tampered_rejected": True,
+        "expired_rejected": True,
+        "replay_conflict_code": 3,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release-dir", type=Path, required=True)
@@ -174,8 +411,12 @@ def main() -> int:
         root = Path(tmp)
         admin_key = root / "relay-admin.key"
         ticket_key = root / "bridge-ticket.key"
-        write_secret_file(admin_key, secrets.token_hex(32))
-        write_secret_file(ticket_key, secrets.token_hex(32))
+        admin_key_hex = secrets.token_hex(32)
+        ticket_key_hex = secrets.token_hex(32)
+        write_secret_file(admin_key, admin_key_hex)
+        write_secret_file(ticket_key, ticket_key_hex)
+        admin_key_bytes = bytes.fromhex(admin_key_hex)
+        ticket_key_bytes = bytes.fromhex(ticket_key_hex)
 
         ctrl_proc = None
         relay_proc = None
@@ -184,18 +425,22 @@ def main() -> int:
         parent_proc = None
 
         try:
-            # 1. Start ara-control (isolated loopback memory mode).
+            # 1. Start ara-control (isolated-development strictly on loopback).
             ctrl_port = free_loopback_port()
             ctrl_addr = f"127.0.0.1:{ctrl_port}"
+            ctrl_env = dict(os.environ)
+            ctrl_env["ARA_CONTROL_MODE"] = "isolated-development"
             ctrl_proc = subprocess.Popen(
                 [str(bins["ara-control"]), "--bind", ctrl_addr, "--region", "r1"],
+                env=ctrl_env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
             status, body = wait_http_ok(f"http://{ctrl_addr}{args.health_path}")
             assert status == 200, (status, body)
+            ctrl_room = verify_control_room_flow(ctrl_addr)
 
-            # 2. Start ara-relayd --dynamic.
+            # 2. Start ara-relayd --dynamic and verify HMAC control + replay rejection + UDP alloc.
             relay_proc = subprocess.Popen(
                 [
                     str(bins["ara-relayd"]),
@@ -215,10 +460,12 @@ def main() -> int:
             )
             relay_lines = read_lines(relay_proc, 2)
             assert relay_lines[0].startswith("udp=") and relay_lines[1].startswith("control="), relay_lines
+            relay_udp = relay_lines[0].split("=", 1)[1]
             relay_ctrl = relay_lines[1].split("=", 1)[1]
             assert tcp_reachable(relay_ctrl), relay_ctrl
+            relay_e2e = verify_relay_dynamic_flow(relay_udp, relay_ctrl, admin_key_bytes)
 
-            # 3. Start ara-tcp-bridge --paired.
+            # 3. Start ara-tcp-bridge --paired and verify signed bidirectional 256 KiB relay + rejections.
             bridge_proc = subprocess.Popen(
                 [
                     str(bins["ara-tcp-bridge"]),
@@ -235,7 +482,9 @@ def main() -> int:
             bridge_lines = read_lines(bridge_proc, 2)
             assert bridge_lines[0].startswith("addr=") and bridge_lines[1].startswith("boot_id="), bridge_lines
             bridge_addr = bridge_lines[0].split("=", 1)[1]
+            bridge_boot_id = int(bridge_lines[1].split("=", 1)[1])
             assert tcp_reachable(bridge_addr), bridge_addr
+            bridge_e2e = verify_tcp_bridge_flow(bridge_addr, bridge_boot_id, ticket_key_bytes)
 
             # 4. Start ara-client daemon --signal-ready --parent-pid <dummy parent>,
             #    verify readiness byte 0x01, kill dummy parent, and confirm clean exit + socket cleanup.
@@ -331,8 +580,11 @@ def main() -> int:
                 "binaries": digests,
                 "checks": {
                     "ara_control_health": {"status": status, "addr": ctrl_addr},
+                    "ara_control_room_e2e": ctrl_room,
                     "ara_relayd_dynamic": {"udp": relay_lines[0], "control": relay_lines[1]},
+                    "ara_relayd_auth_e2e": relay_e2e,
                     "ara_tcp_bridge_paired": {"addr": bridge_lines[0], "boot_id": bridge_lines[1]},
+                    "ara_tcp_bridge_e2e": bridge_e2e,
                     "ara_client_daemon_lifecycle": {
                         "ready_byte": "0x01",
                         "parent_exit_rc": rc,

@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Build and verify an isolated Linux .deb package for Ara's 5 release binaries using dpkg-deb.
+# Never installs into host /. Verifies package metadata, contents, extracted SHA-256 digests,
+# and runs `ara-desktop-cpui --offscreen-smoke` on the extracted binary.
+set -euo pipefail
+
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+  echo "usage: $0 <release-dir> <out-deb> [version]" >&2
+  exit 2
+fi
+
+RELEASE_DIR="$(cd "$1" && pwd)"
+OUT_DEB="$2"
+VERSION="${3:-0.1.0-rc1}"
+
+if [[ ! "$VERSION" =~ ^[0-9][A-Za-z0-9.+:~-]*$ ]]; then
+  echo "error: invalid Debian version: $VERSION" >&2
+  exit 2
+fi
+
+if ! command -v dpkg-deb >/dev/null 2>&1; then
+  echo "error: dpkg-deb not found" >&2
+  exit 1
+fi
+
+BINS=(
+  ara-client
+  ara-desktop-cpui
+  ara-control
+  ara-relayd
+  ara-tcp-bridge
+)
+
+for bin in "${BINS[@]}"; do
+  if [[ ! -f "$RELEASE_DIR/$bin" ]]; then
+    echo "error: missing release binary: $RELEASE_DIR/$bin" >&2
+    exit 1
+  fi
+done
+
+WORK="$(mktemp -d -t ara-deb-XXXXXX)"
+trap 'rm -rf "$WORK"' EXIT
+
+STAGE="$WORK/pkg"
+EXTRACT="$WORK/extract"
+mkdir -p "$STAGE/DEBIAN" "$STAGE/opt/ara/bin" "$STAGE/opt/ara/share/doc/ara" "$EXTRACT"
+chmod 0755 "$STAGE" "$STAGE/DEBIAN" "$STAGE/opt" "$STAGE/opt/ara" "$STAGE/opt/ara/bin" "$STAGE/opt/ara/share" "$STAGE/opt/ara/share/doc" "$STAGE/opt/ara/share/doc/ara"
+
+for bin in "${BINS[@]}"; do
+  install -m 0755 "$RELEASE_DIR/$bin" "$STAGE/opt/ara/bin/$bin"
+done
+
+(
+  cd "$STAGE/opt/ara/bin"
+  sha256sum "${BINS[@]}" > "$STAGE/opt/ara/SHA256SUMS"
+)
+chmod 0644 "$STAGE/opt/ara/SHA256SUMS"
+
+cat > "$STAGE/opt/ara/share/doc/ara/README.txt" <<EOF
+Ara Suite $VERSION (Linux amd64 release bundle)
+Binaries are installed under /opt/ara/bin/.
+This bundle contains no pre-seeded keys, credentials, or active daemon state.
+EOF
+chmod 0644 "$STAGE/opt/ara/share/doc/ara/README.txt"
+
+cat > "$STAGE/DEBIAN/control" <<EOF
+Package: ara-suite
+Version: $VERSION
+Section: net
+Priority: optional
+Architecture: amd64
+Maintainer: Ara Engineering <noreply@localhost>
+Depends: libc6 (>= 2.31)
+Description: Ara overlay networking client, CPUI desktop, control plane, relay, and TCP bridge
+ Installs ara-client, ara-desktop-cpui, ara-control, ara-relayd, and ara-tcp-bridge
+ under /opt/ara/bin with SHA256SUMS verification metadata.
+EOF
+chmod 0644 "$STAGE/DEBIAN/control"
+
+mkdir -p "$(dirname "$OUT_DEB")"
+dpkg-deb --root-owner-group --build "$STAGE" "$OUT_DEB"
+
+dpkg-deb --info "$OUT_DEB"
+dpkg-deb --contents "$OUT_DEB"
+dpkg-deb -x "$OUT_DEB" "$EXTRACT"
+
+(
+  cd "$EXTRACT/opt/ara/bin"
+  sha256sum -c "$EXTRACT/opt/ara/SHA256SUMS"
+)
+
+for bin in "${BINS[@]}"; do
+  src_sha="$(sha256sum "$RELEASE_DIR/$bin" | awk '{print $1}')"
+  ext_sha="$(sha256sum "$EXTRACT/opt/ara/bin/$bin" | awk '{print $1}')"
+  if [[ "$src_sha" != "$ext_sha" ]]; then
+    echo "error: digest mismatch after extraction for $bin" >&2
+    exit 1
+  fi
+done
+
+SMOKE_JSON="$("$EXTRACT/opt/ara/bin/ara-desktop-cpui" --offscreen-smoke | tail -n 1)"
+echo "DEB_SMOKE=$SMOKE_JSON"
+echo "$SMOKE_JSON" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"OK"' || { echo "error: offscreen smoke failed" >&2; exit 1; }
+DEB_SHA="$(sha256sum "$OUT_DEB" | awk '{print $1}')"
+DEB_BYTES="$(wc -c < "$OUT_DEB" | tr -d ' ')"
+echo "DEB_VERIFIED path=$OUT_DEB bytes=$DEB_BYTES sha256=$DEB_SHA"

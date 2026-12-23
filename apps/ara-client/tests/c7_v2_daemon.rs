@@ -425,5 +425,54 @@ async fn concurrent_os_authenticated_ipc_multiplexes_v1_v2_and_rejects_stale_cas
     drop(cli);
     drop(ui);
     accept_task.await.unwrap();
+    // Wait for spawned IPC handler tasks to finish dropping their cloned Arc before reopening lock files.
+    let drop_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::sync::Arc::strong_count(&service) > 1 {
+        assert!(
+            std::time::Instant::now() < drop_deadline,
+            "IPC handler tasks still hold service Arc"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // 9. Restarting the daemon over the same state_dir preserves revision=3 AND preferred/effective policy.
+    drop(service);
+    let (restarted_svc, _) = open_daemon_service(&dir).unwrap();
+    {
+        let mut guard = restarted_svc.lock().await;
+        assert_eq!(guard.policy_revision(), 3);
+        let snap_r = guard.backend_mut().snapshot();
+        assert_eq!(snap_r.preferred, Some(pol_tp.clone()));
+        assert_eq!(snap_r.effective, Some(pol_tp.clone()));
+        assert_eq!(guard.preferred_policy(), pol_tp);
+        assert_eq!(guard.effective_policy(), pol_tp);
+    }
+    drop(restarted_svc);
+
+    // 10. Corrupted C7P2 BLAKE3 checksum fails closed with ErrorCode::Crypto.
+    let rev_path = dir.join("c7-policy-rev.bin");
+    let mut raw = fs::read(&rev_path).unwrap();
+    assert_eq!(&raw[..4], b"C7P2");
+    let last = raw.len() - 1;
+    raw[last] ^= 0xff;
+    fs::write(&rev_path, &raw).unwrap();
+    assert!(matches!(open_daemon_service(&dir), Err(ErrorCode::Crypto)));
+
+    // 11. Legacy 44-byte C7P1 record remains readable and initializes policies to default.
+    let mut legacy = Vec::with_capacity(44);
+    legacy.extend_from_slice(b"C7P1");
+    legacy.extend_from_slice(&5u64.to_be_bytes());
+    legacy.extend_from_slice(blake3::hash(&legacy).as_bytes());
+    fs::write(&rev_path, &legacy).unwrap();
+    let (legacy_svc, _) = open_daemon_service(&dir).unwrap();
+    {
+        let mut guard = legacy_svc.lock().await;
+        assert_eq!(guard.policy_revision(), 5);
+        let snap_l = guard.backend_mut().snapshot();
+        assert_eq!(snap_l.preferred, Some(default_policy()));
+        assert_eq!(snap_l.effective, Some(default_policy()));
+    }
+    drop(legacy_svc);
+
     let _ = fs::remove_dir_all(dir);
 }

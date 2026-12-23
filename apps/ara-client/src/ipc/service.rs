@@ -49,6 +49,8 @@ const POLICY_LOCK_FILE_NAME: &str = "c7-policy-rev.lock";
 const RANGE_MAGIC: &[u8; 4] = b"C7R1";
 const WRITE_MAGIC: &[u8; 4] = b"C7W1";
 const POLICY_MAGIC: &[u8; 4] = b"C7P1";
+const POLICY_STATE_MAGIC: &[u8; 4] = b"C7P2";
+const MAX_POLICY_STATE_PAYLOAD: usize = 4096;
 
 /// Explicit service capabilities. Never inferred from the first `GetSnapshot`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,11 +404,13 @@ fn lock_file(dir: &Path, file_name: &str) -> Result<File, ErrorCode> {
     Ok(file)
 }
 
-/// Persisted monotonic policy revision store (`c7-policy-rev.bin`, BLAKE3-verified).
+/// Persisted monotonic policy revision and `(preferred, effective)` state (`c7-policy-rev.bin`, BLAKE3-verified).
+/// Reads legacy 44-byte `C7P1` revision-only records and writes atomic `C7P2` state records.
 pub struct PolicyRevisionStore {
     state_dir: Option<PathBuf>,
     _lock: Option<File>,
     revision: u64,
+    policies: Option<(Policy, Policy)>,
 }
 
 impl PolicyRevisionStore {
@@ -415,6 +419,7 @@ impl PolicyRevisionStore {
             state_dir: None,
             _lock: None,
             revision: 1,
+            policies: None,
         }
     }
 
@@ -423,37 +428,91 @@ impl PolicyRevisionStore {
         cleanup_stale_tmp(&state_dir, POLICY_REV_FILE_NAME);
         let path = state_dir.join(POLICY_REV_FILE_NAME);
         let mut revision = 1u64;
+        let mut policies = None;
         if path.exists() {
             let mut bytes = Vec::new();
             File::open(&path)
                 .and_then(|mut f| f.read_to_end(&mut bytes))
                 .map_err(|_| ErrorCode::Unspecified)?;
-            if bytes.len() != 44 || &bytes[..4] != POLICY_MAGIC {
+            if bytes.len() < 4 {
                 return Err(ErrorCode::InvalidFrame);
             }
-            let expected = blake3::hash(&bytes[..12]);
-            if expected.as_bytes() != &bytes[12..44] {
-                return Err(ErrorCode::Crypto);
+            let magic: [u8; 4] = bytes[..4].try_into().map_err(|_| ErrorCode::InvalidFrame)?;
+            match &magic {
+                POLICY_MAGIC => {
+                    if bytes.len() != 44 {
+                        return Err(ErrorCode::InvalidFrame);
+                    }
+                    let expected = blake3::hash(&bytes[..12]);
+                    if expected.as_bytes() != &bytes[12..44] {
+                        return Err(ErrorCode::Crypto);
+                    }
+                    let stored = u64::from_be_bytes(
+                        bytes[4..12]
+                            .try_into()
+                            .map_err(|_| ErrorCode::InvalidFrame)?,
+                    );
+                    if stored == 0 {
+                        return Err(ErrorCode::InvalidFrame);
+                    }
+                    revision = stored;
+                }
+                POLICY_STATE_MAGIC => {
+                    if bytes.len() < 16 + 32 {
+                        return Err(ErrorCode::InvalidFrame);
+                    }
+                    let body_end = bytes.len() - 32;
+                    let expected = blake3::hash(&bytes[..body_end]);
+                    if expected.as_bytes() != &bytes[body_end..] {
+                        return Err(ErrorCode::Crypto);
+                    }
+                    let stored = u64::from_be_bytes(
+                        bytes[4..12]
+                            .try_into()
+                            .map_err(|_| ErrorCode::InvalidFrame)?,
+                    );
+                    let payload_len = u32::from_be_bytes(
+                        bytes[12..16]
+                            .try_into()
+                            .map_err(|_| ErrorCode::InvalidFrame)?,
+                    ) as usize;
+                    if stored == 0
+                        || payload_len > MAX_POLICY_STATE_PAYLOAD
+                        || 16 + payload_len != body_end
+                    {
+                        return Err(ErrorCode::InvalidFrame);
+                    }
+                    let state = PolicyState::decode(&bytes[16..body_end])
+                        .map_err(|_| ErrorCode::InvalidFrame)?;
+                    let (Some(pref), Some(eff)) = (state.preferred, state.effective) else {
+                        return Err(ErrorCode::InvalidFrame);
+                    };
+                    if state.revision != stored
+                        || Mode::try_from(pref.mode).is_err()
+                        || Mode::try_from(eff.mode).is_err()
+                    {
+                        return Err(ErrorCode::InvalidFrame);
+                    }
+                    revision = stored;
+                    policies = Some((pref, eff));
+                }
+                _ => return Err(ErrorCode::InvalidFrame),
             }
-            let stored = u64::from_be_bytes(
-                bytes[4..12]
-                    .try_into()
-                    .map_err(|_| ErrorCode::InvalidFrame)?,
-            );
-            if stored == 0 {
-                return Err(ErrorCode::InvalidFrame);
-            }
-            revision = stored;
         }
         Ok(Self {
             state_dir: Some(state_dir),
             _lock: Some(lock),
             revision,
+            policies,
         })
     }
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn persisted_policies(&self) -> Option<(&Policy, &Policy)> {
+        self.policies.as_ref().map(|(p, e)| (p, e))
     }
 
     pub fn save(&mut self, next_revision: u64) -> Result<(), ErrorCode> {
@@ -469,6 +528,43 @@ impl PolicyRevisionStore {
             atomic_write_verified(dir, POLICY_REV_FILE_NAME, &buf)?;
         }
         self.revision = next_revision;
+        self.policies = None;
+        Ok(())
+    }
+
+    pub fn save_with_policies(
+        &mut self,
+        next_revision: u64,
+        preferred: &Policy,
+        effective: &Policy,
+    ) -> Result<(), ErrorCode> {
+        if next_revision <= self.revision {
+            return Err(ErrorCode::Rollback);
+        }
+        if Mode::try_from(preferred.mode).is_err() || Mode::try_from(effective.mode).is_err() {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        if let Some(dir) = &self.state_dir {
+            let payload = PolicyState {
+                revision: next_revision,
+                preferred: Some(preferred.clone()),
+                effective: Some(effective.clone()),
+            }
+            .encode_to_vec();
+            if payload.len() > MAX_POLICY_STATE_PAYLOAD {
+                return Err(ErrorCode::InvalidLength);
+            }
+            let mut buf = Vec::with_capacity(16 + payload.len() + 32);
+            buf.extend_from_slice(POLICY_STATE_MAGIC);
+            buf.extend_from_slice(&next_revision.to_be_bytes());
+            buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            buf.extend_from_slice(&payload);
+            let hash = blake3::hash(&buf);
+            buf.extend_from_slice(hash.as_bytes());
+            atomic_write_verified(dir, POLICY_REV_FILE_NAME, &buf)?;
+        }
+        self.revision = next_revision;
+        self.policies = Some((preferred.clone(), effective.clone()));
         Ok(())
     }
 }
@@ -1332,12 +1428,16 @@ impl<B: C7Backend> C7Service<B> {
         initial_policy: Policy,
         backend: B,
     ) -> Self {
+        let (preferred_policy, effective_policy) = policy_store
+            .persisted_policies()
+            .map(|(p, e)| (p.clone(), e.clone()))
+            .unwrap_or_else(|| (initial_policy.clone(), initial_policy));
         Self {
             capabilities,
             policy_store,
             range_allocator,
-            preferred_policy: initial_policy.clone(),
-            effective_policy: initial_policy,
+            preferred_policy,
+            effective_policy,
             writes,
             grants,
             backend,
@@ -1449,7 +1549,10 @@ impl<B: C7Backend> C7Service<B> {
         };
         match self.backend.apply_policy(next.clone()) {
             Ok(effective) => {
-                if let Err(err) = self.policy_store.save(next_rev) {
+                if let Err(err) = self
+                    .policy_store
+                    .save_with_policies(next_rev, &next, &effective)
+                {
                     self.writes.mark_unknown(principal, request_id);
                     return Err(err);
                 }

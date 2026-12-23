@@ -1729,4 +1729,16 @@ fn device_budget_fair_credit_prevents_starvation_and_returns_dropped_credit() {
     assert_eq!(drop_budget.memory_used(), seg);
     drop(w3);
     assert_eq!(drop_budget.memory_used(), 0);
+
+    // 4. Mismatched-budget claim_into fails closed without mutating either budget.
+    let other_budget = DeviceTransferBudget::new(BudgetConfig {
+        memory_budget_bytes: seg,
+        ..BudgetConfig::default()
+    });
+    let mut w_other = other_budget.register_fair_waiter(40, 0, seg).unwrap();
+    assert_eq!(w_other.claim_into(&mut ld2), Err(ErrorCode::InvalidFrame));
+    assert_eq!(drop_budget.memory_used(), 0);
+    assert_eq!(other_budget.memory_used(), seg);
+    drop(w_other);
+    assert_eq!(other_budget.memory_used(), 0);
 }
