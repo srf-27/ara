@@ -42,6 +42,8 @@ const MAX_CONTROL_BODY_BYTES: usize = 64 * 1024;
 const LIMITER_HOUSEKEEPING_INTERVAL: u64 = 1_024;
 const MAX_RATE_LIMIT_KEYS: usize = 65_536;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const EARLY_REJECT_DRAIN_BYTES: usize = 4096;
+const EARLY_REJECT_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 const SESSION_READY_PATH: &str = "/v1/session/ready";
 
 #[derive(Debug, Clone)]
@@ -289,6 +291,60 @@ fn housekeeping_releases_idle_keys() {
     assert!(buckets.keys.contains("ip:new"));
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn join_rate_limit_returns_429_without_tcp_reset_on_split_writes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut config = ControlConfig::new("test", DeviceKey::from_seed(&[3; 32]), [4; 32]);
+    config.isolated_development = true;
+    let state = ControlState::new(Store::Memory(crate::MemStore::new()), config);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let body = br#"{"room_code":"000000"}"#;
+    let headers = format!(
+        "POST /v1/rooms/join HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    for i in 0..8 {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        stream.write_all(body).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.expect("no TCP reset");
+        let text = String::from_utf8_lossy(&resp);
+        if i < 5 {
+            assert!(
+                text.starts_with("HTTP/1.1 401 "),
+                "request {i} expected 401, got {text:?}"
+            );
+        } else {
+            let lower = text.to_ascii_lowercase();
+            assert!(
+                text.starts_with("HTTP/1.1 429 "),
+                "request {i} expected 429, got {text:?}"
+            );
+            assert!(
+                lower.contains("\r\nretry-after:"),
+                "request {i} missing retry-after: {text:?}"
+            );
+            assert!(
+                text.contains("\"error_code\":10"),
+                "request {i} missing error_code 10: {text:?}"
+            );
+        }
+    }
+    server.abort();
+}
+
 fn rate_limit_socket_key(req: &Request) -> String {
     if let Some(ConnectInfo(connection)) = req.extensions().get::<ConnectInfo<Connection>>() {
         return format!("conn:{}", hex::encode(connection.peer_id().0));
@@ -308,6 +364,16 @@ async fn timeout_middleware(req: Request, next: Next) -> Response {
     }
 }
 
+/// Drain a small queued request body before returning an early HTTP error (429/401)
+/// so HTTP/1.1 clients receive the status and `Retry-After` instead of TCP RST on close.
+async fn drain_small_body(req: Request) {
+    let _ = tokio::time::timeout(
+        EARLY_REJECT_DRAIN_TIMEOUT,
+        axum::body::to_bytes(req.into_body(), EARLY_REJECT_DRAIN_BYTES),
+    )
+    .await;
+}
+
 async fn api_rate_limit_middleware(
     State(state): State<ControlState>,
     req: Request,
@@ -316,12 +382,14 @@ async fn api_rate_limit_middleware(
     // Use the C1 identity or socket IP, never a caller-supplied header.
     let key = rate_limit_socket_key(&req);
     if let Err(resp) = state.check_rate_limit(&key, false) {
+        drain_small_body(req).await;
         return resp;
     }
     if !state.inner.isolated_development
         && (req.extensions().get::<ConnectInfo<Connection>>().is_none()
             || req.headers().contains_key(HEADER_PEER_ID))
     {
+        drain_small_body(req).await;
         return ControlError::unauthenticated("verified device connection required")
             .into_response();
     }
@@ -336,6 +404,7 @@ async fn join_rate_limit_middleware(
     let key = rate_limit_socket_key(&req);
     if let Err(resp) = state.check_rate_limit(&key, true) {
         warn!("room join rate limit triggered");
+        drain_small_body(req).await;
         return resp;
     }
     next.run(req).await

@@ -89,6 +89,17 @@ jobs:
       - name: Run S2-3A evaluator counterexample tests
         run: python3 -m unittest discover -s bench/relay -p "test_*.py" -v
 
+      - name: Run desktop install/rollback guard unit tests
+        run: python3 -m unittest discover -s deploy/desktop -p "test_*.py" -v
+
+      - name: Check build_deb.sh syntax and verify isolated .deb packaging
+        run: |
+          bash -n deploy/desktop/build_deb.sh
+          bash deploy/desktop/build_deb.sh target/x86_64-unknown-linux-gnu/debug "${RUNNER_TEMP}/ara-ci.deb"
+
+      - name: Run S8 software loopback concurrency stress verifier
+        run: python3 deploy/verify_s8_software_stress.py --release-dir target/x86_64-unknown-linux-gnu/debug
+
       - name: Verify weak-network harness dry-run
         run: python3 bench/harness/run_matrix.py --dry-run --out-dir "${RUNNER_TEMP}/ara-bench-dryrun"
 
@@ -171,6 +182,18 @@ jobs:
       - name: Run S2-3A evaluator counterexample tests (Windows)
         shell: pwsh
         run: python -m unittest discover -s bench/relay -p "test_*.py" -v
+
+      - name: Run desktop install/rollback guard unit tests (Windows)
+        shell: pwsh
+        run: python -m unittest discover -s deploy/desktop -p "test_*.py" -v
+
+      - name: Verify isolated Windows portable bundle packaging
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File deploy/desktop/build_windows_bundle.ps1 -ReleaseDir target/debug -OutZip "$env:RUNNER_TEMP/ara-ci.zip"
+
+      - name: Run S8 software loopback concurrency stress verifier (Windows)
+        shell: pwsh
+        run: python deploy/verify_s8_software_stress.py --release-dir target/debug
 
       - name: Verify weak-network harness dry-run (Windows)
         shell: pwsh
