@@ -55,7 +55,7 @@ def write_manifest(version_dir: Path, version: str, ipc_version: int, binaries: 
 def _validate_single_segment(name: object, label: str) -> str:
     if not isinstance(name, str) or not name or name in {".", ".."}:
         raise ValueError(f"invalid {label}: {name!r}")
-    if "/" in name or "\\" in name or "\x00" in name or Path(name).is_absolute():
+    if "/" in name or "\\" in name or ":" in name or "\x00" in name or Path(name).is_absolute():
         raise ValueError(f"unsafe {label}: {name!r}")
     return name
 
@@ -144,6 +144,8 @@ def set_active_version(install_root: Path, version: str) -> None:
 
 def active_version(install_root: Path) -> str | None:
     p = install_root / ACTIVE_NAME
+    if p.is_symlink():
+        raise ValueError("active version pointer must not be a symlink")
     return p.read_text(encoding="utf-8").strip() if p.is_file() else None
 
 
@@ -204,6 +206,8 @@ def real_smoke_check(cpui_path: Path) -> tuple[bool, str]:
         payload = json.loads(proc.stdout.strip().splitlines()[-1])
     except (IndexError, json.JSONDecodeError) as exc:
         return False, f"invalid_json: {exc}"
+    if not isinstance(payload, dict):
+        return False, "payload_not_object"
     frames = payload.get("frames_rendered")
     idle_checks = payload.get("idle_zero_damage_checks")
     if payload.get("status") != "OK":
