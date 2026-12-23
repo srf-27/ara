@@ -264,7 +264,7 @@ async fn run_send(args: FileSendArgs) -> io::Result<()> {
     );
     let trust_clone = trust.clone();
     let bound_clone = bound.clone();
-    let stats = sender
+    let send_res = sender
         .send_attempt(
             &bound,
             MultistreamSource {
@@ -290,8 +290,19 @@ async fn run_send(args: FileSendArgs) -> io::Result<()> {
             },
             None,
         )
-        .await
-        .map_err(map_proto_err)?;
+        .await;
+    let stats = match send_res {
+        Ok(stats) => {
+            bound.close(ErrorCode::NotFound);
+            tokio::task::yield_now().await;
+            stats
+        }
+        Err(err) => {
+            bound.close(err);
+            tokio::task::yield_now().await;
+            return Err(map_proto_err(err));
+        }
+    };
 
     let mut out = io::stdout().lock();
     writeln!(
@@ -402,7 +413,7 @@ async fn run_receive(args: FileReceiveArgs) -> io::Result<()> {
     );
     let trust_clone = trust.clone();
     let bound_clone = bound.clone();
-    let outcome = receiver
+    let recv_res = receiver
         .receive_attempt(
             &bound,
             MultistreamTarget {
@@ -426,8 +437,19 @@ async fn run_receive(args: FileReceiveArgs) -> io::Result<()> {
             None,
             None,
         )
-        .await
-        .map_err(map_proto_err)?;
+        .await;
+    let outcome = match recv_res {
+        Ok(outcome) => {
+            let _ = tokio::time::timeout(Duration::from_millis(500), bound.closed()).await;
+            outcome
+        }
+        Err(err) => {
+            let _ = tokio::time::timeout(Duration::from_millis(500), bound.closed()).await;
+            bound.close(err);
+            tokio::task::yield_now().await;
+            return Err(map_proto_err(err));
+        }
+    };
 
     let (reused, transferred, state) = match outcome {
         ReceiveOutcome::Completed(stats) => (stats.reused, stats.transferred, "completed"),
