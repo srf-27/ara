@@ -51,6 +51,7 @@ const WRITE_MAGIC: &[u8; 4] = b"C7W1";
 const POLICY_MAGIC: &[u8; 4] = b"C7P1";
 const POLICY_STATE_MAGIC: &[u8; 4] = b"C7P2";
 const MAX_POLICY_STATE_PAYLOAD: usize = 4096;
+const MAX_POLICY_STATE_FILE_LEN: usize = 16 + MAX_POLICY_STATE_PAYLOAD + 32;
 
 /// Explicit service capabilities. Never inferred from the first `GetSnapshot`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -429,74 +430,88 @@ impl PolicyRevisionStore {
         let path = state_dir.join(POLICY_REV_FILE_NAME);
         let mut revision = 1u64;
         let mut policies = None;
-        if path.exists() {
-            let mut bytes = Vec::new();
-            File::open(&path)
-                .and_then(|mut f| f.read_to_end(&mut bytes))
-                .map_err(|_| ErrorCode::Unspecified)?;
-            if bytes.len() < 4 {
-                return Err(ErrorCode::InvalidFrame);
-            }
-            let magic: [u8; 4] = bytes[..4].try_into().map_err(|_| ErrorCode::InvalidFrame)?;
-            match &magic {
-                POLICY_MAGIC => {
-                    if bytes.len() != 44 {
-                        return Err(ErrorCode::InvalidFrame);
-                    }
-                    let expected = blake3::hash(&bytes[..12]);
-                    if expected.as_bytes() != &bytes[12..44] {
-                        return Err(ErrorCode::Crypto);
-                    }
-                    let stored = u64::from_be_bytes(
-                        bytes[4..12]
-                            .try_into()
-                            .map_err(|_| ErrorCode::InvalidFrame)?,
-                    );
-                    if stored == 0 {
-                        return Err(ErrorCode::InvalidFrame);
-                    }
-                    revision = stored;
+        match fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(ErrorCode::Unspecified),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(ErrorCode::Forbidden);
                 }
-                POLICY_STATE_MAGIC => {
-                    if bytes.len() < 16 + 32 {
-                        return Err(ErrorCode::InvalidFrame);
-                    }
-                    let body_end = bytes.len() - 32;
-                    let expected = blake3::hash(&bytes[..body_end]);
-                    if expected.as_bytes() != &bytes[body_end..] {
-                        return Err(ErrorCode::Crypto);
-                    }
-                    let stored = u64::from_be_bytes(
-                        bytes[4..12]
-                            .try_into()
-                            .map_err(|_| ErrorCode::InvalidFrame)?,
-                    );
-                    let payload_len = u32::from_be_bytes(
-                        bytes[12..16]
-                            .try_into()
-                            .map_err(|_| ErrorCode::InvalidFrame)?,
-                    ) as usize;
-                    if stored == 0
-                        || payload_len > MAX_POLICY_STATE_PAYLOAD
-                        || 16 + payload_len != body_end
-                    {
-                        return Err(ErrorCode::InvalidFrame);
-                    }
-                    let state = PolicyState::decode(&bytes[16..body_end])
-                        .map_err(|_| ErrorCode::InvalidFrame)?;
-                    let (Some(pref), Some(eff)) = (state.preferred, state.effective) else {
-                        return Err(ErrorCode::InvalidFrame);
-                    };
-                    if state.revision != stored
-                        || Mode::try_from(pref.mode).is_err()
-                        || Mode::try_from(eff.mode).is_err()
-                    {
-                        return Err(ErrorCode::InvalidFrame);
-                    }
-                    revision = stored;
-                    policies = Some((pref, eff));
+                let mut bytes = Vec::new();
+                File::open(&path)
+                    .and_then(|f| {
+                        f.take((MAX_POLICY_STATE_FILE_LEN + 1) as u64)
+                            .read_to_end(&mut bytes)
+                    })
+                    .map_err(|_| ErrorCode::Unspecified)?;
+                if bytes.len() > MAX_POLICY_STATE_FILE_LEN || bytes.len() < 4 {
+                    return Err(ErrorCode::InvalidFrame);
                 }
-                _ => return Err(ErrorCode::InvalidFrame),
+                let magic: [u8; 4] = bytes[..4].try_into().map_err(|_| ErrorCode::InvalidFrame)?;
+                match &magic {
+                    POLICY_MAGIC => {
+                        if bytes.len() != 44 {
+                            return Err(ErrorCode::InvalidFrame);
+                        }
+                        let expected = blake3::hash(&bytes[..12]);
+                        if expected.as_bytes() != &bytes[12..44] {
+                            return Err(ErrorCode::Crypto);
+                        }
+                        let stored = u64::from_be_bytes(
+                            bytes[4..12]
+                                .try_into()
+                                .map_err(|_| ErrorCode::InvalidFrame)?,
+                        );
+                        if stored == 0 {
+                            return Err(ErrorCode::InvalidFrame);
+                        }
+                        revision = stored;
+                    }
+                    POLICY_STATE_MAGIC => {
+                        if bytes.len() < 16 + 32 {
+                            return Err(ErrorCode::InvalidFrame);
+                        }
+                        let body_end = bytes.len() - 32;
+                        let expected = blake3::hash(&bytes[..body_end]);
+                        if expected.as_bytes() != &bytes[body_end..] {
+                            return Err(ErrorCode::Crypto);
+                        }
+                        let stored = u64::from_be_bytes(
+                            bytes[4..12]
+                                .try_into()
+                                .map_err(|_| ErrorCode::InvalidFrame)?,
+                        );
+                        let payload_len = u32::from_be_bytes(
+                            bytes[12..16]
+                                .try_into()
+                                .map_err(|_| ErrorCode::InvalidFrame)?,
+                        ) as usize;
+                        if stored == 0
+                            || payload_len > MAX_POLICY_STATE_PAYLOAD
+                            || 16 + payload_len != body_end
+                        {
+                            return Err(ErrorCode::InvalidFrame);
+                        }
+                        let raw_payload = &bytes[16..body_end];
+                        let state = PolicyState::decode(raw_payload)
+                            .map_err(|_| ErrorCode::InvalidFrame)?;
+                        if state.encode_to_vec() != raw_payload {
+                            return Err(ErrorCode::InvalidFrame);
+                        }
+                        let (Some(pref), Some(eff)) = (state.preferred, state.effective) else {
+                            return Err(ErrorCode::InvalidFrame);
+                        };
+                        if state.revision != stored
+                            || Mode::try_from(pref.mode).is_err()
+                            || Mode::try_from(eff.mode).is_err()
+                        {
+                            return Err(ErrorCode::InvalidFrame);
+                        }
+                        revision = stored;
+                        policies = Some((pref, eff));
+                    }
+                    _ => return Err(ErrorCode::InvalidFrame),
+                }
             }
         }
         Ok(Self {
@@ -516,6 +531,10 @@ impl PolicyRevisionStore {
     }
 
     pub fn save(&mut self, next_revision: u64) -> Result<(), ErrorCode> {
+        // Refuse silent downgrade from C7P2 (with persisted policies) back to revision-only C7P1.
+        if self.policies.is_some() {
+            return Err(ErrorCode::InvalidFrame);
+        }
         if next_revision <= self.revision {
             return Err(ErrorCode::Rollback);
         }
