@@ -9,7 +9,7 @@ import subprocess
 
 LIBS = {"ara-proto", "ara-identity", "ara-transport", "ara-core", "ara-platform",
         "ara-proxy", "ara-transfer", "ara-relay"}
-APPS = {"ara-client", "ara-control", "ara-desktop", "ara-relayd"}
+APPS = {"ara-client", "ara-control", "ara-desktop-cpui", "ara-relayd"}
 
 
 def check_tree(lines):
@@ -63,9 +63,8 @@ def check_native(directory):
     for name in sorted(APPS | {"ara-tcp-bridge"}):
         binary = directory / (name + ".exe" if os.name == "nt" else name)
         print(name, digest(binary))
-        if name != "ara-desktop":
-            check_help(binary)
-            print(binary.name, "--help OK")
+        check_help(binary)
+        print(binary.name, "--help OK")
 
 
 if __name__ == "__main__":

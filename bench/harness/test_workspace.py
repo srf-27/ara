@@ -9,7 +9,7 @@ from check_workspace import check_help, check_tree, digest
 class WorkspaceTests(unittest.TestCase):
     def test_missing_or_empty_artifact_is_not_a_build(self):
         with TemporaryDirectory() as directory:
-            path = Path(directory) / "ara-desktop"
+            path = Path(directory) / "ara-desktop-cpui"
             with self.assertRaises(ValueError):
                 digest(path)
             path.touch()
@@ -17,7 +17,7 @@ class WorkspaceTests(unittest.TestCase):
                 digest(path)
 
     def test_production_dependencies_and_tls_features(self):
-        packages = ("client control desktop relayd core identity platform proto proxy "
+        packages = ("client control desktop-cpui relayd core identity platform proto proxy "
                     "relay transfer transport").split()
         tree = [f"ara-{name} v0.1.0 (workspace path)|" for name in packages]
         tree += ["", "quinn v0.11.12|runtime-tokio,rustls-ring", "quinn-udp v0.5.16|",

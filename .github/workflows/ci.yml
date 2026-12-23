@@ -26,39 +26,12 @@ jobs:
       - name: Check control-plane continuity and failover safeguards offline
         run: python3 -m unittest discover -s deploy/control -p "test_*.py" -v
 
-      - name: Install Linux desktop & build dependencies
+      - name: Install Linux build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
-            libssl-dev \
-            libgtk-3-dev \
-            libwebkit2gtk-4.1-dev \
-            librsvg2-dev \
-            libayatana-appindicator3-dev \
-            libxdo-dev \
-            xvfb xauth dbus-daemon at-spi2-core python3-pyatspi python3-xlib fonts-wqy-zenhei \
-            patchelf
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 8.11.0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: apps/ara-desktop/pnpm-lock.yaml
-
-      - name: Build ara-desktop frontend
-        run: |
-          pnpm --dir apps/ara-desktop install --frozen-lockfile
-          pnpm --dir apps/ara-desktop build
-
-      - name: Test ara-desktop mock fixtures
-        run: pnpm --dir apps/ara-desktop test
+            libssl-dev
 
       - name: Setup Rust 1.95.0
         uses: dtolnay/rust-toolchain@master
@@ -85,7 +58,7 @@ jobs:
       - name: Smoke-test native CPUI desktop offscreen rendering
         run: target/x86_64-unknown-linux-gnu/debug/ara-desktop-cpui --offscreen-smoke
 
-      - name: Exercise Linux C7 CLI, service and desktop in private namespaces
+      - name: Exercise Linux C7 CLI and service in private namespaces
         run: |
           cargo +1.95.0 test --locked --target x86_64-unknown-linux-gnu -p ara-client \
             --test linux_snapshot --test linux_snapshot_service --no-run \
@@ -98,8 +71,8 @@ jobs:
             install -d -m 0755 -o "$1" -g "$2" /opt/ara
             exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs -- \
               env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME=/opt/ara \
-              bash bench/harness/linux_snapshot.sh "$3" "$4"
-          ' _ "$(id -u)" "$(id -g)" "$RUNNER_TEMP/snapshot-build.json" target/x86_64-unknown-linux-gnu/debug
+              bash bench/harness/linux_snapshot.sh "$3"
+          ' _ "$(id -u)" "$(id -g)" "$RUNNER_TEMP/snapshot-build.json"
 
       - name: Check netem_apply.sh syntax
         run: bash -n bench/harness/netem_apply.sh
@@ -125,35 +98,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Linux desktop & build dependencies
+      - name: Install Linux build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
-            libssl-dev \
-            libgtk-3-dev \
-            libwebkit2gtk-4.1-dev \
-            librsvg2-dev \
-            libayatana-appindicator3-dev \
-            libxdo-dev \
-            patchelf
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 8.11.0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: apps/ara-desktop/pnpm-lock.yaml
-
-      - name: Build ara-desktop frontend
-        run: |
-          pnpm --dir apps/ara-desktop install --frozen-lockfile
-          pnpm --dir apps/ara-desktop build
+            libssl-dev
 
       - name: Setup Rust 1.100.0
         uses: dtolnay/rust-toolchain@master
@@ -177,30 +127,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 8.11.0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: apps/ara-desktop/pnpm-lock.yaml
-
-      - name: Install ara-desktop frontend dependencies
-        shell: pwsh
-        run: pnpm --dir apps/ara-desktop install --frozen-lockfile
-
-      - name: Build ara-desktop frontend
-        shell: pwsh
-        run: pnpm --dir apps/ara-desktop build
-
-      - name: Test ara-desktop mock fixtures
-        shell: pwsh
-        run: pnpm --dir apps/ara-desktop test
-
       - name: Setup Rust 1.95.0
         uses: dtolnay/rust-toolchain@master
         with:
@@ -218,9 +144,9 @@ jobs:
         shell: pwsh
         run: python -B bench/harness/check_workspace.py target/debug
 
-      - name: Test ara-client, ara-desktop, ara-desktop-cpui & ara-platform
+      - name: Test ara-client, ara-desktop-cpui & ara-platform
         shell: pwsh
-        run: cargo +1.95.0 test -p ara-client -p ara-desktop -p ara-desktop-cpui -p ara-platform --locked
+        run: cargo +1.95.0 test -p ara-client -p ara-desktop-cpui -p ara-platform --locked
 
       - name: Smoke-test native CPUI desktop offscreen rendering (Windows)
         shell: pwsh
