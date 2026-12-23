@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build and verify an isolated Linux .deb package for Ara's 5 release binaries using dpkg-deb.
 # Never installs into host /. Verifies package metadata, contents, extracted SHA-256 digests,
-# and runs `ara-desktop-cpui --offscreen-smoke` on the extracted binary.
+# and runs `ara-desktop-cpui --offscreen-smoke` and `--verify-daemon-launch` on the extracted binaries.
 set -euo pipefail
 
 if [[ $# -lt 2 || $# -gt 3 ]]; then
@@ -116,7 +116,7 @@ if [[ "$(id -u)" -ne 0 ]]; then
   LAUNCH_JSON="$("$EXTRACT/opt/ara/bin/ara-desktop-cpui" --verify-daemon-launch --state-dir "$WORK/cpui-state" | tail -n 1)"
   echo "DEB_LAUNCH=$LAUNCH_JSON"
   echo "$LAUNCH_JSON" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"OK"' || { echo "error: daemon launch check failed" >&2; exit 1; }
-  echo "$LAUNCH_JSON" | grep -Eq '"policy_revision"[[:space:]]*:[[:space:]]*1' || { echo "error: daemon launch policy_revision mismatch" >&2; exit 1; }
+  echo "$LAUNCH_JSON" | grep -Eq '"policy_revision"[[:space:]]*:[[:space:]]*1([[:space:]]*[,}])' || { echo "error: daemon launch policy_revision mismatch" >&2; exit 1; }
   if [[ -n "$(find "$WORK/cpui-state" -maxdepth 1 -name '*.sock' -print -quit)" ]]; then
     echo "error: daemon launch leaked Unix socket in state dir" >&2
     exit 1

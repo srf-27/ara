@@ -1,0 +1,140 @@
+# Build and verify an isolated portable Windows x86_64 release ZIP bundle for Ara's 5 binaries.
+# Produces no MSI/NSIS installer (those remain NOT_EVALUATED when WiX/NSIS/ISCC are absent).
+# Never modifies host Registry, Services, or Program Files; extracts to temp dir, verifies SHA-256,
+# and runs `ara-desktop-cpui.exe --offscreen-smoke` and `--verify-daemon-launch`.
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$ReleaseDir,
+    [Parameter(Mandatory = $true)]
+    [string]$OutZip,
+    [string]$Version = "0.1.0-rc1"
+)
+
+$ErrorActionPreference = "Stop"
+
+if ([string]::IsNullOrWhiteSpace($ReleaseDir) -or [string]::IsNullOrWhiteSpace($OutZip)) {
+    Write-Error "ReleaseDir and OutZip must be non-empty"
+    exit 2
+}
+if ($OutZip.StartsWith("-")) {
+    Write-Error "OutZip must not start with '-': $OutZip"
+    exit 2
+}
+if ($Version -notmatch '^[0-9][A-Za-z0-9.+:~-]*$') {
+    Write-Error "Invalid version string: $Version"
+    exit 2
+}
+
+$resolvedRelease = (Resolve-Path -LiteralPath $ReleaseDir).Path
+$bins = @(
+    "ara-client.exe",
+    "ara-desktop-cpui.exe",
+    "ara-control.exe",
+    "ara-relayd.exe",
+    "ara-tcp-bridge.exe"
+)
+
+foreach ($bin in $bins) {
+    $full = Join-Path $resolvedRelease $bin
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+        throw "Missing release binary: $full"
+    }
+    $item = Get-Item -LiteralPath $full -Force
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Symlink/reparse-point release binary rejected: $full"
+    }
+}
+
+$work = Join-Path $env:TEMP ("ara-win-bundle-" + [guid]::NewGuid().ToString("N"))
+$stage = Join-Path $work "pkg"
+$bundleRoot = Join-Path $stage "ara-suite-$Version"
+$binDir = Join-Path $bundleRoot "bin"
+$extract = Join-Path $work "extract"
+$cpuiState = Join-Path $work "cpui-state"
+
+try {
+    New-Item -ItemType Directory -Path $binDir, $extract, $cpuiState -Force | Out-Null
+
+    $sumLines = New-Object System.Collections.Generic.List[string]
+    $srcHashes = @{}
+    foreach ($bin in $bins) {
+        $src = Join-Path $resolvedRelease $bin
+        $dst = Join-Path $binDir $bin
+        Copy-Item -LiteralPath $src -Destination $dst -Force
+        $hash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant()
+        $srcHashes[$bin] = $hash
+        $sumLines.Add("$hash  bin/$bin")
+    }
+    [System.IO.File]::WriteAllLines((Join-Path $bundleRoot "SHA256SUMS.txt"), $sumLines, [System.Text.UTF8Encoding]::new($false))
+
+    $readme = @"
+Ara Suite $Version (Windows x86_64 portable release bundle)
+Binaries are placed under bin\.
+This bundle contains no pre-seeded keys, credentials, or active daemon state.
+"@
+    [System.IO.File]::WriteAllText((Join-Path $bundleRoot "README.txt"), $readme, [System.Text.UTF8Encoding]::new($false))
+
+    $outParent = Split-Path -Parent $OutZip
+    if (-not [string]::IsNullOrWhiteSpace($outParent) -and -not (Test-Path -LiteralPath $outParent)) {
+        New-Item -ItemType Directory -Path $outParent -Force | Out-Null
+    }
+    if (Test-Path -LiteralPath $OutZip) {
+        Remove-Item -LiteralPath $OutZip -Force
+    }
+    Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $OutZip -CompressionLevel Optimal
+
+    Expand-Archive -LiteralPath $OutZip -DestinationPath $extract -Force
+    $extRoot = Join-Path $extract "ara-suite-$Version"
+    $extSumsPath = Join-Path $extRoot "SHA256SUMS.txt"
+    $extSums = @{}
+    foreach ($line in Get-Content -LiteralPath $extSumsPath) {
+        if ($line -match '^([0-9a-f]{64})  bin/(.+)$') {
+            $extSums[$Matches[2]] = $Matches[1]
+        } else {
+            throw "Malformed SHA256SUMS line: $line"
+        }
+    }
+    if ($extSums.Count -ne $bins.Count) {
+        throw "Unexpected SHA256SUMS entry count: $($extSums.Count)"
+    }
+    foreach ($bin in $bins) {
+        $extBin = Join-Path (Join-Path $extRoot "bin") $bin
+        if (-not (Test-Path -LiteralPath $extBin -PathType Leaf)) {
+            throw "Extracted binary missing: $extBin"
+        }
+        $extHash = (Get-FileHash -LiteralPath $extBin -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($extHash -ne $extSums[$bin] -or $extHash -ne $srcHashes[$bin]) {
+            throw "SHA-256 mismatch after extraction for $bin"
+        }
+    }
+
+    $extCpui = Join-Path (Join-Path $extRoot "bin") "ara-desktop-cpui.exe"
+    $smokeOut = (& $extCpui --offscreen-smoke | Select-Object -Last 1)
+    if ($LASTEXITCODE -ne 0) {
+        throw "Extracted ara-desktop-cpui.exe --offscreen-smoke failed rc=$LASTEXITCODE"
+    }
+    Write-Output "WIN_BUNDLE_SMOKE=$smokeOut"
+    $smokeObj = $smokeOut | ConvertFrom-Json
+    if ($smokeObj.status -ne "OK") {
+        throw "offscreen smoke status != OK: $smokeOut"
+    }
+
+    $launchOut = (& $extCpui --verify-daemon-launch --state-dir $cpuiState | Select-Object -Last 1)
+    if ($LASTEXITCODE -ne 0) {
+        throw "Extracted ara-desktop-cpui.exe --verify-daemon-launch failed rc=$LASTEXITCODE"
+    }
+    Write-Output "WIN_BUNDLE_LAUNCH=$launchOut"
+    $launchObj = $launchOut | ConvertFrom-Json
+    if ($launchObj.status -ne "OK" -or $launchObj.policy_revision -ne 1) {
+        throw "daemon launch check failed: $launchOut"
+    }
+
+    $zipItem = Get-Item -LiteralPath $OutZip
+    $zipHash = (Get-FileHash -LiteralPath $zipItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Output ("WIN_BUNDLE_VERIFIED path={0} bytes={1} sha256={2}" -f $zipItem.FullName, $zipItem.Length, $zipHash)
+}
+finally {
+    if (Test-Path -LiteralPath $work) {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
