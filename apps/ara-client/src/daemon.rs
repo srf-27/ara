@@ -10,26 +10,42 @@
 //! - `ExportDiagnostics` writes an allowlisted redacted artifact bound to a single-use grant.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use ara_identity::fill_secure_random;
 use ara_platform::coordinator::{IntentJournal, IntentState};
 use ara_proto::{
-    ErrorCode, PeerId,
-    ipc::{Mode, PeerStatus, Policy, Snapshot, TransferState, TransferStatus},
+    ErrorCode, PeerId, SessionId,
+    ipc::{
+        Body, Command, MAX_RESPONSE_LEN, Mode, PathKind, PeerStatus, Policy, Snapshot,
+        TransferState, TransferStatus,
+    },
 };
 use ara_transfer::multistream::MultistreamHandle;
-use bytes::Bytes;
-use tokio::sync::Mutex;
+use bytes::{Bytes, BytesMut};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::Mutex,
+    time::timeout,
+};
 
-use crate::ipc::{
-    C7Backend, C7Service, FileGrantStore, MAX_WRITE_ENTRIES, PolicyRevisionStore, RedeemedGrant,
-    RequestRangeAllocator, SanitizedDiagnostics, ServiceCapabilities, WriteDedupeTable,
-    grants::current_user_id_hash, service::ensure_private_dir,
+use crate::{
+    control_client::{ControlBridge, ControlEndpoint, PollOutcome},
+    ipc::{
+        C7Backend, C7IncomingFrame, C7Service, CachedWriteOutcome, ConnectionState, FileGrantStore,
+        MAX_WRITE_ENTRIES, PolicyRevisionStore, RedeemedGrant, RequestRangeAllocator,
+        SanitizedDiagnostics, ServiceCapabilities, WriteDedupeTable, encode_c7_response,
+        encode_c7_v2_response,
+        grants::current_user_id_hash,
+        read_c7_frame_buffered,
+        service::{C7_IO_TIMEOUT, ensure_private_dir},
+        write_c7_frame,
+    },
 };
 
 pub const MAX_DAEMON_PEERS: usize = 1024;
@@ -51,6 +67,9 @@ pub struct DaemonConfig {
     pub allowed_client_pid: Option<u32>,
     pub parent_pid: Option<u32>,
     pub signal_ready: bool,
+    pub control_url: Option<String>,
+    pub authority_peer_id: Option<PeerId>,
+    pub display_name: String,
 }
 
 pub struct DaemonTransfer {
@@ -170,6 +189,89 @@ impl DaemonBackend {
 
     pub fn remove_peer(&mut self, peer_id: &PeerId) {
         if self.peers.remove(&peer_id.0).is_some() {
+            self.bump_seq();
+        }
+    }
+
+    /// Install a verified control-plane room and reconcile remote peers (honest `Offline` default).
+    pub fn set_verified_room(
+        &mut self,
+        room_name: String,
+        room_code: Option<String>,
+        peers: Vec<PeerId>,
+    ) -> Result<(), ErrorCode> {
+        if peers.len() > MAX_DAEMON_PEERS {
+            return Err(ErrorCode::Busy);
+        }
+        let next_set: BTreeSet<[u8; 32]> = peers.into_iter().map(|p| p.0).collect();
+        // Start newly entered/switched rooms from honest Offline state (never leak prior-room RTT).
+        let mut next_peers = BTreeMap::new();
+        for id in next_set {
+            next_peers.insert(
+                id,
+                PeerStatus {
+                    peer_id: Bytes::copy_from_slice(&id),
+                    path_id: 0,
+                    path: PathKind::Offline as i32,
+                    rtt_ms: 0,
+                    jitter_ms: 0,
+                    loss_ppm: 0,
+                },
+            );
+        }
+        let changed = self.room_name.as_deref() != Some(room_name.as_str())
+            || self.room_code != room_code
+            || self.peers.len() != next_peers.len()
+            || !self.peers.keys().eq(next_peers.keys());
+        self.room_name = Some(room_name);
+        self.room_code = room_code;
+        self.peers = next_peers;
+        if changed {
+            self.bump_seq();
+        }
+        Ok(())
+    }
+
+    /// Reconcile peers from a verified periodic snapshot poll without bumping `sequence` on no-op.
+    pub fn apply_verified_peers(
+        &mut self,
+        room_name: &str,
+        peers: Vec<PeerId>,
+    ) -> Result<(), ErrorCode> {
+        if self.room_name.as_deref() != Some(room_name) {
+            return Ok(());
+        }
+        if peers.len() > MAX_DAEMON_PEERS {
+            return Err(ErrorCode::Busy);
+        }
+        let next_set: BTreeSet<[u8; 32]> = peers.into_iter().map(|p| p.0).collect();
+        let unchanged = self.peers.len() == next_set.len() && self.peers.keys().eq(next_set.iter());
+        if unchanged {
+            return Ok(());
+        }
+        let mut next_peers = BTreeMap::new();
+        for id in next_set {
+            let status = self.peers.get(&id).cloned().unwrap_or(PeerStatus {
+                peer_id: Bytes::copy_from_slice(&id),
+                path_id: 0,
+                path: PathKind::Offline as i32,
+                rtt_ms: 0,
+                jitter_ms: 0,
+                loss_ppm: 0,
+            });
+            next_peers.insert(id, status);
+        }
+        self.peers = next_peers;
+        self.bump_seq();
+        Ok(())
+    }
+
+    /// Clear room and peer state locally (used by `LeaveRoom`, revocation, and snapshot expiry).
+    pub fn clear_room(&mut self) {
+        if self.room_name.is_some() || self.room_code.is_some() || !self.peers.is_empty() {
+            self.room_name = None;
+            self.room_code = None;
+            self.peers.clear();
             self.bump_seq();
         }
     }
@@ -525,6 +627,243 @@ pub fn open_daemon_service(state_dir: &Path) -> Result<(SharedDaemonService, [u8
     Ok((Arc::new(Mutex::new(service)), principal))
 }
 
+/// Serve one authenticated daemon C7 connection, dispatching room operations asynchronously
+/// through `ControlBridge` without holding the `C7Service` mutex across network `.await`.
+pub async fn serve_daemon_connection<S>(
+    mut stream: S,
+    service: SharedDaemonService,
+    principal: [u8; 32],
+    session: SessionId,
+    generation: u64,
+    control: Arc<ControlBridge>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut conn = ConnectionState::new(generation);
+    let mut req_buf = BytesMut::with_capacity(1024);
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        Duration::from_secs(1),
+    );
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut current_hz = 0u32;
+
+    loop {
+        let subscribed = conn.subscription_hz();
+        let next_tick = async {
+            if subscribed.is_some() {
+                ticker.tick().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            req = read_c7_frame_buffered(&mut stream, &mut req_buf) => {
+                let incoming = match req? {
+                    Some(frame) => frame,
+                    None => return Ok(()),
+                };
+                let encoded = match incoming {
+                    C7IncomingFrame::V1(req_id, cmd)
+                        if matches!(
+                            cmd,
+                            Command::CreateRoom(_) | Command::JoinRoom(_) | Command::LeaveRoom(())
+                        ) =>
+                    {
+                        let prep = {
+                            let mut svc = service.lock().await;
+                            svc.begin_room_write(&mut conn, principal, session, req_id, &cmd)
+                        };
+                        let body = match prep {
+                            Err(code) => Body::Error(code as i32),
+                            Ok(Some(replayed)) => replayed,
+                            Ok(None) => {
+                                let epoch = control.begin_room_op();
+                                match cmd {
+                                    Command::CreateRoom(name) => {
+                                        let res = control.create_room(epoch, &name).await;
+                                        let mut svc = service.lock().await;
+                                        let outcome = match res {
+                                            Ok(joined) if joined.peers.len() > MAX_DAEMON_PEERS => {
+                                                CachedWriteOutcome::Error(ErrorCode::Busy)
+                                            }
+                                            Ok(joined) => match control.install_room(&joined) {
+                                                Ok(()) => {
+                                                    let code = joined.room_code.clone();
+                                                    match svc.backend_mut().set_verified_room(
+                                                        joined.room_name,
+                                                        code.clone(),
+                                                        joined.peers,
+                                                    ) {
+                                                        Ok(()) => CachedWriteOutcome::RoomCode {
+                                                            live_code: code,
+                                                        },
+                                                        Err(err) => CachedWriteOutcome::Error(err),
+                                                    }
+                                                }
+                                                Err(err) => CachedWriteOutcome::Error(err),
+                                            },
+                                            Err(err) => CachedWriteOutcome::Error(err),
+                                        };
+                                        svc.finish_room_write(principal, req_id, outcome)
+                                    }
+                                    Command::JoinRoom(code) => {
+                                        let res = control.join_room(epoch, &code).await;
+                                        let mut svc = service.lock().await;
+                                        let outcome = match res {
+                                            Ok(joined) if joined.peers.len() > MAX_DAEMON_PEERS => {
+                                                CachedWriteOutcome::Error(ErrorCode::Busy)
+                                            }
+                                            Ok(joined) => match control.install_room(&joined) {
+                                                Ok(()) => match svc.backend_mut().set_verified_room(
+                                                    joined.room_name,
+                                                    None,
+                                                    joined.peers,
+                                                ) {
+                                                    Ok(()) => CachedWriteOutcome::Success,
+                                                    Err(err) => CachedWriteOutcome::Error(err),
+                                                },
+                                                Err(err) => CachedWriteOutcome::Error(err),
+                                            },
+                                            Err(err) => CachedWriteOutcome::Error(err),
+                                        };
+                                        svc.finish_room_write(principal, req_id, outcome)
+                                    }
+                                    Command::LeaveRoom(()) => {
+                                        let mut svc = service.lock().await;
+                                        let outcome = match control.leave_room(epoch) {
+                                            Ok(()) => {
+                                                svc.backend_mut().clear_room();
+                                                CachedWriteOutcome::Success
+                                            }
+                                            Err(err) => CachedWriteOutcome::Error(err),
+                                        };
+                                        svc.finish_room_write(principal, req_id, outcome)
+                                    }
+                                    _ => unreachable!(),
+                                }
+                            }
+                        };
+                        encode_c7_response(req_id, body)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                    }
+                    C7IncomingFrame::V1(req_id, cmd) => {
+                        let body = {
+                            let mut svc = service.lock().await;
+                            svc.dispatch(&mut conn, principal, session, req_id, cmd, Instant::now())
+                        };
+                        encode_c7_response(req_id, body)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                    }
+                    C7IncomingFrame::V2(req_id, cmd) => {
+                        let body = {
+                            let mut svc = service.lock().await;
+                            svc.dispatch_v2(&mut conn, principal, session, req_id, cmd)
+                        };
+                        encode_c7_v2_response(req_id, body)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                    }
+                };
+                match conn.subscription_hz() {
+                    Some(hz) if hz != current_hz => {
+                        current_hz = hz;
+                        let period = if hz == 2 {
+                            Duration::from_millis(500)
+                        } else {
+                            Duration::from_secs(1)
+                        };
+                        ticker = tokio::time::interval_at(
+                            tokio::time::Instant::now() + period,
+                            period,
+                        );
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    }
+                    None => {
+                        current_hz = 0;
+                    }
+                    Some(_) => {}
+                }
+                timeout(C7_IO_TIMEOUT, write_c7_frame(&mut stream, &encoded, MAX_RESPONSE_LEN))
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "C7 response timeout"))??;
+                if let Some((sub_id, push_body)) = conn.drain_pending_telemetry() {
+                    let push = encode_c7_response(sub_id, push_body)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    timeout(C7_IO_TIMEOUT, write_c7_frame(&mut stream, &push, MAX_RESPONSE_LEN))
+                        .await
+                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "C7 telemetry timeout"))??;
+                }
+            }
+            _ = next_tick => {
+                let snap = {
+                    let mut svc = service.lock().await;
+                    if svc.backend().authorize_user(principal).is_err() {
+                        conn.unsubscribe();
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "caller revoked"));
+                    }
+                    svc.backend_mut().snapshot()
+                };
+                if let Some((sub_id, push_body)) = conn.offer_telemetry(snap) {
+                    let push = encode_c7_response(sub_id, push_body)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    timeout(C7_IO_TIMEOUT, write_c7_frame(&mut stream, &push, MAX_RESPONSE_LEN))
+                        .await
+                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "C7 telemetry timeout"))??;
+                }
+            }
+        }
+    }
+}
+
+async fn control_sync_loop(service: SharedDaemonService, control: Arc<ControlBridge>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        match control.poll_latest_snapshot().await {
+            Ok(PollOutcome::Updated {
+                epoch,
+                room_name,
+                peers,
+            }) => {
+                let mut svc = service.lock().await;
+                if control.active_room_epoch() == Some(epoch) {
+                    let _ = svc.backend_mut().apply_verified_peers(&room_name, peers);
+                }
+            }
+            Ok(PollOutcome::SelfRevoked { epoch } | PollOutcome::Expired { epoch }) => {
+                let mut svc = service.lock().await;
+                if control.active_room_epoch() == Some(epoch) {
+                    svc.backend_mut().clear_room();
+                }
+            }
+            Ok(PollOutcome::NoActiveRoom | PollOutcome::StaleEpoch | PollOutcome::Unchanged) => {}
+            Err(err) => {
+                tracing::warn!(code = ?err, "control snapshot poll rejected");
+            }
+        }
+    }
+}
+
+async fn init_control_bridge(config: &DaemonConfig) -> io::Result<Option<Arc<ControlBridge>>> {
+    let Some(raw_url) = config.control_url.as_deref() else {
+        return Ok(None);
+    };
+    let endpoint = ControlEndpoint::parse(raw_url)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let bridge = ControlBridge::connect(
+        &config.state_dir,
+        endpoint,
+        &config.display_name,
+        config.authority_peer_id,
+    )
+    .await
+    .map_err(|e| io::Error::other(format!("control registration failed: {e}")))?;
+    Ok(Some(Arc::new(bridge)))
+}
+
 #[cfg(target_os = "linux")]
 pub fn run(config: DaemonConfig) -> io::Result<()> {
     use crate::ipc::FullUnixServer;
@@ -532,9 +871,9 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
 
     let (service, principal) =
         open_daemon_service(&config.state_dir).map_err(|e| io::Error::other(e.to_string()))?;
-    let socket_path = match config.ipc_endpoint {
+    let socket_path = match &config.ipc_endpoint {
         IpcEndpoint::DefaultUser => None,
-        IpcEndpoint::UnixSocket(p) => Some(p),
+        IpcEndpoint::UnixSocket(p) => Some(p.clone()),
     };
     let allowed_client = config
         .allowed_client_pid
@@ -550,6 +889,10 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
         .enable_all()
         .build()?;
     runtime.block_on(async move {
+        let control = init_control_bridge(&config).await?;
+        let sync_task = control
+            .as_ref()
+            .map(|c| tokio::spawn(control_sync_loop(service.clone(), c.clone())));
         let server = FullUnixServer::bind(socket_path, allowed_client)?;
         if config.signal_ready {
             let mut stdout = io::stdout().lock();
@@ -591,17 +934,31 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
             }
         };
         tokio::pin!(parent_exit);
-        loop {
+        let result = loop {
             tokio::select! {
                 biased;
                 _ = terminate.recv() => break Ok(()),
                 _ = interrupt.recv() => break Ok(()),
                 _ = &mut parent_exit => break Ok(()),
-                res = server.accept_and_spawn(service.clone(), principal) => {
-                    res?;
+                res = server.accept_connection() => {
+                    if let Some((permit, stream, session, generation)) = res? {
+                        let svc = service.clone();
+                        let ctrl = control.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = match ctrl {
+                                Some(c) => serve_daemon_connection(stream, svc, principal, session, generation, c).await,
+                                None => crate::ipc::serve_c7_connection(stream, svc, principal, session, generation).await,
+                            };
+                        });
+                    }
                 }
             }
+        };
+        if let Some(task) = sync_task {
+            task.abort();
         }
+        result
     })
 }
 
@@ -611,9 +968,9 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
 
     let (service, principal) =
         open_daemon_service(&config.state_dir).map_err(|e| io::Error::other(e.to_string()))?;
-    let pipe_name = match config.ipc_endpoint {
+    let pipe_name = match &config.ipc_endpoint {
         IpcEndpoint::DefaultUser => None,
-        IpcEndpoint::NamedPipe(name) => Some(name),
+        IpcEndpoint::NamedPipe(name) => Some(name.clone()),
     };
     let parent_exit = match config.parent_pid {
         Some(pid) => Some(watch_process_exit(pid)?),
@@ -623,6 +980,10 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
         .enable_all()
         .build()?;
     runtime.block_on(async move {
+        let control = init_control_bridge(&config).await?;
+        let sync_task = control
+            .as_ref()
+            .map(|c| tokio::spawn(control_sync_loop(service.clone(), c.clone())));
         let mut server = FullPipeServer::bind(pipe_name, config.allowed_client_pid)?;
         if config.signal_ready {
             let mut stdout = io::stdout().lock();
@@ -638,15 +999,29 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
             }
         };
         tokio::pin!(parent_done);
-        loop {
+        let result = loop {
             tokio::select! {
                 biased;
                 _ = tokio::signal::ctrl_c() => break Ok(()),
                 _ = &mut parent_done => break Ok(()),
-                res = server.accept_and_spawn(service.clone(), principal) => {
-                    res?;
+                res = server.accept_connection() => {
+                    if let Some((permit, stream, session, generation)) = res? {
+                        let svc = service.clone();
+                        let ctrl = control.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = match ctrl {
+                                Some(c) => serve_daemon_connection(stream, svc, principal, session, generation, c).await,
+                                None => crate::ipc::serve_c7_connection(stream, svc, principal, session, generation).await,
+                            };
+                        });
+                    }
                 }
             }
+        };
+        if let Some(task) = sync_task {
+            task.abort();
         }
+        result
     })
 }

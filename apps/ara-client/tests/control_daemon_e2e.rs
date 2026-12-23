@@ -1,0 +1,686 @@
+//! Integration tests for `ControlBridge`, `device-key.bin`, `DaemonBackend` room sync,
+//! and cryptographic/HTTP rejection invariants over a real loopback TCP listener.
+
+#![cfg(any(target_os = "linux", windows))]
+
+use std::{
+    fs,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use ara_client::{
+    control_client::{
+        ControlBridge, ControlEndpoint, MAX_HTTP_BODY_BYTES, PollOutcome, open_or_create_device_key,
+    },
+    daemon::{DaemonBackend, open_daemon_service, serve_daemon_connection},
+    ipc::{C7Backend, encode_c7_request, read_c7_response, write_c7_frame},
+};
+use ara_identity::DeviceKey;
+use ara_proto::{
+    ErrorCode, PeerId, SessionId,
+    control::{Member, NetworkSnapshot},
+    ipc::{Body, Command, MAX_REQUEST_LEN, PathKind},
+};
+use bytes::Bytes;
+use prost::Message;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_state_dir(tag: &str) -> PathBuf {
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("ara-ctrl-daemon-{tag}-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    dir
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn sign_frame(
+    authority: &DeviceKey,
+    network_id: [u8; 16],
+    version: u64,
+    expires_at: u64,
+    members: Vec<(PeerId, [u8; 4])>,
+) -> Vec<u8> {
+    let snap = NetworkSnapshot {
+        network_id: Bytes::copy_from_slice(&network_id),
+        version,
+        expires_at_unix_secs: expires_at,
+        members: members
+            .into_iter()
+            .map(|(id, ip)| Member {
+                peer_id: Bytes::copy_from_slice(&id.0),
+                virtual_ip: Bytes::copy_from_slice(&ip),
+                allow_files: true,
+            })
+            .collect(),
+    };
+    authority.sign_snapshot(&snap).unwrap().encode_to_vec()
+}
+
+struct StubState {
+    authority: DeviceKey,
+    network_id: [u8; 16],
+    registered_peer: Option<PeerId>,
+    auth_token: [u8; 16],
+    room_code: String,
+    use_chunked_poll: bool,
+    poll_override: Option<(u16, Vec<u8>)>,
+    create_override: Option<(u16, String)>,
+}
+
+fn chunk_encode(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let half = data.len() / 2;
+    for part in [&data[..half], &data[half..]] {
+        if !part.is_empty() {
+            out.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            out.extend_from_slice(part);
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+    out.extend_from_slice(b"0\r\n\r\n");
+    out
+}
+
+async fn spawn_stub(state: Arc<Mutex<StubState>>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let st = state.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let mut total = 0usize;
+                loop {
+                    let Ok(n) = stream.read(&mut buf[total..]).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    total += n;
+                    if let Some(hdr_end) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+                        let cl = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if total >= hdr_end + 4 + cl {
+                            let req_line = hdr.lines().next().unwrap_or("");
+                            let mut parts = req_line.split_whitespace();
+                            let method = parts.next().unwrap_or("");
+                            let path = parts.next().unwrap_or("");
+                            let body = &buf[hdr_end + 4..hdr_end + 4 + cl];
+                            let (status, content_type, resp_body, chunked) = {
+                                let mut g = st.lock().unwrap();
+                                match (method, path) {
+                                    ("POST", "/v1/devices") => {
+                                        let v: serde_json::Value =
+                                            serde_json::from_slice(body).unwrap();
+                                        let peer_hex = v["peer_id"].as_str().unwrap();
+                                        let peer_bytes: [u8; 32] =
+                                            hex::decode(peer_hex).unwrap().try_into().unwrap();
+                                        g.registered_peer = Some(PeerId(peer_bytes));
+                                        let payload = serde_json::json!({
+                                            "peer_id": peer_hex,
+                                            "auth_token": hex::encode(g.auth_token),
+                                            "authority_peer_id": hex::encode(g.authority.peer_id().0),
+                                            "registered_at_unix_secs": unix_now(),
+                                        });
+                                        (
+                                            201u16,
+                                            "application/json",
+                                            serde_json::to_vec(&payload).unwrap(),
+                                            false,
+                                        )
+                                    }
+                                    ("POST", "/v1/rooms") => {
+                                        if let Some((code, body_s)) = g.create_override.take() {
+                                            (code, "application/json", body_s.into_bytes(), false)
+                                        } else {
+                                            let peer = g.registered_peer.unwrap();
+                                            let frame = sign_frame(
+                                                &g.authority,
+                                                g.network_id,
+                                                1,
+                                                unix_now() + 300,
+                                                vec![(peer, [100, 64, 0, 1])],
+                                            );
+                                            let payload = serde_json::json!({
+                                                "network_id": hex::encode(g.network_id),
+                                                "room_name": "Real Room",
+                                                "room_code": g.room_code,
+                                                "room_code_expires_at_unix_secs": unix_now() + 900,
+                                                "subnet_cidr": "100.64.0.0/24",
+                                                "virtual_ip": "100.64.0.1",
+                                                "snapshot": {
+                                                    "network_id": hex::encode(g.network_id),
+                                                    "authority_peer_id": hex::encode(g.authority.peer_id().0),
+                                                    "version": 1,
+                                                    "issued_at_unix_secs": unix_now(),
+                                                    "refresh_after_unix_secs": unix_now() + 120,
+                                                    "expires_at_unix_secs": unix_now() + 300,
+                                                    "signed_snapshot_hex": hex::encode(frame),
+                                                }
+                                            });
+                                            (
+                                                201u16,
+                                                "application/json",
+                                                serde_json::to_vec(&payload).unwrap(),
+                                                false,
+                                            )
+                                        }
+                                    }
+                                    ("POST", "/v1/rooms/join") => {
+                                        let v: serde_json::Value =
+                                            serde_json::from_slice(body).unwrap();
+                                        let code = v["room_code"].as_str().unwrap();
+                                        if code != g.room_code {
+                                            (
+                                                404u16,
+                                                "application/json",
+                                                serde_json::to_vec(&serde_json::json!({
+                                                    "error_code": ErrorCode::NotFound as i32,
+                                                    "error": "NOT_FOUND",
+                                                    "message": "bad code"
+                                                }))
+                                                .unwrap(),
+                                                false,
+                                            )
+                                        } else {
+                                            let peer = g.registered_peer.unwrap();
+                                            let other = DeviceKey::from_seed(&[0x55; 32]).peer_id();
+                                            let frame = sign_frame(
+                                                &g.authority,
+                                                g.network_id,
+                                                2,
+                                                unix_now() + 300,
+                                                vec![
+                                                    (other, [100, 64, 0, 1]),
+                                                    (peer, [100, 64, 0, 2]),
+                                                ],
+                                            );
+                                            let payload = serde_json::json!({
+                                                "network_id": hex::encode(g.network_id),
+                                                "room_name": "Joined Room",
+                                                "virtual_ip": "100.64.0.2",
+                                                "snapshot": {
+                                                    "network_id": hex::encode(g.network_id),
+                                                    "authority_peer_id": hex::encode(g.authority.peer_id().0),
+                                                    "version": 2,
+                                                    "issued_at_unix_secs": unix_now(),
+                                                    "refresh_after_unix_secs": unix_now() + 120,
+                                                    "expires_at_unix_secs": unix_now() + 300,
+                                                    "signed_snapshot_hex": hex::encode(frame),
+                                                }
+                                            });
+                                            (
+                                                200u16,
+                                                "application/json",
+                                                serde_json::to_vec(&payload).unwrap(),
+                                                false,
+                                            )
+                                        }
+                                    }
+                                    ("GET", p) if p.ends_with("/snapshots/latest.pb") => {
+                                        if let Some((code, bytes)) = g.poll_override.take() {
+                                            (
+                                                code,
+                                                "application/octet-stream",
+                                                bytes,
+                                                g.use_chunked_poll,
+                                            )
+                                        } else {
+                                            (404u16, "application/json", b"{}".to_vec(), false)
+                                        }
+                                    }
+                                    _ => (404u16, "application/json", b"{}".to_vec(), false),
+                                }
+                            };
+                            let framing = if chunked {
+                                "Transfer-Encoding: chunked\r\n".to_owned()
+                            } else {
+                                format!("Content-Length: {}\r\n", resp_body.len())
+                            };
+                            let head = format!(
+                                "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\n{framing}Connection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(head.as_bytes()).await;
+                            let out_body = if chunked {
+                                chunk_encode(&resp_body)
+                            } else {
+                                resp_body
+                            };
+                            let _ = stream.write_all(&out_body).await;
+                            let _ = stream.flush().await;
+                            return;
+                        }
+                    }
+                    if total == buf.len() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (addr, task)
+}
+
+#[test]
+fn endpoint_and_device_key_reject_unsafe_inputs() {
+    assert!(ControlEndpoint::parse("http://127.0.0.1:8080").is_ok());
+    assert!(ControlEndpoint::parse("http://[::1]:8080/").is_ok());
+    for bad in [
+        "",
+        "https://127.0.0.1:8080",
+        "http://1.1.1.1:8080",
+        "http://example.com:8080",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:8080/v1",
+        "http://user@127.0.0.1:8080",
+        "http://127.0.0.1:8080?x=1",
+    ] {
+        assert!(ControlEndpoint::parse(bad).is_err(), "must reject {bad}");
+    }
+
+    let dir = temp_state_dir("devkey");
+    let k1 = open_or_create_device_key(&dir).unwrap();
+    let k2 = open_or_create_device_key(&dir).unwrap();
+    assert_eq!(k1.peer_id(), k2.peer_id());
+
+    let kp = dir.join("device-key.bin");
+    let mut raw = fs::read(&kp).unwrap();
+    assert_eq!(raw.len(), 68);
+    raw[67] ^= 0xff;
+    fs::write(&kp, raw).unwrap();
+    assert_eq!(
+        open_or_create_device_key(&dir).err(),
+        Some(ErrorCode::Crypto)
+    );
+
+    #[cfg(unix)]
+    {
+        let decoy = dir.join("decoy.bin");
+        fs::write(&decoy, [0u8; 68]).unwrap();
+        fs::remove_file(&kp).unwrap();
+        std::os::unix::fs::symlink(&decoy, &kp).unwrap();
+        assert_eq!(
+            open_or_create_device_key(&dir).err(),
+            Some(ErrorCode::Forbidden)
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn control_bridge_verifies_signatures_rejects_attacks_and_syncs_daemon() {
+    let dir = temp_state_dir("bridge");
+    let authority = DeviceKey::from_seed(&[0x11; 32]);
+    let authority_id = authority.peer_id();
+    let rogue = DeviceKey::from_seed(&[0x99; 32]);
+    let other_peer = DeviceKey::from_seed(&[0x55; 32]).peer_id();
+    let net_id = [0x33; 16];
+
+    let stub = Arc::new(Mutex::new(StubState {
+        authority: DeviceKey::from_seed(&[0x11; 32]),
+        network_id: net_id,
+        registered_peer: None,
+        auth_token: [0xaa; 16],
+        room_code: "042199".to_owned(),
+        use_chunked_poll: false,
+        poll_override: None,
+        create_override: None,
+    }));
+    let (addr, server_task) = spawn_stub(stub.clone()).await;
+    let endpoint = ControlEndpoint::parse(&format!("http://{addr}")).unwrap();
+
+    // Wrong pinned authority must fail closed at connect time.
+    assert_eq!(
+        ControlBridge::connect(&dir, endpoint.clone(), "node-a", Some(rogue.peer_id()))
+            .await
+            .err(),
+        Some(ErrorCode::Unauthenticated)
+    );
+
+    let bridge = Arc::new(
+        ControlBridge::connect(&dir, endpoint, "node-a", Some(authority_id))
+            .await
+            .unwrap(),
+    );
+    let self_id = bridge.self_peer_id();
+
+    // Drive real serve_daemon_connection over duplex stream with zero mocks.
+    let (service, principal) = open_daemon_service(&dir).unwrap();
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let srv_task = tokio::spawn(serve_daemon_connection(
+        server,
+        service.clone(),
+        principal,
+        SessionId([0x77; 16]),
+        1,
+        bridge.clone(),
+    ));
+
+    // CreateRoom succeeds and returns 6-digit code; room code not persisted in journal.
+    let req = encode_c7_request(1, Command::CreateRoom("Real Room".to_owned())).unwrap();
+    write_c7_frame(&mut client, &req, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (id, Body::RoomCode(code)) = read_c7_response(&mut client).await.unwrap() else {
+        panic!("expected RoomCode");
+    };
+    assert_eq!((id, code.as_str()), (1, "042199"));
+    let journal = fs::read(dir.join("c7-write-journal.bin")).unwrap();
+    assert!(!journal.windows(6).any(|w| w == b"042199"));
+
+    // Wrong JoinRoom code fails with NotFound.
+    let bad_join = encode_c7_request(2, Command::JoinRoom("000000".to_owned())).unwrap();
+    write_c7_frame(&mut client, &bad_join, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_response(&mut client).await.unwrap(),
+        (2, Body::Error(ErrorCode::NotFound as i32))
+    );
+
+    // 1. Valid chunked v2 poll discovers remote peer as honest Offline (self excluded).
+    let valid_v2 = sign_frame(
+        &authority,
+        net_id,
+        2,
+        unix_now() + 300,
+        vec![(self_id, [100, 64, 0, 1]), (other_peer, [100, 64, 0, 2])],
+    );
+    {
+        let mut g = stub.lock().unwrap();
+        g.use_chunked_poll = true;
+        g.poll_override = Some((200, valid_v2.clone()));
+    }
+    match bridge.poll_latest_snapshot().await.unwrap() {
+        PollOutcome::Updated {
+            epoch,
+            room_name,
+            peers,
+        } => {
+            assert_eq!(Some(epoch), bridge.active_room_epoch());
+            assert_eq!(room_name, "Real Room");
+            assert_eq!(peers, vec![other_peer]);
+            let mut svc = service.lock().await;
+            let backend: &mut DaemonBackend = svc.backend_mut();
+            backend.apply_verified_peers(&room_name, peers).unwrap();
+            let snap = backend.snapshot();
+            assert_eq!(snap.peers.len(), 1);
+            assert_eq!(snap.peers[0].peer_id.as_ref(), other_peer.0.as_slice());
+            assert_eq!(snap.peers[0].path, PathKind::Offline as i32);
+            assert_eq!(snap.peers[0].rtt_ms, 0);
+            assert_eq!(snap.peers[0].jitter_ms, 0);
+            assert_eq!(snap.peers[0].loss_ppm, 0);
+        }
+        other => panic!("expected Updated, got {other:?}"),
+    }
+
+    // 2. Identical poll is Unchanged (no spurious version bump).
+    {
+        let mut g = stub.lock().unwrap();
+        g.use_chunked_poll = false;
+        g.poll_override = Some((200, valid_v2));
+    }
+    assert!(matches!(
+        bridge.poll_latest_snapshot().await.unwrap(),
+        PollOutcome::Unchanged
+    ));
+
+    // 3. Tampered signature rejected with Unauthenticated.
+    let mut tampered = sign_frame(
+        &authority,
+        net_id,
+        3,
+        unix_now() + 300,
+        vec![(self_id, [100, 64, 0, 1])],
+    );
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xff;
+    stub.lock().unwrap().poll_override = Some((200, tampered));
+    assert_eq!(
+        bridge.poll_latest_snapshot().await.unwrap_err(),
+        ErrorCode::Unauthenticated
+    );
+
+    // 4. Authority swap (signed by rogue key) rejected.
+    let rogue_frame = sign_frame(
+        &rogue,
+        net_id,
+        3,
+        unix_now() + 300,
+        vec![(self_id, [100, 64, 0, 1])],
+    );
+    stub.lock().unwrap().poll_override = Some((200, rogue_frame));
+    assert_eq!(
+        bridge.poll_latest_snapshot().await.unwrap_err(),
+        ErrorCode::Unauthenticated
+    );
+
+    // 5. Wrong network_id rejected with Forbidden.
+    let wrong_net = sign_frame(
+        &authority,
+        [0xee; 16],
+        3,
+        unix_now() + 300,
+        vec![(self_id, [100, 64, 0, 1])],
+    );
+    stub.lock().unwrap().poll_override = Some((200, wrong_net));
+    assert_eq!(
+        bridge.poll_latest_snapshot().await.unwrap_err(),
+        ErrorCode::Forbidden
+    );
+
+    // 6. Rollback (different bytes at lower version=1) rejected with Rollback.
+    let rollback = sign_frame(
+        &authority,
+        net_id,
+        1,
+        unix_now() + 300,
+        vec![(self_id, [100, 64, 0, 1])],
+    );
+    stub.lock().unwrap().poll_override = Some((200, rollback));
+    assert_eq!(
+        bridge.poll_latest_snapshot().await.unwrap_err(),
+        ErrorCode::Rollback
+    );
+
+    // 7. Oversize response (> MAX_HTTP_BODY_BYTES) rejected with InvalidLength.
+    stub.lock().unwrap().poll_override = Some((200, vec![0u8; MAX_HTTP_BODY_BYTES + 1]));
+    assert_eq!(
+        bridge.poll_latest_snapshot().await.unwrap_err(),
+        ErrorCode::InvalidLength
+    );
+
+    // 8. Self-revocation in valid higher-version snapshot clears room.
+    let revoked = sign_frame(
+        &authority,
+        net_id,
+        3,
+        unix_now() + 300,
+        vec![(other_peer, [100, 64, 0, 2])],
+    );
+    stub.lock().unwrap().poll_override = Some((200, revoked));
+    assert!(matches!(
+        bridge.poll_latest_snapshot().await.unwrap(),
+        PollOutcome::SelfRevoked { .. }
+    ));
+
+    // 9. JoinRoom + expired snapshot poll clears active room.
+    let good_join = encode_c7_request(3, Command::JoinRoom("042199".to_owned())).unwrap();
+    write_c7_frame(&mut client, &good_join, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_response(&mut client).await.unwrap(),
+        (3, Body::Success(()))
+    );
+    let expired = sign_frame(
+        &authority,
+        net_id,
+        3,
+        unix_now().saturating_sub(10),
+        vec![(self_id, [100, 64, 0, 2])],
+    );
+    stub.lock().unwrap().poll_override = Some((200, expired));
+    assert!(matches!(
+        bridge.poll_latest_snapshot().await.unwrap(),
+        PollOutcome::Expired { .. }
+    ));
+
+    // 10. LeaveRoom via C7 works cleanly.
+    let leave = encode_c7_request(4, Command::LeaveRoom(())).unwrap();
+    write_c7_frame(&mut client, &leave, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_response(&mut client).await.unwrap(),
+        (4, Body::Success(()))
+    );
+
+    drop(client);
+    let _ = srv_task.await;
+    server_task.abort();
+
+    // 11. Persisted control-session.bin authority pin rejects authority swap on reconnect
+    // even when caller omits explicit pinned_authority.
+    let rogue_stub = Arc::new(Mutex::new(StubState {
+        authority: DeviceKey::from_seed(&[0x99; 32]),
+        network_id: net_id,
+        registered_peer: None,
+        auth_token: [0xcc; 16],
+        room_code: "042199".to_owned(),
+        use_chunked_poll: false,
+        poll_override: None,
+        create_override: None,
+    }));
+    let (rogue_addr, rogue_task) = spawn_stub(rogue_stub).await;
+    // Reuse exact same state_dir and overwrite cached URL to point at rogue_addr with original authority.
+    let sess_bytes = std::fs::read(dir.join("control-session.bin")).unwrap();
+    let old_url = format!("http://{addr}");
+    let new_url = format!("http://{rogue_addr}");
+    let mut rebuilt = Vec::new();
+    rebuilt.extend_from_slice(b"ACS1");
+    rebuilt.extend_from_slice(&(new_url.len() as u16).to_be_bytes());
+    rebuilt.extend_from_slice(new_url.as_bytes());
+    rebuilt.extend_from_slice(&sess_bytes[6 + old_url.len()..sess_bytes.len() - 32]);
+    let h = blake3::hash(&rebuilt);
+    rebuilt.extend_from_slice(h.as_bytes());
+    fs::write(dir.join("control-session.bin"), rebuilt).unwrap();
+    let rogue_ep = ControlEndpoint::parse(&new_url).unwrap();
+    assert_eq!(
+        ControlBridge::connect(&dir, rogue_ep, "node-a", None)
+            .await
+            .err(),
+        Some(ErrorCode::Unauthenticated)
+    );
+    rogue_task.abort();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn http_client_rejects_oversize_headers_and_smuggling() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for case in 0..2 {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let mut req = [0u8; 4096];
+            let _ = s.read(&mut req).await;
+            let raw = if case == 0 {
+                let pad = "a".repeat(16 * 1024 + 16);
+                format!("HTTP/1.1 201 Created\r\nX-Pad: {pad}\r\nContent-Length: 2\r\n\r\n{{}}")
+            } else {
+                "HTTP/1.1 201 Created\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n".to_owned()
+            };
+            let _ = s.write_all(raw.as_bytes()).await;
+            let _ = s.flush().await;
+        }
+    });
+    let dir = temp_state_dir("httpneg");
+    let ep = ControlEndpoint::parse(&format!("http://{addr}")).unwrap();
+    assert_eq!(
+        ControlBridge::connect(&dir, ep.clone(), "node", None)
+            .await
+            .err(),
+        Some(ErrorCode::InvalidLength)
+    );
+    assert_eq!(
+        ControlBridge::connect(&dir, ep, "node", None).await.err(),
+        Some(ErrorCode::InvalidFrame)
+    );
+    server.abort();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn create_room_rejects_oversize_or_corrupt_snapshot_envelope() {
+    let dir = temp_state_dir("badenv");
+    let authority = DeviceKey::from_seed(&[0x11; 32]);
+    let stub = Arc::new(Mutex::new(StubState {
+        authority: DeviceKey::from_seed(&[0x11; 32]),
+        network_id: [0x22; 16],
+        registered_peer: None,
+        auth_token: [0xbb; 16],
+        room_code: "123456".to_owned(),
+        use_chunked_poll: false,
+        poll_override: None,
+        create_override: Some((
+            201,
+            serde_json::json!({
+                "network_id": hex::encode([0x22; 16]),
+                "room_name": "Bad",
+                "room_code": "123456",
+                "snapshot": {
+                    "network_id": hex::encode([0x22; 16]),
+                    "authority_peer_id": hex::encode(authority.peer_id().0),
+                    "signed_snapshot_hex": "deadbeef"
+                }
+            })
+            .to_string(),
+        )),
+    }));
+    let (addr, server_task) = spawn_stub(stub).await;
+    let endpoint = ControlEndpoint::parse(&format!("http://{addr}")).unwrap();
+    let bridge = ControlBridge::connect(&dir, endpoint, "node-b", None)
+        .await
+        .unwrap();
+    let epoch = bridge.begin_room_op();
+    assert!(bridge.create_room(epoch, "Bad").await.is_err());
+    server_task.abort();
+    let _ = fs::remove_dir_all(dir);
+}

@@ -1,0 +1,904 @@
+//! Bounded loopback HTTP/1.1 client for `ara-control` with persistent `DeviceKey`
+//! (`0600` BLAKE3-verified `device-key.bin`), session token cache (`control-session.bin`),
+//! strict Ed25519 `SnapshotVerifier` enforcement, and zero locks held across `.await`.
+//!
+//! Only loopback IP literals (`http://127.0.0.1:<port>` or `http://[::1]:<port>`) are permitted
+//! until a production mTLS/C1 transport adapter is attached.
+
+use std::{
+    fs::{self, File},
+    io::{self, Read},
+    net::SocketAddr,
+    path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use ara_identity::{DeviceKey, SnapshotVerifier, fill_secure_random};
+use ara_proto::{
+    ErrorCode, PeerId,
+    control::{NetworkSnapshot, SignedSnapshot},
+};
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::timeout,
+};
+
+use crate::ipc::service::{atomic_write_verified, ensure_private_dir};
+
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+pub const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
+pub const MAX_CONTROL_URL_LEN: usize = 128;
+
+const DEVICE_KEY_FILE_NAME: &str = "device-key.bin";
+const DEVICE_KEY_MAGIC: &[u8; 4] = b"ADK1";
+const DEVICE_KEY_FILE_LEN: usize = 4 + 32 + 32;
+
+const CONTROL_SESSION_FILE_NAME: &str = "control-session.bin";
+const CONTROL_SESSION_MAGIC: &[u8; 4] = b"ACS1";
+const MAX_CONTROL_SESSION_FILE_LEN: usize = 4 + 2 + MAX_CONTROL_URL_LEN + 32 + 16 + 32;
+
+fn unix_now_secs() -> Result<u64, ErrorCode> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| ErrorCode::Unspecified)
+}
+
+fn read_private_file_bounded(path: &Path, max_len: usize) -> Result<Option<Vec<u8>>, ErrorCode> {
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(ErrorCode::Unspecified),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(ErrorCode::Forbidden);
+            }
+            let mut buf = Vec::new();
+            File::open(path)
+                .and_then(|f| f.take((max_len + 1) as u64).read_to_end(&mut buf))
+                .map_err(|_| ErrorCode::Unspecified)?;
+            if buf.len() > max_len {
+                return Err(ErrorCode::InvalidFrame);
+            }
+            Ok(Some(buf))
+        }
+    }
+}
+
+/// Strictly validated plaintext loopback endpoint for `ara-control` `isolated-development`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlEndpoint {
+    addr: SocketAddr,
+    host_header: String,
+    canonical_url: String,
+}
+
+impl ControlEndpoint {
+    pub fn parse(raw: &str) -> Result<Self, ErrorCode> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_CONTROL_URL_LEN {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let rest = trimmed
+            .strip_prefix("http://")
+            .ok_or(ErrorCode::InvalidFrame)?;
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        if authority.is_empty() || authority.contains(['/', '?', '#', '@', ' ', '\r', '\n', '\t']) {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let addr: SocketAddr = authority.parse().map_err(|_| ErrorCode::InvalidFrame)?;
+        if !addr.ip().is_loopback() || addr.port() == 0 {
+            return Err(ErrorCode::Forbidden);
+        }
+        let host_header = match addr {
+            SocketAddr::V4(v4) => format!("{}:{}", v4.ip(), v4.port()),
+            SocketAddr::V6(v6) => format!("[{}]:{}", v6.ip(), v6.port()),
+        };
+        let canonical_url = format!("http://{host_header}");
+        Ok(Self {
+            addr,
+            host_header,
+            canonical_url,
+        })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn canonical_url(&self) -> &str {
+        &self.canonical_url
+    }
+}
+
+pub fn parse_hex_fixed<const N: usize>(input: &str) -> Result<[u8; N], ErrorCode> {
+    let bytes = hex::decode(input.trim()).map_err(|_| ErrorCode::InvalidFrame)?;
+    bytes.try_into().map_err(|_| ErrorCode::InvalidLength)
+}
+
+/// Load or create the persistent private `0600` Ed25519 `DeviceKey` (`device-key.bin`).
+pub fn open_or_create_device_key(state_dir: &Path) -> Result<DeviceKey, ErrorCode> {
+    ensure_private_dir(state_dir)?;
+    let path = state_dir.join(DEVICE_KEY_FILE_NAME);
+    if let Some(bytes) = read_private_file_bounded(&path, DEVICE_KEY_FILE_LEN)? {
+        if bytes.len() != DEVICE_KEY_FILE_LEN || &bytes[..4] != DEVICE_KEY_MAGIC {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let expected = blake3::hash(&bytes[..36]);
+        if expected.as_bytes() != &bytes[36..68] {
+            return Err(ErrorCode::Crypto);
+        }
+        let seed: [u8; 32] = bytes[4..36]
+            .try_into()
+            .map_err(|_| ErrorCode::InvalidFrame)?;
+        return Ok(DeviceKey::from_seed(&seed));
+    }
+    let mut seed = [0u8; 32];
+    fill_secure_random(&mut seed)?;
+    let mut buf = Vec::with_capacity(DEVICE_KEY_FILE_LEN);
+    buf.extend_from_slice(DEVICE_KEY_MAGIC);
+    buf.extend_from_slice(&seed);
+    let hash = blake3::hash(&buf);
+    buf.extend_from_slice(hash.as_bytes());
+    atomic_write_verified(state_dir, DEVICE_KEY_FILE_NAME, &buf)?;
+    Ok(DeviceKey::from_seed(&seed))
+}
+
+#[derive(Clone)]
+struct CachedControlSession {
+    url: String,
+    authority: PeerId,
+    auth_token: [u8; 16],
+}
+
+fn load_control_session(state_dir: &Path) -> Result<Option<CachedControlSession>, ErrorCode> {
+    let path = state_dir.join(CONTROL_SESSION_FILE_NAME);
+    let Some(bytes) = read_private_file_bounded(&path, MAX_CONTROL_SESSION_FILE_LEN)? else {
+        return Ok(None);
+    };
+    if bytes.len() < 4 + 2 + 32 + 16 + 32 || &bytes[..4] != CONTROL_SESSION_MAGIC {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    let body_end = bytes.len() - 32;
+    let expected = blake3::hash(&bytes[..body_end]);
+    if expected.as_bytes() != &bytes[body_end..] {
+        return Err(ErrorCode::Crypto);
+    }
+    let url_len = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    if url_len == 0 || url_len > MAX_CONTROL_URL_LEN || 6 + url_len + 32 + 16 != body_end {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    let url = std::str::from_utf8(&bytes[6..6 + url_len])
+        .map_err(|_| ErrorCode::InvalidFrame)?
+        .to_owned();
+    let auth_start = 6 + url_len;
+    let authority = PeerId(
+        bytes[auth_start..auth_start + 32]
+            .try_into()
+            .map_err(|_| ErrorCode::InvalidFrame)?,
+    );
+    let auth_token: [u8; 16] = bytes[auth_start + 32..auth_start + 48]
+        .try_into()
+        .map_err(|_| ErrorCode::InvalidFrame)?;
+    Ok(Some(CachedControlSession {
+        url,
+        authority,
+        auth_token,
+    }))
+}
+
+fn save_control_session(state_dir: &Path, session: &CachedControlSession) -> Result<(), ErrorCode> {
+    if session.url.is_empty() || session.url.len() > MAX_CONTROL_URL_LEN {
+        return Err(ErrorCode::InvalidLength);
+    }
+    let mut buf = Vec::with_capacity(6 + session.url.len() + 32 + 16 + 32);
+    buf.extend_from_slice(CONTROL_SESSION_MAGIC);
+    buf.extend_from_slice(&(session.url.len() as u16).to_be_bytes());
+    buf.extend_from_slice(session.url.as_bytes());
+    buf.extend_from_slice(&session.authority.0);
+    buf.extend_from_slice(&session.auth_token);
+    let hash = blake3::hash(&buf);
+    buf.extend_from_slice(hash.as_bytes());
+    atomic_write_verified(state_dir, CONTROL_SESSION_FILE_NAME, &buf)
+}
+
+#[derive(Debug, Clone)]
+struct HttpResponse {
+    status: u16,
+    body: Vec<u8>,
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn decode_chunked_bounded(raw: &[u8], max_len: usize) -> Result<Vec<u8>, ErrorCode> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err(ErrorCode::InvalidFrame);
+        };
+        let line = std::str::from_utf8(&raw[pos..pos + rel_end])
+            .map_err(|_| ErrorCode::InvalidFrame)?
+            .trim();
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| ErrorCode::InvalidFrame)?;
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            if raw.len() < pos + 2 || &raw[pos..pos + 2] != b"\r\n" {
+                // Allow optional trailers terminated by CRLFCRLF within bounded buffer.
+                if raw[pos..].windows(4).any(|w| w == b"\r\n\r\n") {
+                    return Ok(out);
+                }
+                return Err(ErrorCode::InvalidFrame);
+            }
+            return Ok(out);
+        }
+        let next_total = out
+            .len()
+            .checked_add(chunk_len)
+            .ok_or(ErrorCode::InvalidLength)?;
+        if next_total > max_len {
+            return Err(ErrorCode::InvalidLength);
+        }
+        if raw.len() < pos + chunk_len + 2 {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if &raw[pos..pos + 2] != b"\r\n" {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        pos += 2;
+    }
+}
+
+async fn read_to_eof_bounded(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    max_len: usize,
+) -> Result<(), ErrorCode> {
+    let mut tmp = [0u8; 4096];
+    loop {
+        let n = stream
+            .read(&mut tmp)
+            .await
+            .map_err(|_| ErrorCode::Unspecified)?;
+        if n == 0 {
+            return Ok(());
+        }
+        if buf.len().saturating_add(n) > max_len {
+            return Err(ErrorCode::InvalidLength);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+async fn http_request(
+    endpoint: &ControlEndpoint,
+    method: &str,
+    path: &str,
+    auth: Option<(&str, &str)>,
+    json_body: Option<&[u8]>,
+) -> Result<HttpResponse, ErrorCode> {
+    if !path.starts_with('/') || path.contains(['\r', '\n', ' ']) {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: */*\r\n",
+        endpoint.host_header
+    );
+    if let Some((peer_hex, token_hex)) = auth {
+        req.push_str("x-ara-peer-id: ");
+        req.push_str(peer_hex);
+        req.push_str("\r\nAuthorization: Bearer ");
+        req.push_str(token_hex);
+        req.push_str("\r\n");
+    }
+    if let Some(body) = json_body {
+        use std::fmt::Write;
+        let _ = write!(
+            &mut req,
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+    }
+    req.push_str("\r\n");
+
+    let run = async {
+        let mut stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(endpoint.addr))
+            .await
+            .map_err(|_| ErrorCode::Busy)?
+            .map_err(|_| ErrorCode::NotFound)?;
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|_| ErrorCode::Unspecified)?;
+        if let Some(body) = json_body {
+            stream
+                .write_all(body)
+                .await
+                .map_err(|_| ErrorCode::Unspecified)?;
+        }
+        stream.flush().await.map_err(|_| ErrorCode::Unspecified)?;
+
+        let mut raw = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = find_header_end(&raw) {
+                if pos + 4 > MAX_HTTP_HEADER_BYTES {
+                    return Err(ErrorCode::InvalidLength);
+                }
+                break pos;
+            }
+            if raw.len() >= MAX_HTTP_HEADER_BYTES {
+                return Err(ErrorCode::InvalidLength);
+            }
+            let to_read = (MAX_HTTP_HEADER_BYTES - raw.len()).min(tmp.len());
+            let n = stream
+                .read(&mut tmp[..to_read])
+                .await
+                .map_err(|_| ErrorCode::Unspecified)?;
+            if n == 0 {
+                return Err(ErrorCode::InvalidFrame);
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        };
+
+        let header_str =
+            std::str::from_utf8(&raw[..header_end]).map_err(|_| ErrorCode::InvalidFrame)?;
+        let mut lines = header_str.split("\r\n");
+        let status_line = lines.next().ok_or(ErrorCode::InvalidFrame)?;
+        let mut parts = status_line.split_whitespace();
+        let version = parts.next().ok_or(ErrorCode::InvalidFrame)?;
+        if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+            return Err(ErrorCode::UnsupportedVersion);
+        }
+        let status_tok = parts.next().ok_or(ErrorCode::InvalidFrame)?;
+        if status_tok.len() != 3 || !status_tok.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let status: u16 = status_tok.parse().map_err(|_| ErrorCode::InvalidFrame)?;
+        if !(100..=599).contains(&status) {
+            return Err(ErrorCode::InvalidFrame);
+        }
+
+        let mut content_length: Option<usize> = None;
+        let mut chunked = false;
+        for line in lines {
+            let Some((name, val)) = line.split_once(':') else {
+                return Err(ErrorCode::InvalidFrame);
+            };
+            if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
+                return Err(ErrorCode::InvalidFrame);
+            }
+            let lname = name.to_ascii_lowercase();
+            let vtrim = val.trim();
+            match lname.as_str() {
+                "content-length" => {
+                    if vtrim.is_empty() || !vtrim.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(ErrorCode::InvalidFrame);
+                    }
+                    let parsed: usize = vtrim.parse().map_err(|_| ErrorCode::InvalidFrame)?;
+                    if parsed > MAX_HTTP_BODY_BYTES {
+                        return Err(ErrorCode::InvalidLength);
+                    }
+                    if let Some(prev) = content_length
+                        && prev != parsed
+                    {
+                        return Err(ErrorCode::InvalidFrame);
+                    }
+                    content_length = Some(parsed);
+                }
+                "transfer-encoding" => {
+                    if chunked || !vtrim.eq_ignore_ascii_case("chunked") {
+                        return Err(ErrorCode::InvalidFrame);
+                    }
+                    chunked = true;
+                }
+                _ => {}
+            }
+        }
+        if chunked && content_length.is_some() {
+            return Err(ErrorCode::InvalidFrame);
+        }
+
+        let mut body_buf = raw.split_off(header_end + 4);
+        if body_buf.len() > MAX_HTTP_BODY_BYTES + if chunked { 8192 } else { 0 } {
+            return Err(ErrorCode::InvalidLength);
+        }
+        let body = if let Some(expected_len) = content_length {
+            while body_buf.len() < expected_len {
+                let n = stream
+                    .read(&mut tmp)
+                    .await
+                    .map_err(|_| ErrorCode::Unspecified)?;
+                if n == 0 {
+                    return Err(ErrorCode::InvalidFrame);
+                }
+                let take = n.min(expected_len - body_buf.len());
+                body_buf.extend_from_slice(&tmp[..take]);
+            }
+            if body_buf.len() > expected_len {
+                body_buf.truncate(expected_len);
+            }
+            body_buf
+        } else if chunked {
+            read_to_eof_bounded(&mut stream, &mut body_buf, MAX_HTTP_BODY_BYTES + 8192).await?;
+            decode_chunked_bounded(&body_buf, MAX_HTTP_BODY_BYTES)?
+        } else {
+            read_to_eof_bounded(&mut stream, &mut body_buf, MAX_HTTP_BODY_BYTES).await?;
+            body_buf
+        };
+        Ok(HttpResponse { status, body })
+    };
+
+    timeout(IO_TIMEOUT, run)
+        .await
+        .map_err(|_| ErrorCode::Busy)?
+}
+
+#[derive(Deserialize)]
+struct ErrorBodyDto {
+    error_code: i32,
+}
+
+fn map_http_error(resp: &HttpResponse) -> ErrorCode {
+    if let Ok(err) = serde_json::from_slice::<ErrorBodyDto>(&resp.body)
+        && let Ok(code) = ErrorCode::try_from(err.error_code)
+    {
+        return code;
+    }
+    match resp.status {
+        400 => ErrorCode::InvalidFrame,
+        401 => ErrorCode::Unauthenticated,
+        403 => ErrorCode::Forbidden,
+        404 => ErrorCode::NotFound,
+        409 => ErrorCode::Rollback,
+        410 => ErrorCode::Expired,
+        429 | 503 | 504 => ErrorCode::Busy,
+        _ => ErrorCode::Unspecified,
+    }
+}
+
+#[derive(Serialize)]
+struct RegisterDeviceReq<'a> {
+    peer_id: &'a str,
+    display_name: &'a str,
+}
+
+#[derive(Deserialize)]
+struct RegisterDeviceResp {
+    peer_id: String,
+    auth_token: String,
+    authority_peer_id: String,
+}
+
+#[derive(Serialize)]
+struct CreateRoomReq<'a> {
+    room_name: &'a str,
+}
+
+#[derive(Deserialize)]
+struct SnapshotEnvelopeDto {
+    network_id: String,
+    authority_peer_id: String,
+    signed_snapshot_hex: String,
+}
+
+#[derive(Deserialize)]
+struct CreateRoomResp {
+    network_id: String,
+    room_name: String,
+    room_code: String,
+    snapshot: SnapshotEnvelopeDto,
+}
+
+#[derive(Serialize)]
+struct JoinRoomReq<'a> {
+    room_code: &'a str,
+}
+
+#[derive(Deserialize)]
+struct JoinRoomResp {
+    network_id: String,
+    room_name: String,
+    snapshot: SnapshotEnvelopeDto,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedRoomJoin {
+    pub epoch: u64,
+    pub network_id: [u8; 16],
+    pub room_name: String,
+    pub room_code: Option<String>,
+    pub peers: Vec<PeerId>,
+    signed_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub enum PollOutcome {
+    NoActiveRoom,
+    StaleEpoch,
+    Unchanged,
+    Expired {
+        epoch: u64,
+    },
+    SelfRevoked {
+        epoch: u64,
+    },
+    Updated {
+        epoch: u64,
+        room_name: String,
+        peers: Vec<PeerId>,
+    },
+}
+
+struct ActiveRoom {
+    epoch: u64,
+    network_id: [u8; 16],
+    room_name: String,
+    verifier: SnapshotVerifier,
+    last_signed_bytes: Vec<u8>,
+}
+
+struct PollTarget {
+    epoch: u64,
+    network_id_hex: String,
+    last_signed_bytes: Vec<u8>,
+}
+
+/// Thread-safe, lock-across-await-free control client bound to one immutable device registration.
+pub struct ControlBridge {
+    endpoint: ControlEndpoint,
+    self_peer_id: PeerId,
+    self_peer_hex: String,
+    authority_peer_id: PeerId,
+    auth_token_hex: String,
+    room_op_epoch: AtomicU64,
+    active_room: Mutex<Option<ActiveRoom>>,
+}
+
+impl ControlBridge {
+    /// Load/create `device-key.bin`, register with `ara-control`, pin authority, and persist session.
+    pub async fn connect(
+        state_dir: &Path,
+        endpoint: ControlEndpoint,
+        display_name: &str,
+        pinned_authority: Option<PeerId>,
+    ) -> Result<Self, ErrorCode> {
+        let device_key = open_or_create_device_key(state_dir)?;
+        let self_peer_id = device_key.peer_id();
+        let self_peer_hex = hex::encode(self_peer_id.0);
+        let cached = load_control_session(state_dir)?;
+        let cached_for_endpoint = cached.as_ref().filter(|s| s.url == endpoint.canonical_url);
+        // Never send a cached bearer token if the caller's explicit authority pin already conflicts.
+        if let (Some(expected), Some(prev)) = (pinned_authority, cached_for_endpoint)
+            && prev.authority != expected
+        {
+            return Err(ErrorCode::Unauthenticated);
+        }
+        let cached_token_hex = cached_for_endpoint.map(|s| hex::encode(s.auth_token));
+
+        let payload = serde_json::to_vec(&RegisterDeviceReq {
+            peer_id: &self_peer_hex,
+            display_name,
+        })
+        .map_err(|_| ErrorCode::InvalidFrame)?;
+        let auth_hdr = cached_token_hex
+            .as_deref()
+            .map(|tok| (self_peer_hex.as_str(), tok));
+        let resp = http_request(&endpoint, "POST", "/v1/devices", auth_hdr, Some(&payload)).await?;
+        if resp.status != 201 {
+            return Err(map_http_error(&resp));
+        }
+        let body: RegisterDeviceResp =
+            serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+        if parse_hex_fixed::<32>(&body.peer_id)? != self_peer_id.0 {
+            return Err(ErrorCode::Unauthenticated);
+        }
+        let auth_token = parse_hex_fixed::<16>(&body.auth_token)?;
+        let authority_peer_id = PeerId(parse_hex_fixed::<32>(&body.authority_peer_id)?);
+        if authority_peer_id == self_peer_id {
+            return Err(ErrorCode::Forbidden);
+        }
+        // Validate authority key is a strong Ed25519 key via SnapshotVerifier.
+        let _ = SnapshotVerifier::new(authority_peer_id, [0u8; 16], 0)?;
+        if let Some(expected) = pinned_authority
+            && authority_peer_id != expected
+        {
+            return Err(ErrorCode::Unauthenticated);
+        }
+        // Enforce persisted authority pinning for the same control URL across restarts.
+        if let Some(prev) = cached_for_endpoint
+            && authority_peer_id != prev.authority
+        {
+            return Err(ErrorCode::Unauthenticated);
+        }
+
+        save_control_session(
+            state_dir,
+            &CachedControlSession {
+                url: endpoint.canonical_url.clone(),
+                authority: authority_peer_id,
+                auth_token,
+            },
+        )?;
+
+        Ok(Self {
+            endpoint,
+            self_peer_id,
+            self_peer_hex,
+            authority_peer_id,
+            auth_token_hex: hex::encode(auth_token),
+            room_op_epoch: AtomicU64::new(0),
+            active_room: Mutex::new(None),
+        })
+    }
+
+    pub fn self_peer_id(&self) -> PeerId {
+        self.self_peer_id
+    }
+
+    pub fn authority_peer_id(&self) -> PeerId {
+        self.authority_peer_id
+    }
+
+    pub fn begin_room_op(&self) -> u64 {
+        self.room_op_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn active_room_epoch(&self) -> Option<u64> {
+        self.active_room
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|r| r.epoch)
+    }
+
+    fn verify_envelope(
+        &self,
+        epoch: u64,
+        network_id_hex: &str,
+        room_name: String,
+        room_code: Option<String>,
+        env: &SnapshotEnvelopeDto,
+    ) -> Result<VerifiedRoomJoin, ErrorCode> {
+        let network_id = parse_hex_fixed::<16>(network_id_hex)?;
+        if parse_hex_fixed::<16>(&env.network_id)? != network_id {
+            return Err(ErrorCode::Forbidden);
+        }
+        if parse_hex_fixed::<32>(&env.authority_peer_id)? != self.authority_peer_id.0 {
+            return Err(ErrorCode::Unauthenticated);
+        }
+        let signed_bytes =
+            hex::decode(env.signed_snapshot_hex.trim()).map_err(|_| ErrorCode::InvalidFrame)?;
+        let signed = SignedSnapshot::decode_frame(Bytes::from(signed_bytes.clone()))?;
+        let mut verifier = SnapshotVerifier::new(self.authority_peer_id, network_id, 0)?;
+        let snap = verifier.apply(&signed, unix_now_secs()?)?;
+        let peers = extract_remote_peers(snap, self.self_peer_id)?;
+        Ok(VerifiedRoomJoin {
+            epoch,
+            network_id,
+            room_name,
+            room_code,
+            peers,
+            signed_bytes,
+        })
+    }
+
+    pub async fn create_room(&self, epoch: u64, name: &str) -> Result<VerifiedRoomJoin, ErrorCode> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let payload = serde_json::to_vec(&CreateRoomReq { room_name: trimmed })
+            .map_err(|_| ErrorCode::InvalidFrame)?;
+        let resp = http_request(
+            &self.endpoint,
+            "POST",
+            "/v1/rooms",
+            Some((&self.self_peer_hex, &self.auth_token_hex)),
+            Some(&payload),
+        )
+        .await?;
+        if resp.status != 201 {
+            return Err(map_http_error(&resp));
+        }
+        let body: CreateRoomResp =
+            serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+        if body.room_code.len() != 6 || !body.room_code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        self.verify_envelope(
+            epoch,
+            &body.network_id,
+            body.room_name,
+            Some(body.room_code),
+            &body.snapshot,
+        )
+    }
+
+    pub async fn join_room(&self, epoch: u64, code: &str) -> Result<VerifiedRoomJoin, ErrorCode> {
+        if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let payload = serde_json::to_vec(&JoinRoomReq { room_code: code })
+            .map_err(|_| ErrorCode::InvalidFrame)?;
+        let resp = http_request(
+            &self.endpoint,
+            "POST",
+            "/v1/rooms/join",
+            Some((&self.self_peer_hex, &self.auth_token_hex)),
+            Some(&payload),
+        )
+        .await?;
+        if resp.status != 200 {
+            return Err(map_http_error(&resp));
+        }
+        let body: JoinRoomResp =
+            serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+        self.verify_envelope(
+            epoch,
+            &body.network_id,
+            body.room_name,
+            None,
+            &body.snapshot,
+        )
+    }
+
+    /// Commit a verified room state only if no newer room operation superseded `joined.epoch`.
+    pub fn install_room(&self, joined: &VerifiedRoomJoin) -> Result<(), ErrorCode> {
+        if self.room_op_epoch.load(Ordering::Acquire) != joined.epoch {
+            return Err(ErrorCode::Busy);
+        }
+        let mut verifier = SnapshotVerifier::new(self.authority_peer_id, joined.network_id, 0)?;
+        let signed = SignedSnapshot::decode_frame(Bytes::from(joined.signed_bytes.clone()))?;
+        verifier.apply(&signed, unix_now_secs()?)?;
+        let mut guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
+        if self.room_op_epoch.load(Ordering::Acquire) != joined.epoch {
+            return Err(ErrorCode::Busy);
+        }
+        *guard = Some(ActiveRoom {
+            epoch: joined.epoch,
+            network_id: joined.network_id,
+            room_name: joined.room_name.clone(),
+            verifier,
+            last_signed_bytes: joined.signed_bytes.clone(),
+        });
+        Ok(())
+    }
+
+    /// Clear local active room state (control plane `revoke_member` is owner-only; no self-leave RPC).
+    pub fn leave_room(&self, epoch: u64) -> Result<(), ErrorCode> {
+        let mut guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
+        if self.room_op_epoch.load(Ordering::Acquire) != epoch {
+            return Err(ErrorCode::Busy);
+        }
+        *guard = None;
+        Ok(())
+    }
+
+    /// Poll `/v1/rooms/{network_id}/snapshots/latest.pb` without holding any lock across `.await`.
+    pub async fn poll_latest_snapshot(&self) -> Result<PollOutcome, ErrorCode> {
+        let target = {
+            let guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|r| PollTarget {
+                epoch: r.epoch,
+                network_id_hex: hex::encode(r.network_id),
+                last_signed_bytes: r.last_signed_bytes.clone(),
+            })
+        };
+        let Some(target) = target else {
+            return Ok(PollOutcome::NoActiveRoom);
+        };
+        let path = format!("/v1/rooms/{}/snapshots/latest.pb", target.network_id_hex);
+        let resp = http_request(
+            &self.endpoint,
+            "GET",
+            &path,
+            Some((&self.self_peer_hex, &self.auth_token_hex)),
+            None,
+        )
+        .await?;
+        if resp.status == 403 || resp.status == 404 || resp.status == 410 {
+            let mut guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|r| r.epoch == target.epoch) {
+                *guard = None;
+                return Ok(PollOutcome::SelfRevoked {
+                    epoch: target.epoch,
+                });
+            }
+            return Ok(PollOutcome::StaleEpoch);
+        }
+        if resp.status != 200 {
+            return Err(map_http_error(&resp));
+        }
+
+        let now = unix_now_secs()?;
+        let mut guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(room) = guard.as_mut() else {
+            return Ok(PollOutcome::NoActiveRoom);
+        };
+        if room.epoch != target.epoch {
+            return Ok(PollOutcome::StaleEpoch);
+        }
+        if resp.body == room.last_signed_bytes && resp.body == target.last_signed_bytes {
+            return match room.verifier.current(now) {
+                Ok(_) => Ok(PollOutcome::Unchanged),
+                Err(ErrorCode::Expired) => {
+                    *guard = None;
+                    Ok(PollOutcome::Expired {
+                        epoch: target.epoch,
+                    })
+                }
+                Err(e) => Err(e),
+            };
+        }
+        let signed = SignedSnapshot::decode_frame(Bytes::from(resp.body.clone()))?;
+        let snap = match room.verifier.apply(&signed, now) {
+            Ok(s) => s,
+            Err(ErrorCode::Expired) => {
+                *guard = None;
+                return Ok(PollOutcome::Expired {
+                    epoch: target.epoch,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        room.last_signed_bytes = resp.body;
+        let peers = match extract_remote_peers(snap, self.self_peer_id) {
+            Ok(list) => list,
+            Err(ErrorCode::Forbidden) => {
+                *guard = None;
+                return Ok(PollOutcome::SelfRevoked {
+                    epoch: target.epoch,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(PollOutcome::Updated {
+            epoch: target.epoch,
+            room_name: room.room_name.clone(),
+            peers,
+        })
+    }
+}
+
+fn extract_remote_peers(
+    snapshot: &NetworkSnapshot,
+    self_peer_id: PeerId,
+) -> Result<Vec<PeerId>, ErrorCode> {
+    let mut seen_self = false;
+    let mut peers = Vec::with_capacity(snapshot.members.len());
+    for member in &snapshot.members {
+        let id = PeerId(
+            member
+                .peer_id
+                .as_ref()
+                .try_into()
+                .map_err(|_| ErrorCode::InvalidLength)?,
+        );
+        if id == self_peer_id {
+            seen_self = true;
+            continue;
+        }
+        peers.push(id);
+    }
+    if !seen_self {
+        return Err(ErrorCode::Forbidden);
+    }
+    Ok(peers)
+}

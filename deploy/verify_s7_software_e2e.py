@@ -389,6 +389,276 @@ def verify_tcp_bridge_flow(bridge_addr: str, boot_id: int, ticket_key: bytes) ->
     }
 
 
+def _pb_varint(val: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        if val:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _pb_bytes(tag: int, data: bytes) -> bytes:
+    return _pb_varint((tag << 3) | 2) + _pb_varint(len(data)) + data
+
+
+def _pb_read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    shift = 0
+    val = 0
+    while True:
+        if pos >= len(buf) or shift > 63:
+            raise ValueError("invalid protobuf varint")
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+
+
+def _pb_parse_fields(buf: bytes) -> list[tuple[int, int, bytes | int]]:
+    out: list[tuple[int, int, bytes | int]] = []
+    pos = 0
+    while pos < len(buf):
+        key, pos = _pb_read_varint(buf, pos)
+        tag = key >> 3
+        wt = key & 7
+        if wt == 0:
+            v, pos = _pb_read_varint(buf, pos)
+            out.append((tag, wt, v))
+        elif wt == 2:
+            ln, pos = _pb_read_varint(buf, pos)
+            if pos + ln > len(buf):
+                raise ValueError("truncated protobuf length-delimited field")
+            out.append((tag, wt, buf[pos : pos + ln]))
+            pos += ln
+        else:
+            raise ValueError(f"unsupported protobuf wire type {wt}")
+    return out
+
+
+def encode_c7_v1_request(req_id: int, cmd_tag: int, payload: bytes = b"") -> bytes:
+    req_msg = _pb_bytes(cmd_tag, payload)
+    env = _pb_varint((1 << 3) | 0) + _pb_varint(1) + _pb_varint((2 << 3) | 0) + _pb_varint(req_id) + _pb_bytes(3, req_msg)
+    return struct.pack(">I", len(env)) + env
+
+
+def decode_c7_v1_response(frame: bytes) -> tuple[int, str, object]:
+    fields = _pb_parse_fields(frame)
+    ver = 0
+    req_id = 0
+    body_kind = ""
+    body_val: object = None
+    for tag, wt, val in fields:
+        if tag == 1 and wt == 0:
+            ver = int(val)
+        elif tag == 2 and wt == 0:
+            req_id = int(val)
+        elif tag == 4 and wt == 2:
+            body_kind, body_val = "success", None
+        elif tag == 5 and wt == 0:
+            body_kind, body_val = "error", int(val)
+        elif tag == 7 and wt == 2:
+            body_kind, body_val = "room_code", bytes(val).decode("utf-8")
+        elif tag == 6 and wt == 2:
+            room_name: str | None = None
+            peers: list[tuple[str, int]] = []
+            for stag, swt, sval in _pb_parse_fields(bytes(val)):
+                if stag == 2 and swt == 2:
+                    room_name = bytes(sval).decode("utf-8")
+                elif stag == 3 and swt == 2:
+                    pid_hex = ""
+                    path_kind = 0  # proto3 omits default enum value Offline (0) on the wire
+                    for ptag, pwt, pval in _pb_parse_fields(bytes(sval)):
+                        if ptag == 1 and pwt == 2:
+                            pid_hex = bytes(pval).hex()
+                        elif ptag == 3 and pwt == 0:
+                            path_kind = int(pval)
+                    peers.append((pid_hex, path_kind))
+            body_kind, body_val = "snapshot", {"room_name": room_name, "peers": peers}
+    assert ver == 1, f"unexpected C7 version {ver}"
+    return req_id, body_kind, body_val
+
+
+class _C7Client:
+    def __init__(self, endpoint: str | Path) -> None:
+        self._sock: socket.socket | None = None
+        self._pipe = None
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                if os.name == "nt":
+                    self._pipe = open(str(endpoint), "r+b", buffering=0)
+                else:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.settimeout(5.0)
+                    s.connect(str(endpoint))
+                    self._sock = s
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+
+    def _read_exact(self, n: int) -> bytes:
+        if self._sock is not None:
+            return recv_exact(self._sock, n)
+        assert self._pipe is not None
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self._pipe.read(n - len(buf))
+            if not chunk:
+                raise EOFError(f"short pipe read {len(buf)}/{n}")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def call(self, req_id: int, cmd_tag: int, payload: bytes = b"") -> tuple[int, str, object]:
+        frame = encode_c7_v1_request(req_id, cmd_tag, payload)
+        if self._sock is not None:
+            self._sock.sendall(frame)
+        else:
+            assert self._pipe is not None
+            self._pipe.write(frame)
+        rlen = struct.unpack(">I", self._read_exact(4))[0]
+        assert 1 <= rlen <= 256 * 1024, rlen
+        return decode_c7_v1_response(self._read_exact(rlen))
+
+    def close(self) -> None:
+        if self._sock is not None:
+            self._sock.close()
+            self._sock = None
+        if self._pipe is not None:
+            self._pipe.close()
+            self._pipe = None
+
+
+def verify_two_daemons_with_control(
+    client_bin: Path, ctrl_addr: str, root: Path
+) -> dict:
+    # Negative: non-loopback plaintext --control-url must be refused immediately.
+    bad_dir = root / "daemon-bad"
+    bad_dir.mkdir(mode=0o700)
+    bad_cmd = [
+        str(client_bin),
+        "daemon",
+        "--state-dir",
+        str(bad_dir),
+        "--control-url",
+        "http://1.1.1.1:8080",
+    ]
+    if os.name == "nt":
+        bad_cmd.extend(["--pipe-name", f"\\\\.\\pipe\\ara-s7-bad-{os.getpid()}-{secrets.token_hex(4)}"])
+    else:
+        bad_cmd.extend(["--socket-path", str(bad_dir / "control.sock")])
+    bad_rc = subprocess.run(bad_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10).returncode
+    assert bad_rc != 0, "non-loopback --control-url must be rejected"
+
+    dir_a = root / "daemon-ctrl-a"
+    dir_b = root / "daemon-ctrl-b"
+    dir_a.mkdir(mode=0o700)
+    dir_b.mkdir(mode=0o700)
+    ep_a: str | Path = (
+        f"\\\\.\\pipe\\ara-s7-a-{os.getpid()}-{secrets.token_hex(4)}"
+        if os.name == "nt"
+        else dir_a / "control.sock"
+    )
+    ep_b: str | Path = (
+        f"\\\\.\\pipe\\ara-s7-b-{os.getpid()}-{secrets.token_hex(4)}"
+        if os.name == "nt"
+        else dir_b / "control.sock"
+    )
+
+    def start_daemon(state_dir: Path, ep: str | Path, name: str) -> subprocess.Popen:
+        cmd = [
+            str(client_bin),
+            "daemon",
+            "--state-dir",
+            str(state_dir),
+            "--control-url",
+            f"http://{ctrl_addr}",
+            "--display-name",
+            name,
+            "--signal-ready",
+        ]
+        cmd.extend(["--pipe-name" if os.name == "nt" else "--socket-path", str(ep)])
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            ready = read_exact_byte(proc, timeout_s=10.0)
+            assert ready == b"\x01", (name, ready, proc.poll())
+        except Exception:
+            terminate_proc(proc)
+            raise
+        return proc
+
+    proc_a = None
+    proc_b = None
+    cli_a = None
+    cli_b = None
+    try:
+        proc_a = start_daemon(dir_a, ep_a, "s7-daemon-a")
+        proc_b = start_daemon(dir_b, ep_b, "s7-daemon-b")
+        cli_a = _C7Client(ep_a)
+        cli_b = _C7Client(ep_b)
+
+        # 1. Daemon A creates a real room on ara-control via C7 CreateRoom (tag 14).
+        rid, kind, val = cli_a.call(1, 14, b"S7 Multi-Daemon Room")
+        assert rid == 1 and kind == "room_code" and isinstance(val, str) and len(val) == 6, (rid, kind, val)
+        room_code = val
+        wrong_code = "000000" if room_code != "000000" else "999999"
+
+        # 2. Daemon B fails JoinRoom (tag 15) with wrong code (ErrorCode::NotFound == 11).
+        rid_bad, kind_bad, val_bad = cli_b.call(1, 15, wrong_code.encode("ascii"))
+        assert rid_bad == 1 and kind_bad == "error" and val_bad == 11, (rid_bad, kind_bad, val_bad)
+
+        # 3. Daemon B joins with valid code and discovers Daemon A via signed snapshot (honest Offline == 0).
+        rid_j, kind_j, val_j = cli_b.call(2, 15, room_code.encode("ascii"))
+        assert rid_j == 2 and kind_j == "success", (rid_j, kind_j, val_j)
+        _, s_kind_b, snap_b = cli_b.call(3, 10)
+        assert s_kind_b == "snapshot" and isinstance(snap_b, dict), (s_kind_b, snap_b)
+        assert snap_b["room_name"] == "S7 Multi-Daemon Room", snap_b
+        assert len(snap_b["peers"]) == 1 and snap_b["peers"][0][1] == 0, snap_b
+
+        # 4. Daemon A's background poller fetches latest.pb, verifies Ed25519 signature, and sees Daemon B.
+        deadline = time.monotonic() + 6.0
+        req_a = 2
+        snap_a: dict = {}
+        while time.monotonic() < deadline:
+            _, s_kind_a, cur_a = cli_a.call(req_a, 10)
+            req_a += 1
+            assert s_kind_a == "snapshot" and isinstance(cur_a, dict)
+            snap_a = cur_a
+            if len(snap_a["peers"]) == 1:
+                break
+            time.sleep(0.25)
+        assert len(snap_a["peers"]) == 1 and snap_a["peers"][0][1] == 0, snap_a
+        assert snap_a["peers"][0][0] != snap_b["peers"][0][0], "peer IDs must be distinct"
+
+        # 5. Daemon B LeaveRoom (tag 16) clears room and peers locally.
+        rid_l, kind_l, _ = cli_b.call(4, 16)
+        assert rid_l == 4 and kind_l == "success", (rid_l, kind_l)
+        _, _, snap_b2 = cli_b.call(5, 10)
+        assert isinstance(snap_b2, dict) and snap_b2["room_name"] is None and not snap_b2["peers"], snap_b2
+
+        return {
+            "non_loopback_rejected": True,
+            "wrong_code_rejected_code": val_bad,
+            "daemon_b_discovered_a_offline": True,
+            "daemon_a_polled_b_offline": True,
+            "distinct_device_keys": True,
+            "leave_room_cleared": True,
+        }
+    finally:
+        if cli_a is not None:
+            cli_a.close()
+        if cli_b is not None:
+            cli_b.close()
+        terminate_proc(proc_a)
+        terminate_proc(proc_b)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release-dir", type=Path, required=True)
@@ -439,6 +709,7 @@ def main() -> int:
             status, body = wait_http_ok(f"http://{ctrl_addr}{args.health_path}")
             assert status == 200, (status, body)
             ctrl_room = verify_control_room_flow(ctrl_addr)
+            multi_daemon_e2e = verify_two_daemons_with_control(bins["ara-client"], ctrl_addr, root)
 
             # 2. Start ara-relayd --dynamic and verify HMAC control + replay rejection + UDP alloc.
             relay_proc = subprocess.Popen(
@@ -581,6 +852,7 @@ def main() -> int:
                 "checks": {
                     "ara_control_health": {"status": status, "addr": ctrl_addr},
                     "ara_control_room_e2e": ctrl_room,
+                    "ara_control_multi_daemon_e2e": multi_daemon_e2e,
                     "ara_relayd_dynamic": {"udp": relay_lines[0], "control": relay_lines[1]},
                     "ara_relayd_auth_e2e": relay_e2e,
                     "ara_tcp_bridge_paired": {"addr": bridge_lines[0], "boot_id": bridge_lines[1]},

@@ -18,9 +18,12 @@ blake3 = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true }
 governor = { workspace = true }
+hex = { workspace = true }
 ipnet = { workspace = true }
 metrics = { workspace = true }
 prost = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
