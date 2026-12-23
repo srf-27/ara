@@ -363,35 +363,50 @@ impl FullUnixServer {
         &self._lease.path
     }
 
+    pub async fn accept_connection(
+        &self,
+    ) -> io::Result<
+        Option<(
+            tokio::sync::OwnedSemaphorePermit,
+            UnixStream,
+            SessionId,
+            u64,
+        )>,
+    > {
+        let (stream, _) = self.listener.accept().await?;
+        let Ok(peer) = stream.peer_cred() else {
+            return Ok(None);
+        };
+        if peer.uid() != self.uid {
+            return Ok(None);
+        }
+        if let Some((allowed_pid, fd)) = &self.allowed_client
+            && (peer.pid() != Some(*allowed_pid) || require_live(fd).is_err())
+        {
+            return Ok(None);
+        }
+        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+            return Ok(None);
+        };
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let mut sid = [0u8; 16];
+        if fill_secure_random(&mut sid).is_err() {
+            return Ok(None);
+        }
+        Ok(Some((permit, stream, SessionId(sid), generation)))
+    }
+
     pub async fn accept_and_spawn<B: C7Backend + 'static>(
         &self,
         service: Arc<Mutex<C7Service<B>>>,
         principal: [u8; 32],
     ) -> io::Result<()> {
-        let (stream, _) = self.listener.accept().await?;
-        let Ok(peer) = stream.peer_cred() else {
+        let Some((permit, stream, session, generation)) = self.accept_connection().await? else {
             return Ok(());
         };
-        if peer.uid() != self.uid {
-            return Ok(());
-        }
-        if let Some((allowed_pid, fd)) = &self.allowed_client
-            && (peer.pid() != Some(*allowed_pid) || require_live(fd).is_err())
-        {
-            return Ok(());
-        }
-        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
-            return Ok(());
-        };
-        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-        let mut sid = [0u8; 16];
-        if fill_secure_random(&mut sid).is_err() {
-            return Ok(());
-        }
         tokio::spawn(async move {
             let _permit = permit;
-            let _ =
-                serve_c7_connection(stream, service, principal, SessionId(sid), generation).await;
+            let _ = serve_c7_connection(stream, service, principal, session, generation).await;
         });
         Ok(())
     }

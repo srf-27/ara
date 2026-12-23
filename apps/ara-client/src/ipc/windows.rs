@@ -750,11 +750,16 @@ impl FullPipeServer {
         self.next_instance.as_ref().map(AsRawHandle::as_raw_handle)
     }
 
-    pub async fn accept_and_spawn<B: super::service::C7Backend + 'static>(
+    pub async fn accept_connection(
         &mut self,
-        service: std::sync::Arc<tokio::sync::Mutex<super::service::C7Service<B>>>,
-        principal: [u8; 32],
-    ) -> io::Result<()> {
+    ) -> io::Result<
+        Option<(
+            tokio::sync::OwnedSemaphorePermit,
+            NamedPipeServer,
+            ara_proto::SessionId,
+            u64,
+        )>,
+    > {
         let connected = self
             .next_instance
             .take()
@@ -773,11 +778,11 @@ impl FullPipeServer {
             .map(|(pid, handle)| (*pid, handle));
         if verify_client_peer(&connected, &self.user_sid, allowed).is_err() {
             let _ = connected.disconnect();
-            return Ok(());
+            return Ok(None);
         }
         let Ok(permit) = self.permits.clone().try_acquire_owned() else {
             let _ = connected.disconnect();
-            return Ok(());
+            return Ok(None);
         };
         let generation = self
             .next_generation
@@ -785,16 +790,28 @@ impl FullPipeServer {
         let mut sid = [0u8; 16];
         if ara_identity::fill_secure_random(&mut sid).is_err() {
             let _ = connected.disconnect();
-            return Ok(());
+            return Ok(None);
         }
+        Ok(Some((
+            permit,
+            connected,
+            ara_proto::SessionId(sid),
+            generation,
+        )))
+    }
+
+    pub async fn accept_and_spawn<B: super::service::C7Backend + 'static>(
+        &mut self,
+        service: std::sync::Arc<tokio::sync::Mutex<super::service::C7Service<B>>>,
+        principal: [u8; 32],
+    ) -> io::Result<()> {
+        let Some((permit, connected, session, generation)) = self.accept_connection().await? else {
+            return Ok(());
+        };
         tokio::spawn(async move {
             let _permit = permit;
             let _ = super::service::serve_c7_connection(
-                connected,
-                service,
-                principal,
-                ara_proto::SessionId(sid),
-                generation,
+                connected, service, principal, session, generation,
             )
             .await;
         });

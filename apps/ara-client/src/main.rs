@@ -85,6 +85,15 @@ struct DaemonArgs {
     /// Emit a single 0x01 readiness byte to stdout after binding the local IPC endpoint.
     #[arg(long)]
     signal_ready: bool,
+    /// Optional loopback `ara-control` URL (`http://127.0.0.1:<port>` or `http://[::1]:<port>`).
+    #[arg(long)]
+    control_url: Option<String>,
+    /// Optional pinned 32-byte Ed25519 control authority public key in hex (requires `--control-url`).
+    #[arg(long, requires = "control_url")]
+    authority_peer_id: Option<String>,
+    /// Display name sent when registering this device with `ara-control`.
+    #[arg(long, default_value = "ara-client")]
+    display_name: String,
 }
 
 #[derive(Subcommand)]
@@ -201,22 +210,41 @@ fn main() -> ExitCode {
             command: TunCommand::Observe(args),
         } => observe(args),
         #[cfg(any(target_os = "linux", windows))]
-        Command::Daemon(args) => ara_client::daemon::run(ara_client::daemon::DaemonConfig {
-            state_dir: args.state_dir,
-            #[cfg(target_os = "linux")]
-            ipc_endpoint: args.socket_path.map_or(
-                ara_client::daemon::IpcEndpoint::DefaultUser,
-                ara_client::daemon::IpcEndpoint::UnixSocket,
-            ),
-            #[cfg(windows)]
-            ipc_endpoint: args.pipe_name.map_or(
-                ara_client::daemon::IpcEndpoint::DefaultUser,
-                ara_client::daemon::IpcEndpoint::NamedPipe,
-            ),
-            allowed_client_pid: args.allowed_client_pid,
-            parent_pid: args.parent_pid,
-            signal_ready: args.signal_ready,
-        }),
+        Command::Daemon(args) => args
+            .authority_peer_id
+            .as_deref()
+            .map(|hex_id| {
+                ara_client::control_client::parse_hex_fixed::<32>(hex_id)
+                    .map(ara_proto::PeerId)
+                    .map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid --authority-peer-id: {e}"),
+                        )
+                    })
+            })
+            .transpose()
+            .and_then(|authority_peer_id| {
+                ara_client::daemon::run(ara_client::daemon::DaemonConfig {
+                    state_dir: args.state_dir,
+                    #[cfg(target_os = "linux")]
+                    ipc_endpoint: args.socket_path.map_or(
+                        ara_client::daemon::IpcEndpoint::DefaultUser,
+                        ara_client::daemon::IpcEndpoint::UnixSocket,
+                    ),
+                    #[cfg(windows)]
+                    ipc_endpoint: args.pipe_name.map_or(
+                        ara_client::daemon::IpcEndpoint::DefaultUser,
+                        ara_client::daemon::IpcEndpoint::NamedPipe,
+                    ),
+                    allowed_client_pid: args.allowed_client_pid,
+                    parent_pid: args.parent_pid,
+                    signal_ready: args.signal_ready,
+                    control_url: args.control_url,
+                    authority_peer_id,
+                    display_name: args.display_name,
+                })
+            }),
         #[cfg(any(target_os = "linux", windows))]
         Command::File { command } => file_cli::run(*command),
     };

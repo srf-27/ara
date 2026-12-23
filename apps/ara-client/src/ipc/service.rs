@@ -347,7 +347,11 @@ fn open_private_new(path: &Path) -> io::Result<File> {
     opts.open(path)
 }
 
-fn atomic_write_verified(dir: &Path, file_name: &str, data: &[u8]) -> Result<(), ErrorCode> {
+pub(crate) fn atomic_write_verified(
+    dir: &Path,
+    file_name: &str,
+    data: &[u8],
+) -> Result<(), ErrorCode> {
     ensure_private_dir(dir)?;
     let mut nonce = [0u8; 8];
     fill_secure_random(&mut nonce)?;
@@ -1493,6 +1497,58 @@ impl<B: C7Backend> C7Service<B> {
 
     pub fn write_table_len(&self) -> usize {
         self.writes.len()
+    }
+
+    /// Authenticate, check cross-table replay watermarks, and durably register a `Pending` room
+    /// write intent so callers can execute async control-plane I/O without holding the service lock.
+    pub fn begin_room_write(
+        &mut self,
+        conn: &mut ConnectionState,
+        principal: [u8; 32],
+        session: SessionId,
+        request_id: u64,
+        command: &Command,
+    ) -> Result<Option<Body>, ErrorCode> {
+        if request_id == 0 {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        self.backend.authorize_user(principal)?;
+        if !matches!(
+            command,
+            Command::CreateRoom(_) | Command::JoinRoom(_) | Command::LeaveRoom(())
+        ) {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        if !self.capabilities.rooms {
+            return Err(ErrorCode::Forbidden);
+        }
+        if conn.seen_in_any_non_write(request_id) {
+            return Err(ErrorCode::Replay);
+        }
+        if !self.writes.contains_key(principal, request_id)
+            && request_id <= conn.max_evicted_watermark()
+        {
+            return Err(ErrorCode::Replay);
+        }
+        let digest = command_digest(command);
+        self.writes
+            .begin_or_replay(principal, session, request_id, digest, conn.generation)
+    }
+
+    /// Finalize a room write started via `begin_room_write` (marking `Unknown` on journal error).
+    pub fn finish_room_write(
+        &mut self,
+        principal: [u8; 32],
+        request_id: u64,
+        outcome: CachedWriteOutcome,
+    ) -> Body {
+        match self.writes.finish(principal, request_id, outcome) {
+            Ok(body) => body,
+            Err(code) => {
+                self.writes.mark_unknown(principal, request_id);
+                Body::Error(code as i32)
+            }
+        }
     }
 
     /// Re-verify current caller identity before answering cross-generation operation status queries.

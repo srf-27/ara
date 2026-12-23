@@ -7,6 +7,9 @@ pub mod native_tun;
 pub mod ipc;
 
 #[cfg(any(target_os = "linux", windows))]
+pub mod control_client;
+
+#[cfg(any(target_os = "linux", windows))]
 pub mod daemon;
 
 use ara_core::PeerSessionHandle;
