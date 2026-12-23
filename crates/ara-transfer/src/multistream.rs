@@ -1473,6 +1473,7 @@ async fn receive_lane_worker(
     mut rx: Box<dyn AsyncRead + Send + Unpin>,
     mut tx: Box<dyn AsyncWrite + Send + Unpin>,
     transfer_id: u64,
+    scheduler_task_id: u64,
     attempt: u64,
     lane: u8,
     expected_size: u64,
@@ -1624,41 +1625,69 @@ async fn receive_lane_worker(
                     }
                 }
             }
-            // Register waiter BEFORE attempting reservation so no release notification can be lost.
-            let budget_notified = budget.notify().notified();
-            tokio::pin!(budget_notified);
-            budget_notified.as_mut().enable();
-            while granted < clen {
-                let seg = (clen - granted).min(BLOCK_SIZE as usize) as u64;
-                if ledger.is_paused() {
-                    let target = ledger.high_water().saturating_add(seg);
-                    if ledger.resume_lane(target).is_ok() {
-                        granted += seg as usize;
-                        continue;
-                    }
-                } else if ledger.grant_segment(seg).is_ok() {
-                    granted += seg as usize;
-                    continue;
-                }
-                break;
-            }
+            // Request chunk credit through the device-wide two-level fair round-robin scheduler.
             if granted <= written_offset {
-                tokio::select! {
-                    biased;
-                    _ = cancel_rx.changed() => {
-                        if *cancel_rx.borrow_and_update() {
+                let mut ticket = budget.register_fair_waiter(
+                    scheduler_task_id,
+                    lane,
+                    (clen - granted) as u64,
+                )?;
+                let ticket_notify = ticket.notify_handle();
+                loop {
+                    let credited = ticket.claim_into(&mut ledger)?;
+                    if credited > 0 {
+                        granted += credited as usize;
+                        drop(ticket);
+                        break;
+                    }
+                    // Register waiter BEFORE checking paused/cancel so no grant notification is lost.
+                    let notified = ticket_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let recheck = ticket.claim_into(&mut ledger)?;
+                    if recheck > 0 {
+                        granted += recheck as usize;
+                        drop(ticket);
+                        break;
+                    }
+                    let should_abort = tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => {
+                            if *cancel_rx.borrow_and_update() {
+                                Some(true)
+                            } else {
+                                None
+                            }
+                        }
+                        changed = paused_rx.changed() => {
+                            if changed.is_err() {
+                                return Err(ErrorCode::NotFound);
+                            }
+                            if *paused_rx.borrow_and_update() {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        }
+                        _ = &mut notified => None,
+                    };
+                    match should_abort {
+                        Some(true) => {
+                            drop(ticket);
                             let _ = tx.shutdown().await;
                             return Err(ErrorCode::Unspecified);
                         }
-                    }
-                    changed = paused_rx.changed() => {
-                        if changed.is_err() {
-                            return Err(ErrorCode::NotFound);
+                        Some(false) => {
+                            // Drop ticket so paused lane releases queued demand/unclaimed credit.
+                            drop(ticket);
+                            break;
                         }
+                        None => {}
                     }
-                    _ = &mut budget_notified => {}
                 }
-                continue;
+                if granted <= written_offset {
+                    continue;
+                }
             }
             authorize()?;
             write_file_frame(
@@ -1738,7 +1767,6 @@ async fn receive_lane_worker(
         drop(_disk_guard);
         ledger.on_bytes_persisted_and_freed(committed_len as u64)?;
         progress_notify.notify_waiters();
-        let _ = lane;
 
         write_file_frame(
             &mut tx,
@@ -1839,6 +1867,7 @@ impl MultistreamReceiver {
                 return Err(err);
             }
         };
+        let scheduler_task_id = _task_slot.scheduler_task_id();
 
         let mut store = match ReceiverTaskStore::open_or_create(
             target.state_dir.clone(),
@@ -2231,7 +2260,7 @@ impl MultistreamReceiver {
                             let size = target.size;
                             let tid = hdr.transfer_id;
                             workers.spawn(async move {
-                                receive_lane_worker(lrx, ltx, tid, attempt, dhdr.lane, size, sh, b, a, c, p, pn, dg, hold).await
+                                receive_lane_worker(lrx, ltx, tid, scheduler_task_id, attempt, dhdr.lane, size, sh, b, a, c, p, pn, dg, hold).await
                             });
                         }
                         frame = read_coord_frame(&mut coord_rx, &mut coord_pending, true), if !coord_fin => match frame? {

@@ -1656,3 +1656,77 @@ async fn live_dual_side_pause_and_resume_over_quic() {
     );
     assert_eq!(fs::read(&dst_path).unwrap(), data);
 }
+
+#[test]
+fn device_budget_fair_credit_prevents_starvation_and_returns_dropped_credit() {
+    let seg = u64::from(BLOCK_SIZE);
+    // 1. Distinct TransferTaskKeys sharing transfer_id=1 get distinct scheduler_task_ids.
+    let key_budget = DeviceTransferBudget::new(BudgetConfig {
+        memory_budget_bytes: 2 * seg,
+        ..BudgetConfig::default()
+    });
+    let key_a = TransferTaskKey {
+        network_id: [1; 16],
+        sender: PeerId([2; 32]),
+        receiver: PeerId([3; 32]),
+        transfer_id: 1,
+    };
+    let key_b = TransferTaskKey {
+        network_id: [1; 16],
+        sender: PeerId([4; 32]),
+        receiver: PeerId([3; 32]),
+        transfer_id: 1,
+    };
+    let slot_a = key_budget.try_admit_task(key_a).unwrap();
+    let slot_b = key_budget.try_admit_task(key_b).unwrap();
+    assert_ne!(slot_a.scheduler_task_id(), slot_b.scheduler_task_id());
+
+    // 2. Round-robin fairness across 2 tasks under 2-segment release.
+    let budget = DeviceTransferBudget::new(BudgetConfig {
+        memory_budget_bytes: 2 * seg,
+        ..BudgetConfig::default()
+    });
+    let mut holder = budget.try_reserve_memory(2 * seg).unwrap();
+    let mut t1_l0 = budget.register_fair_waiter(1, 0, 4 * seg).unwrap();
+    let mut t2_l0 = budget.register_fair_waiter(2, 0, 4 * seg).unwrap();
+    let mut l1 = LaneCreditLedger::new(&budget).unwrap();
+    let mut l2 = LaneCreditLedger::new(&budget).unwrap();
+    assert_eq!(t1_l0.claim_into(&mut l1), Ok(0));
+    assert_eq!(t2_l0.claim_into(&mut l2), Ok(0));
+
+    holder.shrink(2 * seg);
+    assert_eq!(t1_l0.claim_into(&mut l1), Ok(seg));
+    assert_eq!(t2_l0.claim_into(&mut l2), Ok(seg));
+    assert_eq!(budget.memory_used(), 2 * seg);
+    l1.on_block_received(seg).unwrap();
+    l2.on_block_received(seg).unwrap();
+    l1.on_bytes_persisted_and_freed(seg).unwrap();
+    l2.on_bytes_persisted_and_freed(seg).unwrap();
+    drop(t1_l0);
+    drop(t2_l0);
+    assert_eq!(budget.memory_used(), 0);
+
+    // 3. Direct proof that dropping an unclaimed granted ticket returns and re-dispatches credit.
+    let drop_budget = DeviceTransferBudget::new(BudgetConfig {
+        memory_budget_bytes: seg,
+        ..BudgetConfig::default()
+    });
+    let w1 = drop_budget.register_fair_waiter(10, 0, seg).unwrap();
+    let mut w2 = drop_budget.register_fair_waiter(20, 0, seg).unwrap();
+    let mut ld2 = LaneCreditLedger::new(&drop_budget).unwrap();
+    // w1 holds the entire 1-seg budget unclaimed; w2 must be queued at 0.
+    assert_eq!(drop_budget.memory_used(), seg);
+    assert_eq!(w2.claim_into(&mut ld2), Ok(0));
+    // Dropping w1 MUST return seg and re-dispatch directly to w2.
+    drop(w1);
+    assert_eq!(drop_budget.memory_used(), seg);
+    assert_eq!(w2.claim_into(&mut ld2), Ok(seg));
+    drop(w2);
+    // Dropping w3 with no queued peers returns memory_used strictly to 0.
+    ld2.on_block_received(seg).unwrap();
+    ld2.on_bytes_persisted_and_freed(seg).unwrap();
+    let w3 = drop_budget.register_fair_waiter(30, 0, seg).unwrap();
+    assert_eq!(drop_budget.memory_used(), seg);
+    drop(w3);
+    assert_eq!(drop_budget.memory_used(), 0);
+}
