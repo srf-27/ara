@@ -20,12 +20,12 @@ use ara_proto::{
         Body, Command, Envelope, MAX_REQUEST_LEN, MAX_RESPONSE_LEN, Mode, Policy, Request,
         Snapshot,
         v2::{
-            BodyV2, CommandV2, EnvelopeV2, OpState, OperationStatus, PolicyState, RequestRange,
-            RequestV2, VERSION_V2, peek_version,
+            BodyV2, CommandV2, EnvelopeV2, GrantPurpose, OpState, OperationStatus, PolicyState,
+            RequestRange, RequestV2, VERSION_V2, peek_version,
         },
     },
 };
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use prost::Message;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -1382,6 +1382,12 @@ pub trait C7Backend: Send {
     fn create_room(&mut self, name: &str) -> Result<String, ErrorCode>;
     fn join_room(&mut self, code: &str) -> Result<(), ErrorCode>;
     fn leave_room(&mut self) -> Result<(), ErrorCode>;
+    fn can_send_file(&self, _peer_id: [u8; 32]) -> Result<(), ErrorCode> {
+        Ok(())
+    }
+    fn can_accept_file(&self, _transfer_id: u64) -> Result<(), ErrorCode> {
+        Ok(())
+    }
     fn send_file(&mut self, peer_id: [u8; 32], grant: RedeemedGrant) -> Result<u64, ErrorCode>;
     fn accept_file(&mut self, transfer_id: u64, grant: RedeemedGrant) -> Result<(), ErrorCode>;
     fn decline_file(&mut self, transfer_id: u64) -> Result<(), ErrorCode>;
@@ -1653,6 +1659,50 @@ impl<B: C7Backend> C7Service<B> {
     }
 
     /// Dispatch a validated C7 v2 extension command with full cross-table replay isolation.
+    pub fn begin_v2_ctrl(
+        &self,
+        conn: &ConnectionState,
+        principal: [u8; 32],
+        request_id: u64,
+        command: &CommandV2,
+    ) -> Result<Option<BodyV2>, ErrorCode> {
+        if request_id == 0 {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        self.backend.authorize_user(principal)?;
+        if conn.reads.contains_key(&request_id)
+            || conn.acks.contains_key(&request_id)
+            || conn.ctrl_cache.contains_key(&request_id)
+            || self.writes.contains_key(principal, request_id)
+        {
+            return Err(ErrorCode::Replay);
+        }
+        let digest = command_v2_digest(command);
+        if let Some((prior_digest, prior_body)) = conn.v2_ctrl_cache.get(&request_id) {
+            return if *prior_digest == digest {
+                Ok(Some(prior_body.clone()))
+            } else {
+                Err(ErrorCode::Replay)
+            };
+        }
+        if request_id <= conn.max_evicted_watermark() {
+            return Err(ErrorCode::Replay);
+        }
+        Ok(None)
+    }
+
+    pub fn finish_v2_ctrl(
+        &self,
+        conn: &mut ConnectionState,
+        request_id: u64,
+        command: &CommandV2,
+        body: BodyV2,
+    ) -> BodyV2 {
+        let digest = command_v2_digest(command);
+        conn.record_v2_ctrl(request_id, digest, body.clone());
+        body
+    }
+
     pub fn dispatch_v2(
         &mut self,
         conn: &mut ConnectionState,
@@ -1660,6 +1710,7 @@ impl<B: C7Backend> C7Service<B> {
         session: SessionId,
         request_id: u64,
         command: CommandV2,
+        now: Instant,
     ) -> BodyV2 {
         if request_id == 0 {
             return BodyV2::Error(ErrorCode::InvalidFrame as i32);
@@ -1773,6 +1824,56 @@ impl<B: C7Backend> C7Service<B> {
                             }
                         }
                     }
+                    CommandV2::IssueFileGrant(req) => {
+                        if !self.capabilities.files {
+                            BodyV2::Error(ErrorCode::Forbidden as i32)
+                        } else {
+                            let path = PathBuf::from(&req.path);
+                            let purpose = match GrantPurpose::try_from(req.purpose) {
+                                Ok(GrantPurpose::SendSource) => Ok(FileGrantPurpose::SendSource),
+                                Ok(GrantPurpose::ReceiveDestination) => {
+                                    Ok(FileGrantPurpose::ReceiveDestination)
+                                }
+                                Ok(GrantPurpose::Unspecified) | Err(_) => {
+                                    Err(ErrorCode::InvalidFrame)
+                                }
+                            };
+                            if !path.is_absolute()
+                                || path
+                                    .components()
+                                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                            {
+                                let err = BodyV2::Error(ErrorCode::InvalidFrame as i32);
+                                conn.record_v2_ctrl(request_id, digest, err.clone());
+                                return err;
+                            }
+                            let res = purpose.and_then(|p| {
+                                self.grants.issue(
+                                    principal,
+                                    session,
+                                    p,
+                                    path,
+                                    Duration::from_secs(60),
+                                    now,
+                                )
+                            });
+                            match res {
+                                Ok(issued) => {
+                                    // Never cache secret single-use tokens in memory for replay.
+                                    conn.record_v2_ctrl(
+                                        request_id,
+                                        digest,
+                                        BodyV2::Error(ErrorCode::Replay as i32),
+                                    );
+                                    return BodyV2::FileGrant(Bytes::copy_from_slice(
+                                        &issued.token,
+                                    ));
+                                }
+                                Err(code) => BodyV2::Error(code as i32),
+                            }
+                        }
+                    }
+                    CommandV2::SetPeerFileGrant(_) => BodyV2::Error(ErrorCode::NotFound as i32),
                     CommandV2::SetPolicyCas(_) => unreachable!(),
                 };
                 conn.record_v2_ctrl(request_id, digest, body.clone());
@@ -2041,6 +2142,9 @@ impl<B: C7Backend> C7Service<B> {
                 else {
                     return CachedWriteOutcome::Error(ErrorCode::InvalidFrame);
                 };
+                if let Err(err) = self.backend.can_send_file(peer_id) {
+                    return CachedWriteOutcome::Error(err);
+                }
                 let grant = match self.grants.consume(
                     &token,
                     principal,
@@ -2063,6 +2167,9 @@ impl<B: C7Backend> C7Service<B> {
                 else {
                     return CachedWriteOutcome::Error(ErrorCode::InvalidFrame);
                 };
+                if let Err(err) = self.backend.can_accept_file(req.transfer_id) {
+                    return CachedWriteOutcome::Error(err);
+                }
                 let grant = match self.grants.consume(
                     &token,
                     principal,
@@ -2191,7 +2298,7 @@ where
                     C7IncomingFrame::V2(req_id, cmd) => {
                         let body = {
                             let mut svc = service.lock().await;
-                            svc.dispatch_v2(&mut conn, principal, session, req_id, cmd)
+                            svc.dispatch_v2(&mut conn, principal, session, req_id, cmd, Instant::now())
                         };
                         encode_c7_v2_response(req_id, body)
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?

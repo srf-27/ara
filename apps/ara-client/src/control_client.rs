@@ -521,6 +521,13 @@ struct JoinRoomResp {
 }
 
 #[derive(Serialize)]
+struct SetFileGrantReq<'a> {
+    target_peer_id: &'a str,
+    allow_files: bool,
+    expires_at_unix_secs: Option<u64>,
+}
+
+#[derive(Serialize)]
 struct CandidateEndpointReq {
     addr: SocketAddr,
     transport: &'static str,
@@ -879,6 +886,81 @@ impl ControlBridge {
         *guard = None;
         drop(guard);
         self.room_notify.notify_waiters();
+        Ok(())
+    }
+
+    /// Update room-level `allow_files` ACL for a member via `ara-control` (owner-only).
+    /// Passing an all-zero `PeerId` targets this daemon's own device in the active room.
+    pub async fn set_file_grant(
+        &self,
+        target: PeerId,
+        allow_files: bool,
+        ttl_secs: u64,
+    ) -> Result<(), ErrorCode> {
+        let (epoch, network_id, verifier) = {
+            let guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(room) = guard.as_ref() else {
+                return Err(ErrorCode::NotFound);
+            };
+            (room.epoch, room.network_id, room.verifier.clone())
+        };
+        let resolved_target = if target.0 == [0u8; 32] {
+            self.self_peer_id
+        } else {
+            target
+        };
+        let expires_at_unix_secs = if allow_files {
+            let ttl = if ttl_secs == 0 {
+                3600
+            } else {
+                ttl_secs.min(86_400)
+            };
+            Some(unix_now_secs()?.saturating_add(ttl))
+        } else {
+            None
+        };
+        let target_hex = hex::encode(resolved_target.0);
+        let path = format!("/v1/rooms/{}/file-grants", hex::encode(network_id));
+        let payload = serde_json::to_vec(&SetFileGrantReq {
+            target_peer_id: &target_hex,
+            allow_files,
+            expires_at_unix_secs,
+        })
+        .map_err(|_| ErrorCode::InvalidFrame)?;
+        let resp = http_request(
+            &self.endpoint,
+            "PUT",
+            &path,
+            Some((&self.self_peer_hex, &self.auth_token_hex)),
+            Some(&payload),
+        )
+        .await?;
+        if resp.status != 200 {
+            return Err(map_http_error(&resp));
+        }
+        let env: SnapshotEnvelopeDto =
+            serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+        if parse_hex_fixed::<16>(&env.network_id)? != network_id {
+            return Err(ErrorCode::Forbidden);
+        }
+        if parse_hex_fixed::<32>(&env.authority_peer_id)? != self.authority_peer_id.0 {
+            return Err(ErrorCode::Unauthenticated);
+        }
+        let signed_bytes =
+            hex::decode(env.signed_snapshot_hex.trim()).map_err(|_| ErrorCode::InvalidFrame)?;
+        let signed = SignedSnapshot::decode_frame(Bytes::from(signed_bytes.clone()))?;
+        let now = unix_now_secs()?;
+        let mut guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
+        if self.room_op_epoch.load(Ordering::Acquire) == epoch
+            && let Some(room) = guard.as_mut()
+            && room.epoch == epoch
+        {
+            verifier
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .apply(&signed, now)?;
+            room.last_signed_bytes = signed_bytes;
+        }
         Ok(())
     }
 
