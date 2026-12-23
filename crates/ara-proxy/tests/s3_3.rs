@@ -740,3 +740,129 @@ async fn end_to_end_smoltcp_quinn_v2_remote_connector_half_close_and_isolation()
     ep_a.close(ErrorCode::NotFound);
     ep_b.close(ErrorCode::NotFound);
 }
+
+#[test]
+fn closed_socket_preserves_unread_tail_until_drained_then_reaps() {
+    let t0 = Instant::now();
+    let scope = FlowScope {
+        network_id: [1; 16],
+        peer_id: PeerId([2; 32]),
+        generation: 1,
+    };
+    let mut ingress = ProductionTcpSplitIngress::new(
+        scope,
+        TestPolicy {
+            deny_dst: None,
+            allow_split: true,
+        },
+        t0,
+    );
+    ingress.policy_mut().record_window(SplitPolicyWindow {
+        window_sec: 1,
+        sent_packets: 10,
+        lost_packets: 1,
+        avg_rtt: Some(Duration::from_millis(20)),
+        tcp_degraded: true,
+    });
+
+    let mut c_dev = ClientDev {
+        rx: VecDeque::new(),
+        tx: VecDeque::new(),
+    };
+    let mut c_iface = Interface::new(Config::new(HardwareAddress::Ip), &mut c_dev, Tick::ZERO);
+    c_iface.update_ip_addrs(|ips| {
+        ips.push(IpCidr::new(
+            IpAddress::Ipv4(Ipv4Address::new(10, 42, 0, 1)),
+            24,
+        ))
+        .unwrap();
+    });
+    c_iface
+        .routes_mut()
+        .add_default_ipv4_route(Ipv4Address::new(10, 42, 0, 1))
+        .unwrap();
+    let mut c_sockets = SocketSet::new(Vec::new());
+    let mut c_sock = Socket::new(
+        SocketBuffer::new(vec![0u8; 8192]),
+        SocketBuffer::new(vec![0u8; 8192]),
+    );
+    c_sock.set_ack_delay(None);
+    c_sock
+        .connect(
+            c_iface.context(),
+            (IpAddress::Ipv4(Ipv4Address::new(10, 42, 0, 2)), 443),
+            (IpAddress::Ipv4(Ipv4Address::new(10, 42, 0, 1)), 45010),
+        )
+        .unwrap();
+    let ch = c_sockets.add(c_sock);
+
+    let pump = |now: Instant,
+                c_iface: &mut Interface,
+                c_dev: &mut ClientDev,
+                c_sockets: &mut SocketSet<'static>,
+                ingress: &mut ProductionTcpSplitIngress<TestPolicy>| {
+        let tick = Tick::from_micros(now.saturating_duration_since(t0).as_micros() as i64);
+        for _ in 0..8 {
+            c_iface.poll(tick, c_dev, c_sockets);
+            while let Some(pkt) = c_dev.tx.pop_front() {
+                let d = ingress.ingest(
+                    &IpPacket {
+                        flow_id: FlowId(1),
+                        class: TrafficClass::Interactive,
+                        payload: pkt,
+                    },
+                    now,
+                );
+                assert_eq!(d, TcpDisposition::Consumed);
+            }
+            while let Some(reply) = ingress.poll(now) {
+                assert_ne!(reply.flow_id, FlowId(0));
+                c_dev.rx.push_back(reply.payload.to_vec());
+            }
+            c_iface.poll(tick, c_dev, c_sockets);
+            if c_dev.tx.is_empty() && c_dev.rx.is_empty() {
+                break;
+            }
+        }
+    };
+
+    pump(t0, &mut c_iface, &mut c_dev, &mut c_sockets, &mut ingress);
+    let open = ingress.pop_pending_open().unwrap();
+    let flow_id = open.header.flow_id;
+    ingress.notify_open_result(flow_id, SplitOpenReply::Ok, t0);
+
+    // Client sends tail payload and half-closes BEFORE ingress reads from the socket.
+    let payload = b"tail-bytes-before-close";
+    {
+        let s = c_sockets.get_mut::<Socket>(ch);
+        assert_eq!(s.send_slice(payload).unwrap(), payload.len());
+        s.close();
+    }
+    let t1 = t0 + Duration::from_millis(10);
+    pump(t1, &mut c_iface, &mut c_dev, &mut c_sockets, &mut ingress);
+
+    // Ingress closes its write half (CloseWait -> LastAck) and pumps until client ACKs FIN (TimeWait)
+    // and ingress ingests that final ACK (LastAck -> Closed with unread bytes still buffered).
+    let t2 = t1 + Duration::from_millis(10);
+    ingress.close_local_write(flow_id, t2).unwrap();
+    pump(t2, &mut c_iface, &mut c_dev, &mut c_sockets, &mut ingress);
+    assert_eq!(
+        c_sockets.get::<Socket>(ch).state(),
+        smoltcp::socket::tcp::State::TimeWait
+    );
+
+    // Closed socket with unread tail bytes must NOT be reaped prematurely.
+    assert!(ingress.poll(t2).is_none());
+    assert_eq!(ingress.live_split_flows(), 1);
+
+    // Draining returns the exact unread tail bytes, then EOF, and next poll reaps the flow.
+    let mut buf = [0u8; 64];
+    let n = ingress.read_from_local(flow_id, &mut buf, t2).unwrap();
+    assert_eq!(n, Some(payload.len()));
+    assert_eq!(&buf[..payload.len()], payload);
+    assert_eq!(ingress.read_from_local(flow_id, &mut buf, t2), Ok(None));
+
+    let _ = ingress.poll(t2 + Duration::from_millis(10));
+    assert_eq!(ingress.live_split_flows(), 0);
+    assert_eq!(ingress.budget_used_bytes(), 0);
+}

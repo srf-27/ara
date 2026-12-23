@@ -71,7 +71,7 @@ impl DelayWindow {
         let cap = cap.max(floor);
         Self {
             min_rtt_us: 0,
-            window: (8 * CHUNK as u64).min(cap),
+            window: (2 * CHUNK as u64).min(cap),
             cap,
             prev_lost_packets: 0,
             loss_cooldown_ticks: 0,
@@ -99,11 +99,14 @@ impl DelayWindow {
         // across retransmission RTTs while cwnd tracks only wire in-flight packets.
         let loss_active = delta_lost > 0 || self.loss_cooldown_ticks > 0;
         let cwnd_ceiling = if loss_active {
-            cwnd.saturating_mul(3)
+            if cwnd <= 65_536 {
+                cwnd.saturating_mul(2).saturating_add(floor)
+            } else {
+                cwnd.saturating_mul(3).saturating_add(4 * floor)
+            }
         } else {
-            cwnd
+            cwnd.saturating_add(4 * floor)
         }
-        .saturating_add(4 * floor)
         .clamp(floor, self.cap);
         if rtt_us == 0 {
             self.window = self.window.clamp(floor, cwnd_ceiling);
@@ -138,6 +141,28 @@ impl DelayWindow {
         };
         self.window = next.clamp(floor, self.cap);
         self.window
+    }
+}
+
+const SMALL_REPLY_STREAM_FRAMES: u64 = 128;
+const SMALL_REPLY_SEND_WINDOW: u64 = 128 * 1024;
+
+fn adaptive_send_window(
+    delay: &mut DelayWindow,
+    cwnd: u64,
+    rtt_us: u64,
+    lost_packets: u64,
+    tx_stream_frames: u64,
+    rx_stream_frames: u64,
+    send_cap: u64,
+) -> u64 {
+    // SESSION_BIND exchanges 1 control stream frame each way before tick=0 (tx == rx == 1).
+    // Require strict rx > tx so fresh forward senders stay in DelayWindow while responders
+    // receiving inbound streams keep >= 128 KiB for small replies.
+    if rx_stream_frames > tx_stream_frames && tx_stream_frames < SMALL_REPLY_STREAM_FRAMES {
+        cwnd.max(SMALL_REPLY_SEND_WINDOW).min(send_cap)
+    } else {
+        delay.update(cwnd, rtt_us, lost_packets)
     }
 }
 
@@ -659,7 +684,16 @@ async fn measure(
                     .write_limit
                     .set((cwnd + CHUNK as u64).min(HOST as u64) as usize);
                 if adaptive {
-                    c[i].set_send_window(delay[i].update(cwnd, row.paths[i][4], row.paths[i][2]));
+                    let rx_stream = c[i].stats().frame_rx.stream;
+                    c[i].set_send_window(adaptive_send_window(
+                        &mut delay[i],
+                        cwnd,
+                        row.paths[i][4],
+                        row.paths[i][2],
+                        row.paths[i][11],
+                        rx_stream,
+                        send_cap,
+                    ));
                 } else {
                     apply_capped_send_window(c[i], cwnd, send_cap);
                 }
@@ -704,6 +738,31 @@ async fn measure(
                         row.at.duration_since(trace.last().unwrap().at).as_millis(),
                         row.offered, row.delivered, row.paths, row.legs);
                     next = row.at + Duration::from_secs(1);
+                }
+            }
+        }
+    } else if matches!(trial, Trial::Screen { .. }) && adaptive {
+        // Keep adjusting send_window during drain so a late loss spike or reverse REPLY stream
+        // is never pinned to a stale tick-250 window.
+        let mut next = Instant::now() + step;
+        loop {
+            tokio::select! {
+                done = &mut traffic => { done?; break; }
+                _ = sleep_until(next.into()) => {
+                    let now = Instant::now();
+                    for (i, conn) in c.iter().enumerate() {
+                        let st = conn.stats();
+                        conn.set_send_window(adaptive_send_window(
+                            &mut delay[i],
+                            st.path.cwnd,
+                            st.path.rtt.as_micros() as u64,
+                            st.path.lost_packets,
+                            st.frame_tx.stream,
+                            st.frame_rx.stream,
+                            send_cap,
+                        ));
+                    }
+                    next = now + step;
                 }
             }
         }
@@ -1618,12 +1677,12 @@ fn capped_send_window_bounds_diagnostic_and_default_ceilings() {
 #[test]
 fn delay_window_ramps_without_hardcoded_bdp_and_pulls_back_on_queue_growth() {
     let mut w = DelayWindow::new(4_000_000);
-    // Zero RTT sample on a clean path stays bounded by cwnd + 4*CHUNK without poisoning min_rtt.
-    assert_eq!(w.update(16_384, 0, 0), 16_384 + 4 * CHUNK as u64);
+    // Zero RTT sample on a clean path stays at initial 2*CHUNK (<= cwnd + 4*CHUNK) without poisoning min_rtt.
+    assert_eq!(w.update(16_384, 0, 0), 2 * CHUNK as u64);
     assert_eq!(w.min_rtt_us, 0);
     // Flat 80 ms RTT grows multiplicatively (+25%/tick) up to cwnd ceiling.
     let mut cur = w.update(2_000_000, 80_000, 0);
-    for _ in 0..14 {
+    for _ in 0..19 {
         let next = w.update(2_000_000, 80_000, 0);
         assert!(next > cur);
         cur = next;
@@ -1673,4 +1732,90 @@ fn delay_window_ramps_without_hardcoded_bdp_and_pulls_back_on_queue_growth() {
     // Never drops below CHUNK even under extreme RTT spikes.
     let floor = w.update(2_000_000, 10_000_000_000, 3);
     assert_eq!(floor, CHUNK as u64);
+}
+
+#[test]
+fn delay_window_caps_small_cwnd_loss_backlog_without_shrinking_large_cwnd() {
+    let initial = DelayWindow::new(4_000_000);
+    assert_eq!(initial.window, 2 * CHUNK as u64);
+
+    let mut small = DelayWindow::new(4_000_000);
+    let _ = small.update(32_768, 80_000, 0);
+    let mut small_val = 0;
+    for seq in 1..=20 {
+        small_val = small.update(32_768, 80_000, seq);
+    }
+    assert_eq!(small_val, 32_768 * 2 + CHUNK as u64);
+
+    let mut large = DelayWindow::new(4_000_000);
+    let _ = large.update(1_000_000, 80_000, 0);
+    let mut large_val = 0;
+    for seq in 1..=40 {
+        large_val = large.update(1_000_000, 80_000, seq);
+    }
+    assert_eq!(large_val, 1_000_000 * 3 + 4 * CHUNK as u64);
+}
+
+#[test]
+fn adaptive_send_window_bounds_fresh_sender_and_preserves_small_reply() {
+    let cap = 4_000_000;
+    let mut sender = DelayWindow::new(cap);
+    // Fresh forward sender (tx=0, rx=0) must immediately use DelayWindow, not send_cap.
+    assert_eq!(
+        adaptive_send_window(&mut sender, 16_384, 0, 0, 0, 0, cap),
+        2 * CHUNK as u64
+    );
+    // SESSION_BIND leaves both sides at (tx=1, rx=1); forward sender must stay in DelayWindow.
+    assert_eq!(
+        adaptive_send_window(&mut sender, 16_384, 0, 0, 1, 1, cap),
+        2 * CHUNK as u64
+    );
+    // Active forward sender (tx=20, rx=1) stays in DelayWindow.
+    assert_eq!(
+        adaptive_send_window(&mut sender, 16_384, 0, 0, 20, 1, cap),
+        2 * CHUNK as u64
+    );
+
+    let mut responder = DelayWindow::new(cap);
+    // Responder (rx > tx, tx < SMALL_REPLY_STREAM_FRAMES) keeps >= 128 KiB even under loss/high RTT.
+    assert_eq!(
+        adaptive_send_window(&mut responder, 14_720, 400_000, 50, 1, 10, cap),
+        SMALL_REPLY_SEND_WINDOW
+    );
+    assert_eq!(
+        adaptive_send_window(
+            &mut responder,
+            256_000,
+            400_000,
+            51,
+            SMALL_REPLY_STREAM_FRAMES - 1,
+            200,
+            cap
+        ),
+        256_000
+    );
+    // Respect send_cap when smaller than SMALL_REPLY_SEND_WINDOW.
+    assert_eq!(
+        adaptive_send_window(&mut responder, 14_720, 80_000, 0, 1, 10, 64 * 1024),
+        64 * 1024
+    );
+    // Symmetric (tx == rx) and sustained bulk responders (tx >= SMALL_REPLY_STREAM_FRAMES) use DelayWindow.
+    let mut symmetric = DelayWindow::new(cap);
+    assert_eq!(
+        adaptive_send_window(&mut symmetric, 14_720, 0, 0, 10, 10, cap),
+        2 * CHUNK as u64
+    );
+    let mut bulk_responder = DelayWindow::new(cap);
+    assert_eq!(
+        adaptive_send_window(
+            &mut bulk_responder,
+            14_720,
+            0,
+            0,
+            SMALL_REPLY_STREAM_FRAMES,
+            500,
+            cap
+        ),
+        2 * CHUNK as u64
+    );
 }
