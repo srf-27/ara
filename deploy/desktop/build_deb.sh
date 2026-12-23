@@ -9,9 +9,19 @@ if [[ $# -lt 2 || $# -gt 3 ]]; then
   exit 2
 fi
 
-RELEASE_DIR="$(cd "$1" && pwd)"
+if [[ -z "$1" || -z "$2" ]]; then
+  echo "error: release-dir and out-deb must be non-empty" >&2
+  exit 2
+fi
+
+RELEASE_DIR="$(cd -- "$1" && pwd)"
 OUT_DEB="$2"
 VERSION="${3:-0.1.0-rc1}"
+
+if [[ "$OUT_DEB" == -* ]]; then
+  echo "error: out-deb must not start with '-': $OUT_DEB" >&2
+  exit 2
+fi
 
 if [[ ! "$VERSION" =~ ^[0-9][A-Za-z0-9.+:~-]*$ ]]; then
   echo "error: invalid Debian version: $VERSION" >&2
@@ -32,8 +42,8 @@ BINS=(
 )
 
 for bin in "${BINS[@]}"; do
-  if [[ ! -f "$RELEASE_DIR/$bin" ]]; then
-    echo "error: missing release binary: $RELEASE_DIR/$bin" >&2
+  if [[ -L "$RELEASE_DIR/$bin" || ! -f "$RELEASE_DIR/$bin" ]]; then
+    echo "error: missing or symlinked release binary: $RELEASE_DIR/$bin" >&2
     exit 1
   fi
 done

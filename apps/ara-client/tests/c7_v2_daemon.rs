@@ -14,8 +14,8 @@ use std::{
 use ara_client::{
     daemon::{DaemonBackend, default_policy, open_daemon_service},
     ipc::{
-        C7Backend, encode_c7_request, encode_c7_v2_request, read_c7_response, read_c7_v2_response,
-        write_c7_frame,
+        C7Backend, ConnectionState, PolicyRevisionStore, encode_c7_request, encode_c7_v2_request,
+        read_c7_response, read_c7_v2_response, write_c7_frame,
     },
 };
 use ara_platform::{
@@ -24,18 +24,19 @@ use ara_platform::{
     recovery::RouteOwner,
 };
 use ara_proto::{
-    ErrorCode, PeerId, VERSION,
+    ErrorCode, PeerId, SessionId, VERSION,
     ipc::{
         Body, Command, Envelope, MAX_REQUEST_LEN, MAX_RESPONSE_LEN, Mode, PathKind, PeerStatus,
         Policy, Snapshot, TransferState, TransferStatus,
         v2::{
-            BodyV2, CommandV2, EnvelopeV2, OpState, RequestRange, SetPolicyCas, VERSION_V2,
-            peek_version,
+            BodyV2, CommandV2, EnvelopeV2, OpState, PolicyState, RequestRange, SetPolicyCas,
+            VERSION_V2, peek_version,
         },
     },
 };
 use ara_transfer::multistream::{ControlSignal, MultistreamHandle};
 use bytes::Bytes;
+use prost::Message;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 async fn read_v2_keeping_telemetry<R: AsyncRead + Unpin>(
@@ -449,14 +450,16 @@ async fn concurrent_os_authenticated_ipc_multiplexes_v1_v2_and_rejects_stale_cas
         if snap.room_name.as_deref() == Some("Live Room") {
             break snap;
         }
-        let ack = encode_c7_request(ack_id, Command::AckTelemetry(snap.sequence)).unwrap();
+        let sent_ack_id = ack_id;
+        let ack = encode_c7_request(sent_ack_id, Command::AckTelemetry(snap.sequence)).unwrap();
         ack_id += 1;
         write_c7_frame(&mut ui, &ack, MAX_REQUEST_LEN)
             .await
             .unwrap();
-        let (_, Body::Success(())) = read_c7_response(&mut ui).await.unwrap() else {
+        let (ack_resp_id, Body::Success(())) = read_c7_response(&mut ui).await.unwrap() else {
             panic!("expected AckTelemetry success");
         };
+        assert_eq!(ack_resp_id, sent_ack_id);
     };
     assert_eq!(snap.room_name.as_deref(), Some("Live Room"));
     assert_eq!(snap.effective.unwrap().mode, Mode::Throughput as i32);
@@ -497,21 +500,152 @@ async fn concurrent_os_authenticated_ipc_multiplexes_v1_v2_and_rejects_stale_cas
     fs::write(&rev_path, &raw).unwrap();
     assert!(matches!(open_daemon_service(&dir), Err(ErrorCode::Crypto)));
 
-    // 11. Legacy 44-byte C7P1 record remains readable and initializes policies to default.
+    // 11. Legacy 44-byte C7P1 record remains readable, initializes policies to default,
+    // and upgrades cleanly to C7P2 on the next SetPolicyCas write.
     let mut legacy = Vec::with_capacity(44);
     legacy.extend_from_slice(b"C7P1");
     legacy.extend_from_slice(&5u64.to_be_bytes());
     legacy.extend_from_slice(blake3::hash(&legacy).as_bytes());
     fs::write(&rev_path, &legacy).unwrap();
     let (legacy_svc, _) = open_daemon_service(&dir).unwrap();
+    let upgraded_pol = Policy {
+        mode: Mode::LowLatency as i32,
+        ..default_policy()
+    };
     {
         let mut guard = legacy_svc.lock().await;
         assert_eq!(guard.policy_revision(), 5);
         let snap_l = guard.backend_mut().snapshot();
         assert_eq!(snap_l.preferred, Some(default_policy()));
         assert_eq!(snap_l.effective, Some(default_policy()));
+        let mut conn = ConnectionState::new(77);
+        let (rev6, eff6) = guard
+            .set_policy_cas(
+                &mut conn,
+                principal,
+                SessionId([0x77; 16]),
+                900,
+                5,
+                upgraded_pol.clone(),
+            )
+            .unwrap();
+        assert_eq!((rev6, eff6), (6, upgraded_pol.clone()));
     }
     drop(legacy_svc);
+    let upgraded_raw = fs::read(&rev_path).unwrap();
+    assert_eq!(&upgraded_raw[..4], b"C7P2");
+    let (after_upgrade, _) = open_daemon_service(&dir).unwrap();
+    {
+        let guard = after_upgrade.lock().await;
+        assert_eq!(guard.policy_revision(), 6);
+        assert_eq!(guard.preferred_policy(), upgraded_pol);
+        assert_eq!(guard.effective_policy(), upgraded_pol);
+    }
+    drop(after_upgrade);
+
+    // 12. Distinct preferred != effective C7P2 state persists across restart and rejects C7P1 downgrade.
+    let pref_distinct = Policy {
+        mode: Mode::LowLatency as i32,
+        tcp_split: true,
+        redundancy: true,
+        file_bytes_per_sec: 1024,
+        disable_offload: false,
+    };
+    let eff_distinct = Policy {
+        mode: Mode::Auto as i32,
+        tcp_split: false,
+        redundancy: true,
+        file_bytes_per_sec: 512,
+        disable_offload: true,
+    };
+    {
+        let mut store = PolicyRevisionStore::open(dir.clone()).unwrap();
+        store
+            .save_with_policies(7, &pref_distinct, &eff_distinct)
+            .unwrap();
+        assert_eq!(store.save(8), Err(ErrorCode::InvalidFrame));
+    }
+    let (distinct_svc, _) = open_daemon_service(&dir).unwrap();
+    {
+        let mut guard = distinct_svc.lock().await;
+        assert_eq!(guard.policy_revision(), 7);
+        assert_eq!(guard.preferred_policy(), pref_distinct);
+        assert_eq!(guard.effective_policy(), eff_distinct);
+        let snap_d = guard.backend_mut().snapshot();
+        assert_eq!(snap_d.preferred, Some(pref_distinct));
+        assert_eq!(snap_d.effective, Some(eff_distinct));
+    }
+    drop(distinct_svc);
+
+    // 13. Malformed C7P2 payloads fail closed (revision mismatch, invalid Mode, non-canonical bytes, oversize, symlink).
+    let encode_c7p2 = |header_rev: u64, payload: &[u8]| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(16 + payload.len() + 32);
+        buf.extend_from_slice(b"C7P2");
+        buf.extend_from_slice(&header_rev.to_be_bytes());
+        buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        buf.extend_from_slice(payload);
+        let hash = blake3::hash(&buf);
+        buf.extend_from_slice(hash.as_bytes());
+        buf
+    };
+    let rev_mismatch = PolicyState {
+        revision: 9,
+        preferred: Some(default_policy()),
+        effective: Some(default_policy()),
+    }
+    .encode_to_vec();
+    fs::write(&rev_path, encode_c7p2(8, &rev_mismatch)).unwrap();
+    assert!(matches!(
+        PolicyRevisionStore::open(dir.clone()),
+        Err(ErrorCode::InvalidFrame)
+    ));
+
+    let bad_mode = PolicyState {
+        revision: 8,
+        preferred: Some(Policy {
+            mode: 999,
+            ..default_policy()
+        }),
+        effective: Some(default_policy()),
+    }
+    .encode_to_vec();
+    fs::write(&rev_path, encode_c7p2(8, &bad_mode)).unwrap();
+    assert!(matches!(
+        PolicyRevisionStore::open(dir.clone()),
+        Err(ErrorCode::InvalidFrame)
+    ));
+
+    let mut non_canonical = PolicyState {
+        revision: 8,
+        preferred: Some(default_policy()),
+        effective: Some(default_policy()),
+    }
+    .encode_to_vec();
+    // Append unknown protobuf varint field 15 = 1 so decode succeeds while canonical re-encode differs.
+    non_canonical.extend_from_slice(&[0x78, 0x01]);
+    fs::write(&rev_path, encode_c7p2(8, &non_canonical)).unwrap();
+    assert!(matches!(
+        PolicyRevisionStore::open(dir.clone()),
+        Err(ErrorCode::InvalidFrame)
+    ));
+
+    fs::write(&rev_path, vec![0u8; 4145]).unwrap();
+    assert!(matches!(
+        PolicyRevisionStore::open(dir.clone()),
+        Err(ErrorCode::InvalidFrame)
+    ));
+
+    #[cfg(unix)]
+    {
+        let decoy = dir.join("decoy.bin");
+        fs::write(&decoy, &legacy).unwrap();
+        fs::remove_file(&rev_path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &rev_path).unwrap();
+        assert!(matches!(
+            PolicyRevisionStore::open(dir.clone()),
+            Err(ErrorCode::Forbidden)
+        ));
+    }
 
     let _ = fs::remove_dir_all(dir);
 }
