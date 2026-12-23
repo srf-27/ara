@@ -780,13 +780,8 @@ impl<A: SplitAccessPolicy> ProductionTcpSplitIngress<A> {
                 let FlowKind::Split { shard, handle, .. } = rec.kind else {
                     return None;
                 };
-                let state = self
-                    .shards
-                    .get(shard)?
-                    .sockets
-                    .get::<Socket>(handle)
-                    .state();
-                (state == State::Closed).then_some(id)
+                let sock = self.shards.get(shard)?.sockets.get::<Socket>(handle);
+                (sock.state() == State::Closed && !sock.can_recv()).then_some(id)
             })
             .collect();
         for id in closed {

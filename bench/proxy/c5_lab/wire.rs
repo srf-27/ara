@@ -318,7 +318,7 @@ impl RawDelayBackpressure {
         } else {
             self.min_rtt_us.min(rtt_us)
         };
-        let target_q = (self.min_rtt_us / 8).clamp(4_000, 12_000);
+        let target_q = (self.min_rtt_us / 6).clamp(8_000, 16_000);
         let target_rtt = self.min_rtt_us.saturating_add(target_q);
         let half_target = self.min_rtt_us.saturating_add(target_q / 2);
         let severe_rtt = target_rtt.saturating_add(target_q.saturating_mul(2));
@@ -361,7 +361,7 @@ impl RawDelayBackpressure {
             let factor = if rtt_us <= severe_rtt {
                 ratio.max(0.96)
             } else {
-                ratio
+                ratio.max(0.90)
             };
             base * factor
         };
@@ -765,13 +765,13 @@ fn raw_delay_backpressure_ramps_and_pulls_back_without_hardcoded_rate() {
     // Updates faster than 100 ms are ignored so RTT noise cannot spike the rate.
     bp.update_rate(80_000, t0 + Duration::from_millis(50));
     assert!((bp.rate_bps - 20_000_000.0).abs() < 1.0);
-    // Buffer zone (85 ms < rtt <= 90 ms) probes gently (+1%).
-    bp.update_rate(88_000, t0 + Duration::from_millis(100));
+    // Buffer zone (86.666 ms < rtt <= 93.333 ms) probes gently (+1%).
+    bp.update_rate(90_000, t0 + Duration::from_millis(100));
     assert!((bp.rate_bps - 20_200_000.0).abs() < 1.0);
-    // Above severe_rtt (110 ms) pulls back proportionally by target/rtt.
-    bp.update_rate(120_000, t0 + Duration::from_millis(200));
-    assert!((bp.rate_bps - 20_200_000.0 * (90_000.0 / 120_000.0)).abs() < 1.0);
-    // Draining queue inside severe_rtt (102 ms < 120 ms) holds rate instead of double-slashing.
+    // Above severe_rtt (119.999 ms) pulls back proportionally, floored at 0.90.
+    bp.update_rate(130_000, t0 + Duration::from_millis(200));
+    assert!((bp.rate_bps - 20_200_000.0 * 0.90).abs() < 1.0);
+    // Draining queue inside severe_rtt (102 ms < 130 ms) holds rate instead of double-slashing.
     let held = bp.rate_bps;
     bp.update_rate(102_000, t0 + Duration::from_millis(300));
     assert!((bp.rate_bps - held).abs() < 1.0);
@@ -869,15 +869,15 @@ fn raw_delay_backpressure_ignores_transient_pause_after_probing() {
     bp.update_rate(80_000, t0 + Duration::from_millis(100));
     assert!((bp.rate_bps - 96_000_000.0).abs() < 1.0);
 
-    // Transient pause with rising moderate queue (98 ms <= severe_rtt 110 ms) trims gently by 0.96.
+    // Transient pause with rising moderate queue (98 ms <= severe_rtt 119.999 ms) trims gently by 0.96.
     bp.window_bytes = 500_000;
     bp.update_rate(98_000, t0 + Duration::from_millis(200));
     assert!((bp.rate_bps - 96_000_000.0 * 0.96).abs() < 1.0);
 
-    // Genuine severe queue (120 ms > 110 ms) anchors down to observed throughput (40 Mbps).
+    // Genuine severe queue (130 ms > 119.999 ms) anchors down to observed throughput (40 Mbps) with 0.90 floor.
     bp.window_bytes = 500_000;
-    bp.update_rate(120_000, t0 + Duration::from_millis(300));
-    assert!((bp.rate_bps - 40_000_000.0 * (90_000.0 / 120_000.0)).abs() < 1.0);
+    bp.update_rate(130_000, t0 + Duration::from_millis(300));
+    assert!((bp.rate_bps - 40_000_000.0 * 0.90).abs() < 1.0);
 }
 
 #[path = "raw_floor.rs"]

@@ -343,9 +343,29 @@ async fn drive_on(
             (m, counts, waits)
         });
         tokio::select! {
+            biased;
             slot = ip.tx.reserve(), if pending.is_some() => {
                 slot.map_err(gone)?.send(pending.take().unwrap());
                 outgoing += 1;
+            }
+            slot = app.tx.reserve(), if can_read => {
+                let mut data = vec![0u8; CHUNK];
+                match socket.recv_slice(&mut data) {
+                    Ok(n) => { assert!(n > 0); data.truncate(n); }
+                    Err(RecvError::Finished) => { data.clear(); rx_fin = true; }
+                    Err(RecvError::InvalidState) => return Err(gone("invalid TCP read")),
+                }
+                slot.map_err(gone)?.send(data.into());
+            }
+            msg = app.rx.recv(), if can_write => {
+                let data = msg.ok_or_else(|| gone("lost local writer without FIN"))?;
+                if data.is_empty() {
+                    socket.close();
+                    tx_fin = true;
+                } else {
+                    assert!(data.len() <= CHUNK);
+                    assert_eq!(socket.send_slice(&data).unwrap(), data.len());
+                }
             }
             msg = ip.rx.recv(), if !closed && !input_done && stack.port.tx.is_none() => {
                 if let Some(p) = msg {
@@ -371,25 +391,6 @@ async fn drive_on(
                 } else {
                     return Err(gone("lost IP mailbox"));
                 }
-            }
-            msg = app.rx.recv(), if can_write => {
-                let data = msg.ok_or_else(|| gone("lost local writer without FIN"))?;
-                if data.is_empty() {
-                    socket.close();
-                    tx_fin = true;
-                } else {
-                    assert!(data.len() <= CHUNK);
-                    assert_eq!(socket.send_slice(&data).unwrap(), data.len());
-                }
-            }
-            slot = app.tx.reserve(), if can_read => {
-                let mut data = vec![0u8; CHUNK];
-                match socket.recv_slice(&mut data) {
-                    Ok(n) => { assert!(n > 0); data.truncate(n); }
-                    Err(RecvError::Finished) => { data.clear(); rx_fin = true; }
-                    Err(RecvError::InvalidState) => return Err(gone("invalid TCP read")),
-                }
-                slot.map_err(gone)?.send(data.into());
             }
             _ = async { wait(deadline.unwrap()).await },
                 if pending.is_none() && deadline.is_some() => {}
@@ -688,6 +689,43 @@ mod closing {
             Case::ResetTimeWait,
         ] {
             run(true, b"", case);
+        }
+    }
+
+    #[test]
+    fn time_wait_drains_rx_fin_before_expiry_under_simultaneous_readiness() {
+        for proxy in [false, true] {
+            for _ in 0..20 {
+                let t = Instant::now();
+                let now = Cell::new(t);
+                let mut peer = Stack::new(1, t, RING);
+                let (mut link, ip) = mailbox(1);
+                let (mut app, local) = mailbox(1);
+                let blocked = local.tx.clone().try_reserve_owned().unwrap();
+                let mut poll = driver(&now, 0, proxy, ip, local);
+                assert!(poll().is_pending());
+                peer.input(link.rx.try_recv().unwrap().payload, t).unwrap();
+                link.tx.try_send(peer.output(t).unwrap()).unwrap();
+                assert!(poll().is_pending());
+                peer.input(link.rx.try_recv().unwrap().payload, t).unwrap();
+
+                app.tx.try_send(Bytes::new()).unwrap();
+                assert!(poll().is_pending());
+                peer.input(link.rx.try_recv().unwrap().payload, t).unwrap();
+                peer.sockets.get_mut::<Socket>(peer.handle).close();
+                link.tx.try_send(peer.output(t).unwrap()).unwrap();
+                assert!(poll().is_pending());
+                now.set(t + Duration::from_millis(20));
+                assert!(poll().is_pending());
+                let _ack = link.rx.try_recv().unwrap();
+
+                // Both `app.tx` slot readiness and TIME-WAIT expiry are ready simultaneously.
+                // Biased select must drain `rx_fin` into `app.rx` before `TIME_WAIT` closes the socket.
+                drop(blocked);
+                now.set(t + Duration::from_secs(10));
+                assert!(matches!(poll(), Poll::Ready(Ok(()))));
+                assert_eq!(app.rx.try_recv().unwrap(), Bytes::new());
+            }
         }
     }
 }
