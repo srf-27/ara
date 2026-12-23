@@ -803,7 +803,46 @@ def main() -> int:
             if sock_path is not None:
                 assert not sock_path.exists(), "daemon failed to unlink Unix control socket"
 
-            # 5. CPUI release offscreen smoke + 1,024x120 stress.
+            # 5. CPUI release offscreen smoke + 1,024x120 stress + owned daemon launch handshake.
+            cpui_state = root / "cpui-launch-state"
+            cpui_state.mkdir(mode=0o700)
+            launch_proc = subprocess.run(
+                [
+                    str(bins["ara-desktop-cpui"]),
+                    "--verify-daemon-launch",
+                    "--state-dir",
+                    str(cpui_state),
+                    "--control-url",
+                    f"http://{ctrl_addr}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=True,
+            )
+            launch_json = json.loads(launch_proc.stdout.strip().splitlines()[-1])
+            assert (
+                launch_json["status"] == "OK"
+                and launch_json["policy_revision"] == 1
+                and launch_json["daemon_pid"] > 0
+            ), launch_json
+            control_session_persisted = (cpui_state / "device-key.bin").is_file() and (
+                cpui_state / "control-session.bin"
+            ).is_file()
+            assert control_session_persisted, "control session files missing after --control-url launch"
+            socket_cleaned = os.name == "nt" or not any(cpui_state.glob("*.sock"))
+            assert socket_cleaned, "daemon socket leaked after --verify-daemon-launch"
+            orphan_proc = subprocess.run(
+                [str(bins["ara-desktop-cpui"]), "--control-url", f"http://{ctrl_addr}"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert orphan_proc.returncode != 0, "orphan --control-url must be rejected"
+            launch_json["socket_cleaned"] = socket_cleaned
+            launch_json["control_session_persisted"] = control_session_persisted
+            launch_json["orphan_flag_rejected"] = True
+
             smoke_proc = subprocess.run(
                 [str(bins["ara-desktop-cpui"]), "--offscreen-smoke"],
                 capture_output=True,
@@ -863,6 +902,7 @@ def main() -> int:
                         "exit_ms": daemon_exit_ms,
                         "socket_cleaned": sock_path is None or not sock_path.exists(),
                     },
+                    "cpui_daemon_launch": launch_json,
                     "cpui_offscreen_smoke": smoke_json,
                     "cpui_stress_1024": stress_json,
                     "isolated_install_rollback": pkg_json,

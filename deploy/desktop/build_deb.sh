@@ -111,6 +111,17 @@ done
 SMOKE_JSON="$("$EXTRACT/opt/ara/bin/ara-desktop-cpui" --offscreen-smoke | tail -n 1)"
 echo "DEB_SMOKE=$SMOKE_JSON"
 echo "$SMOKE_JSON" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"OK"' || { echo "error: offscreen smoke failed" >&2; exit 1; }
+if [[ "$(id -u)" -ne 0 ]]; then
+  mkdir -m 0700 "$WORK/cpui-state"
+  LAUNCH_JSON="$("$EXTRACT/opt/ara/bin/ara-desktop-cpui" --verify-daemon-launch --state-dir "$WORK/cpui-state" | tail -n 1)"
+  echo "DEB_LAUNCH=$LAUNCH_JSON"
+  echo "$LAUNCH_JSON" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"OK"' || { echo "error: daemon launch check failed" >&2; exit 1; }
+  echo "$LAUNCH_JSON" | grep -Eq '"policy_revision"[[:space:]]*:[[:space:]]*1' || { echo "error: daemon launch policy_revision mismatch" >&2; exit 1; }
+  if [[ -n "$(find "$WORK/cpui-state" -maxdepth 1 -name '*.sock' -print -quit)" ]]; then
+    echo "error: daemon launch leaked Unix socket in state dir" >&2
+    exit 1
+  fi
+fi
 DEB_SHA="$(sha256sum "$OUT_DEB" | awk '{print $1}')"
 DEB_BYTES="$(wc -c < "$OUT_DEB" | tr -d ' ')"
 echo "DEB_VERIFIED path=$OUT_DEB bytes=$DEB_BYTES sha256=$DEB_SHA"
