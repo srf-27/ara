@@ -20,7 +20,7 @@ if ($OutZip.StartsWith("-")) {
     Write-Error "OutZip must not start with '-': $OutZip"
     exit 2
 }
-if ($Version -notmatch '^[0-9][A-Za-z0-9.+:~-]*$') {
+if ($Version -notmatch '^[0-9][A-Za-z0-9.+~-]*$') {
     Write-Error "Invalid version string: $Version"
     exit 2
 }
@@ -60,10 +60,14 @@ try {
     foreach ($bin in $bins) {
         $src = Join-Path $resolvedRelease $bin
         $dst = Join-Path $binDir $bin
+        $srcHash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.ToLowerInvariant()
         Copy-Item -LiteralPath $src -Destination $dst -Force
-        $hash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant()
-        $srcHashes[$bin] = $hash
-        $sumLines.Add("$hash  bin/$bin")
+        $dstHash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($dstHash -ne $srcHash) {
+            throw "SHA-256 mismatch while staging $bin"
+        }
+        $srcHashes[$bin] = $srcHash
+        $sumLines.Add("$srcHash  bin/$bin")
     }
     [System.IO.File]::WriteAllLines((Join-Path $bundleRoot "SHA256SUMS.txt"), $sumLines, [System.Text.UTF8Encoding]::new($false))
 
@@ -127,6 +131,13 @@ This bundle contains no pre-seeded keys, credentials, or active daemon state.
     $launchObj = $launchOut | ConvertFrom-Json
     if ($launchObj.status -ne "OK" -or $launchObj.policy_revision -ne 1) {
         throw "daemon launch check failed: $launchOut"
+    }
+    $exitDeadline = (Get-Date).AddSeconds(3)
+    while ($null -ne (Get-Process -Id ([int]$launchObj.daemon_pid) -ErrorAction SilentlyContinue)) {
+        if ((Get-Date) -ge $exitDeadline) {
+            throw "daemon PID $($launchObj.daemon_pid) still running after --verify-daemon-launch"
+        }
+        Start-Sleep -Milliseconds 50
     }
 
     $zipItem = Get-Item -LiteralPath $OutZip

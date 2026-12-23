@@ -442,19 +442,31 @@ def _pb_parse_fields(buf: bytes) -> list[tuple[int, int, bytes | int]]:
 
 
 def process_exited(pid: int, timeout_s: float = 3.0) -> bool:
+    k32 = None
+    if os.name == "nt":
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        k32.GetExitCodeProcess.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
     deadline = time.monotonic() + timeout_s
     while True:
         if os.name == "nt":
-            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+            assert k32 is not None
+            handle = k32.OpenProcess(0x1000, False, int(pid))
             if not handle:
-                return True
-            try:
-                exit_code = ctypes.c_ulong(0)
-                ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
-                if ok and exit_code.value != 259:  # STILL_ACTIVE
+                if ctypes.get_last_error() == 87:  # ERROR_INVALID_PARAMETER
                     return True
-            finally:
-                ctypes.windll.kernel32.CloseHandle(handle)
+            else:
+                try:
+                    exit_code = ctypes.c_uint32(0)
+                    ok = k32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                    if ok and exit_code.value != 259:  # STILL_ACTIVE
+                        return True
+                finally:
+                    k32.CloseHandle(handle)
         else:
             try:
                 os.kill(int(pid), 0)
@@ -867,21 +879,25 @@ def verify_daemon_restart_persistence(
         )
         d1 = start_daemon(ep1)
         c1 = _C7Client(ep1)
-        _, rkind, rval = c1.call_v2(1, _pb_varint((13 << 3) | 0) + _pb_varint(16))
-        assert rkind == "request_range" and isinstance(rval, dict), (rkind, rval)
+        rrid, rkind, rval = c1.call_v2(1, _pb_varint((13 << 3) | 0) + _pb_varint(16))
+        assert rrid == 1 and rkind == "request_range" and isinstance(rval, dict), (rrid, rkind, rval)
         next_id = max(int(rval["start"]), 2)
-        _, pkind1, pval1 = c1.call_v2(next_id, _pb_bytes(10, b""))
-        assert pkind1 == "policy_state" and isinstance(pval1, dict) and pval1["revision"] == 1, (
-            pkind1,
-            pval1,
-        )
+        prid1, pkind1, pval1 = c1.call_v2(next_id, _pb_bytes(10, b""))
+        assert (
+            prid1 == next_id
+            and pkind1 == "policy_state"
+            and isinstance(pval1, dict)
+            and pval1["revision"] == 1
+        ), (prid1, pkind1, pval1)
         pol_bytes = encode_policy_canonical(1, False, False, 4096, True)
         cas_body = _pb_varint((1 << 3) | 0) + _pb_varint(1) + _pb_bytes(2, pol_bytes)
-        _, ckind, cval = c1.call_v2(next_id + 1, _pb_bytes(11, cas_body))
-        assert ckind == "policy_state" and isinstance(cval, dict) and cval["revision"] == 2, (
-            ckind,
-            cval,
-        )
+        crid, ckind, cval = c1.call_v2(next_id + 1, _pb_bytes(11, cas_body))
+        assert (
+            crid == next_id + 1
+            and ckind == "policy_state"
+            and isinstance(cval, dict)
+            and cval["revision"] == 2
+        ), (crid, ckind, cval)
         c1.close()
         c1 = None
         terminate_proc(d1)
@@ -894,8 +910,12 @@ def verify_daemon_restart_persistence(
         )
         d2 = start_daemon(ep2)
         c2 = _C7Client(ep2)
-        _, pkind2, pval2 = c2.call_v2(1, _pb_bytes(10, b""))
-        assert pkind2 == "policy_state" and isinstance(pval2, dict), (pkind2, pval2)
+        prid2, pkind2, pval2 = c2.call_v2(1, _pb_bytes(10, b""))
+        assert prid2 == 1 and pkind2 == "policy_state" and isinstance(pval2, dict), (
+            prid2,
+            pkind2,
+            pval2,
+        )
         assert pval2["revision"] == 2, pval2
         assert pval2["preferred"] == expected_policy, pval2
         assert pval2["effective"] == expected_policy, pval2
@@ -939,8 +959,11 @@ def verify_daemon_restart_persistence(
             "--pipe-name" if os.name == "nt" else "--socket-path",
             str(ep3),
         ]
-        d3 = subprocess.run(d3_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        d3 = subprocess.run(d3_cmd, capture_output=True, text=True, timeout=15)
         assert d3.returncode != 0, "daemon must reject swapped control authority key on same URL"
+        assert "control registration failed" in d3.stderr or "Unauthenticated" in d3.stderr, (
+            d3.stderr
+        )
         return {
             "initial_revision": 1,
             "persisted_revision_after_restart": 2,
