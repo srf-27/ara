@@ -6,6 +6,8 @@ use prost::{Message, Oneof};
 
 use crate::{ErrorCode, VERSION};
 
+pub mod v2;
+
 pub const MAX_REQUEST_LEN: usize = 64 * 1024;
 pub const MAX_RESPONSE_LEN: usize = 256 * 1024;
 

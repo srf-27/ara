@@ -1,0 +1,429 @@
+//! Integration tests for C7 v2 wire multiplexing, `DaemonBackend` real state/handles,
+//! and multi-client OS-authenticated local IPC (`FullPipeServer` / `FullUnixServer`).
+
+#![cfg(any(target_os = "linux", windows))]
+
+use std::{
+    fs,
+    num::NonZeroU64,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+use ara_client::{
+    daemon::{DaemonBackend, default_policy, open_daemon_service},
+    ipc::{
+        C7Backend, encode_c7_request, encode_c7_v2_request, read_c7_response, read_c7_v2_response,
+        write_c7_frame,
+    },
+};
+use ara_platform::{
+    DeviceGeneration,
+    coordinator::{IntentJournal, IntentState, JournalRecord},
+    recovery::RouteOwner,
+};
+use ara_proto::{
+    ErrorCode, PeerId,
+    ipc::{
+        Body, Command, MAX_REQUEST_LEN, Mode, PathKind, PeerStatus, Policy, TransferState,
+        TransferStatus,
+        v2::{BodyV2, CommandV2, OpState, RequestRange, SetPolicyCas},
+    },
+};
+use ara_transfer::multistream::{ControlSignal, MultistreamHandle};
+use bytes::Bytes;
+
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_state_dir(tag: &str) -> PathBuf {
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("ara-c7v2-daemon-{tag}-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    dir
+}
+
+#[tokio::test]
+async fn daemon_backend_controls_real_handles_journal_and_redacted_diagnostics() {
+    let dir = temp_state_dir("backend");
+    let (svc, principal) = open_daemon_service(&dir).unwrap();
+    let mut guard = svc.lock().await;
+    let backend: &mut DaemonBackend = guard.backend_mut();
+
+    // Starts with zero peers and zero transfers (no mock data).
+    let snap0 = backend.snapshot();
+    assert!(snap0.peers.is_empty() && snap0.transfers.is_empty() && snap0.room_name.is_none());
+
+    // CreateRoom -> JoinRoom(wrong) fails -> JoinRoom(right) succeeds -> LeaveRoom clears.
+    let code = backend.create_room("Alpha Squad").unwrap();
+    assert_eq!(code.len(), 6);
+    assert!(code.bytes().all(|b| b.is_ascii_digit()));
+    assert_eq!(backend.join_room("000000"), Err(ErrorCode::NotFound));
+    assert_eq!(backend.join_room(&code), Ok(()));
+
+    // Register real peer + real MultistreamHandle transfer and drive Pause/Resume/Cancel.
+    let peer_bytes = [0x42; 32];
+    backend
+        .upsert_peer(
+            PeerId(peer_bytes),
+            PeerStatus {
+                peer_id: Bytes::copy_from_slice(&peer_bytes),
+                path_id: 7,
+                path: PathKind::Direct as i32,
+                rtt_ms: 14,
+                jitter_ms: 2,
+                loss_ppm: 0,
+            },
+        )
+        .unwrap();
+
+    let (handle, mut ctrl_rx) = MultistreamHandle::new(8);
+    let tid = backend
+        .register_transfer(
+            TransferStatus {
+                transfer_id: 0,
+                peer_id: Bytes::copy_from_slice(&peer_bytes),
+                display_name: "patch.bin".to_owned(),
+                size: 1024,
+                persisted: 0,
+                bytes_per_sec: 0,
+                incoming: false,
+                state: TransferState::Active as i32,
+            },
+            Some(handle),
+            None,
+        )
+        .unwrap();
+    assert_eq!(backend.pause_transfer(tid), Ok(()));
+    assert_eq!(ctrl_rx.try_recv(), Ok(ControlSignal::Pause));
+    assert_eq!(backend.pause_transfer(tid), Err(ErrorCode::InvalidFrame));
+    assert_eq!(backend.resume_transfer(tid), Ok(()));
+    assert_eq!(ctrl_rx.try_recv(), Ok(ControlSignal::Resume));
+    assert_eq!(backend.cancel_transfer(tid), Ok(()));
+    assert_eq!(ctrl_rx.try_recv(), Ok(ControlSignal::Cancel));
+    assert_eq!(backend.resume_transfer(tid), Err(ErrorCode::InvalidFrame));
+
+    // RepairNetwork passes when no journal exists, fails closed (Busy) on unfinished journal.
+    assert_eq!(backend.repair_network(), Ok(()));
+    let journal = IntentJournal::new(dir.join("platform").join("intent.journal"));
+    let owner = RouteOwner {
+        service: NonZeroU64::new(9).unwrap(),
+        interface: NonZeroU64::new(3).unwrap(),
+        generation: DeviceGeneration(1),
+    };
+    journal
+        .write(&JournalRecord {
+            owner,
+            state: IntentState::Applying,
+            planned_add: vec!["198.19.0.0/24".parse().unwrap()],
+            planned_remove: Vec::new(),
+            applied_add: Vec::new(),
+            applied_remove: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(backend.repair_network(), Err(ErrorCode::Busy));
+    // ResidualConflict must also fail closed rather than reporting healthy repair.
+    journal
+        .write(&JournalRecord {
+            owner,
+            state: IntentState::ResidualConflict,
+            planned_add: vec!["198.19.0.0/24".parse().unwrap()],
+            planned_remove: Vec::new(),
+            applied_add: Vec::new(),
+            applied_remove: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(backend.repair_network(), Err(ErrorCode::Busy));
+
+    // Diagnostics export contains allowlisted counters only (never room code or state dir path).
+    let (diag_path, diag_bytes) = backend.export_diagnostics(1).unwrap();
+    assert!(diag_path.starts_with(dir.join("diagnostics")));
+    let text = String::from_utf8(diag_bytes).unwrap();
+    assert!(text.contains("schema=1"));
+    assert!(text.contains("policy_revision=1"));
+    assert!(!text.contains(&code));
+    assert!(!text.contains(&dir.to_string_lossy().to_string()));
+    assert_eq!(
+        backend.authorize_user([0xee; 32]),
+        Err(ErrorCode::Forbidden)
+    );
+    assert_eq!(backend.authorize_user(principal), Ok(()));
+
+    backend.leave_room().unwrap();
+    assert!(backend.snapshot().peers.is_empty());
+    drop(guard);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn concurrent_os_authenticated_ipc_multiplexes_v1_v2_and_rejects_stale_cas() {
+    let dir = temp_state_dir("ipc");
+    let (service, principal) = open_daemon_service(&dir).unwrap();
+    let pid = std::process::id();
+
+    #[cfg(windows)]
+    let (pipe_name, accept_task) = {
+        let pipe = format!(
+            r"\\.\pipe\ara-c7v2-test-{}-{}",
+            pid,
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut server =
+            ara_client::ipc::FullPipeServer::bind(Some(pipe.clone()), Some(pid)).unwrap();
+        let svc = service.clone();
+        let task = tokio::spawn(async move {
+            for _ in 0..2 {
+                server
+                    .accept_and_spawn(svc.clone(), principal)
+                    .await
+                    .unwrap();
+            }
+        });
+        (pipe, task)
+    };
+
+    #[cfg(target_os = "linux")]
+    let (sock_path, accept_task) = {
+        let sock = dir.join("control.sock");
+        let server =
+            ara_client::ipc::FullUnixServer::bind(Some(sock.clone()), Some(pid as i32)).unwrap();
+        let svc = service.clone();
+        let task = tokio::spawn(async move {
+            for _ in 0..2 {
+                server
+                    .accept_and_spawn(svc.clone(), principal)
+                    .await
+                    .unwrap();
+            }
+        });
+        (sock, task)
+    };
+
+    #[cfg(windows)]
+    let ((_p1, mut cli), (_p2, mut ui)) = (
+        ara_client::ipc::connect_daemon_stream(Some(&pipe_name), pid)
+            .await
+            .unwrap(),
+        ara_client::ipc::connect_daemon_stream(Some(&pipe_name), pid)
+            .await
+            .unwrap(),
+    );
+    #[cfg(target_os = "linux")]
+    let ((_p1, mut cli), (_p2, mut ui)) = (
+        ara_client::ipc::connect_daemon_stream(Some(&sock_path), pid as i32)
+            .await
+            .unwrap(),
+        ara_client::ipc::connect_daemon_stream(Some(&sock_path), pid as i32)
+            .await
+            .unwrap(),
+    );
+
+    // 1. CLI requests non-overlapping ID range; replay with same ID returns identical range.
+    let alloc = encode_c7_v2_request(1, CommandV2::AllocateRequestRange(16)).unwrap();
+    write_c7_frame(&mut cli, &alloc, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (id, body) = read_c7_v2_response(&mut cli).await.unwrap();
+    assert_eq!(
+        (id, body),
+        (
+            1,
+            BodyV2::RequestRange(RequestRange {
+                start: 1,
+                end_inclusive: 16,
+            })
+        )
+    );
+    write_c7_frame(&mut cli, &alloc, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_v2_response(&mut cli).await.unwrap(),
+        (
+            1,
+            BodyV2::RequestRange(RequestRange {
+                start: 1,
+                end_inclusive: 16,
+            })
+        )
+    );
+
+    // 2. UI reads initial PolicyState (persisted store starts at rev 1) and subscribes to v1 telemetry on same stream.
+    let get_pol = encode_c7_v2_request(100, CommandV2::GetPolicyState(())).unwrap();
+    write_c7_frame(&mut ui, &get_pol, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (_, BodyV2::PolicyState(st0)) = read_c7_v2_response(&mut ui).await.unwrap() else {
+        panic!("expected PolicyState");
+    };
+    assert_eq!(st0.revision, 1);
+
+    let sub = encode_c7_request(101, Command::SubscribeTelemetry(2)).unwrap();
+    write_c7_frame(&mut ui, &sub, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_response(&mut ui).await.unwrap(),
+        (101, Body::Success(()))
+    );
+
+    // 3. CLI wins CAS 1 -> 2.
+    let pol_low = Policy {
+        mode: Mode::LowLatency as i32,
+        ..default_policy()
+    };
+    let cli_cas = encode_c7_v2_request(
+        2,
+        CommandV2::SetPolicyCas(SetPolicyCas {
+            expected_revision: 1,
+            policy: Some(pol_low.clone()),
+        }),
+    )
+    .unwrap();
+    write_c7_frame(&mut cli, &cli_cas, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (cid, BodyV2::PolicyState(st1)) = read_c7_v2_response(&mut cli).await.unwrap() else {
+        panic!("expected PolicyState rev 2");
+    };
+    assert_eq!((cid, st1.revision), (2, 2));
+    assert_eq!(st1.effective, Some(pol_low.clone()));
+
+    // 4. UI attempts stale CAS with expected_revision=1 -> Rollback (no silent overwrite!).
+    let pol_tp = Policy {
+        mode: Mode::Throughput as i32,
+        ..default_policy()
+    };
+    let ui_cas = encode_c7_v2_request(
+        102,
+        CommandV2::SetPolicyCas(SetPolicyCas {
+            expected_revision: 1,
+            policy: Some(pol_tp.clone()),
+        }),
+    )
+    .unwrap();
+    write_c7_frame(&mut ui, &ui_cas, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_v2_response(&mut ui).await.unwrap(),
+        (102, BodyV2::Error(ErrorCode::Rollback as i32))
+    );
+
+    // 4b. CLI advances 2 -> 3 with Throughput; retrying CLI's original rev 1->2 request
+    // must replay the exact original (rev=2, preferred=LowLatency, effective=LowLatency).
+    let cli_cas_v3 = encode_c7_v2_request(
+        4,
+        CommandV2::SetPolicyCas(SetPolicyCas {
+            expected_revision: 2,
+            policy: Some(pol_tp.clone()),
+        }),
+    )
+    .unwrap();
+    write_c7_frame(&mut cli, &cli_cas_v3, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (cid3, BodyV2::PolicyState(st3)) = read_c7_v2_response(&mut cli).await.unwrap() else {
+        panic!("expected PolicyState rev 3");
+    };
+    assert_eq!((cid3, st3.revision), (4, 3));
+    assert_eq!(st3.preferred, Some(pol_tp.clone()));
+    write_c7_frame(&mut cli, &cli_cas, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (rcid, BodyV2::PolicyState(replay_st1)) = read_c7_v2_response(&mut cli).await.unwrap()
+    else {
+        panic!("expected replayed PolicyState rev 2");
+    };
+    assert_eq!((rcid, replay_st1.revision), (2, 2));
+    assert_eq!(replay_st1.preferred, Some(pol_low.clone()));
+    assert_eq!(replay_st1.effective, Some(pol_low));
+
+    // 5. Cross-generation QueryOperation from UI sees CLI's completed rev-2 write.
+    let query = encode_c7_v2_request(103, CommandV2::QueryOperation(2)).unwrap();
+    write_c7_frame(&mut ui, &query, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (qid, qbody) = read_c7_v2_response(&mut ui).await.unwrap();
+    assert_eq!(qid, 103);
+    let BodyV2::OperationStatus(op) = qbody else {
+        panic!("expected OperationStatus");
+    };
+    assert_eq!(op.state, OpState::Completed as i32);
+    assert_eq!(op.stable_id.as_deref(), Some("2"));
+    assert_eq!(op.error_code, None);
+
+    // 6. Cross-table replay: reusing v2 ctrl ID 1 on v1 GetSnapshot or SubscribeTelemetry is rejected.
+    let replay = encode_c7_request(1, Command::GetSnapshot(())).unwrap();
+    write_c7_frame(&mut cli, &replay, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_response(&mut cli).await.unwrap(),
+        (1, Body::Error(ErrorCode::Replay as i32))
+    );
+    let replay_sub = encode_c7_request(1, Command::SubscribeTelemetry(2)).unwrap();
+    write_c7_frame(&mut cli, &replay_sub, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_response(&mut cli).await.unwrap(),
+        (1, Body::Error(ErrorCode::Replay as i32))
+    );
+
+    // 7. CreateRoom on CLI works and its plaintext code is NOT written to disk journal.
+    let create = encode_c7_request(3, Command::CreateRoom("Live Room".to_owned())).unwrap();
+    write_c7_frame(&mut cli, &create, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (rid, Body::RoomCode(code)) = read_c7_response(&mut cli).await.unwrap() else {
+        panic!("expected RoomCode");
+    };
+    assert_eq!(rid, 3);
+    let journal_bytes = fs::read(dir.join("c7-write-journal.bin")).unwrap();
+    assert!(
+        !journal_bytes
+            .windows(code.len())
+            .any(|w| w == code.as_bytes())
+    );
+
+    // 8. UI receives live v1 telemetry push reflecting CLI's room + policy update
+    // (acknowledge any earlier pre-room snapshot if a loaded host fired a tick mid-test).
+    let mut ack_id = 150u64;
+    let snap = loop {
+        let (push_id, push_body) =
+            tokio::time::timeout(Duration::from_secs(3), read_c7_response(&mut ui))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(push_id, 101);
+        let Body::Snapshot(snap) = push_body else {
+            panic!("expected telemetry snapshot push");
+        };
+        if snap.room_name.as_deref() == Some("Live Room") {
+            break snap;
+        }
+        let ack = encode_c7_request(ack_id, Command::AckTelemetry(snap.sequence)).unwrap();
+        ack_id += 1;
+        write_c7_frame(&mut ui, &ack, MAX_REQUEST_LEN)
+            .await
+            .unwrap();
+        let (_, Body::Success(())) = read_c7_response(&mut ui).await.unwrap() else {
+            panic!("expected AckTelemetry success");
+        };
+    };
+    assert_eq!(snap.room_name.as_deref(), Some("Live Room"));
+    assert_eq!(snap.effective.unwrap().mode, Mode::Throughput as i32);
+
+    drop(cli);
+    drop(ui);
+    accept_task.await.unwrap();
+    let _ = fs::remove_dir_all(dir);
+}

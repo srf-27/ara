@@ -17,7 +17,12 @@ use ara_identity::fill_secure_random;
 use ara_proto::{
     ErrorCode, SessionId, VERSION,
     ipc::{
-        Body, Command, Envelope, MAX_REQUEST_LEN, MAX_RESPONSE_LEN, Mode, Policy, Request, Snapshot,
+        Body, Command, Envelope, MAX_REQUEST_LEN, MAX_RESPONSE_LEN, Mode, Policy, Request,
+        Snapshot,
+        v2::{
+            BodyV2, CommandV2, EnvelopeV2, OpState, OperationStatus, PolicyState, RequestRange,
+            RequestV2, VERSION_V2, peek_version,
+        },
     },
 };
 use bytes::{Buf, BytesMut};
@@ -121,6 +126,48 @@ pub fn encode_c7_response(request_id: u64, response: Body) -> Result<Vec<u8>, Er
     Ok(body)
 }
 
+pub fn encode_c7_v2_request(request_id: u64, command: CommandV2) -> Result<Vec<u8>, ErrorCode> {
+    if request_id == 0 {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    let body = EnvelopeV2 {
+        version: VERSION_V2,
+        request_id,
+        body: Some(BodyV2::Request(RequestV2 {
+            command: Some(command),
+        })),
+    }
+    .encode_to_vec();
+    if body.is_empty() || body.len() > MAX_REQUEST_LEN {
+        return Err(ErrorCode::InvalidLength);
+    }
+    let _ = EnvelopeV2::decode_request(&body)?;
+    Ok(body)
+}
+
+pub fn encode_c7_v2_response(request_id: u64, response: BodyV2) -> Result<Vec<u8>, ErrorCode> {
+    if request_id == 0 {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    let body = EnvelopeV2 {
+        version: VERSION_V2,
+        request_id,
+        body: Some(response),
+    }
+    .encode_to_vec();
+    if body.is_empty() || body.len() > MAX_RESPONSE_LEN {
+        return Err(ErrorCode::InvalidLength);
+    }
+    let _ = EnvelopeV2::decode_response(&body)?;
+    Ok(body)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum C7IncomingFrame {
+    V1(u64, Command),
+    V2(u64, CommandV2),
+}
+
 pub async fn write_c7_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     payload: &[u8],
@@ -143,6 +190,21 @@ pub async fn read_c7_request_buffered<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut BytesMut,
 ) -> io::Result<Option<(u64, Command)>> {
+    match read_c7_frame_buffered(reader, buf).await? {
+        None => Ok(None),
+        Some(C7IncomingFrame::V1(id, cmd)) => Ok(Some((id, cmd))),
+        Some(C7IncomingFrame::V2(..)) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            ErrorCode::UnsupportedVersion,
+        )),
+    }
+}
+
+/// Cancel-safe buffered reader accepting canonical C7 v1 or v2 request frames on one stream.
+pub async fn read_c7_frame_buffered<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut BytesMut,
+) -> io::Result<Option<C7IncomingFrame>> {
     let mut chunk = [0u8; 4096];
     loop {
         let needed = if buf.len() >= 4 {
@@ -157,8 +219,26 @@ pub async fn read_c7_request_buffered<R: AsyncRead + Unpin>(
             if buf.len() >= total {
                 buf.advance(4);
                 let frame = buf.split_to(size);
-                let decoded = Envelope::decode_request(&frame)
+                let version = peek_version(&frame)
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                let decoded = match version {
+                    1 => {
+                        let (id, cmd) = Envelope::decode_request(&frame)
+                            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                        C7IncomingFrame::V1(id, cmd)
+                    }
+                    2 => {
+                        let (id, cmd) = EnvelopeV2::decode_request(&frame)
+                            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                        C7IncomingFrame::V2(id, cmd)
+                    }
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            ErrorCode::UnsupportedVersion,
+                        ));
+                    }
+                };
                 return Ok(Some(decoded));
             }
             total - buf.len()
@@ -195,6 +275,22 @@ pub async fn read_c7_response<R: AsyncRead + Unpin>(reader: &mut R) -> io::Resul
     let mut frame = vec![0u8; size];
     reader.read_exact(&mut frame).await?;
     Envelope::decode_response(&frame).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+pub async fn read_c7_v2_response<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<(u64, BodyV2)> {
+    let size = reader.read_u32().await? as usize;
+    if !(1..=MAX_RESPONSE_LEN).contains(&size) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid C7 v2 response length",
+        ));
+    }
+    let mut frame = vec![0u8; size];
+    reader.read_exact(&mut frame).await?;
+    EnvelopeV2::decode_response(&frame)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 /// Ensure `dir` exists as a non-symlink directory and on Unix is owner-only (`0700`-compatible).
@@ -495,6 +591,17 @@ fn command_digest(command: &Command) -> [u8; 32] {
     }
     .encode_to_vec();
     *blake3::hash(&bytes).as_bytes()
+}
+
+fn command_v2_digest(command: &CommandV2) -> [u8; 32] {
+    let bytes = RequestV2 {
+        command: Some(command.clone()),
+    }
+    .encode_to_vec();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ara-c7-v2-cmd:");
+    hasher.update(&bytes);
+    *hasher.finalize().as_bytes()
 }
 
 fn policy_cas_digest(expected_revision: u64, policy: &Policy) -> [u8; 32] {
@@ -959,6 +1066,8 @@ pub struct ConnectionState {
     acks: BTreeMap<u64, u64>,
     ctrl_high_water: u64,
     ctrl_cache: BTreeMap<u64, ([u8; 32], Body)>,
+    v2_ctrl_high_water: u64,
+    v2_ctrl_cache: BTreeMap<u64, ([u8; 32], BodyV2)>,
     sub_request_id: Option<u64>,
     sub_hz: u32,
     last_emitted_seq: u64,
@@ -976,6 +1085,8 @@ impl ConnectionState {
             acks: BTreeMap::new(),
             ctrl_high_water: 0,
             ctrl_cache: BTreeMap::new(),
+            v2_ctrl_high_water: 0,
+            v2_ctrl_cache: BTreeMap::new(),
             sub_request_id: None,
             sub_hz: 0,
             last_emitted_seq: 0,
@@ -1000,12 +1111,26 @@ impl ConnectionState {
         self.read_high_water
             .max(self.ack_high_water)
             .max(self.ctrl_high_water)
+            .max(self.v2_ctrl_high_water)
     }
 
     fn seen_in_any_non_write(&self, id: u64) -> bool {
         self.reads.contains_key(&id)
             || self.acks.contains_key(&id)
             || self.ctrl_cache.contains_key(&id)
+            || self.v2_ctrl_cache.contains_key(&id)
+    }
+
+    fn record_v2_ctrl(&mut self, id: u64, digest: [u8; 32], body: BodyV2) {
+        if self.v2_ctrl_cache.contains_key(&id) {
+            return;
+        }
+        if self.v2_ctrl_cache.len() >= MAX_ACK_CACHE
+            && let Some((evicted, _)) = self.v2_ctrl_cache.pop_first()
+        {
+            self.v2_ctrl_high_water = self.v2_ctrl_high_water.max(evicted);
+        }
+        self.v2_ctrl_cache.insert(id, (digest, body));
     }
 
     fn record_ctrl(&mut self, id: u64, digest: [u8; 32], body: Body) {
@@ -1025,7 +1150,10 @@ impl ConnectionState {
         id: u64,
         fetch: impl FnOnce() -> Snapshot,
     ) -> Result<Snapshot, ErrorCode> {
-        if self.acks.contains_key(&id) || self.ctrl_cache.contains_key(&id) {
+        if self.acks.contains_key(&id)
+            || self.ctrl_cache.contains_key(&id)
+            || self.v2_ctrl_cache.contains_key(&id)
+        {
             return Err(ErrorCode::Replay);
         }
         if let Some(snap) = self.reads.get(&id) {
@@ -1150,6 +1278,7 @@ pub trait C7Backend: Send {
 pub struct C7Service<B: C7Backend> {
     capabilities: ServiceCapabilities,
     policy_store: PolicyRevisionStore,
+    range_allocator: RequestRangeAllocator,
     preferred_policy: Policy,
     effective_policy: Policy,
     writes: WriteDedupeTable,
@@ -1183,9 +1312,30 @@ impl<B: C7Backend> C7Service<B> {
         initial_policy: Policy,
         backend: B,
     ) -> Self {
+        Self::with_stores(
+            capabilities,
+            policy_store,
+            RequestRangeAllocator::in_memory(),
+            writes,
+            grants,
+            initial_policy,
+            backend,
+        )
+    }
+
+    pub fn with_stores(
+        capabilities: ServiceCapabilities,
+        policy_store: PolicyRevisionStore,
+        range_allocator: RequestRangeAllocator,
+        writes: WriteDedupeTable,
+        grants: FileGrantStore,
+        initial_policy: Policy,
+        backend: B,
+    ) -> Self {
         Self {
             capabilities,
             policy_store,
+            range_allocator,
             preferred_policy: initial_policy.clone(),
             effective_policy: initial_policy,
             writes,
@@ -1324,6 +1474,135 @@ impl<B: C7Backend> C7Service<B> {
         }
     }
 
+    /// Dispatch a validated C7 v2 extension command with full cross-table replay isolation.
+    pub fn dispatch_v2(
+        &mut self,
+        conn: &mut ConnectionState,
+        principal: [u8; 32],
+        session: SessionId,
+        request_id: u64,
+        command: CommandV2,
+    ) -> BodyV2 {
+        if request_id == 0 {
+            return BodyV2::Error(ErrorCode::InvalidFrame as i32);
+        }
+        if let Err(code) = self.backend.authorize_user(principal) {
+            return BodyV2::Error(code as i32);
+        }
+        match command {
+            CommandV2::SetPolicyCas(cas) => {
+                let Some(next) = cas.policy else {
+                    return BodyV2::Error(ErrorCode::InvalidFrame as i32);
+                };
+                match self.set_policy_cas(
+                    conn,
+                    principal,
+                    session,
+                    request_id,
+                    cas.expected_revision,
+                    next.clone(),
+                ) {
+                    // `next` is digest-bound in `WriteDedupeTable`, so replays return the
+                    // original `(revision, preferred, effective)` tuple without tearing.
+                    Ok((revision, effective)) => BodyV2::PolicyState(PolicyState {
+                        revision,
+                        preferred: Some(next),
+                        effective: Some(effective),
+                    }),
+                    Err(code) => BodyV2::Error(code as i32),
+                }
+            }
+            ctrl_cmd => {
+                if conn.reads.contains_key(&request_id)
+                    || conn.acks.contains_key(&request_id)
+                    || conn.ctrl_cache.contains_key(&request_id)
+                    || self.writes.contains_key(principal, request_id)
+                {
+                    return BodyV2::Error(ErrorCode::Replay as i32);
+                }
+                let digest = command_v2_digest(&ctrl_cmd);
+                if let Some((prior_digest, prior_body)) = conn.v2_ctrl_cache.get(&request_id) {
+                    return if *prior_digest == digest {
+                        prior_body.clone()
+                    } else {
+                        BodyV2::Error(ErrorCode::Replay as i32)
+                    };
+                }
+                if request_id <= conn.max_evicted_watermark() {
+                    return BodyV2::Error(ErrorCode::Replay as i32);
+                }
+                let body = match ctrl_cmd {
+                    CommandV2::GetPolicyState(()) => {
+                        if !self.capabilities.snapshot {
+                            BodyV2::Error(ErrorCode::Forbidden as i32)
+                        } else {
+                            BodyV2::PolicyState(PolicyState {
+                                revision: self.policy_store.revision(),
+                                preferred: Some(self.preferred_policy.clone()),
+                                effective: Some(self.effective_policy.clone()),
+                            })
+                        }
+                    }
+                    CommandV2::QueryOperation(target_id) => {
+                        match self.query_operation(principal, target_id) {
+                            Ok(OperationQueryResult::NotFound) => {
+                                BodyV2::OperationStatus(OperationStatus {
+                                    state: OpState::NotFound as i32,
+                                    stable_id: None,
+                                    error_code: None,
+                                })
+                            }
+                            Ok(OperationQueryResult::Pending) => {
+                                BodyV2::OperationStatus(OperationStatus {
+                                    state: OpState::Pending as i32,
+                                    stable_id: None,
+                                    error_code: None,
+                                })
+                            }
+                            Ok(OperationQueryResult::Unknown) => {
+                                BodyV2::OperationStatus(OperationStatus {
+                                    state: OpState::Unknown as i32,
+                                    stable_id: None,
+                                    error_code: None,
+                                })
+                            }
+                            Ok(OperationQueryResult::Completed { stable_id, error }) => {
+                                BodyV2::OperationStatus(OperationStatus {
+                                    state: OpState::Completed as i32,
+                                    stable_id,
+                                    error_code: error.map(|c| c as i32),
+                                })
+                            }
+                            Err(code) => BodyV2::Error(code as i32),
+                        }
+                    }
+                    CommandV2::AllocateRequestRange(count) => {
+                        let any_write = self.capabilities.rooms
+                            || self.capabilities.files
+                            || self.capabilities.policy_cas
+                            || self.capabilities.repair
+                            || self.capabilities.diagnostics;
+                        if !any_write {
+                            BodyV2::Error(ErrorCode::Forbidden as i32)
+                        } else {
+                            let client_id = format!("gen:{}", conn.generation);
+                            match self.range_allocator.allocate(client_id, u64::from(count)) {
+                                Ok(r) => BodyV2::RequestRange(RequestRange {
+                                    start: r.start,
+                                    end_inclusive: r.end_inclusive,
+                                }),
+                                Err(code) => BodyV2::Error(code as i32),
+                            }
+                        }
+                    }
+                    CommandV2::SetPolicyCas(_) => unreachable!(),
+                };
+                conn.record_v2_ctrl(request_id, digest, body.clone());
+                body
+            }
+        }
+    }
+
     pub fn dispatch(
         &mut self,
         conn: &mut ConnectionState,
@@ -1362,6 +1641,7 @@ impl<B: C7Backend> C7Service<B> {
                 }
                 if conn.reads.contains_key(&request_id)
                     || conn.acks.contains_key(&request_id)
+                    || conn.v2_ctrl_cache.contains_key(&request_id)
                     || self.writes.contains_key(principal, request_id)
                 {
                     return Body::Error(ErrorCode::Replay as i32);
@@ -1395,6 +1675,7 @@ impl<B: C7Backend> C7Service<B> {
                     return Body::Error(ErrorCode::InvalidFrame as i32);
                 }
                 if conn.reads.contains_key(&request_id)
+                    || conn.v2_ctrl_cache.contains_key(&request_id)
                     || self.writes.contains_key(principal, request_id)
                 {
                     return Body::Error(ErrorCode::Replay as i32);
@@ -1436,6 +1717,7 @@ impl<B: C7Backend> C7Service<B> {
                 }
                 if conn.reads.contains_key(&request_id)
                     || conn.acks.contains_key(&request_id)
+                    || conn.v2_ctrl_cache.contains_key(&request_id)
                     || self.writes.contains_key(principal, request_id)
                 {
                     return Body::Error(ErrorCode::Replay as i32);
@@ -1461,6 +1743,7 @@ impl<B: C7Backend> C7Service<B> {
             Command::SetPolicy(policy) => {
                 if conn.reads.contains_key(&request_id)
                     || conn.acks.contains_key(&request_id)
+                    || conn.v2_ctrl_cache.contains_key(&request_id)
                     || self.writes.contains_key(principal, request_id)
                 {
                     return Body::Error(ErrorCode::Replay as i32);
@@ -1695,9 +1978,12 @@ where
 {
     let mut conn = ConnectionState::new(generation);
     let mut req_buf = BytesMut::with_capacity(1024);
-    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        Duration::from_secs(1),
+    );
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut current_hz = 1u32;
+    let mut current_hz = 0u32;
 
     loop {
         let subscribed = conn.subscription_hz();
@@ -1710,29 +1996,48 @@ where
         };
         tokio::select! {
             biased;
-            req = read_c7_request_buffered(&mut stream, &mut req_buf) => {
-                let (req_id, cmd) = match req? {
-                    Some(pair) => pair,
+            req = read_c7_frame_buffered(&mut stream, &mut req_buf) => {
+                let incoming = match req? {
+                    Some(frame) => frame,
                     None => return Ok(()),
                 };
-                let body = {
-                    let mut svc = service.lock().await;
-                    svc.dispatch(&mut conn, principal, session, req_id, cmd, Instant::now())
+                let encoded = match incoming {
+                    C7IncomingFrame::V1(req_id, cmd) => {
+                        let body = {
+                            let mut svc = service.lock().await;
+                            svc.dispatch(&mut conn, principal, session, req_id, cmd, Instant::now())
+                        };
+                        encode_c7_response(req_id, body)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                    }
+                    C7IncomingFrame::V2(req_id, cmd) => {
+                        let body = {
+                            let mut svc = service.lock().await;
+                            svc.dispatch_v2(&mut conn, principal, session, req_id, cmd)
+                        };
+                        encode_c7_v2_response(req_id, body)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                    }
                 };
-                if let Some(hz) = conn.subscription_hz()
-                    && hz != current_hz
-                {
-                    current_hz = hz;
-                    let period = if hz == 2 {
-                        Duration::from_millis(500)
-                    } else {
-                        Duration::from_secs(1)
-                    };
-                    ticker = tokio::time::interval(period);
-                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                match conn.subscription_hz() {
+                    Some(hz) if hz != current_hz => {
+                        current_hz = hz;
+                        let period = if hz == 2 {
+                            Duration::from_millis(500)
+                        } else {
+                            Duration::from_secs(1)
+                        };
+                        ticker = tokio::time::interval_at(
+                            tokio::time::Instant::now() + period,
+                            period,
+                        );
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    }
+                    None => {
+                        current_hz = 0;
+                    }
+                    Some(_) => {}
                 }
-                let encoded = encode_c7_response(req_id, body)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 timeout(C7_IO_TIMEOUT, write_c7_frame(&mut stream, &encoded, MAX_RESPONSE_LEN))
                     .await
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "C7 response timeout"))??;

@@ -671,6 +671,137 @@ async fn query(client: &SnapshotClient) -> io::Result<Snapshot> {
     }
 }
 
+pub const MAX_CONCURRENT_C7_CLIENTS: usize = 16;
+
+/// Connect a persistent authenticated C7 stream to a lifetime-pinned same-user Windows daemon.
+pub async fn connect_daemon_stream(
+    pipe_name: Option<&str>,
+    expected_pid: u32,
+) -> io::Result<(OwnedHandle, NamedPipeClient)> {
+    let target = match pipe_name {
+        Some(name) => name.to_owned(),
+        None => pipe_name_for_current_user()?,
+    };
+    let client = SnapshotClient::pin_on_pipe(expected_pid, target)?;
+    let pipe = timeout(TIMEOUT, connect_verified(&client))
+        .await
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, "Ara pipe connect deadline elapsed")
+        })??;
+    Ok((client.daemon, pipe))
+}
+
+/// Multi-client authenticated Windows Named Pipe server hosting `C7Service` (v1 + v2).
+pub struct FullPipeServer {
+    pipe_name: String,
+    user_sid: UserSidBuffer,
+    user_sid_string: String,
+    appcontainer_sid_string: Option<String>,
+    integrity_sid_string: String,
+    allowed_client: Option<(u32, OwnedHandle)>,
+    next_instance: Option<NamedPipeServer>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    next_generation: std::sync::atomic::AtomicU64,
+}
+
+impl FullPipeServer {
+    pub fn bind(pipe_name: Option<String>, allowed_client_pid: Option<u32>) -> io::Result<Self> {
+        let pipe_name = match pipe_name {
+            Some(name) => name,
+            None => pipe_name_for_current_user()?,
+        };
+        validate_pipe_name(&pipe_name)?;
+        let allowed_client = match allowed_client_pid {
+            Some(pid) => Some((pid, open_pinned_process(pid)?)),
+            None => None,
+        };
+        let user_sid = current_user_sid()?;
+        let user_sid_string = user_sid.to_sddl_string()?;
+        let appcontainer_sid_string = current_appcontainer_sid_string()?;
+        let integrity_sid_string = current_integrity_sid_string()?;
+        if let Some((_, handle)) = &allowed_client {
+            require_same_user_process(handle, &user_sid)?;
+        }
+        let first = create_user_only_pipe_instance(
+            &pipe_name,
+            &user_sid_string,
+            appcontainer_sid_string.as_deref(),
+            &integrity_sid_string,
+            true,
+        )?;
+        Ok(Self {
+            pipe_name,
+            user_sid,
+            user_sid_string,
+            appcontainer_sid_string,
+            integrity_sid_string,
+            allowed_client,
+            next_instance: Some(first),
+            permits: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_C7_CLIENTS)),
+            next_generation: std::sync::atomic::AtomicU64::new(1),
+        })
+    }
+
+    pub fn pipe_name(&self) -> &str {
+        &self.pipe_name
+    }
+
+    pub fn listener_raw_handle(&self) -> Option<RawHandle> {
+        self.next_instance.as_ref().map(AsRawHandle::as_raw_handle)
+    }
+
+    pub async fn accept_and_spawn<B: super::service::C7Backend + 'static>(
+        &mut self,
+        service: std::sync::Arc<tokio::sync::Mutex<super::service::C7Service<B>>>,
+        principal: [u8; 32],
+    ) -> io::Result<()> {
+        let connected = self
+            .next_instance
+            .take()
+            .ok_or_else(|| io::Error::other("pipe server has no active instance"))?;
+        connected.connect().await?;
+        self.next_instance = Some(create_user_only_pipe_instance(
+            &self.pipe_name,
+            &self.user_sid_string,
+            self.appcontainer_sid_string.as_deref(),
+            &self.integrity_sid_string,
+            false,
+        )?);
+        let allowed = self
+            .allowed_client
+            .as_ref()
+            .map(|(pid, handle)| (*pid, handle));
+        if verify_client_peer(&connected, &self.user_sid, allowed).is_err() {
+            let _ = connected.disconnect();
+            return Ok(());
+        }
+        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+            let _ = connected.disconnect();
+            return Ok(());
+        };
+        let generation = self
+            .next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut sid = [0u8; 16];
+        if ara_identity::fill_secure_random(&mut sid).is_err() {
+            let _ = connected.disconnect();
+            return Ok(());
+        }
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = super::service::serve_c7_connection(
+                connected,
+                service,
+                principal,
+                ara_proto::SessionId(sid),
+                generation,
+            )
+            .await;
+        });
+        Ok(())
+    }
+}
+
 /// Local-only Windows Named Pipe server serving C7 GetSnapshot with exact DACL and peer checks.
 pub struct ReadonlyPipeServer {
     pipe_name: String,
