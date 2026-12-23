@@ -144,19 +144,40 @@ impl LocalPrincipalBinding {
     }
 }
 
-pub fn sha256_file_and_len(path: &Path) -> io::Result<(u64, [u8; 32])> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
+pub fn sha256_opened_file_and_len(file: &mut File) -> io::Result<(u64, [u8; 32])> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source is not a regular file",
+        ));
+    }
+    let expected_len = meta.len();
     let mut hasher = Sha256::new();
     let mut buf = [0u8; BLOCK_SIZE as usize];
+    let mut total = 0u64;
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
+        total = total
+            .checked_add(n as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "source length overflow"))?;
         hasher.update(&buf[..n]);
     }
-    Ok((len, hasher.finalize().into()))
+    if total != expected_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "source file length changed during hashing",
+        ));
+    }
+    Ok((total, hasher.finalize().into()))
+}
+
+pub fn sha256_file_and_len(path: &Path) -> io::Result<(u64, [u8; 32])> {
+    let mut file = File::open(path)?;
+    sha256_opened_file_and_len(&mut file)
 }
 
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {

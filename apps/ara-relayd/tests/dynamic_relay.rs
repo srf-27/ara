@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpStream, UdpSocket},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -45,7 +45,7 @@ fn temp_key_file(tag: &str, key: &[u8; 32]) -> PathBuf {
     path
 }
 
-fn spawn_dynamic(key_path: &PathBuf) -> RelayProc {
+fn spawn_dynamic(key_path: &Path) -> RelayProc {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ara-relayd"))
         .args([
             "--dynamic",

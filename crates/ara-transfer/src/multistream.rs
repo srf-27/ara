@@ -506,6 +506,7 @@ async fn prehash_source(
     path: &Path,
     expected_size: u64,
     expected_sha256: &[u8],
+    expected_source_id: Option<crate::storage::FileIdentity>,
     budget: &Arc<DeviceTransferBudget>,
     authorize: &(impl Fn() -> Result<(), ErrorCode> + Sync + ?Sized),
 ) -> Result<
@@ -516,8 +517,15 @@ async fn prehash_source(
     ),
     ErrorCode,
 > {
+    let link_meta = std::fs::symlink_metadata(path).map_err(|_| ErrorCode::NotFound)?;
+    if !link_meta.file_type().is_file() {
+        return Err(ErrorCode::Forbidden);
+    }
     let std_file = std::fs::File::open(path).map_err(|_| ErrorCode::NotFound)?;
     let source_id = file_identity(&std_file).map_err(|_| ErrorCode::Unspecified)?;
+    if expected_source_id.is_some_and(|exp| exp != source_id) {
+        return Err(ErrorCode::Forbidden);
+    }
     let meta = std_file.metadata().map_err(|_| ErrorCode::Unspecified)?;
     if !meta.is_file() || meta.len() != expected_size {
         return Err(ErrorCode::InvalidLength);
@@ -546,6 +554,10 @@ async fn prehash_source(
     }
     if full.finalize()[..] != expected_sha256[..] {
         return Err(ErrorCode::InvalidFrame);
+    }
+    let recheck_meta = std::fs::symlink_metadata(path).map_err(|_| ErrorCode::NotFound)?;
+    if !recheck_meta.file_type().is_file() {
+        return Err(ErrorCode::Forbidden);
     }
     let std_check = std::fs::File::open(path).map_err(|_| ErrorCode::NotFound)?;
     if file_identity(&std_check).map_err(|_| ErrorCode::Unspecified)? != source_id
@@ -828,11 +840,28 @@ async fn send_lane_worker(
 pub struct MultistreamSender {
     budget: Arc<DeviceTransferBudget>,
     config: MultistreamConfig,
+    progress_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
+    expected_source_identity: Option<crate::storage::FileIdentity>,
 }
 
 impl MultistreamSender {
     pub fn new(budget: Arc<DeviceTransferBudget>, config: MultistreamConfig) -> Self {
-        Self { budget, config }
+        Self {
+            budget,
+            config,
+            progress_bytes: None,
+            expected_source_identity: None,
+        }
+    }
+
+    pub fn with_progress_counter(mut self, counter: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        self.progress_bytes = Some(counter);
+        self
+    }
+
+    pub fn with_expected_source_identity(mut self, identity: crate::storage::FileIdentity) -> Self {
+        self.expected_source_identity = Some(identity);
+        self
     }
 
     pub async fn send_attempt<T: MultistreamTransport>(
@@ -862,6 +891,7 @@ impl MultistreamSender {
             &source.source_path,
             source.offer.size,
             &source.offer.sha256,
+            self.expected_source_identity,
             &self.budget,
             &*authorize,
         )
@@ -1090,6 +1120,12 @@ impl MultistreamSender {
                         .saturating_add(chunk_len(source.offer.size, c).unwrap_or(0) as u64);
                 }
             }
+            if let Some(counter) = &self.progress_bytes {
+                counter.store(
+                    stats.reused.saturating_add(stats.transferred),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
 
             if map.is_empty() {
                 continue;
@@ -1194,6 +1230,12 @@ impl MultistreamSender {
                         map.acknowledge(usize::from(lane), chunk)?;
                         in_flight -= 1;
                         stats.transferred = stats.transferred.saturating_add(bytes);
+                        if let Some(counter) = &self.progress_bytes {
+                            counter.store(
+                                stats.reused.saturating_add(stats.transferred),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
                         watchdog.record_progress(Instant::now());
                         if let Some(next_chunk) = map.assign(usize::from(lane))?
                             && let Some(wtx) = &lane_senders[usize::from(lane)]
@@ -1436,6 +1478,8 @@ struct SharedPageState {
     hashes: Vec<u8>,
     first_chunk: u64,
     transferred: u64,
+    progress_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
+    progress_base: u64,
 }
 
 struct InFlightChunkGuard(Arc<Mutex<SharedPageState>>);
@@ -1762,6 +1806,12 @@ async fn receive_lane_worker(
             st.bitmap = Some(bitmap);
             let n = commit_res?;
             st.transferred = st.transferred.saturating_add(n as u64);
+            if let Some(counter) = &st.progress_bytes {
+                counter.store(
+                    st.progress_base.saturating_add(st.transferred),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             n
         };
         drop(_disk_guard);
@@ -1788,11 +1838,21 @@ async fn receive_lane_worker(
 pub struct MultistreamReceiver {
     budget: Arc<DeviceTransferBudget>,
     config: MultistreamConfig,
+    progress_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl MultistreamReceiver {
     pub fn new(budget: Arc<DeviceTransferBudget>, config: MultistreamConfig) -> Self {
-        Self { budget, config }
+        Self {
+            budget,
+            config,
+            progress_bytes: None,
+        }
+    }
+
+    pub fn with_progress_counter(mut self, counter: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        self.progress_bytes = Some(counter);
+        self
     }
 
     pub async fn receive_attempt<T: MultistreamTransport>(
@@ -2128,6 +2188,12 @@ impl MultistreamReceiver {
                 }
             };
             reused_total = reused_total.saturating_add(bitmap.persisted_bytes(target.size));
+            if let Some(counter) = &self.progress_bytes {
+                counter.store(
+                    reused_total.saturating_add(transferred_total),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             let missing_vec = bitmap.missing_chunks();
             let missing_count = missing_vec.len();
             write_coord_frame(
@@ -2155,6 +2221,8 @@ impl MultistreamReceiver {
                     st.hashes = page.hashes.to_vec();
                     st.first_chunk = first_chunk;
                     st.transferred = 0;
+                    st.progress_bytes = self.progress_bytes.clone();
+                    st.progress_base = reused_total.saturating_add(transferred_total);
                     existing.clone()
                 }
                 None => {
@@ -2167,6 +2235,8 @@ impl MultistreamReceiver {
                         hashes: page.hashes.to_vec(),
                         first_chunk,
                         transferred: 0,
+                        progress_bytes: self.progress_bytes.clone(),
+                        progress_base: reused_total.saturating_add(transferred_total),
                     }));
                     shared_opt = Some(arc.clone());
                     arc
@@ -2580,5 +2650,65 @@ impl MultistreamReceiver {
         }
         while workers.join_next().await.is_some() {}
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn prehash_source_rejects_mismatched_expected_identity() {
+        let dir = std::env::temp_dir().join(format!(
+            "ara-prehash-id-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_a = dir.join("a.bin");
+        let path_b = dir.join("b.bin");
+        let data = b"hello world identity check";
+        std::fs::write(&path_a, data).unwrap();
+        std::fs::write(&path_b, data).unwrap();
+        let digest: [u8; 32] = Sha256::digest(data).into();
+        let id_a = file_identity(&std::fs::File::open(&path_a).unwrap()).unwrap();
+        let id_b = file_identity(&std::fs::File::open(&path_b).unwrap()).unwrap();
+        assert_ne!(id_a, id_b);
+        let budget = DeviceTransferBudget::new(BudgetConfig::default());
+
+        let err = match prehash_source(
+            &path_a,
+            data.len() as u64,
+            &digest,
+            Some(id_b),
+            &budget,
+            &|| Ok(()),
+        )
+        .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("expected Forbidden for mismatched identity"),
+        };
+        assert_eq!(err, ErrorCode::Forbidden);
+
+        let matched_id = match prehash_source(
+            &path_a,
+            data.len() as u64,
+            &digest,
+            Some(id_a),
+            &budget,
+            &|| Ok(()),
+        )
+        .await
+        {
+            Ok((id, _, _)) => id,
+            Err(e) => panic!("expected matching identity to succeed, got {e:?}"),
+        };
+        assert_eq!(matched_id, id_a);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -14,7 +14,10 @@ use std::{
     io::{self, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex, RwLock},
+    sync::{
+        Arc, Mutex as StdMutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -33,12 +36,13 @@ use ara_transport::{BoundQuinnSession, PeerAllowlist, PeerQuinnEndpoint, quinn_m
 use bytes::{Bytes, BytesMut};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, Semaphore, mpsc},
     time::timeout,
 };
 
 use crate::{
     control_client::{ActiveRoomMeshContext, ControlBridge, ControlEndpoint, PollOutcome},
+    daemon_transfer::{DaemonTransferCoordinator, DaemonTransferEvent, TRANSFER_EVENT_QUEUE_CAP},
     ipc::{
         C7Backend, C7IncomingFrame, C7Service, CachedWriteOutcome, ConnectionState, FileGrantStore,
         MAX_WRITE_ENTRIES, PolicyRevisionStore, RedeemedGrant, RequestRangeAllocator,
@@ -124,6 +128,7 @@ pub struct DaemonBackend {
     tx_bytes_per_sec: u64,
     game_p99_ms: u32,
     repair_hook: Option<RepairHook>,
+    transfer_tx: Option<mpsc::Sender<DaemonTransferEvent>>,
 }
 
 impl DaemonBackend {
@@ -155,7 +160,96 @@ impl DaemonBackend {
             tx_bytes_per_sec: 0,
             game_p99_ms: 0,
             repair_hook: None,
+            transfer_tx: None,
         }
+    }
+
+    pub fn attach_transfer_events(&mut self, tx: mpsc::Sender<DaemonTransferEvent>) {
+        self.transfer_tx = Some(tx);
+    }
+
+    fn cancel_all_transfers(&mut self) {
+        let mut changed = false;
+        for (&tid, entry) in self.transfers.iter_mut() {
+            let state =
+                TransferState::try_from(entry.status.state).unwrap_or(TransferState::Failed);
+            if matches!(
+                state,
+                TransferState::Offered | TransferState::Active | TransferState::Paused
+            ) {
+                if let Some(handle) = entry.handle.take() {
+                    let _ = handle.try_cancel();
+                }
+                entry.grant = None;
+                if entry.status.incoming
+                    && state == TransferState::Offered
+                    && let Some(tx) = &self.transfer_tx
+                {
+                    let _ = tx.try_send(DaemonTransferEvent::DeclineIncoming { transfer_id: tid });
+                }
+                entry.status.state = TransferState::Cancelled as i32;
+                entry.status.bytes_per_sec = 0;
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_seq();
+        }
+    }
+
+    /// Transition an `Offered` transfer to `Active` only if not already cancelled/finished.
+    pub fn mark_transfer_active_if_offered(&mut self, transfer_id: u64) -> bool {
+        let Some(entry) = self.transfers.get_mut(&transfer_id) else {
+            return false;
+        };
+        if TransferState::try_from(entry.status.state) != Ok(TransferState::Offered) {
+            return false;
+        }
+        entry.status.state = TransferState::Active as i32;
+        self.bump_seq();
+        true
+    }
+
+    /// Update transfer progress while `Active`, skipping no-op `sequence` bumps.
+    pub fn update_transfer_bytes_only(
+        &mut self,
+        transfer_id: u64,
+        persisted: u64,
+        bytes_per_sec: u64,
+    ) {
+        let Some(entry) = self.transfers.get_mut(&transfer_id) else {
+            return;
+        };
+        if TransferState::try_from(entry.status.state) != Ok(TransferState::Active) {
+            return;
+        }
+        let clamped = persisted.min(entry.status.size);
+        if entry.status.persisted == clamped && entry.status.bytes_per_sec == bytes_per_sec {
+            return;
+        }
+        entry.status.persisted = clamped;
+        entry.status.bytes_per_sec = bytes_per_sec;
+        self.bump_seq();
+    }
+
+    /// Finalize a transfer once its worker exits, preserving explicit `Cancelled` state.
+    pub fn finish_transfer(&mut self, transfer_id: u64, persisted: u64, terminal: TransferState) {
+        let Some(entry) = self.transfers.get_mut(&transfer_id) else {
+            return;
+        };
+        entry.handle = None;
+        entry.grant = None;
+        entry.status.bytes_per_sec = 0;
+        let current = TransferState::try_from(entry.status.state).unwrap_or(TransferState::Failed);
+        if matches!(
+            current,
+            TransferState::Complete | TransferState::Cancelled | TransferState::Failed
+        ) {
+            return;
+        }
+        entry.status.persisted = persisted.min(entry.status.size);
+        entry.status.state = terminal as i32;
+        self.bump_seq();
     }
 
     pub fn state_dir(&self) -> &Path {
@@ -219,6 +313,26 @@ impl DaemonBackend {
         }
     }
 
+    fn prune_terminal_transfer_if_full(&mut self) {
+        if self.transfers.len() < MAX_DAEMON_TRANSFERS {
+            return;
+        }
+        let evict = self.transfers.iter().find_map(|(&id, entry)| {
+            let state = TransferState::try_from(entry.status.state).ok()?;
+            if matches!(
+                state,
+                TransferState::Complete | TransferState::Cancelled | TransferState::Failed
+            ) {
+                Some(id)
+            } else {
+                None
+            }
+        });
+        if let Some(id) = evict {
+            self.transfers.remove(&id);
+        }
+    }
+
     /// Install a verified control-plane room and reconcile remote peers (honest `Offline` default).
     pub fn set_verified_room(
         &mut self,
@@ -228,6 +342,12 @@ impl DaemonBackend {
     ) -> Result<(), ErrorCode> {
         if peers.len() > MAX_DAEMON_PEERS {
             return Err(ErrorCode::Busy);
+        }
+        if self.room_name.is_some()
+            && (self.room_name.as_deref() != Some(room_name.as_str())
+                || self.room_code != room_code)
+        {
+            self.cancel_all_transfers();
         }
         let next_set: BTreeSet<[u8; 32]> = peers.into_iter().map(|p| p.0).collect();
         // Start newly entered/switched rooms from honest Offline state (never leak prior-room RTT).
@@ -294,6 +414,7 @@ impl DaemonBackend {
 
     /// Clear room and peer state locally (used by `LeaveRoom`, revocation, and snapshot expiry).
     pub fn clear_room(&mut self) {
+        self.cancel_all_transfers();
         if self.room_name.is_some() || self.room_code.is_some() || !self.peers.is_empty() {
             self.room_name = None;
             self.room_code = None;
@@ -324,6 +445,7 @@ impl DaemonBackend {
         if status.transfer_id != 0 && self.transfers.contains_key(&status.transfer_id) {
             return Err(ErrorCode::Replay);
         }
+        self.prune_terminal_transfer_if_full();
         if self.transfers.len() >= MAX_DAEMON_TRANSFERS {
             return Err(ErrorCode::Busy);
         }
@@ -418,6 +540,7 @@ impl C7Backend for DaemonBackend {
     }
 
     fn leave_room(&mut self) -> Result<(), ErrorCode> {
+        self.cancel_all_transfers();
         self.room_name = None;
         self.room_code = None;
         self.peers.clear();
@@ -429,12 +552,15 @@ impl C7Backend for DaemonBackend {
         if !self.peers.contains_key(&peer_id) {
             return Err(ErrorCode::NotFound);
         }
+        self.prune_terminal_transfer_if_full();
         if self.transfers.len() >= MAX_DAEMON_TRANSFERS {
             return Err(ErrorCode::Busy);
         }
-        let size = std::fs::metadata(&grant.path)
-            .map_err(|_| ErrorCode::NotFound)?
-            .len();
+        let link_meta = std::fs::symlink_metadata(&grant.path).map_err(|_| ErrorCode::NotFound)?;
+        if !link_meta.file_type().is_file() {
+            return Err(ErrorCode::Forbidden);
+        }
+        let size = link_meta.len();
         let display_name = grant
             .path
             .file_name()
@@ -444,6 +570,21 @@ impl C7Backend for DaemonBackend {
             .to_owned();
         let id = self.next_transfer_id;
         self.next_transfer_id = id.checked_add(1).ok_or(ErrorCode::InvalidLength)?;
+        let handle = if let Some(tx) = &self.transfer_tx {
+            let (handle, ctrl_rx) = MultistreamHandle::new(8);
+            tx.try_send(DaemonTransferEvent::StartSend {
+                transfer_id: id,
+                peer_id: PeerId(peer_id),
+                grant: grant.clone(),
+                display_name: display_name.clone(),
+                size,
+                ctrl_rx,
+            })
+            .map_err(|_| ErrorCode::Busy)?;
+            Some(handle)
+        } else {
+            None
+        };
         self.transfers.insert(
             id,
             DaemonTransfer {
@@ -457,7 +598,7 @@ impl C7Backend for DaemonBackend {
                     incoming: false,
                     state: TransferState::Offered as i32,
                 },
-                handle: None,
+                handle,
                 grant: Some(grant),
             },
         );
@@ -474,6 +615,16 @@ impl C7Backend for DaemonBackend {
         {
             return Err(ErrorCode::InvalidFrame);
         }
+        if let Some(tx) = &self.transfer_tx {
+            let (handle, ctrl_rx) = MultistreamHandle::new(8);
+            tx.try_send(DaemonTransferEvent::AcceptIncoming {
+                transfer_id,
+                grant: grant.clone(),
+                ctrl_rx,
+            })
+            .map_err(|_| ErrorCode::Busy)?;
+            entry.handle = Some(handle);
+        }
         entry.grant = Some(grant);
         entry.status.state = TransferState::Active as i32;
         self.bump_seq();
@@ -487,8 +638,14 @@ impl C7Backend for DaemonBackend {
         if TransferState::try_from(entry.status.state) != Ok(TransferState::Offered) {
             return Err(ErrorCode::InvalidFrame);
         }
-        if let Some(handle) = &entry.handle {
+        if let Some(handle) = entry.handle.take() {
             let _ = handle.try_cancel();
+        }
+        entry.grant = None;
+        if entry.status.incoming
+            && let Some(tx) = &self.transfer_tx
+        {
+            let _ = tx.try_send(DaemonTransferEvent::DeclineIncoming { transfer_id });
         }
         entry.status.state = TransferState::Cancelled as i32;
         entry.status.bytes_per_sec = 0;
@@ -539,8 +696,15 @@ impl C7Backend for DaemonBackend {
         ) {
             return Err(ErrorCode::InvalidFrame);
         }
-        if let Some(handle) = &entry.handle {
+        if let Some(handle) = entry.handle.take() {
             handle.try_cancel()?;
+        }
+        entry.grant = None;
+        if entry.status.incoming
+            && state == TransferState::Offered
+            && let Some(tx) = &self.transfer_tx
+        {
+            let _ = tx.try_send(DaemonTransferEvent::DeclineIncoming { transfer_id });
         }
         entry.status.state = TransferState::Cancelled as i32;
         entry.status.bytes_per_sec = 0;
@@ -893,13 +1057,18 @@ impl Drop for DialGuard {
     }
 }
 
+/// Callback invoked after releasing `PeerMesh` locks when a live QUIC session is installed.
+pub type SessionAttachedHook = Arc<dyn Fn(PeerId, u64, u64, Arc<BoundQuinnSession>) + Send + Sync>;
+
 /// Bounded dual-role mTLS 1.3 QUIC mesh owning live `BoundQuinnSession` links for room peers.
 pub struct PeerMesh {
     endpoint: Arc<PeerQuinnEndpoint>,
     local_addr: SocketAddr,
     self_peer_id: PeerId,
     allowed: PeerAllowlist,
+    active_epoch: AtomicU64,
     sessions: Arc<StdMutex<HashMap<PeerId, ActiveMeshSession>>>,
+    session_hook: StdMutex<Option<SessionAttachedHook>>,
     dial_sem: Arc<Semaphore>,
     accept_sem: Arc<Semaphore>,
     dialing: Arc<StdMutex<HashSet<PeerId>>>,
@@ -926,12 +1095,25 @@ impl PeerMesh {
             local_addr,
             self_peer_id: control.self_peer_id(),
             allowed,
+            active_epoch: AtomicU64::new(0),
             sessions: Arc::new(StdMutex::new(HashMap::new())),
+            session_hook: StdMutex::new(None),
             dial_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_MESH_DIALS)),
             accept_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_MESH_HANDSHAKES)),
             dialing: Arc::new(StdMutex::new(HashSet::new())),
             next_dial_after: Arc::new(StdMutex::new(HashMap::new())),
         }))
+    }
+
+    pub fn set_session_attached_hook(&self, hook: SessionAttachedHook) {
+        *self.session_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    pub fn session_count(&self) -> usize {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -954,6 +1136,7 @@ impl PeerMesh {
     }
 
     pub fn clear_all(&self, reason: ErrorCode) {
+        self.active_epoch.store(0, Ordering::Release);
         self.allowed
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -979,30 +1162,61 @@ impl PeerMesh {
         self.endpoint.close(ErrorCode::NotFound);
     }
 
-    fn insert_session(&self, peer_id: PeerId, room_epoch: u64, bound: BoundQuinnSession) {
+    fn insert_session(
+        &self,
+        peer_id: PeerId,
+        room_epoch: u64,
+        bound: BoundQuinnSession,
+    ) -> Result<(), ErrorCode> {
         let path_id = bound.peer().context().path_id.0;
         let new_session = Arc::new(bound);
-        let to_close = {
+        let outcome = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.contains_key(&peer_id) && guard.len() >= MAX_MESH_SESSIONS {
-                Some((new_session.clone(), ErrorCode::Busy))
+            let still_allowed = self.active_epoch.load(Ordering::Acquire) == room_epoch
+                && self
+                    .allowed
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&peer_id);
+            if !still_allowed {
+                Err((new_session.clone(), ErrorCode::Forbidden))
+            } else if !guard.contains_key(&peer_id) && guard.len() >= MAX_MESH_SESSIONS {
+                Err((new_session.clone(), ErrorCode::Busy))
             } else {
-                guard
+                let prev = guard
                     .insert(
                         peer_id,
                         ActiveMeshSession {
                             room_epoch,
                             path_id,
-                            session: new_session,
+                            session: new_session.clone(),
                             last_rtt_ms: None,
                             jitter_ms: 0,
                         },
                     )
-                    .map(|prev| (prev.session, ErrorCode::NotFound))
+                    .map(|p| p.session);
+                Ok(prev)
             }
         };
-        if let Some((old, reason)) = to_close {
-            old.close(reason);
+        match outcome {
+            Err((rejected, err)) => {
+                rejected.close(err);
+                Err(err)
+            }
+            Ok(prev) => {
+                if let Some(old) = prev {
+                    old.close(ErrorCode::NotFound);
+                }
+                let hook = self
+                    .session_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(cb) = hook {
+                    cb(peer_id, room_epoch, path_id, new_session);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1020,7 +1234,12 @@ impl PeerMesh {
         now_unix: u64,
     ) -> Vec<(PeerId, PeerStatus)> {
         self.set_allowlist(&ctx.peers);
+        self.active_epoch.store(ctx.epoch, Ordering::Release);
         let peer_set: HashSet<PeerId> = ctx.peers.iter().copied().collect();
+        self.next_dial_after
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|peer, _| peer_set.contains(peer));
         let mut stale_sessions = Vec::new();
         let mut live_by_peer: HashMap<PeerId, PeerStatus> = HashMap::new();
 
@@ -1057,7 +1276,7 @@ impl PeerMesh {
                 let loss_ppm = snap
                     .lost_packets
                     .saturating_mul(1_000_000)
-                    .checked_div(snap.udp_tx_datagrams)
+                    .checked_div(snap.sent_packets)
                     .unwrap_or(0)
                     .min(1_000_000) as u32;
                 live_by_peer.insert(
@@ -1160,8 +1379,9 @@ pub async fn run_mesh_accept_loop(mesh: Arc<PeerMesh>, control: Arc<ControlBridg
                 bound.close(ErrorCode::Forbidden);
                 return;
             }
-            mesh_c.insert_session(remote, ctx.epoch, bound);
-            ctrl_c.room_changed_notify().notify_waiters();
+            if mesh_c.insert_session(remote, ctx.epoch, bound).is_ok() {
+                ctrl_c.room_changed_notify().notify_waiters();
+            }
         });
     }
 }
@@ -1221,7 +1441,7 @@ fn spawn_mesh_dial(
                 bound.close(ErrorCode::Forbidden);
                 return Err(ErrorCode::Forbidden);
             }
-            mesh.insert_session(remote, ctx.epoch, bound);
+            mesh.insert_session(remote, ctx.epoch, bound)?;
             mesh.next_dial_after
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1337,7 +1557,9 @@ pub async fn run_control_sync_loop(
         }
 
         let now_inst = Instant::now();
-        let wanted_dials: HashSet<PeerId> = {
+        let wanted_dials: HashSet<PeerId> = if mesh.session_count() >= MAX_MESH_SESSIONS {
+            HashSet::new()
+        } else {
             let dialing = mesh.dialing.lock().unwrap_or_else(|e| e.into_inner());
             let backoff = mesh
                 .next_dial_after
@@ -1426,16 +1648,28 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
             Some(c) => Some(PeerMesh::bind_for_control(c)?),
             None => None,
         };
-        let (accept_task, sync_task) = match (control.as_ref(), mesh.as_ref()) {
-            (Some(c), Some(m)) => (
-                Some(tokio::spawn(run_mesh_accept_loop(m.clone(), c.clone()))),
-                Some(tokio::spawn(run_control_sync_loop(
+        let (accept_task, sync_task, transfer_task) = match (control.as_ref(), mesh.as_ref()) {
+            (Some(c), Some(m)) => {
+                let (xfer_tx, xfer_rx) = mpsc::channel(TRANSFER_EVENT_QUEUE_CAP);
+                service.lock().await.backend_mut().attach_transfer_events(xfer_tx);
+                let coordinator = DaemonTransferCoordinator::new(
                     service.clone(),
                     c.clone(),
                     m.clone(),
-                ))),
-            ),
-            _ => (None, None),
+                    config.state_dir.join("transfers"),
+                );
+                coordinator.attach_to_mesh();
+                (
+                    Some(tokio::spawn(run_mesh_accept_loop(m.clone(), c.clone()))),
+                    Some(tokio::spawn(run_control_sync_loop(
+                        service.clone(),
+                        c.clone(),
+                        m.clone(),
+                    ))),
+                    Some(tokio::spawn(coordinator.run_event_loop(xfer_rx))),
+                )
+            }
+            _ => (None, None, None),
         };
         let server = FullUnixServer::bind(socket_path, allowed_client)?;
         if config.signal_ready {
@@ -1505,6 +1739,9 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
         if let Some(task) = accept_task {
             task.abort();
         }
+        if let Some(task) = transfer_task {
+            task.abort();
+        }
         if let Some(m) = mesh {
             m.shutdown();
         }
@@ -1535,16 +1772,28 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
             Some(c) => Some(PeerMesh::bind_for_control(c)?),
             None => None,
         };
-        let (accept_task, sync_task) = match (control.as_ref(), mesh.as_ref()) {
-            (Some(c), Some(m)) => (
-                Some(tokio::spawn(run_mesh_accept_loop(m.clone(), c.clone()))),
-                Some(tokio::spawn(run_control_sync_loop(
+        let (accept_task, sync_task, transfer_task) = match (control.as_ref(), mesh.as_ref()) {
+            (Some(c), Some(m)) => {
+                let (xfer_tx, xfer_rx) = mpsc::channel(TRANSFER_EVENT_QUEUE_CAP);
+                service.lock().await.backend_mut().attach_transfer_events(xfer_tx);
+                let coordinator = DaemonTransferCoordinator::new(
                     service.clone(),
                     c.clone(),
                     m.clone(),
-                ))),
-            ),
-            _ => (None, None),
+                    config.state_dir.join("transfers"),
+                );
+                coordinator.attach_to_mesh();
+                (
+                    Some(tokio::spawn(run_mesh_accept_loop(m.clone(), c.clone()))),
+                    Some(tokio::spawn(run_control_sync_loop(
+                        service.clone(),
+                        c.clone(),
+                        m.clone(),
+                    ))),
+                    Some(tokio::spawn(coordinator.run_event_loop(xfer_rx))),
+                )
+            }
+            _ => (None, None, None),
         };
         let mut server = FullPipeServer::bind(pipe_name, config.allowed_client_pid)?;
         if config.signal_ready {
@@ -1587,9 +1836,161 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
         if let Some(task) = accept_task {
             task.abort();
         }
+        if let Some(task) = transfer_task {
+            task.abort();
+        }
         if let Some(m) = mesh {
             m.shutdown();
         }
         result
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_backend() -> (DaemonBackend, mpsc::Receiver<DaemonTransferEvent>) {
+        let dir = std::env::temp_dir().join(format!("ara-daemon-unit-{}", std::process::id()));
+        let mut backend = DaemonBackend::new([7u8; 32], dir, default_policy());
+        let (tx, rx) = mpsc::channel(16);
+        backend.attach_transfer_events(tx);
+        (backend, rx)
+    }
+
+    fn dummy_grant(path: PathBuf) -> RedeemedGrant {
+        RedeemedGrant {
+            user_id_hash: [1u8; 32],
+            session_id: ara_proto::SessionId([3u8; 16]),
+            purpose: crate::ipc::FileGrantPurpose::ReceiveDestination,
+            path,
+            file_identity: None,
+            dir_identity_hash: [2u8; 32],
+        }
+    }
+
+    #[test]
+    fn cancel_incoming_offered_emits_decline_and_clears_grant() {
+        let (mut backend, mut rx) = test_backend();
+        let tid = backend
+            .register_transfer(
+                TransferStatus {
+                    transfer_id: 0,
+                    peer_id: Bytes::from_static(&[9u8; 32]),
+                    display_name: "offer.bin".to_owned(),
+                    size: 16,
+                    persisted: 0,
+                    bytes_per_sec: 0,
+                    incoming: true,
+                    state: TransferState::Offered as i32,
+                },
+                None,
+                Some(dummy_grant(PathBuf::from("offer.bin"))),
+            )
+            .unwrap();
+        backend.cancel_transfer(tid).unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DaemonTransferEvent::DeclineIncoming { transfer_id }) if transfer_id == tid
+        ));
+        let entry = backend.transfers.get(&tid).unwrap();
+        assert!(entry.grant.is_none());
+        assert_eq!(entry.status.state, TransferState::Cancelled as i32);
+    }
+
+    #[test]
+    fn register_transfer_prunes_terminal_entries_but_rejects_full_active() {
+        let (mut backend, _rx) = test_backend();
+        for i in 0..(MAX_DAEMON_TRANSFERS + 3) {
+            let tid = backend
+                .register_transfer(
+                    TransferStatus {
+                        transfer_id: 0,
+                        peer_id: Bytes::from_static(&[3u8; 32]),
+                        display_name: format!("done-{i}.bin"),
+                        size: 10,
+                        persisted: 10,
+                        bytes_per_sec: 0,
+                        incoming: false,
+                        state: TransferState::Complete as i32,
+                    },
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(tid > 0);
+        }
+        assert_eq!(backend.transfers.len(), MAX_DAEMON_TRANSFERS);
+
+        let (mut active_backend, _rx2) = test_backend();
+        for i in 0..MAX_DAEMON_TRANSFERS {
+            active_backend
+                .register_transfer(
+                    TransferStatus {
+                        transfer_id: 0,
+                        peer_id: Bytes::from_static(&[4u8; 32]),
+                        display_name: format!("live-{i}.bin"),
+                        size: 10,
+                        persisted: 0,
+                        bytes_per_sec: 0,
+                        incoming: true,
+                        state: TransferState::Offered as i32,
+                    },
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            active_backend.register_transfer(
+                TransferStatus {
+                    transfer_id: 0,
+                    peer_id: Bytes::from_static(&[4u8; 32]),
+                    display_name: "overflow.bin".to_owned(),
+                    size: 10,
+                    persisted: 0,
+                    bytes_per_sec: 0,
+                    incoming: true,
+                    state: TransferState::Offered as i32,
+                },
+                None,
+                None,
+            ),
+            Err(ErrorCode::Busy)
+        );
+    }
+
+    #[test]
+    fn switching_verified_room_cancels_in_flight_transfers() {
+        let (mut backend, mut rx) = test_backend();
+        backend
+            .set_verified_room("RoomA".to_owned(), Some("111111".to_owned()), vec![])
+            .unwrap();
+        let tid = backend
+            .register_transfer(
+                TransferStatus {
+                    transfer_id: 0,
+                    peer_id: Bytes::from_static(&[5u8; 32]),
+                    display_name: "room-a.bin".to_owned(),
+                    size: 32,
+                    persisted: 0,
+                    bytes_per_sec: 0,
+                    incoming: true,
+                    state: TransferState::Offered as i32,
+                },
+                None,
+                Some(dummy_grant(PathBuf::from("room-a.bin"))),
+            )
+            .unwrap();
+        backend
+            .set_verified_room("RoomB".to_owned(), Some("222222".to_owned()), vec![])
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DaemonTransferEvent::DeclineIncoming { transfer_id }) if transfer_id == tid
+        ));
+        let entry = backend.transfers.get(&tid).unwrap();
+        assert!(entry.grant.is_none());
+        assert_eq!(entry.status.state, TransferState::Cancelled as i32);
+    }
 }

@@ -920,7 +920,11 @@ impl ControlBridge {
         )
         .await?;
         if resp.status != 200 {
-            return Err(map_http_error(&resp));
+            let err = map_http_error(&resp);
+            if err == ErrorCode::Rollback {
+                let _ = self.next_candidate_generation();
+            }
+            return Err(err);
         }
         Ok(())
     }

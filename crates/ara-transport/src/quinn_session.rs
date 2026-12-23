@@ -58,17 +58,22 @@ impl PeerIdCertVerifier {
         Ok(())
     }
 
+    fn check_tls13_scheme(scheme: SignatureScheme) -> Result<(), rustls::Error> {
+        if scheme != SignatureScheme::ED25519 {
+            return Err(rustls::Error::PeerIncompatible(
+                PeerIncompatible::NoSignatureSchemesInCommon,
+            ));
+        }
+        Ok(())
+    }
+
     fn verify_ed25519_tls13(
         &self,
         message: &[u8],
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        if dss.scheme != SignatureScheme::ED25519 {
-            return Err(rustls::Error::PeerIncompatible(
-                PeerIncompatible::NoSignatureSchemesInCommon,
-            ));
-        }
+        Self::check_tls13_scheme(dss.scheme)?;
         verify_tls13_signature(message, cert, dss, &self.algorithms)
     }
 }
@@ -361,6 +366,10 @@ impl PeerQuinnEndpoint {
 
     pub fn close(&self, reason: ErrorCode) {
         self.inner.close((reason as u32).into(), b"endpoint closed");
+    }
+
+    pub async fn wait_idle(&self) {
+        self.inner.wait_idle().await;
     }
 
     /// Wait for the next incoming QUIC handshake without blocking on TLS completion.
@@ -794,6 +803,7 @@ impl BoundQuinnSession {
         let stats = self.connection.stats();
         TransportStatsSnapshot {
             rtt: stats.path.rtt,
+            sent_packets: stats.path.sent_packets,
             udp_tx_datagrams: stats.udp_tx.datagrams,
             udp_tx_bytes: stats.udp_tx.bytes,
             udp_rx_datagrams: stats.udp_rx.datagrams,
@@ -836,5 +846,95 @@ impl BoundQuinnSession {
     pub async fn accept_stream(&self) -> Result<ReliableStream, quinn::ConnectionError> {
         let (send, recv) = self.connection.accept_bi().await?;
         Ok(join(Box::new(recv), Box::new(send)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_id_cert_verifier_rejects_bad_sni_self_intermediates_unlisted_and_bad_scheme() {
+        let local = DeviceKey::generate().unwrap();
+        let peer = DeviceKey::generate().unwrap();
+        let extra = DeviceKey::generate().unwrap();
+        let (local_cert, _) = local.tls_identity().unwrap();
+        let (peer_cert, _) = peer.tls_identity().unwrap();
+        let (extra_cert, _) = extra.tls_identity().unwrap();
+
+        #[expect(deprecated, reason = "workspace pins rustls to ring")]
+        let provider = rustls::crypto::ring::default_provider();
+        let verifier = PeerIdCertVerifier {
+            local_peer_id: local.peer_id(),
+            allowed: Arc::new(RwLock::new(HashSet::from([peer.peer_id()]))),
+            algorithms: provider.signature_verification_algorithms,
+        };
+
+        let wrong_sni = ServerName::try_from("wrong.ara").unwrap();
+        let ok_sni = ServerName::try_from("peer.ara").unwrap();
+        let now = UnixTime::now();
+        assert!(matches!(
+            verifier.verify_server_cert(&peer_cert, &[], &wrong_sni, &[], now),
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::NotValidForName
+            ))
+        ));
+        assert!(matches!(
+            verifier.verify_server_cert(&local_cert, &[], &ok_sni, &[], now),
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure
+            ))
+        ));
+        assert!(matches!(
+            verifier.verify_server_cert(
+                &peer_cert,
+                std::slice::from_ref(&extra_cert),
+                &ok_sni,
+                &[],
+                now,
+            ),
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::UnknownIssuer
+            ))
+        ));
+        assert!(matches!(
+            verifier.verify_server_cert(&extra_cert, &[], &ok_sni, &[], now),
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::UnknownIssuer
+            ))
+        ));
+        assert!(matches!(
+            verifier.verify_client_cert(&local_cert, &[], now),
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure
+            ))
+        ));
+        assert!(matches!(
+            verifier.verify_client_cert(&peer_cert, std::slice::from_ref(&extra_cert), now),
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::UnknownIssuer
+            ))
+        ));
+        assert!(matches!(
+            verifier.verify_client_cert(&extra_cert, &[], now),
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::UnknownIssuer
+            ))
+        ));
+        assert_eq!(
+            ServerCertVerifier::supported_verify_schemes(&verifier),
+            vec![SignatureScheme::ED25519]
+        );
+        assert_eq!(
+            ClientCertVerifier::supported_verify_schemes(&verifier),
+            vec![SignatureScheme::ED25519]
+        );
+        assert!(matches!(
+            PeerIdCertVerifier::check_tls13_scheme(SignatureScheme::ECDSA_NISTP256_SHA256),
+            Err(rustls::Error::PeerIncompatible(
+                PeerIncompatible::NoSignatureSchemesInCommon
+            ))
+        ));
+        assert!(PeerIdCertVerifier::check_tls13_scheme(SignatureScheme::ED25519).is_ok());
     }
 }

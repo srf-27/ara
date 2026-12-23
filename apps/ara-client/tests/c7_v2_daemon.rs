@@ -202,7 +202,7 @@ async fn concurrent_os_authenticated_ipc_multiplexes_v1_v2_and_rejects_stale_cas
     let pid = std::process::id();
 
     #[cfg(windows)]
-    let (pipe_name, accept_task) = {
+    let (pipe_name, stop_tx, accept_task) = {
         let pipe = format!(
             r"\\.\pipe\ara-c7v2-test-{}-{}",
             pid,
@@ -210,6 +210,7 @@ async fn concurrent_os_authenticated_ipc_multiplexes_v1_v2_and_rejects_stale_cas
         );
         let mut server =
             ara_client::ipc::FullPipeServer::bind(Some(pipe.clone()), Some(pid)).unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let svc = service.clone();
         let task = tokio::spawn(async move {
             for _ in 0..2 {
@@ -218,15 +219,17 @@ async fn concurrent_os_authenticated_ipc_multiplexes_v1_v2_and_rejects_stale_cas
                     .await
                     .unwrap();
             }
+            let _ = stop_rx.await;
         });
-        (pipe, task)
+        (pipe, stop_tx, task)
     };
 
     #[cfg(target_os = "linux")]
-    let (sock_path, accept_task) = {
+    let (sock_path, stop_tx, accept_task) = {
         let sock = dir.join("control.sock");
         let server =
             ara_client::ipc::FullUnixServer::bind(Some(sock.clone()), Some(pid as i32)).unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let svc = service.clone();
         let task = tokio::spawn(async move {
             for _ in 0..2 {
@@ -235,8 +238,10 @@ async fn concurrent_os_authenticated_ipc_multiplexes_v1_v2_and_rejects_stale_cas
                     .await
                     .unwrap();
             }
+            // Keep `server` and its `UnixSocketLease` alive until clients finish `peer_cred`/`socket_identity`.
+            let _ = stop_rx.await;
         });
-        (sock, task)
+        (sock, stop_tx, task)
     };
 
     #[cfg(windows)]
@@ -466,6 +471,7 @@ async fn concurrent_os_authenticated_ipc_multiplexes_v1_v2_and_rejects_stale_cas
 
     drop(cli);
     drop(ui);
+    let _ = stop_tx.send(());
     accept_task.await.unwrap();
     // Wait for spawned IPC handler tasks to finish dropping their cloned Arc before reopening lock files.
     let drop_deadline = std::time::Instant::now() + Duration::from_secs(4);

@@ -607,7 +607,7 @@ def decode_c7_v1_response(frame: bytes) -> tuple[int, str, object]:
             body_kind, body_val = "room_code", bytes(val).decode("utf-8")
         elif tag == 6 and wt == 2:
             room_name: str | None = None
-            peers: list[tuple[str, int]] = []
+            peers: list[tuple[str, int, int]] = []
             for stag, swt, sval in _pb_parse_fields(bytes(val)):
                 if stag == 2 and swt == 2:
                     room_name = bytes(sval).decode("utf-8")
@@ -817,9 +817,11 @@ def verify_two_daemons_with_control(
 
         leave_deadline = time.monotonic() + 5.0
         reverted_offline = False
+        last_a: object = snap_a
         while time.monotonic() < leave_deadline:
             _, _, cur_a = cli_a.call(req_a, 10)
             req_a += 1
+            last_a = cur_a
             if (
                 isinstance(cur_a, dict)
                 and len(cur_a["peers"]) == 1
@@ -829,7 +831,7 @@ def verify_two_daemons_with_control(
                 reverted_offline = True
                 break
             time.sleep(0.2)
-        assert reverted_offline, f"daemon A did not revert peer B to Offline after leave: {snap_a}"
+        assert reverted_offline, f"daemon A did not revert peer B to Offline after leave: {last_a}"
 
         return {
             "non_loopback_rejected": True,

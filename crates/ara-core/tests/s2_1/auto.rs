@@ -741,7 +741,7 @@ async fn run_switch(pair: &Pair, spec: SwitchSpec, sink: &JsonlSink) -> Result<(
         while let Ok(d) = deliver_rx.try_recv() {
             if let Some(accepted) = receiver.accept(d)
                 && let Some((_, expected)) = planned.get(&accepted.seq)
-                && &accepted.payload == expected
+                && accepted.payload == expected
             {
                 pre_delivered += 1;
             }
@@ -760,7 +760,7 @@ async fn run_switch(pair: &Pair, spec: SwitchSpec, sink: &JsonlSink) -> Result<(
             Some(d) = deliver_rx.recv() => {
                 if let Some(accepted) = receiver.accept(d)
                     && let Some((_, expected)) = planned.get(&accepted.seq)
-                    && &accepted.payload == expected
+                    && accepted.payload == expected
                 {
                     pre_delivered += 1;
                 }
@@ -949,7 +949,7 @@ async fn run_switch(pair: &Pair, spec: SwitchSpec, sink: &JsonlSink) -> Result<(
         while let Ok(d) = deliver_rx.try_recv() {
             if let Some(accepted) = receiver.accept(d)
                 && let Some((plan_at, expected)) = planned.get(&accepted.seq)
-                && &accepted.payload == expected
+                && accepted.payload == expected
                 && accepted.ctx != old_ctx
                 && *plan_at >= fault_injected_at
                 && recovery_arrived_at.is_none()
@@ -975,7 +975,7 @@ async fn run_switch(pair: &Pair, spec: SwitchSpec, sink: &JsonlSink) -> Result<(
             Some(d) = deliver_rx.recv() => {
                 if let Some(accepted) = receiver.accept(d)
                     && let Some((plan_at, expected)) = planned.get(&accepted.seq)
-                    && &accepted.payload == expected
+                    && accepted.payload == expected
                     && accepted.ctx != old_ctx
                     && *plan_at >= fault_injected_at
                     && recovery_arrived_at.is_none()
@@ -1276,7 +1276,7 @@ async fn run_black_hole(
                 continue;
             }
             if let Some((plan_at, expected)) = planned.get(&d.seq)
-                && &d.payload == expected
+                && d.payload == expected
                 && *plan_at >= fault_injected_at
             {
                 post_fault_delivered += 1;
@@ -1298,7 +1298,7 @@ async fn run_black_hole(
                 if !delivered_seqs.insert(d.seq) {
                     duplicates += 1;
                 } else if let Some((plan_at, expected)) = planned.get(&d.seq)
-                    && &d.payload == expected
+                    && d.payload == expected
                     && *plan_at >= fault_injected_at
                 {
                     post_fault_delivered += 1;
