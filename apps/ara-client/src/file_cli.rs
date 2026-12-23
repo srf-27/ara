@@ -184,6 +184,19 @@ pub fn run(command: FileCommand) -> io::Result<()> {
     }
 }
 
+fn select_local_bind(remote: SocketAddr) -> SocketAddr {
+    match remote {
+        SocketAddr::V4(v4) if v4.ip().is_loopback() => {
+            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0))
+        }
+        SocketAddr::V4(_) => SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(v6) if v6.ip().is_loopback() => {
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0))
+        }
+        SocketAddr::V6(_) => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
+    }
+}
+
 async fn run_send(args: FileSendArgs) -> io::Result<()> {
     let c = &args.common;
     let network_id = decode_hex_fixed::<16>(&c.network_id_hex)?;
@@ -219,7 +232,7 @@ async fn run_send(args: FileSendArgs) -> io::Result<()> {
 
     let (size, sha256) = hash_file_stream(&redeemed.path)?;
     let client_cfg = quinn_client_config(&key, &peer_cert, ALPN_PEER_V2).map_err(map_proto_err)?;
-    let local_bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let local_bind = select_local_bind(args.remote);
     let ep = PeerQuinnEndpoint::client(local_bind, client_cfg).map_err(map_proto_err)?;
     let timeout_dur = Duration::from_secs(c.timeout_secs);
     let sess = ep
@@ -463,4 +476,33 @@ async fn run_receive(args: FileReceiveArgs) -> io::Result<()> {
         encode_hex(&expected_sha256)
     )?;
     out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn select_local_bind_matches_remote_family_and_scope() {
+        assert_eq!(
+            select_local_bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 4433))),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+        );
+        assert_eq!(
+            select_local_bind(SocketAddr::from((Ipv4Addr::new(101, 200, 174, 132), 4433))),
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        );
+        assert_eq!(
+            select_local_bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 4433))),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 0))
+        );
+        assert_eq!(
+            select_local_bind(SocketAddr::from((
+                "2001:db8::1".parse::<Ipv6Addr>().unwrap(),
+                4433
+            ))),
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        );
+    }
 }
