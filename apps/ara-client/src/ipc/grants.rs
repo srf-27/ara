@@ -197,11 +197,25 @@ impl FileGrantStore {
         if self.entries.len() >= self.max_entries {
             return Err(ErrorCode::Busy);
         }
+        if path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(ErrorCode::InvalidFrame);
+        }
         let parent = path.parent().ok_or(ErrorCode::InvalidFrame)?;
+        let sym_parent = fs::symlink_metadata(parent).map_err(|_| ErrorCode::NotFound)?;
+        if sym_parent.file_type().is_symlink() || !sym_parent.file_type().is_dir() {
+            return Err(ErrorCode::Forbidden);
+        }
         let dir_identity_hash = hash_dir_identity(parent).map_err(|_| ErrorCode::NotFound)?;
 
         let captured_id = match purpose {
             FileGrantPurpose::SendSource => {
+                let sym = fs::symlink_metadata(&path).map_err(|_| ErrorCode::NotFound)?;
+                if sym.file_type().is_symlink() || !sym.file_type().is_file() {
+                    return Err(ErrorCode::Forbidden);
+                }
                 let file = fs::File::open(&path).map_err(|_| ErrorCode::NotFound)?;
                 let meta = file.metadata().map_err(|_| ErrorCode::Unspecified)?;
                 if !meta.is_file() {
@@ -210,8 +224,10 @@ impl FileGrantStore {
                 Some(file_identity(&file).map_err(|_| ErrorCode::Unspecified)?)
             }
             FileGrantPurpose::ReceiveDestination | FileGrantPurpose::DiagnosticsExport => {
-                if path.try_exists().map_err(|_| ErrorCode::Unspecified)? {
-                    return Err(ErrorCode::Forbidden);
+                match fs::symlink_metadata(&path) {
+                    Ok(_) => return Err(ErrorCode::Forbidden),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(ErrorCode::Unspecified),
                 }
                 None
             }

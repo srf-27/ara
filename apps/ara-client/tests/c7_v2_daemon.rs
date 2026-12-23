@@ -29,8 +29,8 @@ use ara_proto::{
         Body, Command, Envelope, MAX_REQUEST_LEN, MAX_RESPONSE_LEN, Mode, PathKind, PeerStatus,
         Policy, Snapshot, TransferState, TransferStatus,
         v2::{
-            BodyV2, CommandV2, EnvelopeV2, OpState, PolicyState, RequestRange, SetPolicyCas,
-            VERSION_V2, peek_version,
+            BodyV2, CommandV2, EnvelopeV2, GrantPurpose, IssueFileGrant, OpState, PolicyState,
+            RequestRange, SetPolicyCas, VERSION_V2, peek_version,
         },
     },
 };
@@ -653,5 +653,218 @@ async fn concurrent_os_authenticated_ipc_multiplexes_v1_v2_and_rejects_stale_cas
         ));
     }
 
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn issue_file_grant_enforces_boundaries_and_accept_precheck_preserves_grant() {
+    use ara_proto::ipc::{AcceptFile, SendFile};
+    use std::time::Instant;
+
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("ara-c7-grant-v2-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let (service, principal) = open_daemon_service(&dir).unwrap();
+    let session = SessionId([0x44; 16]);
+    let mut conn = ConnectionState::new(1);
+
+    let src = dir.join("src.bin");
+    fs::write(&src, b"grant test payload").unwrap();
+    let dst = dir.join("dst.bin");
+    let existing = dir.join("existing.bin");
+    fs::write(&existing, b"keep").unwrap();
+
+    let mut svc = service.lock().await;
+    let now = Instant::now();
+
+    assert_eq!(
+        svc.dispatch_v2(
+            &mut conn,
+            principal,
+            session,
+            1,
+            CommandV2::IssueFileGrant(IssueFileGrant {
+                purpose: GrantPurpose::SendSource as i32,
+                path: "relative.bin".to_owned(),
+            }),
+            now,
+        ),
+        BodyV2::Error(ErrorCode::InvalidFrame as i32)
+    );
+    assert_eq!(
+        svc.dispatch_v2(
+            &mut conn,
+            principal,
+            session,
+            2,
+            CommandV2::IssueFileGrant(IssueFileGrant {
+                purpose: GrantPurpose::SendSource as i32,
+                path: dir
+                    .join("..")
+                    .join("src.bin")
+                    .to_string_lossy()
+                    .into_owned(),
+            }),
+            now,
+        ),
+        BodyV2::Error(ErrorCode::InvalidFrame as i32)
+    );
+    assert_eq!(
+        svc.dispatch_v2(
+            &mut conn,
+            principal,
+            session,
+            3,
+            CommandV2::IssueFileGrant(IssueFileGrant {
+                purpose: GrantPurpose::ReceiveDestination as i32,
+                path: existing.to_string_lossy().into_owned(),
+            }),
+            now,
+        ),
+        BodyV2::Error(ErrorCode::Forbidden as i32)
+    );
+    #[cfg(unix)]
+    {
+        let sym = dir.join("sym-src.bin");
+        std::os::unix::fs::symlink(&src, &sym).unwrap();
+        assert_eq!(
+            svc.dispatch_v2(
+                &mut conn,
+                principal,
+                session,
+                4,
+                CommandV2::IssueFileGrant(IssueFileGrant {
+                    purpose: GrantPurpose::SendSource as i32,
+                    path: sym.to_string_lossy().into_owned(),
+                }),
+                now,
+            ),
+            BodyV2::Error(ErrorCode::Forbidden as i32)
+        );
+    }
+
+    let src_cmd = CommandV2::IssueFileGrant(IssueFileGrant {
+        purpose: GrantPurpose::SendSource as i32,
+        path: src.to_string_lossy().into_owned(),
+    });
+    let BodyV2::FileGrant(send_tok) =
+        svc.dispatch_v2(&mut conn, principal, session, 5, src_cmd.clone(), now)
+    else {
+        panic!("expected FileGrant for SendSource");
+    };
+    assert_eq!(send_tok.len(), 16);
+    assert_eq!(
+        svc.dispatch_v2(&mut conn, principal, session, 5, src_cmd, now),
+        BodyV2::Error(ErrorCode::Replay as i32)
+    );
+    assert_eq!(
+        svc.dispatch(
+            &mut conn,
+            principal,
+            session,
+            6,
+            Command::SendFile(SendFile {
+                peer_id: Bytes::from_static(&[0x99; 32]),
+                source_grant: send_tok.clone(),
+            }),
+            now,
+        ),
+        Body::Error(ErrorCode::NotFound as i32)
+    );
+    svc.backend_mut()
+        .upsert_peer(
+            PeerId([0x99; 32]),
+            PeerStatus {
+                peer_id: Bytes::from_static(&[0x99; 32]),
+                path_id: 1,
+                path: PathKind::Direct as i32,
+                rtt_ms: 5,
+                jitter_ms: 1,
+                loss_ppm: 0,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        svc.dispatch(
+            &mut conn,
+            principal,
+            session,
+            7,
+            Command::SendFile(SendFile {
+                peer_id: Bytes::from_static(&[0x99; 32]),
+                source_grant: send_tok,
+            }),
+            now,
+        ),
+        Body::TransferId(id) if id > 0
+    ));
+
+    let BodyV2::FileGrant(recv_tok) = svc.dispatch_v2(
+        &mut conn,
+        principal,
+        session,
+        8,
+        CommandV2::IssueFileGrant(IssueFileGrant {
+            purpose: GrantPurpose::ReceiveDestination as i32,
+            path: dst.to_string_lossy().into_owned(),
+        }),
+        now,
+    ) else {
+        panic!("expected FileGrant for ReceiveDestination");
+    };
+    assert_eq!(
+        svc.dispatch(
+            &mut conn,
+            principal,
+            session,
+            9,
+            Command::AcceptFile(AcceptFile {
+                transfer_id: 9999,
+                destination_grant: recv_tok.clone(),
+            }),
+            now,
+        ),
+        Body::Error(ErrorCode::NotFound as i32)
+    );
+    let real_tid = svc
+        .backend_mut()
+        .register_transfer(
+            TransferStatus {
+                transfer_id: 0,
+                peer_id: Bytes::from_static(&[0x99; 32]),
+                display_name: "incoming.bin".to_owned(),
+                size: 18,
+                persisted: 0,
+                bytes_per_sec: 0,
+                incoming: true,
+                state: TransferState::Offered as i32,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        svc.dispatch(
+            &mut conn,
+            principal,
+            session,
+            10,
+            Command::AcceptFile(AcceptFile {
+                transfer_id: real_tid,
+                destination_grant: recv_tok,
+            }),
+            now,
+        ),
+        Body::Success(())
+    );
+
+    drop(svc);
     let _ = fs::remove_dir_all(dir);
 }

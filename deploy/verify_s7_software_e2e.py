@@ -578,6 +578,10 @@ def decode_c7_v2_response(frame: bytes) -> tuple[int, str, object]:
                 "start": start,
                 "end_inclusive": end_inclusive,
             }
+        elif tag == 8 and wt == 2:
+            body_kind, body_val = "file_grant", bytes(val)
+        elif tag == 9 and wt == 2:
+            body_kind, body_val = "success", None
     assert ver == 2, f"unexpected C7 v2 version {ver}"
     return req_id, body_kind, body_val
 
@@ -605,9 +609,12 @@ def decode_c7_v1_response(frame: bytes) -> tuple[int, str, object]:
             body_kind, body_val = "error", int(val)
         elif tag == 7 and wt == 2:
             body_kind, body_val = "room_code", bytes(val).decode("utf-8")
+        elif tag == 8 and wt == 0:
+            body_kind, body_val = "transfer_id", int(val)
         elif tag == 6 and wt == 2:
             room_name: str | None = None
             peers: list[tuple[str, int, int]] = []
+            transfers: list[tuple[int, str, int, int, bool, int]] = []
             for stag, swt, sval in _pb_parse_fields(bytes(val)):
                 if stag == 2 and swt == 2:
                     room_name = bytes(sval).decode("utf-8")
@@ -623,7 +630,32 @@ def decode_c7_v1_response(frame: bytes) -> tuple[int, str, object]:
                         elif ptag == 3 and pwt == 0:
                             path_kind = int(pval)
                     peers.append((pid_hex, path_kind, path_id))
-            body_kind, body_val = "snapshot", {"room_name": room_name, "peers": peers}
+                elif stag == 4 and swt == 2:
+                    tid = 0
+                    dname = ""
+                    size = 0
+                    persisted = 0
+                    incoming = False
+                    tstate = 0
+                    for ttag, twt, tval in _pb_parse_fields(bytes(sval)):
+                        if ttag == 1 and twt == 0:
+                            tid = int(tval)
+                        elif ttag == 3 and twt == 2:
+                            dname = bytes(tval).decode("utf-8")
+                        elif ttag == 4 and twt == 0:
+                            size = int(tval)
+                        elif ttag == 5 and twt == 0:
+                            persisted = int(tval)
+                        elif ttag == 7 and twt == 0:
+                            incoming = bool(tval)
+                        elif ttag == 8 and twt == 0:
+                            tstate = int(tval)
+                    transfers.append((tid, dname, size, persisted, incoming, tstate))
+            body_kind, body_val = "snapshot", {
+                "room_name": room_name,
+                "peers": peers,
+                "transfers": transfers,
+            }
     assert ver == 1, f"unexpected C7 version {ver}"
     return req_id, body_kind, body_val
 
@@ -693,7 +725,7 @@ class _C7Client:
 
 def verify_two_daemons_with_control(
     client_bin: Path, ctrl_addr: str, root: Path
-) -> dict:
+) -> tuple[dict, dict]:
     # Negative: non-loopback plaintext --control-url must be refused immediately.
     bad_dir = root / "daemon-bad"
     bad_dir.mkdir(mode=0o700)
@@ -807,6 +839,192 @@ def verify_two_daemons_with_control(
             f"mismatched Direct path_id: A={snap_a['peers'][0][2]} B={snap_b['peers'][0][2]}"
         )
         matched_path_id = snap_a["peers"][0][2]
+        peer_b_bytes = bytes.fromhex(snap_a["peers"][0][0])
+
+        # 4b. Check 14: Live 1 MiB C6 v2 file transfer via C7 v2 IssueFileGrant + v1 SendFile/AcceptFile.
+        xfer_dir = root / "live-xfer-files"
+        xfer_dir.mkdir(mode=0o700)
+        src_1m = xfer_dir / "s7-live-1m.bin"
+        dst_1m = xfer_dir / "s7-recv-1m.bin"
+        payload_1m = secrets.token_bytes(1024 * 1024)
+        src_1m.write_bytes(payload_1m)
+        src_sha256 = hashlib.sha256(payload_1m).hexdigest()
+
+        def encode_issue_grant(purpose: int, path_str: str) -> bytes:
+            inner = _pb_varint((1 << 3) | 0) + _pb_varint(purpose) + _pb_bytes(2, path_str.encode("utf-8"))
+            return _pb_bytes(14, inner)
+
+        def encode_set_peer_file_grant(target_bytes: bytes, allow: bool, ttl: int) -> bytes:
+            inner = _pb_bytes(1, target_bytes)
+            if allow:
+                inner += _pb_varint((2 << 3) | 0) + _pb_varint(1)
+            if ttl:
+                inner += _pb_varint((3 << 3) | 0) + _pb_varint(ttl)
+            return _pb_bytes(15, inner)
+
+        # Negative: relative path rejected with InvalidFrame (3).
+        rel_rid = req_a
+        req_a += 1
+        _, r_kind, r_val = cli_a.call_v2(rel_rid, encode_issue_grant(1, "relative/file.bin"))
+        assert r_kind == "error" and r_val == 3, (r_kind, r_val)
+
+        # Platform-specific negative check: symlink rejected on POSIX, existing dest rejected on Windows.
+        symlink_rejected = False
+        existing_dest_rejected = False
+        if os.name == "posix":
+            sym_src = xfer_dir / "sym-1m.bin"
+            os.symlink(src_1m, sym_src)
+            sym_rid = req_a
+            req_a += 1
+            _, s_kind, s_val = cli_a.call_v2(sym_rid, encode_issue_grant(1, str(sym_src)))
+            assert s_kind == "error" and s_val == 5, (s_kind, s_val)
+            symlink_rejected = True
+        existing_file = xfer_dir / "already-exists.bin"
+        existing_file.write_bytes(b"x")
+        ex_rid = req_b
+        req_b += 1
+        _, ex_kind, ex_val = cli_b.call_v2(ex_rid, encode_issue_grant(2, str(existing_file)))
+        assert ex_kind == "error" and ex_val == 5, (ex_kind, ex_val)
+        existing_dest_rejected = True
+
+        # Issue source grant on A, verify retry returns Replay (8) instead of re-emitting secret token.
+        g_deny_rid = req_a
+        req_a += 1
+        issue_deny_wire = encode_issue_grant(1, str(src_1m))
+        _, gd_kind, gd_val = cli_a.call_v2(g_deny_rid, issue_deny_wire)
+        assert gd_kind == "file_grant" and isinstance(gd_val, bytes) and len(gd_val) == 16, (gd_kind, gd_val)
+        _, gr_kind, gr_val = cli_a.call_v2(g_deny_rid, issue_deny_wire)
+        assert gr_kind == "error" and gr_val == 8, (gr_kind, gr_val)
+
+        # Negative: default allow_files=false in real ara-control fails closed (Failed=5, persisted=0, B sees []).
+        deny_send_rid = req_a
+        req_a += 1
+        ds_r, ds_k, ds_v = cli_a.call(deny_send_rid, 17, _pb_bytes(1, peer_b_bytes) + _pb_bytes(2, gd_val))
+        assert ds_r == deny_send_rid and ds_k == "transfer_id" and isinstance(ds_v, int) and ds_v > 0, (ds_r, ds_k, ds_v)
+        deny_tid = ds_v
+        deny_deadline = time.monotonic() + 5.0
+        deny_failed = False
+        while time.monotonic() < deny_deadline:
+            _, _, sa_deny = cli_a.call(req_a, 10)
+            req_a += 1
+            assert isinstance(sa_deny, dict)
+            for tid, _dn, _sz, pers, _inc, st in sa_deny["transfers"]:
+                if tid == deny_tid and st == 5 and pers == 0:
+                    deny_failed = True
+                    break
+            if deny_failed:
+                break
+            time.sleep(0.1)
+        assert deny_failed, "default allow_files=false did not fail closed"
+        _, _, sb_deny = cli_b.call(req_b, 10)
+        req_b += 1
+        assert isinstance(sb_deny, dict) and not sb_deny["transfers"], sb_deny
+
+        # Negative: non-owner B cannot grant file ACL on ara-control (Forbidden=5).
+        peer_a_bytes = bytes.fromhex(snap_b["peers"][0][0])
+        no_rid = req_b
+        req_b += 1
+        _, no_kind, no_val = cli_b.call_v2(no_rid, encode_set_peer_file_grant(peer_a_bytes, True, 300))
+        assert no_kind == "error" and no_val == 5, (no_kind, no_val)
+
+        # Owner A grants allow_files=true for self and B via real ara-control signed snapshots.
+        ga_self_rid = req_a
+        req_a += 1
+        _, gas_k, gas_v = cli_a.call_v2(ga_self_rid, encode_set_peer_file_grant(b"\x00" * 32, True, 300))
+        assert gas_k == "success", (gas_k, gas_v)
+        ga_b_rid = req_a
+        req_a += 1
+        _, gab_k, gab_v = cli_a.call_v2(ga_b_rid, encode_set_peer_file_grant(peer_b_bytes, True, 300))
+        assert gab_k == "success", (gab_k, gab_v)
+        # Allow daemon B's 2 s snapshot poll loop to fetch and verify the updated signed snapshot.
+        time.sleep(2.5)
+
+        # Positive: fresh source grant on A -> live 1 MiB C6 v2 transfer -> B accepts -> Complete + SHA-256.
+        g_send_rid = req_a
+        req_a += 1
+        _, gs_kind, gs_val = cli_a.call_v2(g_send_rid, encode_issue_grant(1, str(src_1m)))
+        assert gs_kind == "file_grant" and isinstance(gs_val, bytes) and len(gs_val) == 16, (gs_kind, gs_val)
+
+        send_payload = _pb_bytes(1, peer_b_bytes) + _pb_bytes(2, gs_val)
+        send_rid = req_a
+        req_a += 1
+        s_rid_r, s_kind, s_val = cli_a.call(send_rid, 17, send_payload)
+        assert s_rid_r == send_rid and s_kind == "transfer_id" and isinstance(s_val, int) and s_val > 0, (
+            s_rid_r,
+            s_kind,
+            s_val,
+        )
+        sender_tid = s_val
+
+        # Poll B until incoming Offered transfer appears.
+        offer_deadline = time.monotonic() + 8.0
+        recv_tid = 0
+        while time.monotonic() < offer_deadline:
+            _, b_kind, b_snap = cli_b.call(req_b, 10)
+            req_b += 1
+            assert b_kind == "snapshot" and isinstance(b_snap, dict)
+            for tid, dname, sz, _pers, inc, st in b_snap["transfers"]:
+                if inc and dname == "s7-live-1m.bin" and sz == len(payload_1m) and st == 0:
+                    recv_tid = tid
+                    break
+            if recv_tid > 0:
+                break
+            time.sleep(0.1)
+        assert recv_tid > 0, "daemon B did not receive live Offered transfer"
+
+        # Issue destination grant on B and accept transfer.
+        g_recv_rid = req_b
+        req_b += 1
+        _, gdst_kind, gdst_val = cli_b.call_v2(g_recv_rid, encode_issue_grant(2, str(dst_1m)))
+        assert gdst_kind == "file_grant" and isinstance(gdst_val, bytes) and len(gdst_val) == 16, (
+            gdst_kind,
+            gdst_val,
+        )
+        acc_payload = _pb_varint((1 << 3) | 0) + _pb_varint(recv_tid) + _pb_bytes(2, gdst_val)
+        acc_rid = req_b
+        req_b += 1
+        a_rid_r, a_kind, a_val = cli_b.call(acc_rid, 18, acc_payload)
+        assert a_rid_r == acc_rid and a_kind == "success", (a_rid_r, a_kind, a_val)
+
+        # Wait for both daemons to report Complete (3) with persisted == 1 MiB.
+        xfer_deadline = time.monotonic() + 15.0
+        sender_done = False
+        recv_done = False
+        while time.monotonic() < xfer_deadline:
+            _, _, sa = cli_a.call(req_a, 10)
+            req_a += 1
+            _, _, sb = cli_b.call(req_b, 10)
+            req_b += 1
+            assert isinstance(sa, dict) and isinstance(sb, dict)
+            for tid, _dn, _sz, pers, _inc, st in sa["transfers"]:
+                if tid == sender_tid:
+                    assert st != 5, f"sender transfer failed: {sa}"
+                    if st == 3 and pers == len(payload_1m):
+                        sender_done = True
+            for tid, _dn, _sz, pers, _inc, st in sb["transfers"]:
+                if tid == recv_tid:
+                    assert st != 5, f"receiver transfer failed: {sb}"
+                    if st == 3 and pers == len(payload_1m):
+                        recv_done = True
+            if sender_done and recv_done:
+                break
+            time.sleep(0.1)
+        assert sender_done and recv_done, "live 1 MiB daemon transfer did not complete in time"
+        dst_sha256 = hashlib.sha256(dst_1m.read_bytes()).hexdigest()
+        assert dst_sha256 == src_sha256, f"sha256 mismatch: {dst_sha256} != {src_sha256}"
+        live_xfer = {
+            "bytes": len(payload_1m),
+            "default_acl_fail_closed": True,
+            "non_owner_grant_rejected_code": 5,
+            "owner_grants_applied": True,
+            "sha256_verified": True,
+            "grant_replay_rejected_code": 8,
+            "relative_path_rejected_code": 3,
+            "existing_dest_rejected_code": 5 if existing_dest_rejected else None,
+            "symlink_rejected_code": 5 if symlink_rejected else None,
+            "sender_complete": True,
+            "receiver_complete": True,
+        }
 
         # 5. Daemon B LeaveRoom (tag 16) clears room locally and tears down QUIC so A reverts B to Offline (0).
         rid_l, kind_l, _ = cli_b.call(req_b, 16)
@@ -833,16 +1051,19 @@ def verify_two_daemons_with_control(
             time.sleep(0.2)
         assert reverted_offline, f"daemon A did not revert peer B to Offline after leave: {last_a}"
 
-        return {
-            "non_loopback_rejected": True,
-            "wrong_code_rejected_code": val_bad,
-            "daemon_a_direct": True,
-            "daemon_b_direct": True,
-            "matching_path_id": matched_path_id,
-            "distinct_device_keys": True,
-            "leave_room_cleared": True,
-            "leave_reverted_peer_offline": True,
-        }
+        return (
+            {
+                "non_loopback_rejected": True,
+                "wrong_code_rejected_code": val_bad,
+                "daemon_a_direct": True,
+                "daemon_b_direct": True,
+                "matching_path_id": matched_path_id,
+                "distinct_device_keys": True,
+                "leave_room_cleared": True,
+                "leave_reverted_peer_offline": True,
+            },
+            live_xfer,
+        )
     finally:
         if cli_a is not None:
             cli_a.close()
@@ -1071,7 +1292,7 @@ def main() -> int:
             status, body = wait_http_ok(f"http://{ctrl_addr}{args.health_path}")
             assert status == 200, (status, body)
             ctrl_room = verify_control_room_flow(ctrl_addr)
-            multi_daemon_e2e = verify_two_daemons_with_control(bins["ara-client"], ctrl_addr, root)
+            multi_daemon_e2e, live_xfer_e2e = verify_two_daemons_with_control(bins["ara-client"], ctrl_addr, root)
 
             # 2. Start ara-relayd --dynamic and verify HMAC control + replay rejection + UDP alloc.
             relay_proc = subprocess.Popen(
@@ -1261,6 +1482,7 @@ def main() -> int:
                     "ara_control_health": {"status": status, "addr": ctrl_addr},
                     "ara_control_room_e2e": ctrl_room,
                     "ara_control_multi_daemon_e2e": multi_daemon_e2e,
+                    "ara_live_daemon_file_transfer_e2e": live_xfer_e2e,
                     "ara_relayd_dynamic": {"udp": relay_lines[0], "control": relay_lines[1]},
                     "ara_relayd_auth_e2e": relay_e2e,
                     "ara_tcp_bridge_paired": {"addr": bridge_lines[0], "boot_id": bridge_lines[1]},

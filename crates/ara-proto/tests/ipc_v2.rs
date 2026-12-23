@@ -3,11 +3,14 @@ use ara_proto::{
     ipc::{
         Mode, Policy,
         v2::{
-            BodyV2, CommandV2, EnvelopeV2, MAX_RANGE_ALLOC_COUNT, OpState, OperationStatus,
-            PolicyState, RequestRange, RequestV2, SetPolicyCas, VERSION_V2, peek_version,
+            BodyV2, CommandV2, EnvelopeV2, FILE_GRANT_TOKEN_LEN, GrantPurpose, IssueFileGrant,
+            MAX_FILE_GRANT_TTL_SECS, MAX_GRANT_PATH_LEN, MAX_RANGE_ALLOC_COUNT, OpState,
+            OperationStatus, PolicyState, RequestRange, RequestV2, SetPeerFileGrant, SetPolicyCas,
+            VERSION_V2, peek_version,
         },
     },
 };
+use bytes::Bytes;
 
 fn policy(mode: Mode, split: bool, limit: u64) -> Policy {
     Policy {
@@ -222,4 +225,144 @@ fn c7_v2_rejects_bad_versions_non_canonical_and_inconsistent_bodies() {
         EnvelopeV2::decode_request(&v1),
         Err(ErrorCode::UnsupportedVersion)
     );
+}
+
+#[test]
+fn c7_v2_issue_file_grant_roundtrip_and_rejections() {
+    let req = req_v2(
+        77,
+        CommandV2::IssueFileGrant(IssueFileGrant {
+            purpose: GrantPurpose::SendSource as i32,
+            path: "/tmp/demo.bin".to_owned(),
+        }),
+    );
+    // Exact canonical wire check: tag 1 (0x08 0x01) MUST be explicitly encoded when Unspecified = 0.
+    let mut expected = vec![
+        0x08, 0x02, 0x10, 77, 0x1a, 0x13, 0x72, 0x11, 0x08, 0x01, 0x12, 0x0d,
+    ];
+    expected.extend_from_slice(b"/tmp/demo.bin");
+    assert_eq!(req, expected);
+    assert_eq!(peek_version(&req), Ok(2));
+    assert_eq!(
+        EnvelopeV2::decode_request(&req),
+        Ok((
+            77,
+            CommandV2::IssueFileGrant(IssueFileGrant {
+                purpose: GrantPurpose::SendSource as i32,
+                path: "/tmp/demo.bin".to_owned(),
+            })
+        ))
+    );
+    for len in 0..req.len() {
+        assert!(EnvelopeV2::decode_request(&req[..len]).is_err());
+    }
+
+    let grant_resp = resp_v2(
+        77,
+        BodyV2::FileGrant(Bytes::from_static(&[0xab; FILE_GRANT_TOKEN_LEN])),
+    );
+    assert_eq!(
+        EnvelopeV2::decode_response(&grant_resp),
+        Ok((
+            77,
+            BodyV2::FileGrant(Bytes::from_static(&[0xab; FILE_GRANT_TOKEN_LEN]))
+        ))
+    );
+    assert!(
+        EnvelopeV2::decode_response(&resp_v2(
+            77,
+            BodyV2::FileGrant(Bytes::from_static(&[0xab; 15]))
+        ))
+        .is_err()
+    );
+    assert!(
+        EnvelopeV2::decode_response(&resp_v2(
+            77,
+            BodyV2::FileGrant(Bytes::from_static(&[0xab; 17]))
+        ))
+        .is_err()
+    );
+
+    for (purpose, path) in [
+        (GrantPurpose::Unspecified as i32, "/tmp/demo.bin".to_owned()),
+        (99, "/tmp/demo.bin".to_owned()),
+        (GrantPurpose::SendSource as i32, String::new()),
+        (GrantPurpose::SendSource as i32, "/tmp/a\0b".to_owned()),
+        (
+            GrantPurpose::ReceiveDestination as i32,
+            "/tmp/a\nb".to_owned(),
+        ),
+        (
+            GrantPurpose::ReceiveDestination as i32,
+            "/tmp/a\rb".to_owned(),
+        ),
+        (
+            GrantPurpose::SendSource as i32,
+            format!("/{}", "a".repeat(MAX_GRANT_PATH_LEN)),
+        ),
+    ] {
+        assert!(
+            EnvelopeV2::decode_request(&req_v2(
+                78,
+                CommandV2::IssueFileGrant(IssueFileGrant { purpose, path }),
+            ))
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn c7_v2_set_peer_file_grant_roundtrip_and_rejections() {
+    let req = req_v2(
+        88,
+        CommandV2::SetPeerFileGrant(SetPeerFileGrant {
+            peer_id: Bytes::from_static(&[0x33; 32]),
+            allow_files: true,
+            ttl_secs: 300,
+        }),
+    );
+    assert_eq!(peek_version(&req), Ok(2));
+    assert_eq!(
+        EnvelopeV2::decode_request(&req),
+        Ok((
+            88,
+            CommandV2::SetPeerFileGrant(SetPeerFileGrant {
+                peer_id: Bytes::from_static(&[0x33; 32]),
+                allow_files: true,
+                ttl_secs: 300,
+            })
+        ))
+    );
+    for len in 0..req.len() {
+        assert!(EnvelopeV2::decode_request(&req[..len]).is_err());
+    }
+
+    let ok_resp = resp_v2(88, BodyV2::Success(()));
+    assert_eq!(
+        EnvelopeV2::decode_response(&ok_resp),
+        Ok((88, BodyV2::Success(())))
+    );
+
+    for (peer_id, allow_files, ttl_secs) in [
+        (Bytes::from_static(&[0x11; 31]), true, 60),
+        (Bytes::from_static(&[0x11; 33]), true, 60),
+        (
+            Bytes::from_static(&[0x11; 32]),
+            true,
+            MAX_FILE_GRANT_TTL_SECS + 1,
+        ),
+        (Bytes::from_static(&[0x11; 32]), false, 1),
+    ] {
+        assert!(
+            EnvelopeV2::decode_request(&req_v2(
+                89,
+                CommandV2::SetPeerFileGrant(SetPeerFileGrant {
+                    peer_id,
+                    allow_files,
+                    ttl_secs,
+                }),
+            ))
+            .is_err()
+        );
+    }
 }

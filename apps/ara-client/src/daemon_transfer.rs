@@ -81,9 +81,12 @@ async fn write_coord_cancel<W: tokio::io::AsyncWrite + Unpin>(
     let Ok(prefixed) = frame.encode_prefixed() else {
         return;
     };
-    let _ = tx.write_all(&[0u8]).await;
-    let _ = tx.write_all(&prefixed).await;
-    let _ = tx.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        let _ = tx.write_all(&[0u8]).await;
+        let _ = tx.write_all(&prefixed).await;
+        let _ = tx.shutdown().await;
+    })
+    .await;
 }
 
 /// Control event sent synchronously from `DaemonBackend` C7 handlers to `DaemonTransferCoordinator`.
@@ -282,10 +285,13 @@ struct RouterGuard {
 impl Drop for RouterGuard {
     fn drop(&mut self) {
         self.router.close_all();
-        self.routers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
+        let mut map = self.routers.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&self.key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.router))
+        {
+            map.remove(&self.key);
+        }
     }
 }
 

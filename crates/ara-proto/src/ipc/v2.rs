@@ -5,6 +5,7 @@
 //! the same 4-byte big-endian length prefix and canonical Prost encoding with `version = 2`
 //! (leading bytes `0x08 0x02`).
 
+use bytes::Bytes;
 use prost::{Message, Oneof};
 
 use super::{MAX_REQUEST_LEN, MAX_RESPONSE_LEN, Mode, Policy};
@@ -13,6 +14,9 @@ use crate::ErrorCode;
 pub const VERSION_V2: u32 = 2;
 pub const MAX_RANGE_ALLOC_COUNT: u32 = 4096;
 pub const MAX_STABLE_ID_LEN: usize = 128;
+pub const MAX_GRANT_PATH_LEN: usize = 4096;
+pub const FILE_GRANT_TOKEN_LEN: usize = 16;
+pub const MAX_FILE_GRANT_TTL_SECS: u64 = 86_400;
 
 /// Peek canonical Prost field 1 (`version: uint32`) before dispatching to v1 or v2 decoders.
 pub fn peek_version(frame: &[u8]) -> Result<u32, ErrorCode> {
@@ -35,7 +39,7 @@ pub struct EnvelopeV2 {
     pub version: u32,
     #[prost(uint64, tag = "2")]
     pub request_id: u64,
-    #[prost(oneof = "BodyV2", tags = "3, 4, 5, 6, 7")]
+    #[prost(oneof = "BodyV2", tags = "3, 4, 5, 6, 7, 8, 9")]
     pub body: Option<BodyV2>,
 }
 
@@ -51,12 +55,45 @@ pub enum BodyV2 {
     OperationStatus(OperationStatus),
     #[prost(message, tag = "7")]
     RequestRange(RequestRange),
+    #[prost(bytes = "bytes", tag = "8")]
+    FileGrant(Bytes),
+    #[prost(message, tag = "9")]
+    Success(()),
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct RequestV2 {
-    #[prost(oneof = "CommandV2", tags = "10, 11, 12, 13")]
+    #[prost(oneof = "CommandV2", tags = "10, 11, 12, 13, 14, 15")]
     pub command: Option<CommandV2>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+#[repr(i32)]
+pub enum GrantPurpose {
+    Unspecified = 0,
+    SendSource = 1,
+    ReceiveDestination = 2,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct IssueFileGrant {
+    #[prost(enumeration = "GrantPurpose", tag = "1")]
+    pub purpose: i32,
+    #[prost(string, tag = "2")]
+    pub path: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SetPeerFileGrant {
+    /// 32-byte target peer ID; all-zero `[0u8; 32]` targets the caller's own device in the room.
+    #[prost(bytes = "bytes", tag = "1")]
+    pub peer_id: Bytes,
+    #[prost(bool, tag = "2")]
+    pub allow_files: bool,
+    /// TTL in seconds when `allow_files == true` (0 uses daemon default 3600 s; max 86,400 s).
+    /// Must be 0 when `allow_files == false`.
+    #[prost(uint64, tag = "3")]
+    pub ttl_secs: u64,
 }
 
 #[derive(Clone, PartialEq, Oneof)]
@@ -69,6 +106,10 @@ pub enum CommandV2 {
     QueryOperation(u64),
     #[prost(uint32, tag = "13")]
     AllocateRequestRange(u32),
+    #[prost(message, tag = "14")]
+    IssueFileGrant(IssueFileGrant),
+    #[prost(message, tag = "15")]
+    SetPeerFileGrant(SetPeerFileGrant),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -135,6 +176,24 @@ impl CommandV2 {
             Self::SetPolicyCas(cas) => cas.policy.as_ref().is_some_and(valid_policy),
             Self::QueryOperation(id) => *id != 0,
             Self::AllocateRequestRange(count) => (1..=MAX_RANGE_ALLOC_COUNT).contains(count),
+            Self::IssueFileGrant(req) => {
+                matches!(
+                    GrantPurpose::try_from(req.purpose),
+                    Ok(GrantPurpose::SendSource | GrantPurpose::ReceiveDestination)
+                ) && !req.path.is_empty()
+                    && req.path.len() <= MAX_GRANT_PATH_LEN
+                    && !req.path.contains('\0')
+                    && !req.path.contains('\r')
+                    && !req.path.contains('\n')
+            }
+            Self::SetPeerFileGrant(req) => {
+                req.peer_id.len() == 32
+                    && if req.allow_files {
+                        req.ttl_secs <= MAX_FILE_GRANT_TTL_SECS
+                    } else {
+                        req.ttl_secs == 0
+                    }
+            }
         }
     }
 }
@@ -190,6 +249,8 @@ impl EnvelopeV2 {
                 sid_ok && err_ok && consistent
             }
             BodyV2::RequestRange(r) => r.start != 0 && r.end_inclusive >= r.start,
+            BodyV2::FileGrant(token) => token.len() == FILE_GRANT_TOKEN_LEN,
+            BodyV2::Success(()) => true,
         };
         if !valid {
             return Err(ErrorCode::InvalidFrame);

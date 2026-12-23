@@ -502,6 +502,24 @@ fn validate_offer(id: u64, offer: &Offer) -> Result<(), ErrorCode> {
     Ok(())
 }
 
+fn open_verified_source_file(
+    path: &Path,
+    expected_id: crate::storage::FileIdentity,
+    expected_size: u64,
+) -> Result<std::fs::File, ErrorCode> {
+    let sym = std::fs::symlink_metadata(path).map_err(|_| ErrorCode::NotFound)?;
+    if !sym.file_type().is_file() {
+        return Err(ErrorCode::Forbidden);
+    }
+    let file = std::fs::File::open(path).map_err(|_| ErrorCode::NotFound)?;
+    if file_identity(&file).map_err(|_| ErrorCode::Unspecified)? != expected_id
+        || file.metadata().map_err(|_| ErrorCode::Unspecified)?.len() != expected_size
+    {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    Ok(file)
+}
+
 async fn prehash_source(
     path: &Path,
     expected_size: u64,
@@ -629,9 +647,11 @@ async fn send_lane_worker(
     tx.write_all(&hdr).await.map_err(|_| ErrorCode::NotFound)?;
     tx.flush().await.map_err(|_| ErrorCode::NotFound)?;
 
-    let mut file = fs::File::open(&source_path)
-        .await
-        .map_err(|_| ErrorCode::NotFound)?;
+    let mut file = fs::File::from_std(open_verified_source_file(
+        &source_path,
+        source_id,
+        expected_size,
+    )?);
     let buf_len = expected_size.min(u64::from(CHUNK_SIZE)) as usize;
     let _buf_guard = budget.try_reserve_memory(buf_len as u64)?;
     let mut credit = SenderLaneCredit::new();
@@ -661,14 +681,7 @@ async fn send_lane_worker(
         };
 
         authorize()?;
-        let std_check = std::fs::File::open(&source_path).map_err(|_| ErrorCode::NotFound)?;
-        if file_identity(&std_check).map_err(|_| ErrorCode::Unspecified)? != source_id
-            || std_check
-                .metadata()
-                .map_err(|_| ErrorCode::Unspecified)?
-                .len()
-                != expected_size
-        {
+        if open_verified_source_file(&source_path, source_id, expected_size).is_err() {
             let _ = done_tx
                 .send((lane, next_chunk, Err(ErrorCode::InvalidFrame)))
                 .await;
@@ -1359,17 +1372,7 @@ impl MultistreamSender {
 
         // Re-verify source identity, length, and live ACL before closing data lanes and committing.
         authorize()?;
-        let std_check =
-            std::fs::File::open(&source.source_path).map_err(|_| ErrorCode::NotFound)?;
-        if file_identity(&std_check).map_err(|_| ErrorCode::Unspecified)? != source_id
-            || std_check
-                .metadata()
-                .map_err(|_| ErrorCode::Unspecified)?
-                .len()
-                != source.offer.size
-        {
-            return Err(ErrorCode::InvalidFrame);
-        }
+        open_verified_source_file(&source.source_path, source_id, source.offer.size)?;
 
         pause_state.mark_sender_committed();
         lane_senders.clear();

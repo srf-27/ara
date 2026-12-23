@@ -28,6 +28,7 @@ use ara_proto::{
     ipc::{
         Body, Command, MAX_RESPONSE_LEN, Mode, PathKind, PeerStatus, Policy, Snapshot,
         TransferState, TransferStatus,
+        v2::{BodyV2, CommandV2},
     },
     mux::ALPN_PEER_V2,
 };
@@ -313,6 +314,15 @@ impl DaemonBackend {
         }
     }
 
+    fn has_terminal_transfer(&self) -> bool {
+        self.transfers.values().any(|entry| {
+            matches!(
+                TransferState::try_from(entry.status.state),
+                Ok(TransferState::Complete | TransferState::Cancelled | TransferState::Failed)
+            )
+        })
+    }
+
     fn prune_terminal_transfer_if_full(&mut self) {
         if self.transfers.len() < MAX_DAEMON_TRANSFERS {
             return;
@@ -343,10 +353,7 @@ impl DaemonBackend {
         if peers.len() > MAX_DAEMON_PEERS {
             return Err(ErrorCode::Busy);
         }
-        if self.room_name.is_some()
-            && (self.room_name.as_deref() != Some(room_name.as_str())
-                || self.room_code != room_code)
-        {
+        if self.room_name.is_some() {
             self.cancel_all_transfers();
         }
         let next_set: BTreeSet<[u8; 32]> = peers.into_iter().map(|p| p.0).collect();
@@ -545,6 +552,38 @@ impl C7Backend for DaemonBackend {
         self.room_code = None;
         self.peers.clear();
         self.bump_seq();
+        Ok(())
+    }
+
+    fn can_send_file(&self, peer_id: [u8; 32]) -> Result<(), ErrorCode> {
+        if !self.peers.contains_key(&peer_id) {
+            return Err(ErrorCode::NotFound);
+        }
+        if self.transfers.len() >= MAX_DAEMON_TRANSFERS && !self.has_terminal_transfer() {
+            return Err(ErrorCode::Busy);
+        }
+        if let Some(tx) = &self.transfer_tx
+            && tx.capacity() == 0
+        {
+            return Err(ErrorCode::Busy);
+        }
+        Ok(())
+    }
+
+    fn can_accept_file(&self, transfer_id: u64) -> Result<(), ErrorCode> {
+        let Some(entry) = self.transfers.get(&transfer_id) else {
+            return Err(ErrorCode::NotFound);
+        };
+        if !entry.status.incoming
+            || TransferState::try_from(entry.status.state) != Ok(TransferState::Offered)
+        {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        if let Some(tx) = &self.transfer_tx
+            && tx.capacity() == 0
+        {
+            return Err(ErrorCode::Busy);
+        }
         Ok(())
     }
 
@@ -947,10 +986,58 @@ where
                         encode_c7_response(req_id, body)
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
                     }
+                    C7IncomingFrame::V2(req_id, CommandV2::SetPeerFileGrant(req)) => {
+                        let cmd = CommandV2::SetPeerFileGrant(req.clone());
+                        let pre = {
+                            let svc = service.lock().await;
+                            match svc.begin_v2_ctrl(&conn, principal, req_id, &cmd) {
+                                Ok(Some(cached)) => Ok(Some(cached)),
+                                Err(code) => Ok(Some(BodyV2::Error(code as i32))),
+                                Ok(None) if !svc.capabilities().files => Err(ErrorCode::Forbidden),
+                                Ok(None) => Ok(None),
+                            }
+                        };
+                        let body = match pre {
+                            Ok(Some(resp)) => resp,
+                            Err(code) => {
+                                let svc = service.lock().await;
+                                svc.finish_v2_ctrl(
+                                    &mut conn,
+                                    req_id,
+                                    &cmd,
+                                    BodyV2::Error(code as i32),
+                                )
+                            }
+                            Ok(None) => {
+                                let target_res: Result<[u8; 32], _> =
+                                    req.peer_id.as_ref().try_into();
+                                let res = match target_res {
+                                    Ok(raw) => {
+                                        control
+                                            .set_file_grant(
+                                                PeerId(raw),
+                                                req.allow_files,
+                                                req.ttl_secs,
+                                            )
+                                            .await
+                                    }
+                                    Err(_) => Err(ErrorCode::InvalidFrame),
+                                };
+                                let resp = match res {
+                                    Ok(()) => BodyV2::Success(()),
+                                    Err(code) => BodyV2::Error(code as i32),
+                                };
+                                let svc = service.lock().await;
+                                svc.finish_v2_ctrl(&mut conn, req_id, &cmd, resp)
+                            }
+                        };
+                        encode_c7_v2_response(req_id, body)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                    }
                     C7IncomingFrame::V2(req_id, cmd) => {
                         let body = {
                             let mut svc = service.lock().await;
-                            svc.dispatch_v2(&mut conn, principal, session, req_id, cmd)
+                            svc.dispatch_v2(&mut conn, principal, session, req_id, cmd, Instant::now())
                         };
                         encode_c7_v2_response(req_id, body)
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
