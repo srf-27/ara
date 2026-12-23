@@ -51,12 +51,40 @@ enum Command {
         #[command(subcommand)]
         command: TunCommand,
     },
+    /// Run the per-user production C7 daemon (v1 + v2) with persisted stores.
+    #[cfg(any(target_os = "linux", windows))]
+    Daemon(DaemonArgs),
     /// Headless C6 v2 multi-stream persistent file transfer over authenticated QUIC.
     #[cfg(any(target_os = "linux", windows))]
     File {
         #[command(subcommand)]
         command: Box<file_cli::FileCommand>,
     },
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[derive(Args)]
+struct DaemonArgs {
+    /// Private state directory (0700 on Unix) storing persisted C7 revision/range/write journals.
+    #[arg(long)]
+    state_dir: std::path::PathBuf,
+    /// Optional isolated Unix socket path (Linux only; parent directory must be 0700).
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    socket_path: Option<std::path::PathBuf>,
+    /// Optional isolated Windows named pipe path (must start with `\\.\pipe\ara-`).
+    #[cfg(windows)]
+    #[arg(long)]
+    pipe_name: Option<String>,
+    /// Optional single authorized client PID; when omitted, any live same-user process may connect.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    allowed_client_pid: Option<u32>,
+    /// Optional trusted parent PID; daemon exits cleanly when that process exits.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    parent_pid: Option<u32>,
+    /// Emit a single 0x01 readiness byte to stdout after binding the local IPC endpoint.
+    #[arg(long)]
+    signal_ready: bool,
 }
 
 #[derive(Subcommand)]
@@ -172,6 +200,23 @@ fn main() -> ExitCode {
         Command::Tun {
             command: TunCommand::Observe(args),
         } => observe(args),
+        #[cfg(any(target_os = "linux", windows))]
+        Command::Daemon(args) => ara_client::daemon::run(ara_client::daemon::DaemonConfig {
+            state_dir: args.state_dir,
+            #[cfg(target_os = "linux")]
+            ipc_endpoint: args.socket_path.map_or(
+                ara_client::daemon::IpcEndpoint::DefaultUser,
+                ara_client::daemon::IpcEndpoint::UnixSocket,
+            ),
+            #[cfg(windows)]
+            ipc_endpoint: args.pipe_name.map_or(
+                ara_client::daemon::IpcEndpoint::DefaultUser,
+                ara_client::daemon::IpcEndpoint::NamedPipe,
+            ),
+            allowed_client_pid: args.allowed_client_pid,
+            parent_pid: args.parent_pid,
+            signal_ready: args.signal_ready,
+        }),
         #[cfg(any(target_os = "linux", windows))]
         Command::File { command } => file_cli::run(*command),
     };

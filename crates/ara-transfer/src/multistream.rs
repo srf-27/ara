@@ -138,6 +138,26 @@ impl MultistreamHandle {
             .await
             .map_err(|_| ErrorCode::NotFound)
     }
+
+    pub fn try_pause(&self) -> Result<(), ErrorCode> {
+        self.try_send(ControlSignal::Pause)
+    }
+
+    pub fn try_resume(&self) -> Result<(), ErrorCode> {
+        self.try_send(ControlSignal::Resume)
+    }
+
+    pub fn try_cancel(&self) -> Result<(), ErrorCode> {
+        self.try_send(ControlSignal::Cancel)
+    }
+
+    fn try_send(&self, signal: ControlSignal) -> Result<(), ErrorCode> {
+        match self.tx.try_send(signal) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => Err(ErrorCode::Busy),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(ErrorCode::NotFound),
+        }
+    }
 }
 
 /// Maps `ChunkDispatch` compact indices `0..missing.len()` onto ascending real chunk numbers

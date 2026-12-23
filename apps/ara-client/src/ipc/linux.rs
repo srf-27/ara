@@ -10,15 +10,26 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::fs::{FileTypeExt, MetadataExt},
     },
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt},
-    net::UnixStream,
+    net::{UnixListener, UnixStream},
+    sync::{Mutex, Semaphore},
     time::timeout,
 };
+
+use super::service::{C7Backend, C7Service, serve_c7_connection};
+use ara_identity::fill_secure_random;
+use ara_proto::SessionId;
+
+pub const MAX_CONCURRENT_C7_CLIENTS: usize = 16;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -195,5 +206,193 @@ async fn query(client: &SnapshotClient) -> io::Result<Snapshot> {
             )))
         }
         _ => Err(invalid("unexpected response to GetSnapshot")),
+    }
+}
+
+fn directory_sync(path: &Path, uid: u32, private: bool) -> io::Result<()> {
+    let m = std::fs::symlink_metadata(path)?;
+    let mode = m.mode() & 0o7777;
+    if !m.is_dir()
+        || m.uid() != uid
+        || (private && mode != 0o700)
+        || (!private && mode & 0o022 != 0)
+    {
+        return Err(deny("untrusted Ara runtime directory"));
+    }
+    Ok(())
+}
+
+fn socket_identity_sync(path: &Path, uid: u32) -> io::Result<(u64, u64)> {
+    let m = std::fs::symlink_metadata(path)?;
+    if !m.file_type().is_socket() || m.uid() != uid || m.mode() & 0o7777 != 0o600 {
+        return Err(deny("untrusted Ara control socket"));
+    }
+    Ok((m.dev(), m.ino()))
+}
+
+fn default_socket_path(uid: u32) -> PathBuf {
+    Path::new("/run")
+        .join("ara")
+        .join(uid.to_string())
+        .join("control.sock")
+}
+
+async fn validate_socket_parents(path: &Path, uid: u32) -> io::Result<()> {
+    if path == default_socket_path(uid) {
+        directory(Path::new("/run"), 0, false).await?;
+        directory(Path::new("/run/ara"), 0, false).await?;
+        directory(&Path::new("/run/ara").join(uid.to_string()), uid, true).await?;
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| deny("control socket path missing parent directory"))?;
+    directory(parent, uid, true).await
+}
+
+/// Connect a persistent authenticated C7 stream to a lifetime-pinned same-UID Linux daemon.
+pub async fn connect_daemon_stream(
+    socket_path: Option<&Path>,
+    expected_pid: i32,
+) -> io::Result<(OwnedFd, UnixStream)> {
+    let uid = caller_uid()?;
+    let daemon = open_pidfd(expected_pid)?;
+    require_live(&daemon)?;
+    let path = socket_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_socket_path(uid));
+    validate_socket_parents(&path, uid).await?;
+    let inode = socket_identity(&path, uid).await?;
+    let stream = UnixStream::connect(&path).await?;
+    let peer = stream.peer_cred()?;
+    if peer.uid() != uid
+        || peer.pid() != Some(expected_pid)
+        || socket_identity(&path, uid).await? != inode
+    {
+        return Err(deny(
+            "Ara control socket does not belong to the trusted daemon",
+        ));
+    }
+    require_live(&daemon)?;
+    Ok((daemon, stream))
+}
+
+struct UnixSocketLease {
+    path: PathBuf,
+    uid: u32,
+    identity: (u64, u64),
+}
+
+impl Drop for UnixSocketLease {
+    fn drop(&mut self) {
+        if let Ok(actual) = socket_identity_sync(&self.path, self.uid)
+            && actual == self.identity
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Multi-client authenticated Linux Unix socket server hosting `C7Service` (v1 + v2).
+pub struct FullUnixServer {
+    uid: u32,
+    listener: UnixListener,
+    _lease: UnixSocketLease,
+    allowed_client: Option<(i32, OwnedFd)>,
+    permits: Arc<Semaphore>,
+    next_generation: AtomicU64,
+}
+
+impl FullUnixServer {
+    pub fn bind(socket_path: Option<PathBuf>, allowed_client_pid: Option<i32>) -> io::Result<Self> {
+        let uid = caller_uid()?;
+        let allowed_client = match allowed_client_pid {
+            Some(pid) => {
+                let fd = open_pidfd(pid)?;
+                require_live(&fd)?;
+                Some((pid, fd))
+            }
+            None => None,
+        };
+        let path = socket_path.unwrap_or_else(|| default_socket_path(uid));
+        if path == default_socket_path(uid) {
+            directory_sync(Path::new("/run"), 0, false)?;
+            directory_sync(Path::new("/run/ara"), 0, false)?;
+            directory_sync(&Path::new("/run/ara").join(uid.to_string()), uid, true)?;
+        } else {
+            let parent = path
+                .parent()
+                .ok_or_else(|| deny("control socket path missing parent directory"))?;
+            directory_sync(parent, uid, true)?;
+        }
+        // Parent directory is already verified 0700 and owned by `uid`; set socket mode
+        // directly without mutating the process-wide umask (which breaks concurrent mkdirs).
+        let listener = UnixListener::bind(&path)?;
+        let meta = std::fs::symlink_metadata(&path)?;
+        if !meta.file_type().is_socket() || meta.uid() != uid {
+            return Err(deny("untrusted Ara control socket created on bind"));
+        }
+        if let Err(err) =
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        {
+            let _ = std::fs::remove_file(&path);
+            return Err(err);
+        }
+        let identity = match socket_identity_sync(&path, uid) {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = std::fs::remove_file(&path);
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            uid,
+            listener,
+            _lease: UnixSocketLease {
+                path,
+                uid,
+                identity,
+            },
+            allowed_client,
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_C7_CLIENTS)),
+            next_generation: AtomicU64::new(1),
+        })
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self._lease.path
+    }
+
+    pub async fn accept_and_spawn<B: C7Backend + 'static>(
+        &self,
+        service: Arc<Mutex<C7Service<B>>>,
+        principal: [u8; 32],
+    ) -> io::Result<()> {
+        let (stream, _) = self.listener.accept().await?;
+        let Ok(peer) = stream.peer_cred() else {
+            return Ok(());
+        };
+        if peer.uid() != self.uid {
+            return Ok(());
+        }
+        if let Some((allowed_pid, fd)) = &self.allowed_client
+            && (peer.pid() != Some(*allowed_pid) || require_live(fd).is_err())
+        {
+            return Ok(());
+        }
+        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+            return Ok(());
+        };
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let mut sid = [0u8; 16];
+        if fill_secure_random(&mut sid).is_err() {
+            return Ok(());
+        }
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ =
+                serve_c7_connection(stream, service, principal, SessionId(sid), generation).await;
+        });
+        Ok(())
     }
 }

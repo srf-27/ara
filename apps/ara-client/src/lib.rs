@@ -6,6 +6,9 @@ pub mod native_tun;
 #[cfg(any(target_os = "linux", windows))]
 pub mod ipc;
 
+#[cfg(any(target_os = "linux", windows))]
+pub mod daemon;
+
 use ara_core::PeerSessionHandle;
 use ara_platform::TunDevice;
 use ara_proto::{ErrorCode, IpPacket, PacketBuffer};
