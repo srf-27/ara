@@ -4,7 +4,7 @@ use ara_proto::{
     control::{Member, NetworkSnapshot},
     mux::ALPN_PEER_V2,
 };
-use ara_transport::{PeerQuinnEndpoint, QuinnSession};
+use ara_transport::{PeerAllowlist, PeerQuinnEndpoint, QuinnSession, quinn_mesh_configs};
 use bytes::Bytes;
 use quinn::{
     Endpoint,
@@ -383,4 +383,157 @@ async fn try_send_datagram_returns_busy_without_evicting_queued_packet() {
     s.close(ErrorCode::NotFound);
     client_ep.close(ErrorCode::NotFound);
     server_ep.close(ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn mesh_configs_allowlist_bind_echo_and_reject_unauthorized_or_revoked_peers() {
+    use std::collections::HashSet;
+    use std::sync::RwLock;
+
+    let peer_a = DeviceKey::generate().unwrap();
+    let peer_b = DeviceKey::generate().unwrap();
+    let rogue = DeviceKey::generate().unwrap();
+    let authority = DeviceKey::generate().unwrap();
+    let net_id = [0x42; 16];
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let mut trust_a = SnapshotVerifier::new(authority.peer_id(), net_id, 0).unwrap();
+    let mut trust_b = SnapshotVerifier::new(authority.peer_id(), net_id, 0).unwrap();
+    let snap_v1 = NetworkSnapshot {
+        network_id: net_id.to_vec().into(),
+        version: 1,
+        expires_at_unix_secs: now + 60,
+        members: [peer_a.peer_id(), peer_b.peer_id()]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| Member {
+                peer_id: id.0.to_vec().into(),
+                virtual_ip: vec![10, 20, 0, i as u8 + 1].into(),
+                allow_files: true,
+            })
+            .collect(),
+    };
+    let signed_v1 = authority.sign_snapshot(&snap_v1).unwrap();
+    trust_a.apply(&signed_v1, now).unwrap();
+    trust_b.apply(&signed_v1, now).unwrap();
+    let trust_a = RwLock::new(trust_a);
+    let trust_b = RwLock::new(trust_b);
+
+    let allowed_a: PeerAllowlist = Arc::new(RwLock::new(HashSet::from([peer_b.peer_id()])));
+    let allowed_b: PeerAllowlist = Arc::new(RwLock::new(HashSet::from([peer_a.peer_id()])));
+    let allowed_rogue: PeerAllowlist = Arc::new(RwLock::new(HashSet::from([peer_a.peer_id()])));
+    let (sa, ca) = quinn_mesh_configs(&peer_a, allowed_a.clone(), ALPN_PEER_V2).unwrap();
+    let (sb, cb) = quinn_mesh_configs(&peer_b, allowed_b, ALPN_PEER_V2).unwrap();
+    let (sr, cr) = quinn_mesh_configs(&rogue, allowed_rogue, ALPN_PEER_V2).unwrap();
+
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let ep_a = PeerQuinnEndpoint::dual(addr, sa, ca).unwrap();
+    let ep_b = PeerQuinnEndpoint::dual(addr, sb, cb).unwrap();
+    let ep_r = PeerQuinnEndpoint::dual(addr, sr, cr).unwrap();
+    let timeout = Duration::from_secs(5);
+
+    // 1. Authorized dual-role mesh session yields matching non-zero path_id and echoes stream.
+    let (sa_sess, sb_sess) = tokio::try_join!(
+        ep_a.connect(ep_b.local_addr().unwrap(), timeout),
+        ep_b.accept(timeout),
+    )
+    .unwrap();
+    assert_eq!(sa_sess.peer_id(), Ok(peer_b.peer_id()));
+    assert_eq!(sb_sess.peer_id(), Ok(peer_a.peer_id()));
+    let ctx_a = sa_sess.room_bind_context(peer_a.peer_id(), net_id).unwrap();
+    let ctx_b = sb_sess.room_bind_context(peer_b.peer_id(), net_id).unwrap();
+    assert_eq!(ctx_a, ctx_b);
+    assert_ne!(ctx_a.path_id.0, 0);
+
+    let (ba, bb) = tokio::try_join!(
+        sa_sess.authorize_with_lock(&peer_a, ctx_a, &trust_a, timeout),
+        sb_sess.authorize_with_lock(&peer_b, ctx_b, &trust_b, timeout),
+    )
+    .unwrap();
+    assert_eq!(ba.require_alpn(ALPN_PEER_V2), Ok(()));
+    assert_eq!(bb.require_alpn(ALPN_PEER_V2), Ok(()));
+    tokio::time::timeout(timeout, async {
+        let client_fut = async {
+            let mut st = ba.open_stream().await.unwrap();
+            st.write_all(b"mesh-ping").await.unwrap();
+            st.shutdown().await.unwrap();
+            let mut buf = Vec::new();
+            st.read_to_end(&mut buf).await.unwrap();
+            assert_eq!(buf, b"mesh-pong");
+        };
+        let server_fut = async {
+            let mut st = bb.accept_stream().await.unwrap();
+            let mut buf = Vec::new();
+            st.read_to_end(&mut buf).await.unwrap();
+            assert_eq!(buf, b"mesh-ping");
+            st.write_all(b"mesh-pong").await.unwrap();
+            st.shutdown().await.unwrap();
+        };
+        tokio::join!(client_fut, server_fut);
+    })
+    .await
+    .unwrap();
+    assert!(ba.stats_snapshot().cwnd > 0);
+    ba.close(ErrorCode::NotFound);
+    bb.close(ErrorCode::NotFound);
+
+    // 2. Non-allowlisted rogue peer is rejected during server mTLS verification;
+    // in TLS 1.3 QUIC the client may complete 1-RTT before receiving server's CONNECTION_CLOSE.
+    let (rogue_res, rogue_srv) =
+        tokio::join!(ep_r.connect(ep_a.local_addr().unwrap(), timeout), async {
+            let inc = ep_a.accept_incoming().await.expect("endpoint open");
+            inc.establish(timeout).await
+        });
+    assert!(
+        rogue_srv.is_err(),
+        "server must reject rogue peer handshake"
+    );
+    if let Ok(sess) = rogue_res {
+        let close_err = tokio::time::timeout(timeout, sess.connection().closed())
+            .await
+            .expect("server must close rogue connection");
+        assert!(
+            matches!(close_err, quinn::ConnectionError::ConnectionClosed(_)),
+            "expected TLS close for rogue peer, got {close_err:?}"
+        );
+    }
+
+    // 3. Allowlisted peer revoked in snapshot v2 fails authorize_with_lock with Forbidden.
+    let snap_v2 = NetworkSnapshot {
+        network_id: net_id.to_vec().into(),
+        version: 2,
+        expires_at_unix_secs: now + 60,
+        members: vec![Member {
+            peer_id: peer_a.peer_id().0.to_vec().into(),
+            virtual_ip: vec![10, 20, 0, 1].into(),
+            allow_files: true,
+        }],
+    };
+    let signed_v2 = authority.sign_snapshot(&snap_v2).unwrap();
+    trust_a.write().unwrap().apply(&signed_v2, now).unwrap();
+
+    let (sb_sess2, sa_sess2) = tokio::try_join!(
+        ep_b.connect(ep_a.local_addr().unwrap(), timeout),
+        ep_a.accept(timeout),
+    )
+    .unwrap();
+    let ctx_b2 = sb_sess2
+        .room_bind_context(peer_b.peer_id(), net_id)
+        .unwrap();
+    let ctx_a2 = sa_sess2
+        .room_bind_context(peer_a.peer_id(), net_id)
+        .unwrap();
+    let (res_a, res_b) = tokio::join!(
+        sa_sess2.authorize_with_lock(&peer_a, ctx_a2, &trust_a, timeout),
+        sb_sess2.authorize_with_lock(&peer_b, ctx_b2, &trust_b, timeout),
+    );
+    assert!(matches!(res_a, Err(ErrorCode::Forbidden)));
+    assert!(res_b.is_err());
+
+    ep_a.close(ErrorCode::NotFound);
+    ep_b.close(ErrorCode::NotFound);
+    ep_r.close(ErrorCode::NotFound);
 }

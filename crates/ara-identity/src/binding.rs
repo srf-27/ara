@@ -72,15 +72,23 @@ pub struct SessionBinding {
     inbound: &'static [u8],
 }
 
+/// Extract and validate the Ed25519 device identity from a leaf certificate.
+pub fn peer_id_from_certificate(leaf: &CertificateDer<'_>) -> Result<PeerId, ErrorCode> {
+    let cert = ParsedCertificate::try_from(leaf).map_err(|_| ErrorCode::Unauthenticated)?;
+    let key = VerifyingKey::from_public_key_der(cert.subject_public_key_info().as_ref())
+        .map_err(|_| ErrorCode::Unauthenticated)?;
+    if key.is_weak() {
+        return Err(ErrorCode::Unauthenticated);
+    }
+    Ok(PeerId(key.to_bytes()))
+}
+
 /// Check the device identity in a leaf certificate. TLS still verifies proof of possession.
 pub fn check_peer_certificate(
     leaf: &CertificateDer<'_>,
     expected: PeerId,
 ) -> Result<(), ErrorCode> {
-    let cert = ParsedCertificate::try_from(leaf).map_err(|_| ErrorCode::Unauthenticated)?;
-    let key = VerifyingKey::from_public_key_der(cert.subject_public_key_info().as_ref())
-        .map_err(|_| ErrorCode::Unauthenticated)?;
-    if key.to_bytes() != expected.0 || key.is_weak() {
+    if peer_id_from_certificate(leaf)? != expected {
         return Err(ErrorCode::Unauthenticated);
     }
     Ok(())

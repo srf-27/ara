@@ -684,3 +684,472 @@ async fn create_room_rejects_oversize_or_corrupt_snapshot_envelope() {
     server_task.abort();
     let _ = fs::remove_dir_all(dir);
 }
+
+#[derive(Default)]
+struct MeshStubState {
+    authority: Option<DeviceKey>,
+    network_id: [u8; 16],
+    room_code: String,
+    room_name: String,
+    room_version: u64,
+    members: Vec<PeerId>,
+    tokens: std::collections::HashMap<PeerId, [u8; 16]>,
+    candidates: std::collections::HashMap<PeerId, serde_json::Value>,
+    allow_revoked_poll: bool,
+}
+
+async fn spawn_mesh_stub(
+    state: Arc<Mutex<MeshStubState>>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let st = state.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let mut total = 0usize;
+                loop {
+                    let Ok(n) = stream.read(&mut buf[total..]).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    total += n;
+                    if let Some(hdr_end) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+                        let cl = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if total >= hdr_end + 4 + cl {
+                            let req_line = hdr.lines().next().unwrap_or("");
+                            let mut parts = req_line.split_whitespace();
+                            let method = parts.next().unwrap_or("");
+                            let path = parts.next().unwrap_or("");
+                            let caller_peer = hdr.lines().find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("x-ara-peer-id")
+                                    .then(|| hex::decode(v.trim()).ok())
+                                    .flatten()
+                                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                                    .map(PeerId)
+                            });
+                            let body = &buf[hdr_end + 4..hdr_end + 4 + cl];
+                            let (status, content_type, resp_body) = {
+                                let mut g = st.lock().unwrap();
+                                let auth_ref = g.authority.as_ref().unwrap();
+                                let auth_id = auth_ref.peer_id();
+                                match (method, path) {
+                                    ("POST", "/v1/devices") => {
+                                        let v: serde_json::Value =
+                                            serde_json::from_slice(body).unwrap();
+                                        let peer_hex = v["peer_id"].as_str().unwrap();
+                                        let peer_bytes: [u8; 32] =
+                                            hex::decode(peer_hex).unwrap().try_into().unwrap();
+                                        let pid = PeerId(peer_bytes);
+                                        let tok = *g
+                                            .tokens
+                                            .entry(pid)
+                                            .or_insert_with(|| [pid.0[0] ^ 0x5a; 16]);
+                                        let payload = serde_json::json!({
+                                            "peer_id": peer_hex,
+                                            "auth_token": hex::encode(tok),
+                                            "authority_peer_id": hex::encode(auth_id.0),
+                                            "registered_at_unix_secs": unix_now(),
+                                        });
+                                        (
+                                            201u16,
+                                            "application/json",
+                                            serde_json::to_vec(&payload).unwrap(),
+                                        )
+                                    }
+                                    ("POST", "/v1/rooms") => {
+                                        let caller = caller_peer.unwrap();
+                                        let v: serde_json::Value =
+                                            serde_json::from_slice(body).unwrap();
+                                        g.room_name = v["room_name"].as_str().unwrap().to_owned();
+                                        g.room_version = g.room_version.saturating_add(1);
+                                        g.members = vec![caller];
+                                        let members: Vec<(PeerId, [u8; 4])> = g
+                                            .members
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, p)| (*p, [100, 64, 0, i as u8 + 1]))
+                                            .collect();
+                                        let frame = sign_frame(
+                                            g.authority.as_ref().unwrap(),
+                                            g.network_id,
+                                            g.room_version,
+                                            unix_now() + 300,
+                                            members,
+                                        );
+                                        let payload = serde_json::json!({
+                                            "network_id": hex::encode(g.network_id),
+                                            "room_name": g.room_name,
+                                            "room_code": g.room_code,
+                                            "snapshot": {
+                                                "network_id": hex::encode(g.network_id),
+                                                "authority_peer_id": hex::encode(auth_id.0),
+                                                "signed_snapshot_hex": hex::encode(frame),
+                                            }
+                                        });
+                                        (
+                                            201u16,
+                                            "application/json",
+                                            serde_json::to_vec(&payload).unwrap(),
+                                        )
+                                    }
+                                    ("POST", "/v1/rooms/join") => {
+                                        let caller = caller_peer.unwrap();
+                                        let v: serde_json::Value =
+                                            serde_json::from_slice(body).unwrap();
+                                        let code = v["room_code"].as_str().unwrap();
+                                        if code != g.room_code {
+                                            (
+                                                404u16,
+                                                "application/json",
+                                                serde_json::to_vec(&serde_json::json!({
+                                                    "error_code": ErrorCode::NotFound as i32,
+                                                }))
+                                                .unwrap(),
+                                            )
+                                        } else {
+                                            if !g.members.contains(&caller) {
+                                                g.members.push(caller);
+                                            }
+                                            g.room_version = g.room_version.saturating_add(1);
+                                            let members: Vec<(PeerId, [u8; 4])> = g
+                                                .members
+                                                .iter()
+                                                .enumerate()
+                                                .map(|(i, p)| (*p, [100, 64, 0, i as u8 + 1]))
+                                                .collect();
+                                            let frame = sign_frame(
+                                                g.authority.as_ref().unwrap(),
+                                                g.network_id,
+                                                g.room_version,
+                                                unix_now() + 300,
+                                                members,
+                                            );
+                                            let payload = serde_json::json!({
+                                                "network_id": hex::encode(g.network_id),
+                                                "room_name": g.room_name,
+                                                "snapshot": {
+                                                    "network_id": hex::encode(g.network_id),
+                                                    "authority_peer_id": hex::encode(auth_id.0),
+                                                    "signed_snapshot_hex": hex::encode(frame),
+                                                }
+                                            });
+                                            (
+                                                200u16,
+                                                "application/json",
+                                                serde_json::to_vec(&payload).unwrap(),
+                                            )
+                                        }
+                                    }
+                                    ("GET", p) if p.ends_with("/snapshots/latest.pb") => {
+                                        let caller = caller_peer.unwrap();
+                                        if !g.members.contains(&caller) && !g.allow_revoked_poll {
+                                            (403u16, "application/json", b"{}".to_vec())
+                                        } else {
+                                            let members: Vec<(PeerId, [u8; 4])> = g
+                                                .members
+                                                .iter()
+                                                .enumerate()
+                                                .map(|(i, p)| (*p, [100, 64, 0, i as u8 + 1]))
+                                                .collect();
+                                            let frame = sign_frame(
+                                                g.authority.as_ref().unwrap(),
+                                                g.network_id,
+                                                g.room_version,
+                                                unix_now() + 300,
+                                                members,
+                                            );
+                                            (200u16, "application/octet-stream", frame)
+                                        }
+                                    }
+                                    ("PUT", p) if p.ends_with("/candidates") => {
+                                        let caller = caller_peer.unwrap();
+                                        let v: serde_json::Value =
+                                            serde_json::from_slice(body).unwrap();
+                                        let lease = serde_json::json!({
+                                            "peer_id": hex::encode(caller.0),
+                                            "generation": v["generation"],
+                                            "lease_expires_at_unix_secs": unix_now() + v["ttl_secs"].as_u64().unwrap_or(60),
+                                            "candidates": v["candidates"],
+                                        });
+                                        g.candidates.insert(caller, lease.clone());
+                                        (
+                                            200u16,
+                                            "application/json",
+                                            serde_json::to_vec(&lease).unwrap(),
+                                        )
+                                    }
+                                    ("GET", p) if p.ends_with("/candidates") => {
+                                        let list: Vec<serde_json::Value> = g
+                                            .members
+                                            .iter()
+                                            .filter_map(|m| g.candidates.get(m).cloned())
+                                            .collect();
+                                        (
+                                            200u16,
+                                            "application/json",
+                                            serde_json::to_vec(&list).unwrap(),
+                                        )
+                                    }
+                                    _ => (404u16, "application/json", b"{}".to_vec()),
+                                }
+                            };
+                            let head = format!(
+                                "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                resp_body.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes()).await;
+                            let _ = stream.write_all(&resp_body).await;
+                            let _ = stream.flush().await;
+                            return;
+                        }
+                    }
+                    if total == buf.len() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (addr, task)
+}
+
+#[tokio::test]
+async fn two_daemons_establish_direct_quic_mesh_and_handle_revocation_and_leave() {
+    use ara_client::daemon::{PeerMesh, run_control_sync_loop, run_mesh_accept_loop};
+    use ara_proto::mux::ALPN_PEER_V2;
+    use ara_transport::{PeerAllowlist, PeerQuinnEndpoint, quinn_mesh_configs};
+    use std::collections::HashSet;
+    use std::sync::RwLock;
+    use std::time::Duration;
+
+    let dir_a = temp_state_dir("mesh-a");
+    let dir_b = temp_state_dir("mesh-b");
+    let authority = DeviceKey::from_seed(&[0x31; 32]);
+    let authority_id = authority.peer_id();
+    let net_id = [0x88; 16];
+    let stub = Arc::new(Mutex::new(MeshStubState {
+        authority: Some(authority),
+        network_id: net_id,
+        room_code: "654321".to_owned(),
+        allow_revoked_poll: true,
+        ..Default::default()
+    }));
+    let (addr, stub_task) = spawn_mesh_stub(stub.clone()).await;
+    let endpoint = ControlEndpoint::parse(&format!("http://{addr}")).unwrap();
+
+    let bridge_a = Arc::new(
+        ControlBridge::connect(&dir_a, endpoint.clone(), "node-a", Some(authority_id))
+            .await
+            .unwrap(),
+    );
+    let bridge_b = Arc::new(
+        ControlBridge::connect(&dir_b, endpoint, "node-b", Some(authority_id))
+            .await
+            .unwrap(),
+    );
+    let peer_a = bridge_a.self_peer_id();
+    let peer_b = bridge_b.self_peer_id();
+    assert_ne!(peer_a, peer_b);
+
+    let (svc_a, _) = open_daemon_service(&dir_a).unwrap();
+    let (svc_b, _) = open_daemon_service(&dir_b).unwrap();
+    let mesh_a = PeerMesh::bind_for_control(&bridge_a).unwrap();
+    let mesh_b = PeerMesh::bind_for_control(&bridge_b).unwrap();
+
+    let tasks = vec![
+        tokio::spawn(run_mesh_accept_loop(mesh_a.clone(), bridge_a.clone())),
+        tokio::spawn(run_mesh_accept_loop(mesh_b.clone(), bridge_b.clone())),
+        tokio::spawn(run_control_sync_loop(
+            svc_a.clone(),
+            bridge_a.clone(),
+            mesh_a.clone(),
+        )),
+        tokio::spawn(run_control_sync_loop(
+            svc_b.clone(),
+            bridge_b.clone(),
+            mesh_b.clone(),
+        )),
+    ];
+
+    // 1. A creates room, B joins -> both converge to Direct with matching non-zero path_id.
+    let ea = bridge_a.begin_room_op();
+    let joined_a = bridge_a.create_room(ea, "Mesh Room").await.unwrap();
+    bridge_a.install_room(&joined_a).unwrap();
+    svc_a
+        .lock()
+        .await
+        .backend_mut()
+        .set_verified_room(joined_a.room_name, joined_a.room_code, joined_a.peers)
+        .unwrap();
+
+    let eb = bridge_b.begin_room_op();
+    let joined_b = bridge_b.join_room(eb, "654321").await.unwrap();
+    bridge_b.install_room(&joined_b).unwrap();
+    svc_b
+        .lock()
+        .await
+        .backend_mut()
+        .set_verified_room(joined_b.room_name, None, joined_b.peers)
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let (mut pid_a, mut pid_b) = (0u64, 0u64);
+    while tokio::time::Instant::now() < deadline {
+        let snap_a = svc_a.lock().await.backend_mut().snapshot();
+        let snap_b = svc_b.lock().await.backend_mut().snapshot();
+        if snap_a.peers.len() == 1
+            && snap_a.peers[0].path == PathKind::Direct as i32
+            && snap_b.peers.len() == 1
+            && snap_b.peers[0].path == PathKind::Direct as i32
+        {
+            pid_a = snap_a.peers[0].path_id;
+            pid_b = snap_b.peers[0].path_id;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        pid_a > 0 && pid_a == pid_b,
+        "expected matching Direct path_id: {pid_a} vs {pid_b}"
+    );
+
+    // 2. Live QUIC stream echo across mesh_a <-> mesh_b on ALPN_PEER_V2.
+    let sess_a = mesh_a.session(&peer_b).expect("live session A->B");
+    let sess_b = mesh_b.session(&peer_a).expect("live session B->A");
+    assert_eq!(sess_a.require_alpn(ALPN_PEER_V2), Ok(()));
+    assert_eq!(sess_b.require_alpn(ALPN_PEER_V2), Ok(()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let tx = async {
+            let mut st = sess_a.open_stream().await.unwrap();
+            st.write_all(b"daemon-mesh-hi").await.unwrap();
+            st.shutdown().await.unwrap();
+            let mut reply = Vec::new();
+            st.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"daemon-mesh-ok");
+        };
+        let rx = async {
+            let mut st = sess_b.accept_stream().await.unwrap();
+            let mut req = Vec::new();
+            st.read_to_end(&mut req).await.unwrap();
+            assert_eq!(req, b"daemon-mesh-hi");
+            st.write_all(b"daemon-mesh-ok").await.unwrap();
+            st.shutdown().await.unwrap();
+        };
+        tokio::join!(tx, rx);
+    })
+    .await
+    .unwrap();
+
+    // 3. Negative: unallowlisted rogue DeviceKey is rejected by mesh_a during mTLS verification.
+    let rogue = DeviceKey::generate().unwrap();
+    let rogue_allow: PeerAllowlist = Arc::new(RwLock::new(HashSet::from([peer_a])));
+    let (sr, cr) = quinn_mesh_configs(&rogue, rogue_allow, ALPN_PEER_V2).unwrap();
+    let ep_r = PeerQuinnEndpoint::dual("127.0.0.1:0".parse().unwrap(), sr, cr).unwrap();
+    let rogue_res = ep_r
+        .connect(mesh_a.local_addr(), Duration::from_secs(3))
+        .await;
+    if let Ok(sess) = rogue_res {
+        let close_err = tokio::time::timeout(Duration::from_secs(3), sess.connection().closed())
+            .await
+            .expect("mesh_a must close unallowlisted rogue connection");
+        assert!(
+            matches!(close_err, quinn::ConnectionError::ConnectionClosed(_)),
+            "expected TLS rejection close, got {close_err:?}"
+        );
+    }
+    ep_r.close(ErrorCode::NotFound);
+
+    // 4. LeaveRoom on B closes session and causes A to revert B to Offline (path_id == 0).
+    let lb = bridge_b.begin_room_op();
+    bridge_b.leave_room(lb).unwrap();
+    svc_b.lock().await.backend_mut().clear_room();
+    let leave_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut reverted = false;
+    while tokio::time::Instant::now() < leave_deadline {
+        let snap_a = svc_a.lock().await.backend_mut().snapshot();
+        if snap_a.peers.len() == 1
+            && snap_a.peers[0].path == PathKind::Offline as i32
+            && snap_a.peers[0].path_id == 0
+        {
+            reverted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(reverted, "A must revert B to Offline after B leaves");
+    assert!(mesh_b.session(&peer_a).is_none());
+
+    // 5. Re-join then revoke B in snapshot -> A closes live session & B clears room via SelfRevoked.
+    let eb2 = bridge_b.begin_room_op();
+    let joined_b2 = bridge_b.join_room(eb2, "654321").await.unwrap();
+    bridge_b.install_room(&joined_b2).unwrap();
+    svc_b
+        .lock()
+        .await
+        .backend_mut()
+        .set_verified_room(joined_b2.room_name, None, joined_b2.peers)
+        .unwrap();
+    let rejoin_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut rejoined = false;
+    while tokio::time::Instant::now() < rejoin_deadline {
+        if mesh_a.session(&peer_b).is_some() && mesh_b.session(&peer_a).is_some() {
+            rejoined = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        rejoined,
+        "expected re-established Direct session before revocation"
+    );
+
+    {
+        let mut g = stub.lock().unwrap();
+        g.members.retain(|m| *m != peer_b);
+        g.room_version = g.room_version.saturating_add(1);
+    }
+    let revoke_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut revoked_cleanly = false;
+    while tokio::time::Instant::now() < revoke_deadline {
+        let snap_a = svc_a.lock().await.backend_mut().snapshot();
+        let snap_b = svc_b.lock().await.backend_mut().snapshot();
+        if snap_a.peers.is_empty()
+            && mesh_a.session(&peer_b).is_none()
+            && snap_b.room_name.is_none()
+            && mesh_b.session(&peer_a).is_none()
+        {
+            revoked_cleanly = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        revoked_cleanly,
+        "snapshot revocation must tear down live QUIC session on A and clear room on B"
+    );
+
+    for t in tasks {
+        t.abort();
+    }
+    mesh_a.shutdown();
+    mesh_b.shutdown();
+    stub_task.abort();
+    let _ = fs::remove_dir_all(dir_a);
+    let _ = fs::remove_dir_all(dir_b);
+}

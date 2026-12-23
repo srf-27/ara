@@ -6,12 +6,13 @@
 //! until a production mTLS/C1 transport adapter is attached.
 
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, Read},
     net::SocketAddr,
     path::Path,
     sync::{
-        Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -27,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    sync::Notify,
     time::timeout,
 };
 
@@ -518,6 +520,44 @@ struct JoinRoomResp {
     snapshot: SnapshotEnvelopeDto,
 }
 
+#[derive(Serialize)]
+struct CandidateEndpointReq {
+    addr: SocketAddr,
+    transport: &'static str,
+    priority: u32,
+}
+
+#[derive(Serialize)]
+struct UpsertCandidatesReq {
+    generation: u64,
+    ttl_secs: u64,
+    candidates: Vec<CandidateEndpointReq>,
+}
+
+#[derive(Deserialize)]
+struct CandidateEndpointResp {
+    addr: SocketAddr,
+    transport: String,
+    priority: u32,
+}
+
+#[derive(Deserialize)]
+struct CandidateLeaseResp {
+    peer_id: String,
+    candidates: Vec<CandidateEndpointResp>,
+}
+
+const MAX_CANDIDATE_PEERS: usize = 1024;
+
+#[derive(Clone)]
+pub struct ActiveRoomMeshContext {
+    pub epoch: u64,
+    pub network_id: [u8; 16],
+    pub room_name: String,
+    pub peers: Vec<PeerId>,
+    pub verifier: Arc<RwLock<SnapshotVerifier>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct VerifiedRoomJoin {
     pub epoch: u64,
@@ -550,7 +590,8 @@ struct ActiveRoom {
     epoch: u64,
     network_id: [u8; 16],
     room_name: String,
-    verifier: SnapshotVerifier,
+    current_peers: Vec<PeerId>,
+    verifier: Arc<RwLock<SnapshotVerifier>>,
     last_signed_bytes: Vec<u8>,
 }
 
@@ -563,11 +604,14 @@ struct PollTarget {
 /// Thread-safe, lock-across-await-free control client bound to one immutable device registration.
 pub struct ControlBridge {
     endpoint: ControlEndpoint,
+    device_key: Arc<DeviceKey>,
     self_peer_id: PeerId,
     self_peer_hex: String,
     authority_peer_id: PeerId,
     auth_token_hex: String,
     room_op_epoch: AtomicU64,
+    candidate_gen: AtomicU64,
+    room_notify: Arc<Notify>,
     active_room: Mutex<Option<ActiveRoom>>,
 }
 
@@ -637,14 +681,56 @@ impl ControlBridge {
             },
         )?;
 
+        let candidate_gen = AtomicU64::new(unix_now_secs()?);
         Ok(Self {
             endpoint,
+            device_key: Arc::new(device_key),
             self_peer_id,
             self_peer_hex,
             authority_peer_id,
             auth_token_hex: hex::encode(auth_token),
             room_op_epoch: AtomicU64::new(0),
+            candidate_gen,
+            room_notify: Arc::new(Notify::new()),
             active_room: Mutex::new(None),
+        })
+    }
+
+    pub fn device_key(&self) -> Arc<DeviceKey> {
+        self.device_key.clone()
+    }
+
+    pub fn endpoint_addr(&self) -> SocketAddr {
+        self.endpoint.addr()
+    }
+
+    pub fn room_changed_notify(&self) -> Arc<Notify> {
+        self.room_notify.clone()
+    }
+
+    pub fn next_candidate_generation(&self) -> u64 {
+        let now = unix_now_secs().unwrap_or(0);
+        loop {
+            let prev = self.candidate_gen.load(Ordering::Acquire);
+            let next = prev.saturating_add(1).max(now).min(i64::MAX as u64);
+            if self
+                .candidate_gen
+                .compare_exchange(prev, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return next;
+            }
+        }
+    }
+
+    pub fn active_room_mesh_context(&self) -> Option<ActiveRoomMeshContext> {
+        let guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|r| ActiveRoomMeshContext {
+            epoch: r.epoch,
+            network_id: r.network_id,
+            room_name: r.room_name.clone(),
+            peers: r.current_peers.clone(),
+            verifier: r.verifier.clone(),
         })
     }
 
@@ -775,9 +861,12 @@ impl ControlBridge {
             epoch: joined.epoch,
             network_id: joined.network_id,
             room_name: joined.room_name.clone(),
-            verifier,
+            current_peers: joined.peers.clone(),
+            verifier: Arc::new(RwLock::new(verifier)),
             last_signed_bytes: joined.signed_bytes.clone(),
         });
+        drop(guard);
+        self.room_notify.notify_waiters();
         Ok(())
     }
 
@@ -788,7 +877,109 @@ impl ControlBridge {
             return Err(ErrorCode::Busy);
         }
         *guard = None;
+        drop(guard);
+        self.room_notify.notify_waiters();
         Ok(())
+    }
+
+    /// Publish this daemon's QUIC candidate endpoint to `ara-control` for the active room.
+    pub async fn upsert_quic_candidate(
+        &self,
+        network_id: [u8; 16],
+        generation: u64,
+        addr: SocketAddr,
+        ttl_secs: u64,
+    ) -> Result<(), ErrorCode> {
+        if !(5..=120).contains(&ttl_secs)
+            || addr.port() == 0
+            || addr.ip().is_unspecified()
+            || addr.ip().is_multicast()
+        {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        if self.endpoint.addr().ip().is_loopback() && !addr.ip().is_loopback() {
+            return Err(ErrorCode::Forbidden);
+        }
+        let path = format!("/v1/rooms/{}/candidates", hex::encode(network_id));
+        let payload = serde_json::to_vec(&UpsertCandidatesReq {
+            generation,
+            ttl_secs,
+            candidates: vec![CandidateEndpointReq {
+                addr,
+                transport: "quic",
+                priority: 100,
+            }],
+        })
+        .map_err(|_| ErrorCode::InvalidFrame)?;
+        let resp = http_request(
+            &self.endpoint,
+            "PUT",
+            &path,
+            Some((&self.self_peer_hex, &self.auth_token_hex)),
+            Some(&payload),
+        )
+        .await?;
+        if resp.status != 200 {
+            return Err(map_http_error(&resp));
+        }
+        Ok(())
+    }
+
+    /// Fetch the highest-priority valid QUIC candidate endpoint per remote room peer.
+    pub async fn list_quic_candidates(
+        &self,
+        network_id: [u8; 16],
+    ) -> Result<Vec<(PeerId, SocketAddr)>, ErrorCode> {
+        let path = format!("/v1/rooms/{}/candidates", hex::encode(network_id));
+        let resp = http_request(
+            &self.endpoint,
+            "GET",
+            &path,
+            Some((&self.self_peer_hex, &self.auth_token_hex)),
+            None,
+        )
+        .await?;
+        if resp.status != 200 {
+            return Err(map_http_error(&resp));
+        }
+        let leases: Vec<CandidateLeaseResp> =
+            serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+        let require_loopback = self.endpoint.addr().ip().is_loopback();
+        let mut best: BTreeMap<[u8; 32], (u32, SocketAddr)> = BTreeMap::new();
+        for lease in leases {
+            let Ok(raw_peer) = parse_hex_fixed::<32>(&lease.peer_id) else {
+                continue;
+            };
+            let peer_id = PeerId(raw_peer);
+            if peer_id == self.self_peer_id {
+                continue;
+            }
+            if !best.contains_key(&raw_peer) && best.len() >= MAX_CANDIDATE_PEERS {
+                continue;
+            }
+            for cand in lease.candidates {
+                if cand.transport != "quic"
+                    || cand.addr.port() == 0
+                    || cand.addr.ip().is_unspecified()
+                    || cand.addr.ip().is_multicast()
+                {
+                    continue;
+                }
+                if require_loopback && !cand.addr.ip().is_loopback() {
+                    continue;
+                }
+                let replace = best
+                    .get(&raw_peer)
+                    .is_none_or(|(prev_prio, _)| cand.priority > *prev_prio);
+                if replace {
+                    best.insert(raw_peer, (cand.priority, cand.addr));
+                }
+            }
+        }
+        Ok(best
+            .into_iter()
+            .map(|(raw, (_, addr))| (PeerId(raw), addr))
+            .collect())
     }
 
     /// Poll `/v1/rooms/{network_id}/snapshots/latest.pb` without holding any lock across `.await`.
@@ -817,6 +1008,8 @@ impl ControlBridge {
             let mut guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
             if guard.as_ref().is_some_and(|r| r.epoch == target.epoch) {
                 *guard = None;
+                drop(guard);
+                self.room_notify.notify_waiters();
                 return Ok(PollOutcome::SelfRevoked {
                     epoch: target.epoch,
                 });
@@ -836,10 +1029,16 @@ impl ControlBridge {
             return Ok(PollOutcome::StaleEpoch);
         }
         if resp.body == room.last_signed_bytes && resp.body == target.last_signed_bytes {
-            return match room.verifier.current(now) {
-                Ok(_) => Ok(PollOutcome::Unchanged),
+            let current_res = {
+                let vguard = room.verifier.read().unwrap_or_else(|e| e.into_inner());
+                vguard.current(now).map(|_| ())
+            };
+            return match current_res {
+                Ok(()) => Ok(PollOutcome::Unchanged),
                 Err(ErrorCode::Expired) => {
                     *guard = None;
+                    drop(guard);
+                    self.room_notify.notify_waiters();
                     Ok(PollOutcome::Expired {
                         epoch: target.epoch,
                     })
@@ -848,30 +1047,44 @@ impl ControlBridge {
             };
         }
         let signed = SignedSnapshot::decode_frame(Bytes::from(resp.body.clone()))?;
-        let snap = match room.verifier.apply(&signed, now) {
-            Ok(s) => s,
+        let apply_res = {
+            let mut vguard = room.verifier.write().unwrap_or_else(|e| e.into_inner());
+            vguard
+                .apply(&signed, now)
+                .map(|snap| extract_remote_peers(snap, self.self_peer_id))
+        };
+        let peers_res = match apply_res {
+            Ok(peers_res) => peers_res,
             Err(ErrorCode::Expired) => {
                 *guard = None;
+                drop(guard);
+                self.room_notify.notify_waiters();
                 return Ok(PollOutcome::Expired {
                     epoch: target.epoch,
                 });
             }
             Err(e) => return Err(e),
         };
-        room.last_signed_bytes = resp.body;
-        let peers = match extract_remote_peers(snap, self.self_peer_id) {
+        let peers = match peers_res {
             Ok(list) => list,
             Err(ErrorCode::Forbidden) => {
                 *guard = None;
+                drop(guard);
+                self.room_notify.notify_waiters();
                 return Ok(PollOutcome::SelfRevoked {
                     epoch: target.epoch,
                 });
             }
             Err(e) => return Err(e),
         };
+        room.last_signed_bytes = resp.body;
+        room.current_peers = peers.clone();
+        let room_name = room.room_name.clone();
+        drop(guard);
+        self.room_notify.notify_waiters();
         Ok(PollOutcome::Updated {
             epoch: target.epoch,
-            room_name: room.room_name.clone(),
+            room_name,
             peers,
         })
     }

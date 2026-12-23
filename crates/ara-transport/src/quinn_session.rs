@@ -1,11 +1,217 @@
-use ara_identity::{DeviceKey, TlsSession};
-use ara_proto::{ErrorCode, Message};
+use ara_identity::{DeviceKey, TlsSession, peer_id_from_certificate};
+use ara_proto::{ErrorCode, Message, PathId, PeerId, SessionId};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::{
-    ClientConfig, ProtocolVersion, RootCertStore, ServerConfig, Side, pki_types::CertificateDer,
-    server::WebPkiClientVerifier, version::TLS13,
+    CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, PeerIncompatible,
+    ProtocolVersion, RootCertStore, ServerConfig, Side, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{WebPkiSupportedAlgorithms, verify_tls13_signature},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+    server::{
+        WebPkiClientVerifier,
+        danger::{ClientCertVerified, ClientCertVerifier},
+    },
+    version::TLS13,
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    sync::{Arc, RwLock},
+};
+
+/// Dynamic allowlist of authorized room peers evaluated during TLS 1.3 mTLS handshakes.
+pub type PeerAllowlist = Arc<RwLock<HashSet<PeerId>>>;
+
+const ROOM_SESSION_LABEL: &[u8] = b"EXPORTER-Ara-Room-SessionId-v1";
+
+#[derive(Debug)]
+struct PeerIdCertVerifier {
+    local_peer_id: PeerId,
+    allowed: PeerAllowlist,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl PeerIdCertVerifier {
+    fn verify_leaf(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+    ) -> Result<(), rustls::Error> {
+        if !intermediates.is_empty() {
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::UnknownIssuer,
+            ));
+        }
+        let peer_id = peer_id_from_certificate(end_entity)
+            .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
+        if peer_id == self.local_peer_id {
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        let allowed = self.allowed.read().unwrap_or_else(|e| e.into_inner());
+        if !allowed.contains(&peer_id) {
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::UnknownIssuer,
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_ed25519_tls13(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        if dss.scheme != SignatureScheme::ED25519 {
+            return Err(rustls::Error::PeerIncompatible(
+                PeerIncompatible::NoSignatureSchemesInCommon,
+            ));
+        }
+        verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+}
+
+impl ServerCertVerifier for PeerIdCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if !matches!(server_name, ServerName::DnsName(n) if n.as_ref() == "peer.ara") {
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::NotValidForName,
+            ));
+        }
+        self.verify_leaf(end_entity, intermediates)?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.2 disabled".to_owned()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.verify_ed25519_tls13(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ED25519]
+    }
+}
+
+impl ClientCertVerifier for PeerIdCertVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        self.verify_leaf(end_entity, intermediates)?;
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.2 disabled".to_owned()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.verify_ed25519_tls13(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ED25519]
+    }
+}
+
+/// Build TLS 1.3 mTLS QUIC server and client configs keyed by a dynamic `PeerId` allowlist.
+pub fn quinn_mesh_configs(
+    key: &DeviceKey,
+    allowed: PeerAllowlist,
+    alpn: &[u8],
+) -> Result<(quinn::ServerConfig, quinn::ClientConfig), ErrorCode> {
+    let (cert, private_key) = key.tls_identity()?;
+    #[expect(deprecated, reason = "workspace pins rustls to ring")]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(PeerIdCertVerifier {
+        local_peer_id: key.peer_id(),
+        allowed,
+        algorithms: provider.signature_verification_algorithms,
+    });
+    let mut server_tls = ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&TLS13])
+        .map_err(|_| ErrorCode::Crypto)?
+        .with_client_cert_verifier(verifier.clone())
+        .with_single_cert(vec![cert.clone()], private_key.clone_key())
+        .map_err(|_| ErrorCode::Crypto)?;
+    server_tls.alpn_protocols = vec![alpn.to_vec()];
+
+    let mut client_tls = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS13])
+        .map_err(|_| ErrorCode::Crypto)?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_auth_cert(vec![cert], private_key)
+        .map_err(|_| ErrorCode::Crypto)?;
+    client_tls.alpn_protocols = vec![alpn.to_vec()];
+
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    transport.max_idle_timeout(Some(
+        quinn::IdleTimeout::try_from(Duration::from_secs(20))
+            .map_err(|_| ErrorCode::Unspecified)?,
+    ));
+    transport.max_concurrent_bidi_streams(32u32.into());
+    transport.max_concurrent_uni_streams(0u32.into());
+    transport.datagram_receive_buffer_size(Some(64 * 1024));
+    let transport = Arc::new(transport);
+
+    let quic_server = QuicServerConfig::try_from(server_tls).map_err(|_| ErrorCode::Crypto)?;
+    let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
+    server_cfg.transport_config(transport.clone());
+
+    let quic_client = QuicClientConfig::try_from(client_tls).map_err(|_| ErrorCode::Crypto)?;
+    let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_client));
+    client_cfg.transport_config(transport);
+
+    Ok((server_cfg, client_cfg))
+}
 
 /// Build a TLS 1.3 QUIC client config pinned to the peer's exact certificate and ALPN.
 pub fn quinn_client_config(
@@ -155,6 +361,32 @@ impl PeerQuinnEndpoint {
 
     pub fn close(&self, reason: ErrorCode) {
         self.inner.close((reason as u32).into(), b"endpoint closed");
+    }
+
+    /// Wait for the next incoming QUIC handshake without blocking on TLS completion.
+    /// Returns `None` only when the endpoint itself is closed.
+    pub async fn accept_incoming(&self) -> Option<PendingQuinnIncoming> {
+        self.inner.accept().await.map(PendingQuinnIncoming)
+    }
+}
+
+/// Unaccepted incoming QUIC connection that can be refused under load or established in a task.
+pub struct PendingQuinnIncoming(quinn::Incoming);
+
+impl PendingQuinnIncoming {
+    pub fn refuse(self) {
+        self.0.refuse();
+    }
+
+    pub async fn establish(self, timeout: Duration) -> Result<QuinnSession, ErrorCode> {
+        let connecting = self.0.accept().map_err(|_| ErrorCode::NotFound)?;
+        tokio::time::timeout(
+            timeout.min(Duration::from_secs(30)),
+            QuinnSession::establish(connecting),
+        )
+        .await
+        .map_err(|_| ErrorCode::Expired)?
+        .map_err(|_| ErrorCode::NotFound)
     }
 }
 
@@ -336,16 +568,63 @@ pub struct BoundQuinnSession {
 }
 
 impl QuinnSession {
-    pub async fn authorize(
-        self,
+    /// Extract and validate the authenticated peer's Ed25519 `PeerId` from the leaf certificate.
+    pub fn peer_id(&self) -> Result<PeerId, ErrorCode> {
+        let Some((_, ProtocolVersion::TLSv1_3, leaf)) = self.handshake() else {
+            return Err(ErrorCode::Unauthenticated);
+        };
+        peer_id_from_certificate(&leaf)
+    }
+
+    /// Derive a fresh per-handshake `BindContext` identical on both dialer and acceptor.
+    pub fn room_bind_context(
+        &self,
+        local_peer_id: PeerId,
+        network_id: [u8; 16],
+    ) -> Result<BindContext, ErrorCode> {
+        let Some((side, ProtocolVersion::TLSv1_3, leaf)) = self.handshake() else {
+            return Err(ErrorCode::Unauthenticated);
+        };
+        let remote = peer_id_from_certificate(&leaf)?;
+        if remote == local_peer_id {
+            return Err(ErrorCode::Unauthenticated);
+        }
+        let (client, server) = match side {
+            Side::Client => (local_peer_id, remote),
+            Side::Server => (remote, local_peer_id),
+        };
+        let exported = self.export_binding(ROOM_SESSION_LABEL, &network_id)?;
+        let session_id = SessionId(exported[0..16].try_into().map_err(|_| ErrorCode::Crypto)?);
+        let raw_path_id =
+            u64::from_be_bytes(exported[16..24].try_into().map_err(|_| ErrorCode::Crypto)?);
+        Ok(BindContext {
+            network_id,
+            session_id,
+            path_id: PathId(raw_path_id | 1),
+            generation: 1,
+            client,
+            client_epoch: 1,
+            server,
+            server_epoch: 1,
+        })
+    }
+
+    async fn exchange_session_bind(
+        &self,
         key: &DeviceKey,
         context: BindContext,
-        trust: &SnapshotVerifier,
         timeout: Duration,
-    ) -> Result<BoundQuinnSession, ErrorCode> {
+    ) -> Result<
+        (
+            ara_identity::SessionBinding,
+            ara_proto::control::SessionBind,
+            u64,
+        ),
+        ErrorCode,
+    > {
         let connection = self.0.clone();
-        let result = tokio::time::timeout(timeout, async {
-            let binding = key.bind(&self, context)?;
+        tokio::time::timeout(timeout, async {
+            let binding = key.bind(self, context)?;
             let (mut send, mut recv) = match connection.side() {
                 quinn::Side::Client => connection.open_bi().await,
                 quinn::Side::Server => connection.accept_bi().await,
@@ -392,19 +671,61 @@ impl QuinnSession {
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| ErrorCode::Expired)?
                 .as_secs();
-            binding.verify(&message, trust, now)
+            Ok((binding, message, now))
         })
         .await
-        .unwrap_or(Err(ErrorCode::Expired));
+        .unwrap_or(Err(ErrorCode::Expired))
+    }
+
+    pub async fn authorize(
+        self,
+        key: &DeviceKey,
+        context: BindContext,
+        trust: &SnapshotVerifier,
+        timeout: Duration,
+    ) -> Result<BoundQuinnSession, ErrorCode> {
+        let result = self
+            .exchange_session_bind(key, context, timeout)
+            .await
+            .and_then(|(binding, message, now)| binding.verify(&message, trust, now));
 
         match result {
             Ok(peer) => Ok(BoundQuinnSession {
-                connection,
+                connection: self.0,
                 peer,
                 loopback: self.1,
             }),
             Err(err) => {
-                connection.close(0u32.into(), b"session bind rejected");
+                self.0.close(0u32.into(), b"session bind rejected");
+                Err(err)
+            }
+        }
+    }
+
+    /// Authorize using a shared `RwLock<SnapshotVerifier>` without holding any lock across `.await`.
+    pub async fn authorize_with_lock(
+        self,
+        key: &DeviceKey,
+        context: BindContext,
+        trust: &RwLock<SnapshotVerifier>,
+        timeout: Duration,
+    ) -> Result<BoundQuinnSession, ErrorCode> {
+        let result = self
+            .exchange_session_bind(key, context, timeout)
+            .await
+            .and_then(|(binding, message, now)| {
+                let guard = trust.read().unwrap_or_else(|e| e.into_inner());
+                binding.verify(&message, &guard, now)
+            });
+
+        match result {
+            Ok(peer) => Ok(BoundQuinnSession {
+                connection: self.0,
+                peer,
+                loopback: self.1,
+            }),
+            Err(err) => {
+                self.0.close(0u32.into(), b"session bind rejected");
                 Err(err)
             }
         }

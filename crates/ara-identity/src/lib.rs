@@ -5,7 +5,10 @@ mod mac;
 mod snapshot;
 mod tls;
 
-pub use binding::{AuthenticatedPeer, BindContext, SessionBinding, check_peer_certificate};
+pub use binding::{
+    AuthenticatedPeer, BindContext, SessionBinding, check_peer_certificate,
+    peer_id_from_certificate,
+};
 pub use mac::{
     RelaySigner, ReplayWindow, blake3_keyed_128, hmac_sha256_128, sign_relay,
     verify_blake3_keyed_128, verify_hmac_sha256_128,

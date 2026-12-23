@@ -613,13 +613,16 @@ def decode_c7_v1_response(frame: bytes) -> tuple[int, str, object]:
                     room_name = bytes(sval).decode("utf-8")
                 elif stag == 3 and swt == 2:
                     pid_hex = ""
+                    path_id = 0
                     path_kind = 0  # proto3 omits default enum value Offline (0) on the wire
                     for ptag, pwt, pval in _pb_parse_fields(bytes(sval)):
                         if ptag == 1 and pwt == 2:
                             pid_hex = bytes(pval).hex()
+                        elif ptag == 2 and pwt == 0:
+                            path_id = int(pval)
                         elif ptag == 3 and pwt == 0:
                             path_kind = int(pval)
-                    peers.append((pid_hex, path_kind))
+                    peers.append((pid_hex, path_kind, path_id))
             body_kind, body_val = "snapshot", {"room_name": room_name, "peers": peers}
     assert ver == 1, f"unexpected C7 version {ver}"
     return req_id, body_kind, body_val
@@ -766,42 +769,77 @@ def verify_two_daemons_with_control(
         rid_bad, kind_bad, val_bad = cli_b.call(1, 15, wrong_code.encode("ascii"))
         assert rid_bad == 1 and kind_bad == "error" and val_bad == 11, (rid_bad, kind_bad, val_bad)
 
-        # 3. Daemon B joins with valid code and discovers Daemon A via signed snapshot (honest Offline == 0).
+        # 3. Daemon B joins with valid code and discovers Daemon A via signed snapshot.
         rid_j, kind_j, val_j = cli_b.call(2, 15, room_code.encode("ascii"))
         assert rid_j == 2 and kind_j == "success", (rid_j, kind_j, val_j)
-        _, s_kind_b, snap_b = cli_b.call(3, 10)
-        assert s_kind_b == "snapshot" and isinstance(snap_b, dict), (s_kind_b, snap_b)
-        assert snap_b["room_name"] == "S7 Multi-Daemon Room", snap_b
-        assert len(snap_b["peers"]) == 1 and snap_b["peers"][0][1] == 0, snap_b
 
-        # 4. Daemon A's background poller fetches latest.pb, verifies Ed25519 signature, and sees Daemon B.
-        deadline = time.monotonic() + 6.0
+        # 4. Wait for both daemons to exchange candidates, complete mTLS 1.3 + SESSION_BIND
+        # over ALPN ara-peer/2, and report live PathKind::Direct (1) with matching path_id > 0.
+        deadline = time.monotonic() + 8.0
         req_a = 2
+        req_b = 3
         snap_a: dict = {}
+        snap_b: dict = {}
         while time.monotonic() < deadline:
             _, s_kind_a, cur_a = cli_a.call(req_a, 10)
             req_a += 1
-            assert s_kind_a == "snapshot" and isinstance(cur_a, dict)
+            _, s_kind_b, cur_b = cli_b.call(req_b, 10)
+            req_b += 1
+            assert s_kind_a == "snapshot" and isinstance(cur_a, dict), (s_kind_a, cur_a)
+            assert s_kind_b == "snapshot" and isinstance(cur_b, dict), (s_kind_b, cur_b)
             snap_a = cur_a
-            if len(snap_a["peers"]) == 1:
+            snap_b = cur_b
+            if (
+                len(snap_a["peers"]) == 1
+                and snap_a["peers"][0][1] == 1
+                and snap_a["peers"][0][2] > 0
+                and len(snap_b["peers"]) == 1
+                and snap_b["peers"][0][1] == 1
+                and snap_b["peers"][0][2] > 0
+            ):
                 break
             time.sleep(0.25)
-        assert len(snap_a["peers"]) == 1 and snap_a["peers"][0][1] == 0, snap_a
+        assert snap_b.get("room_name") == "S7 Multi-Daemon Room", snap_b
+        assert len(snap_a["peers"]) == 1 and snap_a["peers"][0][1] == 1 and snap_a["peers"][0][2] > 0, snap_a
+        assert len(snap_b["peers"]) == 1 and snap_b["peers"][0][1] == 1 and snap_b["peers"][0][2] > 0, snap_b
         assert snap_a["peers"][0][0] != snap_b["peers"][0][0], "peer IDs must be distinct"
+        assert snap_a["peers"][0][2] == snap_b["peers"][0][2], (
+            f"mismatched Direct path_id: A={snap_a['peers'][0][2]} B={snap_b['peers'][0][2]}"
+        )
+        matched_path_id = snap_a["peers"][0][2]
 
-        # 5. Daemon B LeaveRoom (tag 16) clears room and peers locally.
-        rid_l, kind_l, _ = cli_b.call(4, 16)
-        assert rid_l == 4 and kind_l == "success", (rid_l, kind_l)
-        _, _, snap_b2 = cli_b.call(5, 10)
+        # 5. Daemon B LeaveRoom (tag 16) clears room locally and tears down QUIC so A reverts B to Offline (0).
+        rid_l, kind_l, _ = cli_b.call(req_b, 16)
+        req_b += 1
+        assert rid_l == req_b - 1 and kind_l == "success", (rid_l, kind_l)
+        _, _, snap_b2 = cli_b.call(req_b, 10)
         assert isinstance(snap_b2, dict) and snap_b2["room_name"] is None and not snap_b2["peers"], snap_b2
+
+        leave_deadline = time.monotonic() + 5.0
+        reverted_offline = False
+        while time.monotonic() < leave_deadline:
+            _, _, cur_a = cli_a.call(req_a, 10)
+            req_a += 1
+            if (
+                isinstance(cur_a, dict)
+                and len(cur_a["peers"]) == 1
+                and cur_a["peers"][0][1] == 0
+                and cur_a["peers"][0][2] == 0
+            ):
+                reverted_offline = True
+                break
+            time.sleep(0.2)
+        assert reverted_offline, f"daemon A did not revert peer B to Offline after leave: {snap_a}"
 
         return {
             "non_loopback_rejected": True,
             "wrong_code_rejected_code": val_bad,
-            "daemon_b_discovered_a_offline": True,
-            "daemon_a_polled_b_offline": True,
+            "daemon_a_direct": True,
+            "daemon_b_direct": True,
+            "matching_path_id": matched_path_id,
             "distinct_device_keys": True,
             "leave_room_cleared": True,
+            "leave_reverted_peer_offline": True,
         }
     finally:
         if cli_a is not None:
