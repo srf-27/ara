@@ -13,6 +13,7 @@ or NOT_EVALUATED and are NEVER fabricated here.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import hmac
 import json
@@ -440,6 +441,135 @@ def _pb_parse_fields(buf: bytes) -> list[tuple[int, int, bytes | int]]:
     return out
 
 
+def process_exited(pid: int, timeout_s: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while True:
+        if os.name == "nt":
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return True
+            try:
+                exit_code = ctypes.c_ulong(0)
+                ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                if ok and exit_code.value != 259:  # STILL_ACTIVE
+                    return True
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        else:
+            try:
+                os.kill(int(pid), 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def encode_policy_canonical(
+    mode: int,
+    tcp_split: bool,
+    redundancy: bool,
+    file_bytes_per_sec: int,
+    disable_offload: bool,
+) -> bytes:
+    out = bytearray()
+    if mode:
+        out.extend(_pb_varint((1 << 3) | 0) + _pb_varint(mode))
+    if tcp_split:
+        out.extend(_pb_varint((2 << 3) | 0) + _pb_varint(1))
+    if redundancy:
+        out.extend(_pb_varint((3 << 3) | 0) + _pb_varint(1))
+    if file_bytes_per_sec:
+        out.extend(_pb_varint((4 << 3) | 0) + _pb_varint(file_bytes_per_sec))
+    if disable_offload:
+        out.extend(_pb_varint((5 << 3) | 0) + _pb_varint(1))
+    return bytes(out)
+
+
+def _decode_policy(raw: bytes) -> dict:
+    mode = 0
+    tcp_split = False
+    redundancy = False
+    file_bytes_per_sec = 0
+    disable_offload = False
+    for tag, wt, val in _pb_parse_fields(raw):
+        if tag == 1 and wt == 0:
+            mode = int(val)
+        elif tag == 2 and wt == 0:
+            tcp_split = bool(val)
+        elif tag == 3 and wt == 0:
+            redundancy = bool(val)
+        elif tag == 4 and wt == 0:
+            file_bytes_per_sec = int(val)
+        elif tag == 5 and wt == 0:
+            disable_offload = bool(val)
+    return {
+        "mode": mode,
+        "tcp_split": tcp_split,
+        "redundancy": redundancy,
+        "file_bytes_per_sec": file_bytes_per_sec,
+        "disable_offload": disable_offload,
+    }
+
+
+def encode_c7_v2_request(req_id: int, cmd_wire: bytes) -> bytes:
+    env = (
+        _pb_varint((1 << 3) | 0)
+        + _pb_varint(2)
+        + _pb_varint((2 << 3) | 0)
+        + _pb_varint(req_id)
+        + _pb_bytes(3, cmd_wire)
+    )
+    return struct.pack(">I", len(env)) + env
+
+
+def decode_c7_v2_response(frame: bytes) -> tuple[int, str, object]:
+    fields = _pb_parse_fields(frame)
+    ver = 0
+    req_id = 0
+    body_kind = ""
+    body_val: object = None
+    for tag, wt, val in fields:
+        if tag == 1 and wt == 0:
+            ver = int(val)
+        elif tag == 2 and wt == 0:
+            req_id = int(val)
+        elif tag == 4 and wt == 0:
+            body_kind, body_val = "error", int(val)
+        elif tag == 5 and wt == 2:
+            rev = 0
+            preferred: dict | None = None
+            effective: dict | None = None
+            for ptag, pwt, pval in _pb_parse_fields(bytes(val)):
+                if ptag == 1 and pwt == 0:
+                    rev = int(pval)
+                elif ptag == 2 and pwt == 2:
+                    preferred = _decode_policy(bytes(pval))
+                elif ptag == 3 and pwt == 2:
+                    effective = _decode_policy(bytes(pval))
+            body_kind, body_val = "policy_state", {
+                "revision": rev,
+                "preferred": preferred,
+                "effective": effective,
+            }
+        elif tag == 7 and wt == 2:
+            start = 0
+            end_inclusive = 0
+            for rtag, rwt, rval in _pb_parse_fields(bytes(val)):
+                if rtag == 1 and rwt == 0:
+                    start = int(rval)
+                elif rtag == 2 and rwt == 0:
+                    end_inclusive = int(rval)
+            body_kind, body_val = "request_range", {
+                "start": start,
+                "end_inclusive": end_inclusive,
+            }
+    assert ver == 2, f"unexpected C7 v2 version {ver}"
+    return req_id, body_kind, body_val
+
+
 def encode_c7_v1_request(req_id: int, cmd_tag: int, payload: bytes = b"") -> bytes:
     req_msg = _pb_bytes(cmd_tag, payload)
     env = _pb_varint((1 << 3) | 0) + _pb_varint(1) + _pb_varint((2 << 3) | 0) + _pb_varint(req_id) + _pb_bytes(3, req_msg)
@@ -525,6 +655,17 @@ class _C7Client:
         rlen = struct.unpack(">I", self._read_exact(4))[0]
         assert 1 <= rlen <= 256 * 1024, rlen
         return decode_c7_v1_response(self._read_exact(rlen))
+
+    def call_v2(self, req_id: int, cmd_wire: bytes) -> tuple[int, str, object]:
+        frame = encode_c7_v2_request(req_id, cmd_wire)
+        if self._sock is not None:
+            self._sock.sendall(frame)
+        else:
+            assert self._pipe is not None
+            self._pipe.write(frame)
+        rlen = struct.unpack(">I", self._read_exact(4))[0]
+        assert 1 <= rlen <= 256 * 1024, rlen
+        return decode_c7_v2_response(self._read_exact(rlen))
 
     def close(self) -> None:
         if self._sock is not None:
@@ -657,6 +798,164 @@ def verify_two_daemons_with_control(
             cli_b.close()
         terminate_proc(proc_a)
         terminate_proc(proc_b)
+
+
+def verify_daemon_restart_persistence(
+    client_bin: Path, ctrl_bin: Path, root: Path
+) -> dict:
+    restart_port = free_loopback_port()
+    restart_addr = f"127.0.0.1:{restart_port}"
+    restart_url = f"http://{restart_addr}"
+    persist_dir = root / "daemon-restart-state"
+    persist_dir.mkdir(mode=0o700)
+
+    def spawn_control() -> subprocess.Popen:
+        env = dict(os.environ)
+        env["ARA_CONTROL_MODE"] = "isolated-development"
+        return subprocess.Popen(
+            [str(ctrl_bin), "--bind", restart_addr, "--region", "r1"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def start_daemon(ep: str | Path) -> subprocess.Popen:
+        cmd = [
+            str(client_bin),
+            "daemon",
+            "--state-dir",
+            str(persist_dir),
+            "--control-url",
+            restart_url,
+            "--display-name",
+            "s7-restart-daemon",
+            "--signal-ready",
+            "--pipe-name" if os.name == "nt" else "--socket-path",
+            str(ep),
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            ready = read_exact_byte(proc, timeout_s=10.0)
+            assert ready == b"\x01", ("restart-daemon", ready, proc.poll())
+        except Exception:
+            terminate_proc(proc)
+            raise
+        return proc
+
+    expected_policy = {
+        "mode": 1,
+        "tcp_split": False,
+        "redundancy": False,
+        "file_bytes_per_sec": 4096,
+        "disable_offload": True,
+    }
+    ctrl1 = None
+    ctrl2 = None
+    d1 = None
+    d2 = None
+    c1 = None
+    c2 = None
+    try:
+        ctrl1 = spawn_control()
+        st, _ = wait_http_ok(f"{restart_url}/healthz")
+        assert st == 200, st
+
+        ep1: str | Path = (
+            f"\\\\.\\pipe\\ara-s7-r1-{os.getpid()}-{secrets.token_hex(4)}"
+            if os.name == "nt"
+            else persist_dir / "r1.sock"
+        )
+        d1 = start_daemon(ep1)
+        c1 = _C7Client(ep1)
+        _, rkind, rval = c1.call_v2(1, _pb_varint((13 << 3) | 0) + _pb_varint(16))
+        assert rkind == "request_range" and isinstance(rval, dict), (rkind, rval)
+        next_id = max(int(rval["start"]), 2)
+        _, pkind1, pval1 = c1.call_v2(next_id, _pb_bytes(10, b""))
+        assert pkind1 == "policy_state" and isinstance(pval1, dict) and pval1["revision"] == 1, (
+            pkind1,
+            pval1,
+        )
+        pol_bytes = encode_policy_canonical(1, False, False, 4096, True)
+        cas_body = _pb_varint((1 << 3) | 0) + _pb_varint(1) + _pb_bytes(2, pol_bytes)
+        _, ckind, cval = c1.call_v2(next_id + 1, _pb_bytes(11, cas_body))
+        assert ckind == "policy_state" and isinstance(cval, dict) and cval["revision"] == 2, (
+            ckind,
+            cval,
+        )
+        c1.close()
+        c1 = None
+        terminate_proc(d1)
+        d1 = None
+
+        ep2: str | Path = (
+            f"\\\\.\\pipe\\ara-s7-r2-{os.getpid()}-{secrets.token_hex(4)}"
+            if os.name == "nt"
+            else persist_dir / "r2.sock"
+        )
+        d2 = start_daemon(ep2)
+        c2 = _C7Client(ep2)
+        _, pkind2, pval2 = c2.call_v2(1, _pb_bytes(10, b""))
+        assert pkind2 == "policy_state" and isinstance(pval2, dict), (pkind2, pval2)
+        assert pval2["revision"] == 2, pval2
+        assert pval2["preferred"] == expected_policy, pval2
+        assert pval2["effective"] == expected_policy, pval2
+        c2.close()
+        c2 = None
+        terminate_proc(d2)
+        d2 = None
+
+        terminate_proc(ctrl1)
+        ctrl1 = None
+        last_err: Exception | None = None
+        for _ in range(5):
+            cand = spawn_control()
+            try:
+                st2, _ = wait_http_ok(f"{restart_url}/healthz", timeout_s=3.0)
+                if st2 == 200 and cand.poll() is None:
+                    ctrl2 = cand
+                    break
+            except Exception as exc:
+                last_err = exc
+            terminate_proc(cand)
+            time.sleep(0.2)
+        if ctrl2 is None:
+            raise RuntimeError(f"failed to rebind second ara-control on {restart_addr}: {last_err}")
+
+        ep3: str | Path = (
+            f"\\\\.\\pipe\\ara-s7-r3-{os.getpid()}-{secrets.token_hex(4)}"
+            if os.name == "nt"
+            else persist_dir / "r3.sock"
+        )
+        d3_cmd = [
+            str(client_bin),
+            "daemon",
+            "--state-dir",
+            str(persist_dir),
+            "--control-url",
+            restart_url,
+            "--display-name",
+            "s7-restart-daemon",
+            "--signal-ready",
+            "--pipe-name" if os.name == "nt" else "--socket-path",
+            str(ep3),
+        ]
+        d3 = subprocess.run(d3_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        assert d3.returncode != 0, "daemon must reject swapped control authority key on same URL"
+        return {
+            "initial_revision": 1,
+            "persisted_revision_after_restart": 2,
+            "preferred_and_effective_matched": True,
+            "authority_swap_rejected": True,
+        }
+    finally:
+        if c1 is not None:
+            c1.close()
+        if c2 is not None:
+            c2.close()
+        terminate_proc(d1)
+        terminate_proc(d2)
+        terminate_proc(ctrl1)
+        terminate_proc(ctrl2)
 
 
 def main() -> int:
@@ -842,6 +1141,13 @@ def main() -> int:
             launch_json["socket_cleaned"] = socket_cleaned
             launch_json["control_session_persisted"] = control_session_persisted
             launch_json["orphan_flag_rejected"] = True
+            daemon_exited = process_exited(int(launch_json["daemon_pid"]))
+            assert daemon_exited, f"daemon PID {launch_json['daemon_pid']} still running after exit"
+            launch_json["daemon_exited"] = daemon_exited
+
+            restart_persistence = verify_daemon_restart_persistence(
+                bins["ara-client"], bins["ara-control"], root
+            )
 
             smoke_proc = subprocess.run(
                 [str(bins["ara-desktop-cpui"]), "--offscreen-smoke"],
@@ -903,6 +1209,7 @@ def main() -> int:
                         "socket_cleaned": sock_path is None or not sock_path.exists(),
                     },
                     "cpui_daemon_launch": launch_json,
+                    "daemon_restart_persistence": restart_persistence,
                     "cpui_offscreen_smoke": smoke_json,
                     "cpui_stress_1024": stress_json,
                     "isolated_install_rollback": pkg_json,
