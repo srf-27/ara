@@ -20,7 +20,7 @@ use std::{
 
 use ara_identity::{DeviceKey, SnapshotVerifier, fill_secure_random};
 use ara_proto::{
-    ErrorCode, PeerId,
+    ErrorCode, Message, PeerId,
     control::{NetworkSnapshot, SignedSnapshot},
 };
 use bytes::Bytes;
@@ -897,12 +897,17 @@ impl ControlBridge {
         allow_files: bool,
         ttl_secs: u64,
     ) -> Result<(), ErrorCode> {
-        let (epoch, network_id, verifier) = {
+        let (epoch, network_id, verifier, before_version) = {
             let guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
             let Some(room) = guard.as_ref() else {
                 return Err(ErrorCode::NotFound);
             };
-            (room.epoch, room.network_id, room.verifier.clone())
+            let before = room
+                .verifier
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .highest_version();
+            (room.epoch, room.network_id, room.verifier.clone(), before)
         };
         let resolved_target = if target.0 == [0u8; 32] {
             self.self_peer_id
@@ -955,11 +960,31 @@ impl ControlBridge {
             && let Some(room) = guard.as_mut()
             && room.epoch == epoch
         {
-            verifier
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .apply(&signed, now)?;
-            room.last_signed_bytes = signed_bytes;
+            let mut vguard = verifier.write().unwrap_or_else(|e| e.into_inner());
+            match vguard.apply(&signed, now) {
+                Ok(_) => {
+                    room.last_signed_bytes = signed_bytes;
+                }
+                Err(ErrorCode::Rollback) => {
+                    // `apply` already verified the authority signature and network_id before
+                    // rejecting the version. Tolerate only a strictly newer snapshot superseded
+                    // by a concurrent `poll_latest_snapshot` while this PUT was in flight.
+                    let snap = NetworkSnapshot::decode(signed.payload.clone())
+                        .map_err(|_| ErrorCode::InvalidFrame)?;
+                    if snap.expires_at_unix_secs <= now {
+                        return Err(ErrorCode::Expired);
+                    }
+                    if snap.version > before_version
+                        && vguard.highest_version() >= snap.version
+                        && vguard.current(now).is_ok()
+                    {
+                        // Keep the strictly newer snapshot and `last_signed_bytes` intact.
+                    } else {
+                        return Err(ErrorCode::Rollback);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }

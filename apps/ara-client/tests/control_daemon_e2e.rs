@@ -1683,3 +1683,543 @@ async fn two_daemons_transfer_decline_and_enforce_acl_over_live_quic_mesh() {
     let _ = fs::remove_dir_all(files_a);
     let _ = fs::remove_dir_all(files_b);
 }
+
+#[tokio::test]
+async fn set_file_grant_tolerates_concurrent_poll_advance_but_rejects_stale_replay() {
+    use tokio::sync::Notify;
+
+    struct GrantRaceStub {
+        authority: DeviceKey,
+        network_id: [u8; 16],
+        poll_bytes: Vec<u8>,
+        put_bytes: Vec<u8>,
+        put_entered: Option<Arc<Notify>>,
+        put_release: Option<Arc<Notify>>,
+    }
+
+    let authority = DeviceKey::from_seed(&[0x61; 32]);
+    let authority_id = authority.peer_id();
+    let net_id = [0x77; 16];
+    let dir = temp_state_dir("grant-race");
+    let now = unix_now();
+    let peer_a = open_or_create_device_key(&dir).unwrap().peer_id();
+
+    let v1_bytes = sign_frame_acl(
+        &authority,
+        net_id,
+        1,
+        now + 300,
+        vec![(peer_a, [100, 64, 0, 1])],
+        false,
+    );
+    let v2_bytes = sign_frame_acl(
+        &authority,
+        net_id,
+        2,
+        now + 300,
+        vec![(peer_a, [100, 64, 0, 1])],
+        true,
+    );
+    let v3_bytes = sign_frame_acl(
+        &authority,
+        net_id,
+        3,
+        now + 300,
+        vec![(peer_a, [100, 64, 0, 1])],
+        true,
+    );
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let stub = Arc::new(Mutex::new(GrantRaceStub {
+        authority,
+        network_id: net_id,
+        poll_bytes: v3_bytes.clone(),
+        put_bytes: v2_bytes.clone(),
+        put_entered: Some(entered.clone()),
+        put_release: Some(release.clone()),
+    }));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stub_c = stub.clone();
+    let v1_for_create = v1_bytes;
+    let stub_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let st = stub_c.clone();
+            let create_frame = v1_for_create.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let mut total = 0usize;
+                loop {
+                    let Ok(n) = stream.read(&mut buf[total..]).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    total += n;
+                    if let Some(hdr_end) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+                        let cl = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if total >= hdr_end + 4 + cl {
+                            let mut parts = hdr.lines().next().unwrap_or("").split_whitespace();
+                            let method = parts.next().unwrap_or("");
+                            let path = parts.next().unwrap_or("");
+                            let body = &buf[hdr_end + 4..hdr_end + 4 + cl];
+                            let (status, content_type, resp_body) = match (method, path) {
+                                ("POST", "/v1/devices") => {
+                                    let v: serde_json::Value =
+                                        serde_json::from_slice(body).unwrap();
+                                    let auth_id = st.lock().unwrap().authority.peer_id();
+                                    let payload = serde_json::json!({
+                                        "peer_id": v["peer_id"],
+                                        "auth_token": hex::encode([0x33u8; 16]),
+                                        "authority_peer_id": hex::encode(auth_id.0),
+                                        "registered_at_unix_secs": unix_now(),
+                                    });
+                                    (
+                                        201u16,
+                                        "application/json",
+                                        serde_json::to_vec(&payload).unwrap(),
+                                    )
+                                }
+                                ("POST", "/v1/rooms") => {
+                                    let g = st.lock().unwrap();
+                                    let auth_id = g.authority.peer_id();
+                                    let payload = serde_json::json!({
+                                        "network_id": hex::encode(g.network_id),
+                                        "room_name": "Race Room",
+                                        "room_code": "654321",
+                                        "snapshot": {
+                                            "network_id": hex::encode(g.network_id),
+                                            "authority_peer_id": hex::encode(auth_id.0),
+                                            "signed_snapshot_hex": hex::encode(&create_frame),
+                                        }
+                                    });
+                                    (
+                                        201u16,
+                                        "application/json",
+                                        serde_json::to_vec(&payload).unwrap(),
+                                    )
+                                }
+                                ("GET", p) if p.ends_with("/snapshots/latest.pb") => {
+                                    let bytes = st.lock().unwrap().poll_bytes.clone();
+                                    (200u16, "application/octet-stream", bytes)
+                                }
+                                ("PUT", p) if p.ends_with("/file-grants") => {
+                                    let (wait_entered, wait_release) = {
+                                        let mut g = st.lock().unwrap();
+                                        (g.put_entered.take(), g.put_release.take())
+                                    };
+                                    if let Some(en) = wait_entered {
+                                        en.notify_waiters();
+                                    }
+                                    if let Some(rel) = wait_release {
+                                        rel.notified().await;
+                                    }
+                                    let g = st.lock().unwrap();
+                                    let auth_id = g.authority.peer_id();
+                                    let payload = serde_json::json!({
+                                        "network_id": hex::encode(g.network_id),
+                                        "authority_peer_id": hex::encode(auth_id.0),
+                                        "signed_snapshot_hex": hex::encode(&g.put_bytes),
+                                    });
+                                    (
+                                        200u16,
+                                        "application/json",
+                                        serde_json::to_vec(&payload).unwrap(),
+                                    )
+                                }
+                                _ => (404u16, "application/json", b"{}".to_vec()),
+                            };
+                            let head = format!(
+                                "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                resp_body.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes()).await;
+                            let _ = stream.write_all(&resp_body).await;
+                            let _ = stream.flush().await;
+                            return;
+                        }
+                    }
+                    if total == buf.len() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let endpoint = ControlEndpoint::parse(&format!("http://{addr}")).unwrap();
+    let bridge = Arc::new(
+        ControlBridge::connect(&dir, endpoint, "race-node", Some(authority_id))
+            .await
+            .unwrap(),
+    );
+    let epoch = bridge.begin_room_op();
+    let joined = bridge.create_room(epoch, "Race Room").await.unwrap();
+    bridge.install_room(&joined).unwrap();
+    assert_eq!(
+        bridge
+            .active_room_mesh_context()
+            .unwrap()
+            .verifier
+            .read()
+            .unwrap()
+            .highest_version(),
+        1
+    );
+
+    // 1. Concurrent poll advances local verifier 1 -> 3 while PUT /file-grants is in flight
+    // returning valid authority-signed v2: must return Ok(()) without downgrading from v3.
+    let b_put = bridge.clone();
+    let put_task =
+        tokio::spawn(async move { b_put.set_file_grant(PeerId([0u8; 32]), true, 300).await });
+    tokio::time::timeout(std::time::Duration::from_secs(3), entered.notified())
+        .await
+        .expect("PUT /file-grants never started");
+    let poll_out = bridge.poll_latest_snapshot().await.unwrap();
+    assert!(
+        matches!(poll_out, PollOutcome::Updated { .. }),
+        "{poll_out:?}"
+    );
+    assert_eq!(
+        bridge
+            .active_room_mesh_context()
+            .unwrap()
+            .verifier
+            .read()
+            .unwrap()
+            .highest_version(),
+        3
+    );
+    release.notify_waiters();
+    assert_eq!(put_task.await.unwrap(), Ok(()));
+    assert_eq!(
+        bridge
+            .active_room_mesh_context()
+            .unwrap()
+            .verifier
+            .read()
+            .unwrap()
+            .highest_version(),
+        3
+    );
+
+    // 2. Replayed v3 (equal to before_version=3) must be rejected with Rollback.
+    stub.lock().unwrap().put_bytes = v3_bytes.clone();
+    assert_eq!(
+        bridge.set_file_grant(PeerId([0u8; 32]), true, 300).await,
+        Err(ErrorCode::Rollback)
+    );
+
+    // 3. Stale v2 (< before_version=3) must be rejected with Rollback.
+    stub.lock().unwrap().put_bytes = v2_bytes;
+    assert_eq!(
+        bridge.set_file_grant(PeerId([0u8; 32]), true, 300).await,
+        Err(ErrorCode::Rollback)
+    );
+
+    // 4. Forged signature must be rejected with Unauthenticated.
+    let mut forged = v3_bytes;
+    let last = forged.len() - 1;
+    forged[last] ^= 0xff;
+    stub.lock().unwrap().put_bytes = forged;
+    assert_eq!(
+        bridge.set_file_grant(PeerId([0u8; 32]), true, 300).await,
+        Err(ErrorCode::Unauthenticated)
+    );
+
+    stub_task.abort();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn two_daemons_survive_control_outage_and_transfer_within_valid_lease() {
+    use ara_client::{
+        daemon::{PeerMesh, run_control_sync_loop, run_mesh_accept_loop},
+        daemon_transfer::{DaemonTransferCoordinator, TRANSFER_EVENT_QUEUE_CAP},
+        ipc::grants::FileGrantPurpose,
+    };
+    use ara_proto::ipc::{AcceptFile, SendFile, TransferState};
+    use std::time::{Duration, Instant};
+
+    let dir_a = temp_state_dir("outage-a");
+    let dir_b = temp_state_dir("outage-b");
+    let files_a = temp_state_dir("outage-files-a");
+    let files_b = temp_state_dir("outage-files-b");
+    let authority = DeviceKey::from_seed(&[0x71; 32]);
+    let authority_id = authority.peer_id();
+    let net_id = [0xaa; 16];
+    let stub = Arc::new(Mutex::new(MeshStubState {
+        authority: Some(authority),
+        network_id: net_id,
+        room_code: "445566".to_owned(),
+        allow_revoked_poll: true,
+        allow_files: true,
+        ..Default::default()
+    }));
+    let (addr, stub_task) = spawn_mesh_stub(stub).await;
+    let endpoint = ControlEndpoint::parse(&format!("http://{addr}")).unwrap();
+
+    let bridge_a = Arc::new(
+        ControlBridge::connect(&dir_a, endpoint.clone(), "outage-a", Some(authority_id))
+            .await
+            .unwrap(),
+    );
+    let bridge_b = Arc::new(
+        ControlBridge::connect(&dir_b, endpoint, "outage-b", Some(authority_id))
+            .await
+            .unwrap(),
+    );
+    let peer_b = bridge_b.self_peer_id();
+    let peer_a = bridge_a.self_peer_id();
+
+    let (svc_a, principal_a) = open_daemon_service(&dir_a).unwrap();
+    let (svc_b, principal_b) = open_daemon_service(&dir_b).unwrap();
+    let mesh_a = PeerMesh::bind_for_control(&bridge_a).unwrap();
+    let mesh_b = PeerMesh::bind_for_control(&bridge_b).unwrap();
+
+    let (tx_a, rx_a) = tokio::sync::mpsc::channel(TRANSFER_EVENT_QUEUE_CAP);
+    let (tx_b, rx_b) = tokio::sync::mpsc::channel(TRANSFER_EVENT_QUEUE_CAP);
+    svc_a
+        .lock()
+        .await
+        .backend_mut()
+        .attach_transfer_events(tx_a);
+    svc_b
+        .lock()
+        .await
+        .backend_mut()
+        .attach_transfer_events(tx_b);
+
+    let coord_a = DaemonTransferCoordinator::new(
+        svc_a.clone(),
+        bridge_a.clone(),
+        mesh_a.clone(),
+        dir_a.join("transfers"),
+    );
+    let coord_b = DaemonTransferCoordinator::new(
+        svc_b.clone(),
+        bridge_b.clone(),
+        mesh_b.clone(),
+        dir_b.join("transfers"),
+    );
+    coord_a.attach_to_mesh();
+    coord_b.attach_to_mesh();
+
+    let sess_a = SessionId([0xc1; 16]);
+    let sess_b = SessionId([0xd2; 16]);
+    let (mut ipc_a, srv_a) = tokio::io::duplex(64 * 1024);
+    let (mut ipc_b, srv_b) = tokio::io::duplex(64 * 1024);
+    let (svc_a_ipc, bridge_a_ipc) = (svc_a.clone(), bridge_a.clone());
+    let (svc_b_ipc, bridge_b_ipc) = (svc_b.clone(), bridge_b.clone());
+    let tasks = vec![
+        tokio::spawn(run_mesh_accept_loop(mesh_a.clone(), bridge_a.clone())),
+        tokio::spawn(run_mesh_accept_loop(mesh_b.clone(), bridge_b.clone())),
+        tokio::spawn(run_control_sync_loop(
+            svc_a.clone(),
+            bridge_a.clone(),
+            mesh_a.clone(),
+        )),
+        tokio::spawn(run_control_sync_loop(
+            svc_b.clone(),
+            bridge_b.clone(),
+            mesh_b.clone(),
+        )),
+        tokio::spawn(coord_a.run_event_loop(rx_a)),
+        tokio::spawn(coord_b.run_event_loop(rx_b)),
+        tokio::spawn(async move {
+            let _ = serve_daemon_connection(srv_a, svc_a_ipc, principal_a, sess_a, 1, bridge_a_ipc)
+                .await;
+        }),
+        tokio::spawn(async move {
+            let _ = serve_daemon_connection(srv_b, svc_b_ipc, principal_b, sess_b, 1, bridge_b_ipc)
+                .await;
+        }),
+    ];
+
+    let req_ca = encode_c7_request(1, Command::CreateRoom("Outage Room".to_owned())).unwrap();
+    write_c7_frame(&mut ipc_a, &req_ca, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_response(&mut ipc_a).await.unwrap(),
+        (1, Body::RoomCode("445566".to_owned()))
+    );
+    let req_jb = encode_c7_request(1, Command::JoinRoom("445566".to_owned())).unwrap();
+    write_c7_frame(&mut ipc_b, &req_jb, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_response(&mut ipc_b).await.unwrap(),
+        (1, Body::Success(()))
+    );
+
+    let mesh_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let matched_path_id = loop {
+        let sa = svc_a.lock().await.backend_mut().snapshot();
+        let sb = svc_b.lock().await.backend_mut().snapshot();
+        if sa.peers.len() == 1
+            && sb.peers.len() == 1
+            && sa.peers[0].path == PathKind::Direct as i32
+            && sb.peers[0].path == PathKind::Direct as i32
+            && sa.peers[0].path_id > 0
+            && sa.peers[0].path_id == sb.peers[0].path_id
+        {
+            break sa.peers[0].path_id;
+        }
+        assert!(
+            tokio::time::Instant::now() < mesh_deadline,
+            "mesh did not converge before outage: A={sa:?} B={sb:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(mesh_a.session(&peer_b).is_some() && mesh_b.session(&peer_a).is_some());
+
+    // Kill the control plane while the signed snapshot lease (+300 s) remains valid.
+    stub_task.abort();
+    let _ = stub_task.await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+
+    // Both daemons must retain Direct telemetry and the exact same path_id across poll failure.
+    let sa_after = svc_a.lock().await.backend_mut().snapshot();
+    let sb_after = svc_b.lock().await.backend_mut().snapshot();
+    assert_eq!(sa_after.peers.len(), 1);
+    assert_eq!(sb_after.peers.len(), 1);
+    assert_eq!(sa_after.peers[0].path, PathKind::Direct as i32);
+    assert_eq!(sb_after.peers[0].path, PathKind::Direct as i32);
+    assert_eq!(sa_after.peers[0].path_id, matched_path_id);
+    assert_eq!(sb_after.peers[0].path_id, matched_path_id);
+
+    // Live 1 MiB C6 v2 file transfer must complete cleanly while control plane is down.
+    let payload: Vec<u8> = (0..(1024 * 1024))
+        .map(|i| ((i * 53) ^ (i >> 5)) as u8)
+        .collect();
+    let src = files_a.join("outage-1m.bin");
+    let dst = files_b.join("outage-recv-1m.bin");
+    fs::write(&src, &payload).unwrap();
+
+    let grant_send = svc_a
+        .lock()
+        .await
+        .grants_mut()
+        .issue(
+            principal_a,
+            sess_a,
+            FileGrantPurpose::SendSource,
+            src,
+            Duration::from_secs(30),
+            Instant::now(),
+        )
+        .unwrap();
+    let req_send = encode_c7_request(
+        2,
+        Command::SendFile(SendFile {
+            peer_id: Bytes::copy_from_slice(&peer_b.0),
+            source_grant: Bytes::copy_from_slice(&grant_send.token),
+        }),
+    )
+    .unwrap();
+    write_c7_frame(&mut ipc_a, &req_send, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (id_s, Body::TransferId(sender_tid)) = read_c7_response(&mut ipc_a).await.unwrap() else {
+        panic!("expected TransferId while control plane is down");
+    };
+    assert_eq!(id_s, 2);
+
+    let offer_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let recv_tid = loop {
+        let sb = svc_b.lock().await.backend_mut().snapshot();
+        if let Some(t) = sb.transfers.iter().find(|t| {
+            t.incoming
+                && t.display_name == "outage-1m.bin"
+                && t.state == TransferState::Offered as i32
+        }) {
+            break t.transfer_id;
+        }
+        assert!(tokio::time::Instant::now() < offer_deadline);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+
+    let grant_recv = svc_b
+        .lock()
+        .await
+        .grants_mut()
+        .issue(
+            principal_b,
+            sess_b,
+            FileGrantPurpose::ReceiveDestination,
+            dst.clone(),
+            Duration::from_secs(30),
+            Instant::now(),
+        )
+        .unwrap();
+    let req_acc = encode_c7_request(
+        2,
+        Command::AcceptFile(AcceptFile {
+            transfer_id: recv_tid,
+            destination_grant: Bytes::copy_from_slice(&grant_recv.token),
+        }),
+    )
+    .unwrap();
+    write_c7_frame(&mut ipc_b, &req_acc, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_response(&mut ipc_b).await.unwrap(),
+        (2, Body::Success(()))
+    );
+
+    let xfer_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let sa = svc_a.lock().await.backend_mut().snapshot();
+        let sb = svc_b.lock().await.backend_mut().snapshot();
+        let ta = sa
+            .transfers
+            .iter()
+            .find(|t| t.transfer_id == sender_tid)
+            .unwrap();
+        let tb = sb
+            .transfers
+            .iter()
+            .find(|t| t.transfer_id == recv_tid)
+            .unwrap();
+        if ta.state == TransferState::Complete as i32 && tb.state == TransferState::Complete as i32
+        {
+            assert_eq!(ta.persisted, payload.len() as u64);
+            assert_eq!(tb.persisted, payload.len() as u64);
+            break;
+        }
+        assert!(
+            ta.state != TransferState::Failed as i32 && tb.state != TransferState::Failed as i32,
+            "transfer failed during control outage: A={ta:?} B={tb:?}"
+        );
+        assert!(tokio::time::Instant::now() < xfer_deadline);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(fs::read(&dst).unwrap(), payload);
+
+    drop(ipc_a);
+    drop(ipc_b);
+    for t in tasks {
+        t.abort();
+    }
+    mesh_a.shutdown();
+    mesh_b.shutdown();
+    let _ = fs::remove_dir_all(dir_a);
+    let _ = fs::remove_dir_all(dir_b);
+    let _ = fs::remove_dir_all(files_a);
+    let _ = fs::remove_dir_all(files_b);
+}
