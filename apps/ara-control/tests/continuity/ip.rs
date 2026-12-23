@@ -8,14 +8,14 @@ const PREFIX: &str = "ARA_NATIVE_IP ";
 
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires disposable localhost PG and an x86_64 Linux build of this test under target/codex"]
+#[ignore = "requires disposable localhost PG and an x86_64 Linux build of this test under target/native-linux"]
 async fn native_ip_survives_local_control_process_outage() {
     timeout(Duration::from_secs(65), observe()).await.unwrap();
 }
 
 #[cfg(windows)]
 fn is_native_worker_path(path: &str) -> bool {
-    path.strip_prefix("target/codex/native-linux/")
+    path.strip_prefix("target/native-linux/")
         .and_then(|rest| {
             rest.strip_prefix("debug/")
                 .or_else(|| rest.strip_prefix("release/"))
@@ -34,16 +34,16 @@ fn is_native_worker_path(path: &str) -> bool {
 fn wsl_worker_path_accepts_only_cargo_test_artifact() {
     for mode in ["debug", "release"] {
         assert!(is_native_worker_path(&format!(
-            "target/codex/native-linux/{mode}/deps/prearranged_process-0123456789abcdef"
+            "target/native-linux/{mode}/deps/prearranged_process-0123456789abcdef"
         )));
     }
     for invalid in [
-        "target/codex/native-linux/debug/deps/other-0123456789abcdef",
-        "target/codex/native-linux/debug/deps/prearranged_process-0123456789abcdeX",
-        "target/codex/native-linux/debug/deps/prearranged_process-0123456789abcdef.exe",
-        "target/codex/native-linux/debug/../release/deps/prearranged_process-0123456789abcdef",
-        "target/codex/native-linux/debug/deps/prearranged_process-0123456789abcdef/other",
-        "/tmp/target/codex/native-linux/debug/deps/prearranged_process-0123456789abcdef",
+        "target/native-linux/debug/deps/other-0123456789abcdef",
+        "target/native-linux/debug/deps/prearranged_process-0123456789abcdeX",
+        "target/native-linux/debug/deps/prearranged_process-0123456789abcdef.exe",
+        "target/native-linux/debug/../release/deps/prearranged_process-0123456789abcdef",
+        "target/native-linux/debug/deps/prearranged_process-0123456789abcdef/other",
+        "/tmp/target/native-linux/debug/deps/prearranged_process-0123456789abcdef",
     ] {
         assert!(!is_native_worker_path(invalid), "{invalid}");
     }

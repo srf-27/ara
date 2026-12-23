@@ -1,7 +1,7 @@
 # PowerShell 7.4+, Windows. Run from the worktree to measure the release test.
 param([ValidateRange(10,1800)][int]$Seconds = 1800)
 $ErrorActionPreference = 'Stop'
-$env:CARGO_TARGET_DIR = 'target/codex'
+$env:CARGO_TARGET_DIR = 'target'
 $raw = New-Item -ItemType Directory -Path docs/benchmarks/raw -Force
 $prefix = Join-Path $raw.FullName "s22-proxy-$Seconds-$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff'))"
 cargo +1.95.0 test --locked --release -p ara-proxy --test s2_2 --no-run --message-format=json > "$prefix.build.log" 2> "$prefix.build.err"
