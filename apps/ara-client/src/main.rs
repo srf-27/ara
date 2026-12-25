@@ -3,6 +3,8 @@ use ipnet::Ipv4Net;
 use std::{io, net::SocketAddr, num::NonZeroU32, path::PathBuf, process::ExitCode};
 
 #[cfg(any(target_os = "linux", windows))]
+mod bench_cli;
+#[cfg(any(target_os = "linux", windows))]
 mod file_cli;
 #[cfg(target_os = "linux")]
 mod snapshot_service;
@@ -18,19 +20,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Read one C7 snapshot from an already running trusted daemon.
+    /// Read one C7 snapshot from the shared local daemon (or an explicitly pinned PID).
     #[cfg(target_os = "linux")]
     Snapshot {
         #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
-        daemon_pid: i32,
+        daemon_pid: Option<i32>,
         #[arg(long)]
         socket_path: Option<PathBuf>,
     },
-    /// Read one C7 snapshot from an already running trusted Windows daemon.
+    /// Read one C7 snapshot from the shared local Windows daemon (or an explicitly pinned PID).
     #[cfg(windows)]
     Snapshot {
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-        daemon_pid: u32,
+        daemon_pid: Option<u32>,
         #[arg(long)]
         pipe_name: Option<String>,
     },
@@ -69,12 +71,6 @@ enum Command {
     /// Send a file to a peer through the running local daemon.
     #[cfg(any(target_os = "linux", windows))]
     Send(SendArgs),
-    /// Create, list, revoke, or inspect Tailscale-style passkeys (`arakey1_...` / `.arakey`).
-    #[cfg(any(target_os = "linux", windows))]
-    Passkey {
-        #[command(subcommand)]
-        command: PasskeyCommand,
-    },
     /// Headless C6 v2 multi-stream persistent file transfer over authenticated QUIC.
     #[cfg(any(target_os = "linux", windows))]
     File {
@@ -87,6 +83,9 @@ enum Command {
         #[command(subcommand)]
         command: UpdateCommand,
     },
+    /// Run headless live performance benchmarks over `PeerMesh` (`mem-stream`, `bidir`, `s6-loaded`, `rtt`, `failover`).
+    #[cfg(any(target_os = "linux", windows))]
+    Bench(bench_cli::BenchArgs),
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -94,13 +93,13 @@ enum Command {
 struct DaemonAttachArgs {
     #[cfg(target_os = "linux")]
     #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
-    daemon_pid: i32,
+    daemon_pid: Option<i32>,
     #[cfg(target_os = "linux")]
     #[arg(long)]
     socket_path: Option<PathBuf>,
     #[cfg(windows)]
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-    daemon_pid: u32,
+    daemon_pid: Option<u32>,
     #[cfg(windows)]
     #[arg(long)]
     pipe_name: Option<String>,
@@ -115,6 +114,9 @@ struct UpArgs {
     /// Path to a `.arakey` file or text file containing `arakey1_...`.
     #[arg(long)]
     auth_key_file: Option<PathBuf>,
+    /// Read passkey (`arakey1_...` or `.arakey` JSON) from stdin without touching argv/env.
+    #[arg(long)]
+    auth_key_stdin: bool,
     /// Delete `--auth-key-file` immediately after reading.
     #[arg(long)]
     delete_auth_key_file: bool,
@@ -138,6 +140,8 @@ struct UpArgs {
     public_addr: Option<SocketAddr>,
     #[arg(long)]
     enable_tun: bool,
+    #[arg(long)]
+    force_relay: bool,
     #[cfg(target_os = "linux")]
     #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
     daemon_pid: Option<i32>,
@@ -199,44 +203,6 @@ struct SendArgs {
 
 #[cfg(any(target_os = "linux", windows))]
 #[derive(Subcommand)]
-enum PasskeyCommand {
-    /// Create a room passkey on the active room (owner-only).
-    Create {
-        #[command(flatten)]
-        attach: DaemonAttachArgs,
-        #[arg(long, default_value = "")]
-        label: String,
-        #[arg(long, conflicts_with = "permanent")]
-        ttl_secs: Option<u64>,
-        #[arg(long)]
-        permanent: bool,
-        #[arg(long, conflicts_with_all = ["once", "unlimited"])]
-        max_uses: Option<u32>,
-        #[arg(long, conflicts_with = "unlimited")]
-        once: bool,
-        #[arg(long)]
-        unlimited: bool,
-        /// Write the `.arakey` JSON document to a file instead of printing only the token.
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
-    /// List passkeys for the active room (owner-only).
-    List {
-        #[command(flatten)]
-        attach: DaemonAttachArgs,
-    },
-    /// Revoke a room passkey by 16-hex key_id (owner-only).
-    Revoke {
-        key_id: String,
-        #[command(flatten)]
-        attach: DaemonAttachArgs,
-    },
-    /// Offline inspection of an `arakey1_...` token or `.arakey` file (never prints secret).
-    Inspect { input: String },
-}
-
-#[cfg(any(target_os = "linux", windows))]
-#[derive(Subcommand)]
 enum UpdateCommand {
     Check {
         #[arg(long)]
@@ -283,6 +249,8 @@ struct DaemonArgs {
     public_addr: Option<SocketAddr>,
     #[arg(long)]
     enable_tun: bool,
+    #[arg(long)]
+    force_relay: bool,
     #[arg(long)]
     auto_update: bool,
     #[arg(long, default_value_t = 3600)]
@@ -370,19 +338,19 @@ fn parse_authority_arg(raw: Option<&str>) -> io::Result<Option<ara_proto::PeerId
 }
 
 #[cfg(target_os = "linux")]
-fn snapshot(daemon_pid: i32, socket_path: Option<PathBuf>) -> io::Result<()> {
+fn snapshot(daemon_pid: Option<i32>, socket_path: Option<PathBuf>) -> io::Result<()> {
     snapshot_with_pid(daemon_pid, socket_path)
 }
 
 #[cfg(windows)]
-fn snapshot(daemon_pid: u32, pipe_name: Option<String>) -> io::Result<()> {
+fn snapshot(daemon_pid: Option<u32>, pipe_name: Option<String>) -> io::Result<()> {
     snapshot_with_pid(daemon_pid, pipe_name)
 }
 
 #[cfg(any(target_os = "linux", windows))]
 fn snapshot_with_pid(
-    #[cfg(target_os = "linux")] daemon_pid: i32,
-    #[cfg(windows)] daemon_pid: u32,
+    #[cfg(target_os = "linux")] daemon_pid: Option<i32>,
+    #[cfg(windows)] daemon_pid: Option<u32>,
     #[cfg(target_os = "linux")] socket_path: Option<PathBuf>,
     #[cfg(windows)] pipe_name: Option<String>,
 ) -> io::Result<()> {
@@ -393,24 +361,54 @@ fn snapshot_with_pid(
         .build()?;
     #[cfg(target_os = "linux")]
     let report = runtime.block_on(async {
-        match socket_path {
-            Some(p) => {
-                ara_client::ipc::SnapshotClient::pin_on_socket(daemon_pid, p)?
+        match (daemon_pid, socket_path) {
+            (Some(pid), Some(p)) => {
+                ara_client::ipc::SnapshotClient::pin_on_socket(pid, p)?
                     .snapshot()
                     .await
             }
-            None => ara_client::ipc::get_snapshot(daemon_pid).await,
+            (Some(pid), None) => ara_client::ipc::get_snapshot(pid).await,
+            (None, p) => {
+                let mut stream = ara_client::ipc::connect_default_daemon_stream(p.as_deref())
+                    .await?
+                    .2;
+                match c7_v1_call(
+                    &mut stream,
+                    fresh_cli_req_id()?,
+                    ara_proto::ipc::Command::GetSnapshot(()),
+                )
+                .await?
+                {
+                    ara_proto::ipc::Body::Snapshot(s) => Ok(s),
+                    other => Err(io::Error::other(format!("unexpected snapshot: {other:?}"))),
+                }
+            }
         }
     })?;
     #[cfg(windows)]
     let report = runtime.block_on(async {
-        match pipe_name {
-            Some(name) => {
-                ara_client::ipc::SnapshotClient::pin_on_pipe(daemon_pid, name)?
+        match (daemon_pid, pipe_name) {
+            (Some(pid), Some(name)) => {
+                ara_client::ipc::SnapshotClient::pin_on_pipe(pid, name)?
                     .snapshot()
                     .await
             }
-            None => ara_client::ipc::get_snapshot(daemon_pid).await,
+            (Some(pid), None) => ara_client::ipc::get_snapshot(pid).await,
+            (None, name) => {
+                let mut stream = ara_client::ipc::connect_default_daemon_stream(name.as_deref())
+                    .await?
+                    .2;
+                match c7_v1_call(
+                    &mut stream,
+                    fresh_cli_req_id()?,
+                    ara_proto::ipc::Command::GetSnapshot(()),
+                )
+                .await?
+                {
+                    ara_proto::ipc::Body::Snapshot(s) => Ok(s),
+                    other => Err(io::Error::other(format!("unexpected snapshot: {other:?}"))),
+                }
+            }
         }
     })?;
     writeln!(
@@ -429,13 +427,31 @@ async fn connect_attach(
     attach: &DaemonAttachArgs,
 ) -> io::Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + use<>> {
     #[cfg(target_os = "linux")]
-    let (_d, stream) =
-        ara_client::ipc::connect_daemon_stream(attach.socket_path.as_deref(), attach.daemon_pid)
-            .await?;
+    let stream = match attach.daemon_pid {
+        Some(pid) => {
+            ara_client::ipc::connect_daemon_stream(attach.socket_path.as_deref(), pid)
+                .await?
+                .1
+        }
+        None => {
+            ara_client::ipc::connect_default_daemon_stream(attach.socket_path.as_deref())
+                .await?
+                .2
+        }
+    };
     #[cfg(windows)]
-    let (_d, stream) =
-        ara_client::ipc::connect_daemon_stream(attach.pipe_name.as_deref(), attach.daemon_pid)
-            .await?;
+    let stream = match attach.daemon_pid {
+        Some(pid) => {
+            ara_client::ipc::connect_daemon_stream(attach.pipe_name.as_deref(), pid)
+                .await?
+                .1
+        }
+        None => {
+            ara_client::ipc::connect_default_daemon_stream(attach.pipe_name.as_deref())
+                .await?
+                .2
+        }
+    };
     Ok(stream)
 }
 
@@ -509,6 +525,13 @@ fn resolve_peer_id(
 #[cfg(any(target_os = "linux", windows))]
 fn read_text_bounded(path: &std::path::Path, max: usize) -> io::Result<String> {
     use std::io::Read;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "path must be a regular non-symlink file",
+        ));
+    }
     let mut s = String::new();
     std::fs::File::open(path)?
         .take((max + 1) as u64)
@@ -528,7 +551,9 @@ fn run_up(args: UpArgs) -> io::Result<()> {
         .enable_io()
         .enable_time()
         .build()?;
+    let argv_auth_key = args.auth_key.is_some();
     let raw_key = match (
+        args.auth_key_stdin,
         args.auth_key.or_else(|| {
             std::env::var("ARA_AUTH_KEY")
                 .ok()
@@ -536,28 +561,55 @@ fn run_up(args: UpArgs) -> io::Result<()> {
         }),
         &args.auth_key_file,
     ) {
-        (Some(k), _) => Some(k.clone()),
-        (None, Some(p)) => {
+        (true, _, _) => {
+            use std::io::Read;
+            let max = ara_proto::passkey::MAX_PASSKEY_INPUT_BYTES;
+            let mut s = String::new();
+            io::stdin()
+                .lock()
+                .take((max + 1) as u64)
+                .read_to_string(&mut s)?;
+            if s.len() > max {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "stdin auth key exceeds 16 KiB",
+                ));
+            }
+            Some(s)
+        }
+        (false, Some(k), _) => {
+            if argv_auth_key {
+                eprintln!(
+                    "warning: --auth-key exposes the passkey in process arguments; prefer --auth-key-file or --auth-key-stdin"
+                );
+            }
+            Some(k.clone())
+        }
+        (false, None, Some(p)) => {
             let text = read_text_bounded(p, ara_proto::passkey::MAX_PASSKEY_INPUT_BYTES)?;
             if args.delete_auth_key_file {
                 let _ = std::fs::remove_file(p);
             }
             Some(text)
         }
-        (None, None) => None,
+        (false, None, None) => None,
     };
-    if let Some(pid) = args.daemon_pid {
+    let try_shared_attach = args.daemon_pid.is_none()
+        && args.control_url.is_none()
+        && args.state_dir.is_none()
+        && (args.room_code.is_some() || args.create_room.is_some());
+    if args.daemon_pid.is_some() || try_shared_attach {
         let attach = DaemonAttachArgs {
-            daemon_pid: pid,
+            daemon_pid: args.daemon_pid,
             #[cfg(target_os = "linux")]
-            socket_path: args.socket_path,
+            socket_path: args.socket_path.clone(),
             #[cfg(windows)]
-            pipe_name: args.pipe_name,
+            pipe_name: args.pipe_name.clone(),
         };
-        return runtime.block_on(async move {
+        let attach_res = runtime.block_on(async {
             let mut stream = connect_attach(&attach).await?;
-            let mut req_id = 1u64;
-            if let Some(key) = raw_key {
+            let mut req_id = fresh_cli_req_id()?;
+            if let Some(key) = raw_key.clone() {
                 let body = c7_v2_call(
                     &mut stream,
                     req_id,
@@ -569,7 +621,7 @@ fn run_up(args: UpArgs) -> io::Result<()> {
                     return Err(io::Error::other(format!("RedeemPasskey failed: {code}")));
                 }
             }
-            if let Some(name) = args.create_room {
+            if let Some(name) = args.create_room.clone() {
                 let body = c7_v1_call(
                     &mut stream,
                     req_id,
@@ -583,7 +635,7 @@ fn run_up(args: UpArgs) -> io::Result<()> {
                     }
                     _ => {}
                 }
-            } else if let Some(code) = args.room_code {
+            } else if let Some(code) = args.room_code.clone() {
                 let body = c7_v1_call(&mut stream, req_id, ara_proto::ipc::Command::JoinRoom(code))
                     .await?;
                 if let ara_proto::ipc::Body::Error(code) = body {
@@ -593,23 +645,50 @@ fn run_up(args: UpArgs) -> io::Result<()> {
             println!("connected");
             Ok(())
         });
+        match attach_res {
+            Ok(()) => return Ok(()),
+            Err(e) if try_shared_attach && e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
-    let state_dir = args
-        .state_dir
-        .unwrap_or_else(|| std::env::temp_dir().join("ara-client-state"));
+    let state_dir = args.state_dir.unwrap_or_else(|| {
+        #[cfg(windows)]
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local).join("Ara").join("state");
+        }
+        #[cfg(unix)]
+        {
+            if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+                return PathBuf::from(xdg).join("ara");
+            }
+            if let Some(home) = std::env::var_os("HOME") {
+                return PathBuf::from(home).join(".local").join("state").join("ara");
+            }
+        }
+        std::env::temp_dir().join("ara-client-state")
+    });
     let mut temp_key_path = None;
     let auth_key_file = if let Some(key) = raw_key {
-        let dir = &state_dir;
-        std::fs::create_dir_all(dir)?;
-        let p = dir.join("cli-auth-key.tmp");
-        std::fs::write(&p, key.as_bytes())?;
+        ara_client::ipc::ensure_private_dir(&state_dir)
+            .map_err(|e| io::Error::other(format!("failed to prepare private state dir: {e:?}")))?;
+        let p = state_dir.join("cli-auth-key.tmp");
+        ara_client::ipc::atomic_write_verified(&state_dir, "cli-auth-key.tmp", key.as_bytes())
+            .map_err(|e| io::Error::other(format!("failed to stage private auth key: {e:?}")))?;
         temp_key_path = Some(p.clone());
         Some(p)
     } else {
         None
     };
-    let authority_peer_id = parse_authority_arg(args.authority_peer_id.as_deref())?;
-    ara_client::daemon::run(ara_client::daemon::DaemonConfig {
+    let authority_peer_id = match parse_authority_arg(args.authority_peer_id.as_deref()) {
+        Ok(id) => id,
+        Err(err) => {
+            if let Some(p) = &temp_key_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(err);
+        }
+    };
+    let run_res = ara_client::daemon::run(ara_client::daemon::DaemonConfig {
         state_dir,
         #[cfg(target_os = "linux")]
         ipc_endpoint: args.socket_path.map_or(
@@ -633,9 +712,23 @@ fn run_up(args: UpArgs) -> io::Result<()> {
         relay_addr: args.relay_addr,
         public_addr: args.public_addr,
         enable_tun: args.enable_tun,
+        force_relay: args.force_relay,
         auto_update: false,
         update_check_interval_secs: 0,
-    })
+    });
+    if let Some(p) = &temp_key_path {
+        let _ = std::fs::remove_file(p);
+    }
+    run_res
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn fresh_cli_req_id() -> io::Result<u64> {
+    let mut b = [0u8; 8];
+    ara_identity::fill_secure_random(&mut b)
+        .map_err(|_| io::Error::other("OS secure random failed"))?;
+    // Reserve low byte for sequential calls within one CLI invocation without colliding across processes.
+    Ok((u64::from_be_bytes(b) & 0x7fff_ffff_ffff_ff00).max(0x1000))
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -646,14 +739,15 @@ fn run_status(attach: DaemonAttachArgs) -> io::Result<()> {
         .build()?;
     runtime.block_on(async move {
         let mut stream = connect_attach(&attach).await?;
-        let snap = match c7_v1_call(&mut stream, 1, ara_proto::ipc::Command::GetSnapshot(())).await?
+        let base = fresh_cli_req_id()?;
+        let snap = match c7_v1_call(&mut stream, base, ara_proto::ipc::Command::GetSnapshot(())).await?
         {
             ara_proto::ipc::Body::Snapshot(s) => s,
             other => return Err(io::Error::other(format!("unexpected snapshot: {other:?}"))),
         };
         let ident = match c7_v2_call(
             &mut stream,
-            2,
+            base + 1,
             ara_proto::ipc::v2::CommandV2::GetIdentityInfo(()),
         )
         .await?
@@ -663,7 +757,7 @@ fn run_status(attach: DaemonAttachArgs) -> io::Result<()> {
         };
         let net = match c7_v2_call(
             &mut stream,
-            3,
+            base + 2,
             ara_proto::ipc::v2::CommandV2::GetNetStatus(()),
         )
         .await?
@@ -714,14 +808,15 @@ fn run_ping(args: PingArgs) -> io::Result<()> {
         .build()?;
     runtime.block_on(async move {
         let mut stream = connect_attach(&args.attach).await?;
+        let base = fresh_cli_req_id()?;
         let snap =
-            match c7_v1_call(&mut stream, 1, ara_proto::ipc::Command::GetSnapshot(())).await? {
+            match c7_v1_call(&mut stream, base, ara_proto::ipc::Command::GetSnapshot(())).await? {
                 ara_proto::ipc::Body::Snapshot(s) => s,
                 other => return Err(io::Error::other(format!("unexpected snapshot: {other:?}"))),
             };
         let ident = match c7_v2_call(
             &mut stream,
-            2,
+            base + 1,
             ara_proto::ipc::v2::CommandV2::GetIdentityInfo(()),
         )
         .await?
@@ -733,7 +828,7 @@ fn run_ping(args: PingArgs) -> io::Result<()> {
         for seq in 1..=args.count {
             let body = c7_v2_call(
                 &mut stream,
-                2 + u64::from(seq),
+                base + 1 + u64::from(seq),
                 ara_proto::ipc::v2::CommandV2::PingPeer(bytes::Bytes::copy_from_slice(&target)),
             )
             .await?;
@@ -816,31 +911,34 @@ fn run_netcheck(args: NetcheckArgs) -> io::Result<()> {
                 report["relay_reflexive"] = serde_json::json!(format!("{ip}:{port}"));
             }
         }
-        if let Some(pid) = args.daemon_pid {
-            let attach = DaemonAttachArgs {
-                daemon_pid: pid,
-                #[cfg(target_os = "linux")]
-                socket_path: args.socket_path,
-                #[cfg(windows)]
-                pipe_name: args.pipe_name,
-            };
-            let mut stream = connect_attach(&attach).await?;
-            if let ara_proto::ipc::v2::BodyV2::NetStatus(n) = c7_v2_call(
-                &mut stream,
-                1,
-                ara_proto::ipc::v2::CommandV2::GetNetStatus(()),
-            )
-            .await?
-            {
-                report["daemon"] = serde_json::json!({
-                    "tun_active": n.tun_active,
-                    "tun_status": n.tun_status,
-                    "relay_connected": n.relay_connected,
-                    "relay_addr": n.relay_addr,
-                    "public_addr": n.public_addr,
-                    "local_addrs": n.local_addrs,
-                });
+        let attach = DaemonAttachArgs {
+            daemon_pid: args.daemon_pid,
+            #[cfg(target_os = "linux")]
+            socket_path: args.socket_path,
+            #[cfg(windows)]
+            pipe_name: args.pipe_name,
+        };
+        match connect_attach(&attach).await {
+            Ok(mut stream) => {
+                if let ara_proto::ipc::v2::BodyV2::NetStatus(n) = c7_v2_call(
+                    &mut stream,
+                    fresh_cli_req_id()?,
+                    ara_proto::ipc::v2::CommandV2::GetNetStatus(()),
+                )
+                .await?
+                {
+                    report["daemon"] = serde_json::json!({
+                        "tun_active": n.tun_active,
+                        "tun_status": n.tun_status,
+                        "relay_connected": n.relay_connected,
+                        "relay_addr": n.relay_addr,
+                        "public_addr": n.public_addr,
+                        "local_addrs": n.local_addrs,
+                    });
+                }
             }
+            Err(e) if args.daemon_pid.is_none() && e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         println!("{}", serde_json::to_string_pretty(&report)?);
         Ok(())
@@ -856,14 +954,15 @@ fn run_send(args: SendArgs) -> io::Result<()> {
     let abs = std::fs::canonicalize(&args.file)?;
     runtime.block_on(async move {
         let mut stream = connect_attach(&args.attach).await?;
+        let base = fresh_cli_req_id()?;
         let snap =
-            match c7_v1_call(&mut stream, 1, ara_proto::ipc::Command::GetSnapshot(())).await? {
+            match c7_v1_call(&mut stream, base, ara_proto::ipc::Command::GetSnapshot(())).await? {
                 ara_proto::ipc::Body::Snapshot(s) => s,
                 other => return Err(io::Error::other(format!("unexpected snapshot: {other:?}"))),
             };
         let ident = match c7_v2_call(
             &mut stream,
-            2,
+            base + 1,
             ara_proto::ipc::v2::CommandV2::GetIdentityInfo(()),
         )
         .await?
@@ -874,7 +973,7 @@ fn run_send(args: SendArgs) -> io::Result<()> {
         let target = resolve_peer_id(&args.peer, &snap, &ident)?;
         let token = match c7_v2_call(
             &mut stream,
-            3,
+            base + 2,
             ara_proto::ipc::v2::CommandV2::IssueFileGrant(ara_proto::ipc::v2::IssueFileGrant {
                 purpose: ara_proto::ipc::v2::GrantPurpose::SendSource as i32,
                 path: abs.to_string_lossy().into_owned(),
@@ -891,7 +990,7 @@ fn run_send(args: SendArgs) -> io::Result<()> {
         };
         match c7_v1_call(
             &mut stream,
-            4,
+            base + 3,
             ara_proto::ipc::Command::SendFile(ara_proto::ipc::SendFile {
                 peer_id: bytes::Bytes::copy_from_slice(&target),
                 source_grant: token,
@@ -906,141 +1005,6 @@ fn run_send(args: SendArgs) -> io::Result<()> {
             other => Err(io::Error::other(format!("SendFile failed: {other:?}"))),
         }
     })
-}
-
-#[cfg(any(target_os = "linux", windows))]
-fn run_passkey(command: PasskeyCommand) -> io::Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()?;
-    match command {
-        PasskeyCommand::Inspect { input } => {
-            let p = PathBuf::from(&input);
-            let raw = if p.is_file() {
-                read_text_bounded(&p, ara_proto::passkey::MAX_PASSKEY_INPUT_BYTES)?
-            } else {
-                input
-            };
-            let tok = ara_proto::passkey::parse_passkey_input(&raw)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "kind": format!("{:?}", tok.kind),
-                    "key_id": tok.key_id_hex(),
-                    "control_url": tok.control_url,
-                    "authority_peer_id": hex::encode(tok.authority_peer_id.0),
-                    "label": tok.label,
-                    "expires_at_unix_secs": tok.expires_at_unix_secs,
-                    "max_uses": tok.max_uses,
-                }))?
-            );
-            Ok(())
-        }
-        PasskeyCommand::Create {
-            attach,
-            label,
-            ttl_secs,
-            permanent,
-            max_uses,
-            once,
-            unlimited,
-            out,
-        } => {
-            let eff_ttl = if permanent { None } else { ttl_secs };
-            let eff_uses = if once {
-                Some(1)
-            } else if unlimited {
-                None
-            } else {
-                max_uses
-            };
-            runtime.block_on(async move {
-                let mut stream = connect_attach(&attach).await?;
-                match c7_v2_call(
-                    &mut stream,
-                    1,
-                    ara_proto::ipc::v2::CommandV2::CreateRoomPasskey(
-                        ara_proto::ipc::v2::CreatePasskeyReq {
-                            label,
-                            ttl_secs: eff_ttl.unwrap_or(0),
-                            max_uses: eff_uses.unwrap_or(0),
-                        },
-                    ),
-                )
-                .await?
-                {
-                    ara_proto::ipc::v2::BodyV2::CreatedPasskey(info) => {
-                        if let Some(path) = out {
-                            std::fs::write(&path, info.file_document.as_bytes())?;
-                            println!("key_id={} written={}", info.key_id_hex, path.display());
-                        } else {
-                            println!("{}", info.token);
-                        }
-                        Ok(())
-                    }
-                    ara_proto::ipc::v2::BodyV2::Error(code) => Err(io::Error::other(format!(
-                        "CreateRoomPasskey failed: {code}"
-                    ))),
-                    other => Err(io::Error::other(format!("unexpected reply: {other:?}"))),
-                }
-            })
-        }
-        PasskeyCommand::List { attach } => runtime.block_on(async move {
-            let mut stream = connect_attach(&attach).await?;
-            match c7_v2_call(
-                &mut stream,
-                1,
-                ara_proto::ipc::v2::CommandV2::ListRoomPasskeys(()),
-            )
-            .await?
-            {
-                ara_proto::ipc::v2::BodyV2::PasskeyList(list) => {
-                    let rows: Vec<_> = list
-                        .items
-                        .into_iter()
-                        .map(|p| {
-                            serde_json::json!({
-                                "key_id": p.key_id_hex,
-                                "kind": p.kind,
-                                "label": p.label,
-                                "use_count": p.use_count,
-                                "max_uses": p.max_uses,
-                                "expires_at_unix_secs": p.expires_at_unix_secs,
-                                "revoked": p.revoked,
-                            })
-                        })
-                        .collect();
-                    println!("{}", serde_json::to_string_pretty(&rows)?);
-                    Ok(())
-                }
-                ara_proto::ipc::v2::BodyV2::Error(code) => {
-                    Err(io::Error::other(format!("ListRoomPasskeys failed: {code}")))
-                }
-                other => Err(io::Error::other(format!("unexpected reply: {other:?}"))),
-            }
-        }),
-        PasskeyCommand::Revoke { key_id, attach } => runtime.block_on(async move {
-            let mut stream = connect_attach(&attach).await?;
-            match c7_v2_call(
-                &mut stream,
-                1,
-                ara_proto::ipc::v2::CommandV2::RevokeRoomPasskey(key_id),
-            )
-            .await?
-            {
-                ara_proto::ipc::v2::BodyV2::Success(()) => {
-                    println!("revoked");
-                    Ok(())
-                }
-                ara_proto::ipc::v2::BodyV2::Error(code) => Err(io::Error::other(format!(
-                    "RevokeRoomPasskey failed: {code}"
-                ))),
-                other => Err(io::Error::other(format!("unexpected reply: {other:?}"))),
-            }
-        }),
-    }
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -1201,6 +1165,7 @@ fn main() -> ExitCode {
                     relay_addr: args.relay_addr,
                     public_addr: args.public_addr,
                     enable_tun: args.enable_tun,
+                    force_relay: args.force_relay,
                     auto_update: args.auto_update,
                     update_check_interval_secs: args.update_check_interval_secs,
                 })
@@ -1217,11 +1182,11 @@ fn main() -> ExitCode {
         #[cfg(any(target_os = "linux", windows))]
         Command::Send(args) => run_send(args),
         #[cfg(any(target_os = "linux", windows))]
-        Command::Passkey { command } => run_passkey(command),
-        #[cfg(any(target_os = "linux", windows))]
         Command::File { command } => file_cli::run(*command),
         #[cfg(any(target_os = "linux", windows))]
         Command::Update { command } => run_update(command),
+        #[cfg(any(target_os = "linux", windows))]
+        Command::Bench(args) => bench_cli::run(args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -37,7 +37,7 @@ async fn stage() -> (Temp, fs::File) {
 
 fn offer(data: &[u8]) -> Offer {
     Offer {
-        display_name: "../display-only".into(),
+        display_name: "display-only".into(),
         size: data.len() as u64,
         sha256: Bytes::copy_from_slice(&Sha256::digest(data)),
     }

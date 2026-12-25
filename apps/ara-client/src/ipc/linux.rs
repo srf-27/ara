@@ -256,6 +256,31 @@ fn default_socket_path(uid: u32) -> PathBuf {
         .join("control.sock")
 }
 
+/// Prefer `/run/ara/<uid>/control.sock` when that 0700 runtime dir exists (preserves
+/// isolated namespace tests), else fall back to the per-user private state directory.
+pub fn default_shared_socket_path() -> io::Result<PathBuf> {
+    let uid = caller_uid()?;
+    let run_user = Path::new("/run").join("ara").join(uid.to_string());
+    if run_user.symlink_metadata().is_ok() {
+        directory_sync(Path::new("/run"), 0, false)?;
+        directory_sync(Path::new("/run/ara"), 0, false)?;
+        directory_sync(&run_user, uid, true)?;
+        return Ok(run_user.join("control.sock"));
+    }
+    let state_dir = if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty())
+    {
+        PathBuf::from(xdg).join("ara")
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(home).join(".local").join("state").join("ara")
+    } else {
+        return Err(deny("cannot determine per-user Ara socket directory"));
+    };
+    super::service::ensure_private_dir(&state_dir)
+        .map_err(|_| deny("failed to prepare per-user Ara socket directory"))?;
+    directory_sync(&state_dir, uid, true)?;
+    Ok(state_dir.join("control.sock"))
+}
+
 async fn validate_socket_parents(path: &Path, uid: u32) -> io::Result<()> {
     if path == default_socket_path(uid) {
         directory(Path::new("/run"), 0, false).await?;
@@ -277,9 +302,10 @@ pub async fn connect_daemon_stream(
     let uid = caller_uid()?;
     let daemon = open_pidfd(expected_pid)?;
     require_live(&daemon)?;
-    let path = socket_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| default_socket_path(uid));
+    let path = match socket_path {
+        Some(p) => p.to_path_buf(),
+        None => default_shared_socket_path()?,
+    };
     validate_socket_parents(&path, uid).await?;
     let inode = socket_identity(&path, uid).await?;
     let stream = UnixStream::connect(&path).await?;
@@ -294,6 +320,30 @@ pub async fn connect_daemon_stream(
     }
     require_live(&daemon)?;
     Ok((daemon, stream))
+}
+
+/// Discover and connect to the shared per-user Linux daemon without requiring a pre-known PID.
+pub async fn connect_default_daemon_stream(
+    socket_path: Option<&Path>,
+) -> io::Result<(u32, OwnedFd, UnixStream)> {
+    let uid = caller_uid()?;
+    let path = match socket_path {
+        Some(p) => p.to_path_buf(),
+        None => default_shared_socket_path()?,
+    };
+    validate_socket_parents(&path, uid).await?;
+    let inode = socket_identity(&path, uid).await?;
+    let stream = UnixStream::connect(&path).await?;
+    let peer = stream.peer_cred()?;
+    let Some(server_pid) = peer.pid().filter(|&p| p > 0) else {
+        return Err(deny("Ara control socket missing peer PID"));
+    };
+    if peer.uid() != uid || socket_identity(&path, uid).await? != inode {
+        return Err(deny("Ara control socket peer UID or inode mismatch"));
+    }
+    let daemon = open_pidfd(server_pid)?;
+    require_live(&daemon)?;
+    Ok((server_pid as u32, daemon, stream))
 }
 
 struct UnixSocketLease {
@@ -333,7 +383,10 @@ impl FullUnixServer {
             }
             None => None,
         };
-        let path = socket_path.unwrap_or_else(|| default_socket_path(uid));
+        let path = match socket_path {
+            Some(p) => p,
+            None => default_shared_socket_path()?,
+        };
         if path == default_socket_path(uid) {
             directory_sync(Path::new("/run"), 0, false)?;
             directory_sync(Path::new("/run/ara"), 0, false)?;
@@ -343,6 +396,14 @@ impl FullUnixServer {
                 .parent()
                 .ok_or_else(|| deny("control socket path missing parent directory"))?;
             directory_sync(parent, uid, true)?;
+        }
+        // Remove stale socket file only if it is an unconnected socket owned by `uid`.
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.file_type().is_socket()
+            && meta.uid() == uid
+            && std::os::unix::net::UnixStream::connect(&path).is_err()
+        {
+            let _ = std::fs::remove_file(&path);
         }
         // Parent directory is already verified 0700 and owned by `uid`; set socket mode
         // directly without mutating the process-wide umask (which breaks concurrent mkdirs).

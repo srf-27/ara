@@ -30,7 +30,7 @@ impl Default for BudgetConfig {
             max_tasks: MAX_ACTIVE_MULTISTREAM_TASKS,
             memory_budget_bytes: DEFAULT_FILE_MEMORY_BUDGET_BYTES,
             manifest_hash_budget_bytes: DEFAULT_MANIFEST_HASH_BUDGET_BYTES,
-            disk_quota_bytes: u64::MAX,
+            disk_quota_bytes: 16 * 1024 * 1024 * 1024,
             max_stream_permits: DEFAULT_MAX_STREAM_PERMITS,
         }
     }

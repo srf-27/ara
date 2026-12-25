@@ -203,7 +203,8 @@ fn rejects_malformed_lengths_opcodes_ordering_and_overflows() {
         Err(ErrorCode::InvalidLength)
     );
     assert_eq!(StreamHeader::decode(0), Err(ErrorCode::InvalidFrame));
-    assert_eq!(StreamHeader::decode(5), Err(ErrorCode::InvalidFrame));
+    assert_eq!(StreamHeader::decode(5), Ok(StreamHeader::BulkStream));
+    assert_eq!(StreamHeader::decode(6), Err(ErrorCode::InvalidFrame));
     assert_eq!(
         ControlRecord::decode_record_body(&[0x07], false),
         Err(ErrorCode::InvalidFrame)

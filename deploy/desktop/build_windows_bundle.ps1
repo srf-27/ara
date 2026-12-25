@@ -8,8 +8,9 @@ param(
     [string]$ReleaseDir,
     [Parameter(Mandatory = $true)]
     [string]$OutZip,
-    [string]$Version = "0.2.0",
-    [switch]$VerifyHarness
+    [string]$Version = "0.2.6",
+    [switch]$VerifyHarness,
+    [switch]$ClientOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,13 +29,20 @@ if ($Version -notmatch '^[0-9][A-Za-z0-9.+~-]*$') {
 }
 
 $resolvedRelease = (Resolve-Path -LiteralPath $ReleaseDir).Path
-$bins = @(
-    "ara-client.exe",
-    "ara-desktop.exe",
-    "ara-control.exe",
-    "ara-relayd.exe",
-    "ara-tcp-bridge.exe"
-)
+if ($ClientOnly) {
+    $bins = @(
+        "ara-client.exe",
+        "ara-desktop.exe"
+    )
+} else {
+    $bins = @(
+        "ara-client.exe",
+        "ara-desktop.exe",
+        "ara-control.exe",
+        "ara-relayd.exe",
+        "ara-tcp-bridge.exe"
+    )
+}
 
 foreach ($bin in $bins) {
     $full = Join-Path $resolvedRelease $bin

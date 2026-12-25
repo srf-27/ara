@@ -303,7 +303,7 @@ fn process_user_sid(process: RawHandle) -> io::Result<UserSidBuffer> {
     Ok(buf)
 }
 
-pub(crate) fn current_user_sid_string() -> io::Result<String> {
+pub fn current_user_sid_string() -> io::Result<String> {
     current_user_sid()?.to_sddl_string()
 }
 
@@ -766,6 +766,45 @@ pub async fn connect_daemon_stream(
     Ok((client.daemon, pipe))
 }
 
+/// Discover and connect to the shared per-user Windows daemon without requiring a pre-known PID.
+/// Verifies the server process token SID matches the current user and pins the server process handle.
+pub async fn connect_default_daemon_stream(
+    pipe_name: Option<&str>,
+) -> io::Result<(u32, OwnedHandle, NamedPipeClient)> {
+    let target = match pipe_name {
+        Some(name) => name.to_owned(),
+        None => pipe_name_for_current_user()?,
+    };
+    validate_pipe_name(&target)?;
+    let user_sid = current_user_sid()?;
+    let pipe = timeout(TIMEOUT, async {
+        loop {
+            match ClientOptions::new()
+                .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+                .open(&target)
+            {
+                Ok(pipe) => break Ok(pipe),
+                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => break Err(err),
+            }
+        }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Ara pipe connect deadline elapsed"))??;
+    let mut server_pid = 0u32;
+    // SAFETY: pipe is a valid connected NamedPipeClient handle.
+    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server_pid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let daemon = open_pinned_process(server_pid)?;
+    require_same_user_process(&daemon, &user_sid)?;
+    verify_server_pid(&pipe, server_pid)?;
+    require_live(&daemon)?;
+    Ok((server_pid, daemon, pipe))
+}
+
 /// Multi-client authenticated Windows Named Pipe server hosting `C7Service` (v1 + v2).
 pub struct FullPipeServer {
     pipe_name: String,
@@ -1154,5 +1193,25 @@ mod tests {
             state.handle(1, Command::LeaveRoom(())),
             Body::Error(ErrorCode::Replay as i32)
         );
+    }
+
+    #[tokio::test]
+    async fn connect_default_daemon_stream_discovers_same_user_pid() {
+        let pid = std::process::id();
+        let pipe_name = format!(r"\\.\pipe\ara-autodiscover-{pid}");
+        let mut server = FullPipeServer::bind(Some(pipe_name.clone()), None).unwrap();
+        let accept = tokio::spawn(async move {
+            let opt = server.accept_connection().await.unwrap();
+            assert!(opt.is_some());
+        });
+        let (discovered_pid, _daemon_handle, _stream) = timeout(
+            Duration::from_secs(5),
+            connect_default_daemon_stream(Some(&pipe_name)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(discovered_pid, pid);
+        accept.await.unwrap();
     }
 }

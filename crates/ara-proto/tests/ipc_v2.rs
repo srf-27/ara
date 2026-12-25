@@ -3,12 +3,11 @@ use ara_proto::{
     ipc::{
         Mode, PathKind, Policy,
         v2::{
-            BodyV2, CommandV2, CreatePasskeyReq, CreatedPasskeyInfo, EnvelopeV2,
-            FILE_GRANT_TOKEN_LEN, GrantPurpose, IdentityInfo, IssueFileGrant,
-            MAX_DIAGNOSTICS_TEXT_LEN, MAX_FILE_GRANT_TTL_SECS, MAX_GRANT_PATH_LEN,
-            MAX_RANGE_ALLOC_COUNT, NetStatus, OpState, OperationStatus, PasskeyList,
-            PasskeySummary, PeerMeta, PingResult, PolicyState, RequestRange, RequestV2,
-            SetPeerFileGrant, SetPolicyCas, VERSION_V2, VersionInfo, peek_version,
+            BodyV2, CommandV2, EnvelopeV2, FILE_GRANT_TOKEN_LEN, GrantPurpose, IdentityInfo,
+            IssueFileGrant, MAX_DIAGNOSTICS_TEXT_LEN, MAX_FILE_GRANT_TTL_SECS, MAX_GRANT_PATH_LEN,
+            MAX_RANGE_ALLOC_COUNT, NetStatus, OpState, OperationStatus, PeerMeta, PingResult,
+            PolicyState, RequestRange, RequestV2, SetPeerFileGrant, SetPolicyCas, VERSION_V2,
+            VersionInfo, peek_version,
         },
     },
     passkey::{PASSKEY_KEY_ID_LEN, PASSKEY_SECRET_LEN, PASSKEY_VERSION, PasskeyKind, PasskeyToken},
@@ -554,7 +553,7 @@ fn c7_v2_diagnostics_and_identity_info_roundtrip_and_rejections() {
 fn c7_v2_passkeys_ping_and_net_status_roundtrip_and_rejections() {
     let tok = PasskeyToken {
         version: PASSKEY_VERSION,
-        kind: PasskeyKind::Room,
+        kind: PasskeyKind::Enrollment,
         control_url: "https://ara.example.com".to_owned(),
         authority_peer_id: ara_proto::PeerId([0xaa; 32]),
         secret: [0xbb; PASSKEY_SECRET_LEN],
@@ -564,23 +563,9 @@ fn c7_v2_passkeys_ping_and_net_status_roundtrip_and_rejections() {
         max_uses: Some(1),
     };
     let encoded = tok.encode_token().unwrap();
-    let doc = tok.encode_file_document().unwrap();
 
     for (id, cmd) in [
         (95, CommandV2::RedeemPasskey(encoded.clone())),
-        (
-            96,
-            CommandV2::CreateRoomPasskey(CreatePasskeyReq {
-                label: "LAN".to_owned(),
-                ttl_secs: 3600,
-                max_uses: 5,
-            }),
-        ),
-        (97, CommandV2::ListRoomPasskeys(())),
-        (
-            98,
-            CommandV2::RevokeRoomPasskey("1111111111111111".to_owned()),
-        ),
         (99, CommandV2::PingPeer(Bytes::from_static(&[0x22; 32]))),
         (100, CommandV2::GetNetStatus(())),
     ] {
@@ -594,13 +579,6 @@ fn c7_v2_passkeys_ping_and_net_status_roundtrip_and_rejections() {
     );
     assert!(
         EnvelopeV2::decode_request(&req_v2(
-            98,
-            CommandV2::RevokeRoomPasskey("short".to_owned())
-        ))
-        .is_err()
-    );
-    assert!(
-        EnvelopeV2::decode_request(&req_v2(
             99,
             CommandV2::PingPeer(Bytes::from_static(&[0x22; 31]))
         ))
@@ -608,31 +586,6 @@ fn c7_v2_passkeys_ping_and_net_status_roundtrip_and_rejections() {
     );
 
     for (id, body) in [
-        (
-            96,
-            BodyV2::CreatedPasskey(CreatedPasskeyInfo {
-                key_id_hex: "1111111111111111".to_owned(),
-                token: encoded,
-                file_document: doc,
-                label: "LAN".to_owned(),
-                expires_at_unix_secs: None,
-                max_uses: Some(1),
-            }),
-        ),
-        (
-            97,
-            BodyV2::PasskeyList(PasskeyList {
-                items: vec![PasskeySummary {
-                    key_id_hex: "1111111111111111".to_owned(),
-                    kind: "room".to_owned(),
-                    label: "LAN".to_owned(),
-                    use_count: 0,
-                    max_uses: Some(1),
-                    expires_at_unix_secs: None,
-                    revoked: false,
-                }],
-            }),
-        ),
         (
             99,
             BodyV2::PingResult(PingResult {

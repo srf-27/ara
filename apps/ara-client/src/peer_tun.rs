@@ -81,7 +81,7 @@ impl OptionalTunBridge {
             addresses: vec![net],
             routes: vec![],
             mtu: TUN_MTU,
-            disable_offload: true,
+            disable_offload: !cfg!(target_os = "linux"),
         };
         let dev = match OsTunDevice::open(Some("ara0"), &desired, DeviceGeneration::INITIAL) {
             Ok(d) => Arc::new(d),
@@ -101,12 +101,7 @@ impl OptionalTunBridge {
         thread::Builder::new()
             .name("ara-tun-rx".to_owned())
             .spawn(move || {
-                let mut batch = [
-                    PacketBuffer::new(),
-                    PacketBuffer::new(),
-                    PacketBuffer::new(),
-                    PacketBuffer::new(),
-                ];
+                let mut batch: Vec<PacketBuffer> = (0..32).map(|_| PacketBuffer::new()).collect();
                 loop {
                     match reader.recv_batch(&mut batch) {
                         Ok(n) => {

@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use ara_proto::ipc::{
     Mode, PathKind as ProtoPathKind, Snapshot as ProtoSnapshot, TransferState as ProtoTransferState,
 };
-use prost::Message;
 use tokio::sync::mpsc;
 
 use crate::model::{PathKind, PeerStatus, Policy, PolicyMode, TransferState, TransferStatus};
@@ -153,7 +152,7 @@ pub struct TelemetryTracker {
     pub connection_generation: u64,
     pub active_sub_id: Option<u64>,
     pub last_seq: u64,
-    pub last_canonical_bytes: Vec<u8>,
+    pub last_view: Option<SnapshotView>,
     pub unacked_seq: Option<u64>,
 }
 
@@ -184,45 +183,76 @@ impl TelemetryTracker {
         }
     }
 
+    /// Decode `proto` once, validate monotonicity/idempotency against the cached `SnapshotView`
+    /// without re-encoding protobuf bytes on every push, and return the decoded view on accept.
+    pub fn handle_push_view(
+        &mut self,
+        generation: u64,
+        sub_id: u64,
+        proto: &ProtoSnapshot,
+    ) -> (TelemetryDisposition, Option<SnapshotView>) {
+        if generation != self.connection_generation {
+            return (TelemetryDisposition::DiscardStale, None);
+        }
+        if self.active_sub_id != Some(sub_id) {
+            return (
+                TelemetryDisposition::DisconnectProtocolError("unexpected subscription ID"),
+                None,
+            );
+        }
+        if proto.sequence == 0 {
+            return (
+                TelemetryDisposition::DisconnectProtocolError("zero telemetry sequence"),
+                None,
+            );
+        }
+        let Ok(view) = from_proto_snapshot(proto) else {
+            return (
+                TelemetryDisposition::DisconnectProtocolError("invalid telemetry snapshot"),
+                None,
+            );
+        };
+        if proto.sequence > self.last_seq {
+            if self.unacked_seq.is_some() {
+                return (
+                    TelemetryDisposition::DisconnectProtocolError(
+                        "multiple unacked telemetry sequences",
+                    ),
+                    None,
+                );
+            }
+            self.last_seq = proto.sequence;
+            self.unacked_seq = Some(proto.sequence);
+            self.last_view = Some(view.clone());
+            (
+                TelemetryDisposition::AcceptAndAck(proto.sequence),
+                Some(view),
+            )
+        } else if proto.sequence == self.last_seq {
+            if self.last_view.as_ref() == Some(&view) {
+                (TelemetryDisposition::RetryAckOnly(proto.sequence), None)
+            } else {
+                (
+                    TelemetryDisposition::DisconnectProtocolError("conflicting duplicate sequence"),
+                    None,
+                )
+            }
+        } else {
+            (
+                TelemetryDisposition::DisconnectProtocolError("telemetry sequence regression"),
+                None,
+            )
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn handle_push(
         &mut self,
         generation: u64,
         sub_id: u64,
         proto: &ProtoSnapshot,
     ) -> TelemetryDisposition {
-        if generation != self.connection_generation {
-            return TelemetryDisposition::DiscardStale;
-        }
-        if self.active_sub_id != Some(sub_id) {
-            return TelemetryDisposition::DisconnectProtocolError("unexpected subscription ID");
-        }
-        if proto.sequence == 0 {
-            return TelemetryDisposition::DisconnectProtocolError("zero telemetry sequence");
-        }
-        if from_proto_snapshot(proto).is_err() {
-            return TelemetryDisposition::DisconnectProtocolError("invalid telemetry snapshot");
-        }
-        let encoded = proto.encode_to_vec();
-        if proto.sequence > self.last_seq {
-            if self.unacked_seq.is_some() {
-                return TelemetryDisposition::DisconnectProtocolError(
-                    "multiple unacked telemetry sequences",
-                );
-            }
-            self.last_seq = proto.sequence;
-            self.last_canonical_bytes = encoded;
-            self.unacked_seq = Some(proto.sequence);
-            TelemetryDisposition::AcceptAndAck(proto.sequence)
-        } else if proto.sequence == self.last_seq {
-            if encoded == self.last_canonical_bytes {
-                // Exact duplicate push: never re-merge, only retry original Ack.
-                TelemetryDisposition::RetryAckOnly(proto.sequence)
-            } else {
-                TelemetryDisposition::DisconnectProtocolError("conflicting duplicate sequence")
-            }
-        } else {
-            TelemetryDisposition::DisconnectProtocolError("telemetry sequence regression")
-        }
+        self.handle_push_view(generation, sub_id, proto).0
     }
 }
 

@@ -1060,13 +1060,27 @@ impl PgStore {
                 .map_err(db_err)?;
             let room_meta = check_room_member_ro_tx(&mut ro, network_id, caller).await?;
             let snap = load_snapshot_tx(&mut ro, network_id, room_meta.snapshot_version).await?;
+            // Force a write-path refresh immediately if any room member's device was globally revoked.
+            let has_revoked_member: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM room_members m
+                    JOIN devices d ON d.peer_id = m.peer_id
+                    WHERE m.network_id = $1
+                      AND m.revoked_at_unix_secs IS NULL
+                      AND d.revoked_at_unix_secs IS NOT NULL
+                )",
+            )
+            .bind(&network_id[..])
+            .fetch_one(&mut *ro)
+            .await
+            .map_err(db_err)?;
             ro.commit().await.map_err(db_err)?;
             if snap.expires_at_unix_secs <= now {
                 return Err(ControlError::expired(
                     "offline authorization window expired; refresh snapshot required",
                 ));
             }
-            if snap.refresh_after_unix_secs > now {
+            if !has_revoked_member && snap.refresh_after_unix_secs > now {
                 return Ok(snap);
             }
         }
@@ -2132,12 +2146,13 @@ impl PgStore {
         hmac_secret: &[u8; 32],
         now: u64,
     ) -> Result<CreatePasskeyResponse, ControlError> {
+        if network_id.is_some() || caller.is_some() {
+            return Err(ControlError::forbidden(
+                "passkeys are issued exclusively by ara-control for server enrollment",
+            ));
+        }
         let (label, expires_at, max_uses) = validate_passkey_create_req(&req, now)?;
-        let kind = if network_id.is_some() {
-            PasskeyKind::Room
-        } else {
-            PasskeyKind::Enrollment
-        };
+        let kind = PasskeyKind::Enrollment;
         let key_id = random_bytes::<PASSKEY_KEY_ID_LEN>()?;
         let secret = random_bytes::<PASSKEY_SECRET_LEN>()?;
         let secret_mac = compute_passkey_mac(hmac_secret, &secret);
@@ -2315,7 +2330,7 @@ impl PgStore {
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub async fn redeem_passkey(
+    pub async fn redeem_passkey_with_policy(
         &self,
         peer_id: PeerId,
         display_name: &str,
@@ -2323,6 +2338,7 @@ impl PgStore {
         secret: &[u8; PASSKEY_SECRET_LEN],
         authority_key: &DeviceKey,
         hmac_secret: &[u8; 32],
+        restrict_new_device_to_enrollment: bool,
         now: u64,
     ) -> Result<RedeemPasskeyResponse, ControlError> {
         validate_peer_public_key(peer_id, authority_key.peer_id())?;
@@ -2394,6 +2410,11 @@ impl PgStore {
                 u64_from_i64(row.try_get("registered_at_unix_secs").map_err(db_err)?)?,
             )
         } else {
+            if restrict_new_device_to_enrollment && kind != "enrollment" {
+                return Err(ControlError::forbidden(
+                    "enrollment passkey required to register new device",
+                ));
+            }
             let nonce = random_bytes::<16>()?;
             sqlx::query(
                 "INSERT INTO devices (peer_id, credential_nonce, display_name, registered_at_unix_secs)

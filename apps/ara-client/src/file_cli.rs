@@ -15,7 +15,8 @@ use ara_transfer::{
     LanePreference, MultistreamConfig, MultistreamReceiver, MultistreamSender, MultistreamSource,
     MultistreamTarget, ReceiveOutcome,
     budget::{BudgetConfig, DeviceTransferBudget},
-    storage::{LocalPrincipalBinding, TransferTaskKey, sha256_file_and_len},
+    prehash_file_and_chunks,
+    storage::{LocalPrincipalBinding, TransferTaskKey, file_identity},
 };
 use ara_transport::{PeerQuinnEndpoint, quinn_client_config, quinn_server_config};
 use bytes::Bytes;
@@ -164,13 +165,67 @@ fn load_verifier(
     let authority = load_peer_id(authority_path)?;
     let signed_raw = fs::read(snapshot_path)?;
     let signed = SignedSnapshot::decode_frame(signed_raw.into()).map_err(map_proto_err)?;
-    let mut verifier = SnapshotVerifier::new(authority, network_id, 0).map_err(map_proto_err)?;
-    verifier.apply(&signed, now_secs()).map_err(map_proto_err)?;
+    let floor_dir = snapshot_path.parent().unwrap_or_else(|| Path::new("."));
+    let floor_name = format!(".{}.floor", hex::encode(network_id));
+    let floor_path = floor_dir.join(&floor_name);
+    let prev_floor = match fs::symlink_metadata(&floor_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() || meta.len() != 40 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "snapshot floor file corrupted",
+                ));
+            }
+            let file = fs::File::open(&floor_path)?;
+            let mut b = Vec::with_capacity(40);
+            std::io::Read::read_to_end(&mut std::io::Read::take(file, 41), &mut b)?;
+            if b.len() != 40 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "snapshot floor file corrupted",
+                ));
+            }
+            let expected = blake3::hash(&b[..8]);
+            if expected.as_bytes() != &b[8..40] {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "snapshot floor checksum mismatch",
+                ));
+            }
+            u64::from_be_bytes(b[..8].try_into().expect("8 bytes"))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
+    };
+    let mut verifier =
+        SnapshotVerifier::new(authority, network_id, prev_floor).map_err(map_proto_err)?;
+    let snap_version = match verifier.apply(&signed, now_secs()) {
+        Ok(s) => s.version,
+        Err(ErrorCode::Rollback) if prev_floor > 0 => {
+            let mut exact = SnapshotVerifier::new(authority, network_id, prev_floor - 1)
+                .map_err(map_proto_err)?;
+            let v = exact
+                .apply(&signed, now_secs())
+                .map_err(map_proto_err)?
+                .version;
+            if v != prev_floor {
+                return Err(map_proto_err(ErrorCode::Rollback));
+            }
+            verifier = exact;
+            v
+        }
+        Err(e) => return Err(map_proto_err(e)),
+    };
+    if snap_version > prev_floor {
+        let mut floor_buf = [0u8; 40];
+        let ver_bytes = snap_version.to_be_bytes();
+        let hash = blake3::hash(&ver_bytes);
+        floor_buf[..8].copy_from_slice(&ver_bytes);
+        floor_buf[8..40].copy_from_slice(hash.as_bytes());
+        ara_client::ipc::atomic_write_verified(floor_dir, &floor_name, &floor_buf)
+            .map_err(map_proto_err)?;
+    }
     Ok(verifier)
-}
-
-fn hash_file_stream(path: &Path) -> io::Result<(u64, [u8; 32])> {
-    sha256_file_and_len(path)
 }
 
 pub fn run(command: FileCommand) -> io::Result<()> {
@@ -230,7 +285,11 @@ async fn run_send(args: FileSendArgs) -> io::Result<()> {
         )
         .map_err(map_proto_err)?;
 
-    let (size, sha256) = hash_file_stream(&redeemed.path)?;
+    let mut source_file = fs::File::open(&redeemed.path)?;
+    let source_id = file_identity(&source_file)?;
+    let (size, sha256, chunk_hashes) =
+        prehash_file_and_chunks(&mut source_file).map_err(map_proto_err)?;
+    drop(source_file);
     let client_cfg = quinn_client_config(&key, &peer_cert, ALPN_PEER_V2).map_err(map_proto_err)?;
     let local_bind = select_local_bind(args.remote);
     let ep = PeerQuinnEndpoint::client(local_bind, client_cfg).map_err(map_proto_err)?;
@@ -274,7 +333,9 @@ async fn run_send(args: FileSendArgs) -> io::Result<()> {
             hard_deadline: Some(Instant::now() + timeout_dur),
             ..Default::default()
         },
-    );
+    )
+    .with_expected_source_identity(source_id)
+    .with_precomputed_chunk_hashes(chunk_hashes);
     let trust_clone = trust.clone();
     let bound_clone = bound.clone();
     let send_res = sender
@@ -504,5 +565,49 @@ mod tests {
             ))),
             SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
         );
+    }
+
+    #[test]
+    fn load_verifier_rejects_corrupt_or_tampered_floor_file() {
+        let dir = std::env::temp_dir().join(format!("ara-floor-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let authority = DeviceKey::from_seed(&[0x11; 32]);
+        let member = DeviceKey::from_seed(&[0x33; 32]);
+        let net = [0x22u8; 16];
+        let now = now_secs();
+        let snap = ara_proto::control::NetworkSnapshot {
+            network_id: Bytes::copy_from_slice(&net),
+            version: 1,
+            expires_at_unix_secs: now + 3600,
+            members: vec![ara_proto::control::Member {
+                peer_id: Bytes::copy_from_slice(&member.peer_id().0),
+                virtual_ip: Bytes::copy_from_slice(&[10, 0, 0, 1]),
+                allow_files: false,
+            }],
+        };
+        let signed = authority.sign_snapshot(&snap).unwrap();
+        let auth_path = dir.join("auth.id");
+        let snap_path = dir.join("snap.bin");
+        fs::write(&auth_path, authority.peer_id().0).unwrap();
+        fs::write(&snap_path, ara_proto::Message::encode_to_vec(&signed)).unwrap();
+
+        // First load creates valid 40-byte checksummed floor file.
+        load_verifier(&auth_path, net, &snap_path).unwrap();
+        let floor_path = dir.join(format!(".{}.floor", hex::encode(net)));
+        let raw = fs::read(&floor_path).unwrap();
+        assert_eq!(raw.len(), 40);
+
+        // Truncated floor file fails closed.
+        fs::write(&floor_path, &raw[..8]).unwrap();
+        assert!(load_verifier(&auth_path, net, &snap_path).is_err());
+
+        // Bit-flipped checksummed floor file fails closed.
+        let mut tampered = raw;
+        tampered[0] ^= 0xFF;
+        fs::write(&floor_path, &tampered).unwrap();
+        assert!(load_verifier(&auth_path, net, &snap_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

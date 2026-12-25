@@ -43,6 +43,11 @@ fn temp_key_file(tag: &str, key: &[u8; 32]) -> PathBuf {
     ));
     let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
     fs::write(&path, hex).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     path
 }
 
@@ -358,6 +363,100 @@ fn dynamic_generation_checked_revoke_rejects_stale_gen() {
     use ara_relayd::server::{CMD_REVOKE_ALLOCATION_GEN, CMD_REVOKE_ROUTE_GEN};
     assert_eq!(CMD_REVOKE_ALLOCATION_GEN, 0x0b);
     assert_eq!(CMD_REVOKE_ROUTE_GEN, 0x0c);
+}
+
+#[test]
+fn dynamic_relay_bound_route_rejects_peer_mismatch_and_verifies_alloc_proof() {
+    use ara_identity::verify_hmac_sha256_128;
+    use ara_relayd::server::{CMD_INSTALL_ROUTE_BOUND, UDP_ALLOC_PROOF_DOMAIN};
+
+    let admin_key = [0x77; 32];
+    let key_path = temp_key_file("bound", &admin_key);
+    let relay = spawn_dynamic(&key_path);
+
+    let sock_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock_a
+        .set_read_timeout(Some(Duration::from_millis(600)))
+        .unwrap();
+    sock_b
+        .set_read_timeout(Some(Duration::from_millis(600)))
+        .unwrap();
+    let peer_a = [0xa1; 32];
+    let peer_b = [0xb2; 32];
+
+    let (na, exp_a, tok_a) = udp_challenge(&sock_a, relay.udp_addr, &peer_a);
+    let mut creq = [0u8; UDP_CONFIRM_REQ_LEN];
+    creq[..8].copy_from_slice(UDP_CTRL_MAGIC);
+    creq[8] = UDP_REQ_CONFIRM;
+    creq[9..41].copy_from_slice(&peer_a);
+    creq[41..49].copy_from_slice(&na.to_be_bytes());
+    creq[49..57].copy_from_slice(&exp_a.to_be_bytes());
+    creq[57..73].copy_from_slice(&tok_a);
+    sock_a.send_to(&creq, relay.udp_addr).unwrap();
+    let mut buf = [0u8; 128];
+    let (n, _) = sock_a.recv_from(&mut buf).unwrap();
+    assert_eq!(n, UDP_CONFIRM_RESP_LEN);
+    let alloc_a = u64::from_be_bytes(buf[9..17].try_into().unwrap());
+    let ttl_ms_a = &buf[17..25];
+    let boot_id = &buf[25..41];
+    let proof = &buf[41..57];
+    verify_hmac_sha256_128(
+        &admin_key,
+        &[
+            UDP_ALLOC_PROOF_DOMAIN,
+            boot_id,
+            &peer_a,
+            &alloc_a.to_be_bytes(),
+            ttl_ms_a,
+        ],
+        proof,
+    )
+    .unwrap();
+
+    // Replaying the same solved challenge must fail (no second response).
+    sock_a.send_to(&creq, relay.udp_addr).unwrap();
+    sock_a
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+    assert!(sock_a.recv_from(&mut buf).is_err());
+
+    let (nb, exp_b, tok_b) = udp_challenge(&sock_b, relay.udp_addr, &peer_b);
+    let alloc_b = udp_confirm(&sock_b, relay.udp_addr, &peer_b, nb, exp_b, &tok_b);
+
+    // Wrong source peer must be rejected with Forbidden.
+    let mut bad = vec![CMD_INSTALL_ROUTE_BOUND];
+    bad.extend_from_slice(&alloc_a.to_be_bytes());
+    bad.extend_from_slice(&alloc_b.to_be_bytes());
+    bad.extend_from_slice(&peer_b); // wrong!
+    bad.extend_from_slice(&peer_b);
+    bad.extend_from_slice(&50u64.to_be_bytes());
+    bad.extend_from_slice(&[0x51; 32]);
+    bad.extend_from_slice(&51u64.to_be_bytes());
+    bad.extend_from_slice(&[0x52; 32]);
+    bad.extend_from_slice(&500_000u32.to_be_bytes());
+    bad.extend_from_slice(&30_000u64.to_be_bytes());
+    assert_eq!(
+        ctrl_call(relay.control_addr, &admin_key, 1, &bad).0,
+        ErrorCode::Forbidden as u8
+    );
+
+    // Matching peers succeed.
+    let mut good = vec![CMD_INSTALL_ROUTE_BOUND];
+    good.extend_from_slice(&alloc_a.to_be_bytes());
+    good.extend_from_slice(&alloc_b.to_be_bytes());
+    good.extend_from_slice(&peer_a);
+    good.extend_from_slice(&peer_b);
+    good.extend_from_slice(&50u64.to_be_bytes());
+    good.extend_from_slice(&[0x51; 32]);
+    good.extend_from_slice(&51u64.to_be_bytes());
+    good.extend_from_slice(&[0x52; 32]);
+    good.extend_from_slice(&500_000u32.to_be_bytes());
+    good.extend_from_slice(&30_000u64.to_be_bytes());
+    assert_eq!(ctrl_call(relay.control_addr, &admin_key, 2, &good).0, 0);
+
+    drop(relay);
+    let _ = fs::remove_file(key_path);
 }
 
 #[test]

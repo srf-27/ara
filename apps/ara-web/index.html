@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ara — Pure Rust Overlay Networking &amp; P2P File Transfer</title>
+  <meta name="description" content="Ara is a pure Rust overlay networking and multi-stream P2P file transfer suite built for weak networks. Interactive showcase powered by eframe + egui (WebAssembly)." />
+  <link data-trunk rel="rust" data-bin="ara-web" />
+  <link data-trunk rel="copy-dir" href="assets" />
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #141923;
+      color: #e6ecf5;
+      font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    canvas#ara_web_canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    #loading {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      pointer-events: none;
+      background: #141923;
+      transition: opacity 0.25s ease;
+    }
+    #loading .spinner {
+      width: 30px;
+      height: 30px;
+      border: 3px solid rgba(56, 189, 248, 0.25);
+      border-top-color: #38bdf8;
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+    noscript {
+      display: block;
+      max-width: 680px;
+      margin: 48px auto;
+      padding: 24px;
+      line-height: 1.7;
+    }
+    noscript a { color: #38bdf8; }
+  </style>
+</head>
+<body>
+  <canvas id="ara_web_canvas"></canvas>
+  <div id="loading">
+    <div class="spinner"></div>
+    <div>Loading Ara (eframe + egui WebAssembly)…</div>
+  </div>
+  <noscript>
+    <h1>Ara</h1>
+    <p>Pure Rust overlay networking and multi-stream P2P file transfer suite for weak networks.</p>
+    <p>This interactive showcase runs on WebAssembly (<code>eframe</code> + <code>egui</code>). Please enable JavaScript, or visit:</p>
+    <ul>
+      <li><a href="https://github.com/srf-27/ara">GitHub Repository</a></li>
+      <li><a href="https://github.com/srf-27/ara/releases/latest">Latest Release Downloads</a></li>
+    </ul>
+  </noscript>
+  <script>
+    const hideLoading = () => {
+      const el = document.getElementById("loading");
+      if (el) { el.style.opacity = "0"; setTimeout(() => el.remove(), 300); }
+    };
+    window.addEventListener("ara-web-ready", hideLoading, { once: true });
+    setTimeout(hideLoading, 12000);
+  </script>
+</body>
+</html>

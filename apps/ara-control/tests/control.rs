@@ -2313,7 +2313,7 @@ async fn memstore_idempotency_evicts_instead_of_wedging() {
 }
 
 #[tokio::test]
-async fn passkey_lifecycle_enrollment_room_limits_expiry_revoke_and_hijack_guard() {
+async fn passkey_lifecycle_enrollment_limits_expiry_revoke_download_link_and_hijack_guard() {
     use ara_control::model::{
         CreatePasskeyRequest, CreatePasskeyResponse, PasskeySummaryDto, RedeemPasskeyResponse,
     };
@@ -2325,7 +2325,7 @@ async fn passkey_lifecycle_enrollment_room_limits_expiry_revoke_and_hijack_guard
     let now = Arc::new(AtomicU64::new(1_700_000_000));
     let clock_now = Arc::clone(&now);
     let mut cfg = ControlConfig::new("region-pk", authority_key, hmac_secret);
-    cfg.isolated_development = false;
+    cfg.isolated_development = true;
     cfg.public_https = true;
     cfg.require_passkey = true;
     cfg.public_url = Some("https://ctrl.example.com:8443".to_owned());
@@ -2342,8 +2342,9 @@ async fn passkey_lifecycle_enrollment_room_limits_expiry_revoke_and_hijack_guard
     let call =
         |method: Method, uri: String, auth: Option<(String, String)>, body: Option<Vec<u8>>| {
             let app = app.clone();
+            let now_val = now.load(Ordering::SeqCst);
             async move {
-                let mut b = Request::builder().method(method).uri(&uri);
+                let mut b = Request::builder().method(method.clone()).uri(&uri);
                 if let Some((pid, tok)) = auth {
                     b = b
                         .header("x-ara-peer-id", pid)
@@ -2351,6 +2352,31 @@ async fn passkey_lifecycle_enrollment_room_limits_expiry_revoke_and_hijack_guard
                 }
                 let req_body = match body {
                     Some(bytes) => {
+                        if matches!(uri.as_str(), "/v1/devices" | "/v1/passkeys/redeem")
+                            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                            && let Some(peer_hex) = v.get("peer_id").and_then(|x| x.as_str())
+                        {
+                            let signer = (1u8..=5u8).find_map(|sb| {
+                                let mut s = [0u8; 32];
+                                s[0] = sb;
+                                s[31] = sb ^ 0x55;
+                                let dk = DeviceKey::from_seed(&s);
+                                (encode_hex(&dk.peer_id().0) == peer_hex).then_some(dk)
+                            });
+                            if let Some(dk) = signer {
+                                let msg = format!(
+                                    "{}\n{}\n{now_val}\n{}",
+                                    method.as_str(),
+                                    uri,
+                                    blake3::hash(&bytes).to_hex()
+                                );
+                                let sig =
+                                    dk.sign_domain_message(b"Ara-Control-Pop-v1\0", msg.as_bytes());
+                                b = b
+                                    .header("x-ara-pop-ts", now_val.to_string())
+                                    .header("x-ara-pop-sig", encode_hex(&sig));
+                            }
+                        }
                         b = b.header(header::CONTENT_TYPE, "application/json");
                         Body::from(bytes)
                     }
@@ -2407,6 +2433,8 @@ async fn passkey_lifecycle_enrollment_room_limits_expiry_revoke_and_hijack_guard
                 label: "enroll-once".to_owned(),
                 ttl_secs: Some(300),
                 max_uses: Some(1),
+                create_download_link: false,
+                download_once: false,
             },
             "https://ctrl.example.com:8443",
             authority_id,
@@ -2467,6 +2495,8 @@ async fn passkey_lifecycle_enrollment_room_limits_expiry_revoke_and_hijack_guard
                 label: "enroll-second".to_owned(),
                 ttl_secs: Some(300),
                 max_uses: Some(2),
+                create_download_link: false,
+                download_once: false,
             },
             "https://ctrl.example.com:8443",
             authority_id,
@@ -2492,37 +2522,104 @@ async fn passkey_lifecycle_enrollment_room_limits_expiry_revoke_and_hijack_guard
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    // 4. Peer A creates room and mints multi-use (max_uses=2) room passkey.
-    let (st, room_bytes) = call(
-        Method::POST,
-        "/v1/rooms".to_owned(),
-        Some((peer_a_hex.clone(), tok_a.clone())),
-        Some(serde_json::to_vec(&serde_json::json!({ "room_name": "wan-room" })).unwrap()),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
-    let room: CreateRoomResponse = decode_json(&room_bytes);
-    let nid = room.network_id.clone();
-
+    // 4. Enrollment passkey with 30-minute temporary download link (multi-use within 30m).
     let (st, pk_bytes) = call(
         Method::POST,
-        format!("/v1/rooms/{nid}/passkeys"),
-        Some((peer_a_hex.clone(), tok_a.clone())),
+        "/v1/passkeys".to_owned(),
+        None,
         Some(
             serde_json::to_vec(&CreatePasskeyRequest {
                 label: "friends".to_owned(),
                 ttl_secs: Some(300),
                 max_uses: Some(2),
+                create_download_link: true,
+                download_once: false,
             })
             .unwrap(),
         ),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
-    let room_pk: CreatePasskeyResponse = decode_json(&pk_bytes);
-    let room_tok = parse_passkey_input(&room_pk.passkey_token).unwrap();
+    let enroll_pk: CreatePasskeyResponse = decode_json(&pk_bytes);
+    let enroll_tok = parse_passkey_input(&enroll_pk.passkey_token).unwrap();
+    let dl_url = enroll_pk.download_url.clone().expect("download_url");
+    assert_eq!(
+        enroll_pk.download_expires_at_unix_secs,
+        Some(now.load(Ordering::SeqCst) + ara_control::PASSKEY_DOWNLOAD_TTL_SECS)
+    );
+    let dl_path = dl_url
+        .strip_prefix("https://ctrl.example.com:8443")
+        .unwrap()
+        .to_owned();
+    let resp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(&dl_path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert_eq!(
+        resp1
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store, private")
+    );
+    let body1 = to_bytes(resp1.into_body(), 1024 * 1024).await.unwrap();
+    assert_eq!(
+        parse_passkey_input(std::str::from_utf8(&body1).unwrap()).unwrap(),
+        enroll_tok
+    );
+    // Second download within 30m still succeeds when download_once = false.
+    let (st, _) = call(Method::GET, dl_path.clone(), None, None).await;
+    assert_eq!(st, StatusCode::OK);
 
-    // Peer B and Peer C enroll + auto-join with the 2-use room passkey.
+    // One-time download link fails on second download.
+    let (st, once_bytes) = call(
+        Method::POST,
+        "/v1/passkeys".to_owned(),
+        None,
+        Some(
+            serde_json::to_vec(&CreatePasskeyRequest {
+                label: "once-dl".to_owned(),
+                ttl_secs: Some(600),
+                max_uses: Some(1),
+                create_download_link: true,
+                download_once: true,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let once_pk: CreatePasskeyResponse = decode_json(&once_bytes);
+    let once_path = once_pk
+        .download_url
+        .unwrap()
+        .strip_prefix("https://ctrl.example.com:8443")
+        .unwrap()
+        .to_owned();
+    let (st, _) = call(Method::GET, once_path.clone(), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(Method::GET, once_path, None, None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Invalid token always 404.
+    let (st, _) = call(
+        Method::GET,
+        "/v1/passkeys/download/nonexistent-token.arakey".to_owned(),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Peer B and Peer C enroll with the 2-use enrollment passkey.
     let (st, b_bytes) = call(
         Method::POST,
         "/v1/passkeys/redeem".to_owned(),
@@ -2531,7 +2628,7 @@ async fn passkey_lifecycle_enrollment_room_limits_expiry_revoke_and_hijack_guard
             serde_json::to_vec(&serde_json::json!({
                 "peer_id": peer_b_hex,
                 "display_name": "beta",
-                "passkey_secret_hex": room_tok.secret_hex(),
+                "passkey_secret_hex": enroll_tok.secret_hex(),
             }))
             .unwrap(),
         ),
@@ -2539,8 +2636,8 @@ async fn passkey_lifecycle_enrollment_room_limits_expiry_revoke_and_hijack_guard
     .await;
     assert_eq!(st, StatusCode::OK);
     let redeemed_b: RedeemPasskeyResponse = decode_json(&b_bytes);
-    let tok_b = redeemed_b.auth_token.expect("b token");
-    assert!(redeemed_b.room.is_some());
+    let _tok_b = redeemed_b.auth_token.expect("b token");
+    assert!(redeemed_b.room.is_none());
 
     let (st, c_bytes) = call(
         Method::POST,
@@ -2550,7 +2647,7 @@ async fn passkey_lifecycle_enrollment_room_limits_expiry_revoke_and_hijack_guard
             serde_json::to_vec(&serde_json::json!({
                 "peer_id": peer_c_hex,
                 "display_name": "gamma",
-                "passkey_secret_hex": room_tok.secret_hex(),
+                "passkey_secret_hex": enroll_tok.secret_hex(),
             }))
             .unwrap(),
         ),
@@ -2558,7 +2655,7 @@ async fn passkey_lifecycle_enrollment_room_limits_expiry_revoke_and_hijack_guard
     .await;
     assert_eq!(st, StatusCode::OK);
     let redeemed_c: RedeemPasskeyResponse = decode_json(&c_bytes);
-    assert!(redeemed_c.room.is_some());
+    assert!(redeemed_c.room.is_none());
 
     // Third use by Peer D fails (usage limit reached).
     let (st, _) = call(
@@ -2569,7 +2666,7 @@ async fn passkey_lifecycle_enrollment_room_limits_expiry_revoke_and_hijack_guard
             serde_json::to_vec(&serde_json::json!({
                 "peer_id": peer_d_hex,
                 "display_name": "delta",
-                "passkey_secret_hex": room_tok.secret_hex(),
+                "passkey_secret_hex": enroll_tok.secret_hex(),
             }))
             .unwrap(),
         ),
@@ -2577,45 +2674,37 @@ async fn passkey_lifecycle_enrollment_room_limits_expiry_revoke_and_hijack_guard
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    let (st, list_bytes) = call(
-        Method::GET,
-        format!("/v1/rooms/{nid}/passkeys"),
-        Some((peer_a_hex.clone(), tok_a.clone())),
-        None,
-    )
-    .await;
+    let (st, list_bytes) = call(Method::GET, "/v1/passkeys".to_owned(), None, None).await;
     assert_eq!(st, StatusCode::OK);
     let listed: Vec<PasskeySummaryDto> = decode_json(&list_bytes);
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].use_count, 2);
+    assert!(
+        listed
+            .iter()
+            .any(|p| p.key_id == enroll_pk.key_id && p.use_count == 2)
+    );
 
-    // Non-owner Peer B cannot mint room passkeys.
+    // Room passkey endpoint is completely removed.
     let (st, _) = call(
         Method::POST,
-        format!("/v1/rooms/{nid}/passkeys"),
-        Some((peer_b_hex.clone(), tok_b)),
-        Some(
-            serde_json::to_vec(&CreatePasskeyRequest {
-                label: "unauth".to_owned(),
-                ttl_secs: Some(60),
-                max_uses: Some(1),
-            })
-            .unwrap(),
-        ),
+        "/v1/rooms/00000000000000000000000000000000/passkeys".to_owned(),
+        Some((peer_a_hex.clone(), tok_a.clone())),
+        Some(b"{}".to_vec()),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, StatusCode::NOT_FOUND);
 
-    // 5. Expiring passkey rejects after TTL elapses.
+    // 5. Expiring passkey rejects after TTL elapses; download link expires after 30m.
     let (st, exp_bytes) = call(
         Method::POST,
-        format!("/v1/rooms/{nid}/passkeys"),
-        Some((peer_a_hex.clone(), tok_a.clone())),
+        "/v1/passkeys".to_owned(),
+        None,
         Some(
             serde_json::to_vec(&CreatePasskeyRequest {
                 label: "short".to_owned(),
                 ttl_secs: Some(60),
                 max_uses: None,
+                create_download_link: false,
+                download_once: false,
             })
             .unwrap(),
         ),
@@ -2628,13 +2717,15 @@ async fn passkey_lifecycle_enrollment_room_limits_expiry_revoke_and_hijack_guard
     // 6. Permanent unlimited passkey survives long clock jump until explicitly revoked.
     let (st, perm_bytes) = call(
         Method::POST,
-        format!("/v1/rooms/{nid}/passkeys"),
-        Some((peer_a_hex.clone(), tok_a.clone())),
+        "/v1/passkeys".to_owned(),
+        None,
         Some(
             serde_json::to_vec(&CreatePasskeyRequest {
                 label: "perm".to_owned(),
                 ttl_secs: None,
                 max_uses: None,
+                create_download_link: false,
+                download_once: false,
             })
             .unwrap(),
         ),
@@ -2665,6 +2756,10 @@ async fn passkey_lifecycle_enrollment_room_limits_expiry_revoke_and_hijack_guard
         ErrorCode::Expired as i32
     );
 
+    now.fetch_add(ara_control::PASSKEY_DOWNLOAD_TTL_SECS, Ordering::SeqCst);
+    let (st, _) = call(Method::GET, dl_path, None, None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
     now.fetch_add(100_000, Ordering::SeqCst);
     let (st, d_bytes) = call(
         Method::POST,
@@ -2684,14 +2779,14 @@ async fn passkey_lifecycle_enrollment_room_limits_expiry_revoke_and_hijack_guard
     assert!(
         decode_json::<RedeemPasskeyResponse>(&d_bytes)
             .room
-            .is_some()
+            .is_none()
     );
 
     // Revoke permanent passkey and ensure subsequent redeem fails.
     let (st, _) = call(
         Method::DELETE,
-        format!("/v1/rooms/{nid}/passkeys/{}", perm_pk.key_id),
-        Some((peer_a_hex, tok_a)),
+        format!("/v1/passkeys/{}", perm_pk.key_id),
+        None,
         None,
     )
     .await;

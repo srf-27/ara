@@ -22,7 +22,7 @@ use ara_proto::{
     file::{File, FileMessage, Offer},
     file_v2::{CoordFrame, CoordStreamHeader, DataStreamHeader, MAX_LANES},
     ipc::{TransferState, TransferStatus},
-    mux::{ALPN_PEER_V2, ControlRecord, StreamHeader, decode_record_len},
+    mux::{ControlRecord, StreamHeader, decode_record_len},
 };
 use ara_transfer::{
     LanePreference, MultistreamConfig, MultistreamReceiver, MultistreamSender, MultistreamSource,
@@ -205,12 +205,19 @@ impl MultistreamTransport for PreopenedSessionTransport {
     }
 
     fn require_v2(&self) -> Result<(), ErrorCode> {
-        self.session.require_alpn(ALPN_PEER_V2)
+        self.session.require_peer_alpn()
     }
 
     async fn open_stream(&self) -> Result<ReliableStream, ErrorCode> {
         self.session
             .open_stream()
+            .await
+            .map_err(|_| ErrorCode::NotFound)
+    }
+
+    async fn open_stream_with_priority(&self, priority: i32) -> Result<ReliableStream, ErrorCode> {
+        self.session
+            .open_stream_with_priority(priority)
             .await
             .map_err(|_| ErrorCode::NotFound)
     }
@@ -231,6 +238,7 @@ impl MultistreamTransport for PreopenedSessionTransport {
 struct SessionStreamRouter {
     data_routes: StdMutex<HashMap<(u64, u64), Arc<BoundedStreamQueue>>>,
     peek_sem: Arc<Semaphore>,
+    bulk_sem: Arc<Semaphore>,
 }
 
 impl SessionStreamRouter {
@@ -238,6 +246,7 @@ impl SessionStreamRouter {
         Arc::new(Self {
             data_routes: StdMutex::new(HashMap::new()),
             peek_sem: Arc::new(Semaphore::new(MAX_PER_PEER_PEEK_TASKS)),
+            bulk_sem: Arc::new(Semaphore::new(4)),
         })
     }
 
@@ -351,6 +360,7 @@ pub struct DaemonTransferCoordinator {
     routers: RouterMap,
     attempts: Arc<StdMutex<HashMap<u64, u64>>>,
     rate_limit_bytes_per_sec: Arc<AtomicU64>,
+    allow_bulk_stream: bool,
 }
 
 impl DaemonTransferCoordinator {
@@ -372,11 +382,17 @@ impl DaemonTransferCoordinator {
             routers: Arc::new(StdMutex::new(HashMap::new())),
             attempts: Arc::new(StdMutex::new(HashMap::new())),
             rate_limit_bytes_per_sec: Arc::new(AtomicU64::new(0)),
+            allow_bulk_stream: false,
         })
     }
 
     pub fn set_rate_limit_handle(&mut self, handle: Arc<AtomicU64>) {
         self.rate_limit_bytes_per_sec = handle;
+    }
+
+    /// Explicitly enable synthetic `BulkStream` endpoints (disabled by default in production).
+    pub fn set_allow_bulk_stream(&mut self, allow: bool) {
+        self.allow_bulk_stream = allow;
     }
 
     pub fn budget(&self) -> Arc<DeviceTransferBudget> {
@@ -466,6 +482,7 @@ impl DaemonTransferCoordinator {
     ) {
         enum ParsedIncoming {
             ControlProbe(u64),
+            BulkStream(u8),
             FileData([u8; 18]),
             FileCoord {
                 hdr_bytes: [u8; 18],
@@ -503,6 +520,16 @@ impl DaemonTransferCoordinator {
                         Ok(ControlRecord::Probe(nonce)) => ParsedIncoming::ControlProbe(nonce),
                         _ => ParsedIncoming::Ignore,
                     }
+                }
+                Ok(StreamHeader::BulkStream) => {
+                    if !self.allow_bulk_stream {
+                        return ParsedIncoming::Ignore;
+                    }
+                    let mut mode = [0u8; 1];
+                    if rx.read_exact(&mut mode).await.is_err() {
+                        return ParsedIncoming::Ignore;
+                    }
+                    ParsedIncoming::BulkStream(mode[0])
                 }
                 Ok(StreamHeader::FileData) => {
                     let mut rest = [0u8; 17];
@@ -561,13 +588,160 @@ impl DaemonTransferCoordinator {
         match parsed {
             ParsedIncoming::ControlProbe(nonce) => {
                 if let Ok(rec) = ControlRecord::ProbeAck(nonce).encode_record() {
-                    let _ = tokio::time::timeout(STREAM_HEADER_READ_TIMEOUT, async {
-                        let _ = tx.write_all(&[StreamHeader::Control.encode()]).await;
-                        let _ = tx.write_all(&rec).await;
+                    let mut pkt = Vec::with_capacity(1 + rec.len());
+                    pkt.push(StreamHeader::Control.encode());
+                    pkt.extend_from_slice(&rec);
+                    let ok = tokio::time::timeout(STREAM_HEADER_READ_TIMEOUT, async {
+                        tx.write_all(&pkt).await.is_ok() && tx.flush().await.is_ok()
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if ok {
+                        // Reuse the same priority-200 control stream for subsequent probes (up to 256).
+                        for _ in 1..256 {
+                            let next = tokio::time::timeout(STREAM_HEADER_READ_TIMEOUT, async {
+                                let mut len_buf = [0u8; 4];
+                                if rx.read_exact(&mut len_buf).await.is_err() {
+                                    return None;
+                                }
+                                let len = decode_record_len(len_buf).ok()?;
+                                let mut body = vec![0u8; len];
+                                if rx.read_exact(&mut body).await.is_err() {
+                                    return None;
+                                }
+                                match ControlRecord::decode_record_body(&body, false).ok()? {
+                                    ControlRecord::Probe(n) => Some(n),
+                                    _ => None,
+                                }
+                            })
+                            .await;
+                            let Ok(Some(next_nonce)) = next else {
+                                break;
+                            };
+                            let Ok(ack) = ControlRecord::ProbeAck(next_nonce).encode_record()
+                            else {
+                                break;
+                            };
+                            let sent = tokio::time::timeout(STREAM_HEADER_READ_TIMEOUT, async {
+                                tx.write_all(&ack).await.is_ok() && tx.flush().await.is_ok()
+                            })
+                            .await
+                            .unwrap_or(false);
+                            if !sent {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = tx.shutdown().await;
+                }
+            }
+            ParsedIncoming::BulkStream(mode) => {
+                if !self.allow_bulk_stream {
+                    let _ = tx.shutdown().await;
+                    return;
+                }
+                let Ok(_bulk_permit) = router.bulk_sem.clone().try_acquire_owned() else {
+                    let _ = tx.shutdown().await;
+                    return;
+                };
+                let is_authorized = || {
+                    self.control
+                        .active_room_mesh_context()
+                        .filter(|c| c.epoch == room_epoch)
+                        .is_some_and(|ctx| {
+                            ctx.verifier
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .bound_snapshot_version(session.peer(), unix_now_secs())
+                                .is_ok()
+                        })
+                };
+                if !is_authorized() {
+                    let _ = tx.shutdown().await;
+                    return;
+                }
+                const MAX_BULK_STREAM_BYTES: u64 = 256 * 1024 * 1024;
+                static BULK_TX_BUF: [u8; 64 * 1024] = [0xA5u8; 64 * 1024];
+                match mode {
+                    0x01 => {
+                        // Discard sink returning total received byte count (u64 BE).
+                        let mut buf = vec![0u8; 64 * 1024];
+                        let mut total = 0u64;
+                        let mut chunks = 0u32;
+                        while let Ok(n) = rx.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            chunks = chunks.wrapping_add(1);
+                            if chunks.is_multiple_of(16) && !is_authorized() {
+                                let _ = tx.shutdown().await;
+                                return;
+                            }
+                            total = total.saturating_add(n as u64);
+                            if total > MAX_BULK_STREAM_BYTES {
+                                let _ = tx.shutdown().await;
+                                return;
+                            }
+                        }
+                        let _ = tx.write_all(&total.to_be_bytes()).await;
                         let _ = tx.flush().await;
                         let _ = tx.shutdown().await;
-                    })
-                    .await;
+                    }
+                    0x02 => {
+                        // Bidirectional stream: read requested TX byte count, stream static buffer while draining RX.
+                        let mut req_len = [0u8; 8];
+                        if rx.read_exact(&mut req_len).await.is_err() {
+                            let _ = tx.shutdown().await;
+                            return;
+                        }
+                        let to_send = u64::from_be_bytes(req_len).min(MAX_BULK_STREAM_BYTES);
+                        let rx_task = async {
+                            let mut buf = vec![0u8; 64 * 1024];
+                            let mut total = 0u64;
+                            let mut chunks = 0u32;
+                            while let Ok(n) = rx.read(&mut buf).await {
+                                if n == 0 {
+                                    break;
+                                }
+                                chunks = chunks.wrapping_add(1);
+                                if chunks.is_multiple_of(16) && !is_authorized() {
+                                    break;
+                                }
+                                total = total.saturating_add(n as u64);
+                                if total > MAX_BULK_STREAM_BYTES {
+                                    break;
+                                }
+                            }
+                            total
+                        };
+                        let tx_task = async {
+                            let mut rem = to_send;
+                            let mut chunks = 0u32;
+                            while rem > 0 {
+                                chunks = chunks.wrapping_add(1);
+                                if chunks.is_multiple_of(16) && !is_authorized() {
+                                    break;
+                                }
+                                let n = rem.min(BULK_TX_BUF.len() as u64) as usize;
+                                if tx.write_all(&BULK_TX_BUF[..n]).await.is_err() {
+                                    break;
+                                }
+                                rem -= n as u64;
+                            }
+                            let _ = tx.flush().await;
+                        };
+                        let (rx_total, ()) = tokio::join!(rx_task, tx_task);
+                        if !is_authorized() {
+                            let _ = tx.shutdown().await;
+                            return;
+                        }
+                        let _ = tx.write_all(&rx_total.to_be_bytes()).await;
+                        let _ = tx.flush().await;
+                        let _ = tx.shutdown().await;
+                    }
+                    _ => {
+                        let _ = tx.shutdown().await;
+                    }
                 }
             }
             ParsedIncoming::FileData(dhdr_bytes) => {
@@ -604,8 +778,7 @@ impl DaemonTransferCoordinator {
                         transfer_id,
                         body: Some(File::Offer(offer)),
                     } if transfer_id == hdr.transfer_id
-                        && !offer.display_name.is_empty()
-                        && !offer.display_name.contains('\0')
+                        && ara_transfer::sanitize_display_name(&offer.display_name).is_ok()
                         && offer.sha256.len() == 32 =>
                     {
                         offer
@@ -1100,6 +1273,76 @@ impl DaemonTransferCoordinator {
 
 static NEXT_PING_NONCE: AtomicU64 = AtomicU64::new(1);
 
+/// Persistent priority-200 control echo stream matching Tailscale's persistent echo socket.
+pub struct PersistentControlProbe {
+    rx: Box<dyn AsyncRead + Send + Unpin>,
+    tx: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+    header_read: bool,
+}
+
+impl PersistentControlProbe {
+    pub async fn open(session: &BoundQuinnSession) -> Result<Self, ErrorCode> {
+        let stream = session
+            .open_stream_with_priority(200)
+            .await
+            .map_err(|_| ErrorCode::NotFound)?;
+        let (rx, tx) = stream.into_inner();
+        Ok(Self {
+            rx,
+            tx,
+            header_read: false,
+        })
+    }
+
+    pub async fn probe(&mut self, timeout_dur: Duration) -> Result<f64, ErrorCode> {
+        let nonce = NEXT_PING_NONCE.fetch_add(1, Ordering::Relaxed).max(1);
+        let req_rec = ControlRecord::Probe(nonce).encode_record()?;
+        let start = Instant::now();
+        tokio::time::timeout(timeout_dur, async {
+            let mut pkt = Vec::with_capacity(1 + req_rec.len());
+            if !self.header_read {
+                pkt.push(StreamHeader::Control.encode());
+            }
+            pkt.extend_from_slice(&req_rec);
+            self.tx
+                .write_all(&pkt)
+                .await
+                .map_err(|_| ErrorCode::NotFound)?;
+            self.tx.flush().await.map_err(|_| ErrorCode::NotFound)?;
+            if !self.header_read {
+                let mut lead = [0u8; 1];
+                self.rx
+                    .read_exact(&mut lead)
+                    .await
+                    .map_err(|_| ErrorCode::NotFound)?;
+                if StreamHeader::decode(lead[0])? != StreamHeader::Control {
+                    return Err(ErrorCode::InvalidFrame);
+                }
+                self.header_read = true;
+            }
+            let mut len_buf = [0u8; 4];
+            self.rx
+                .read_exact(&mut len_buf)
+                .await
+                .map_err(|_| ErrorCode::NotFound)?;
+            let len = decode_record_len(len_buf)?;
+            let mut body = vec![0u8; len];
+            self.rx
+                .read_exact(&mut body)
+                .await
+                .map_err(|_| ErrorCode::NotFound)?;
+            match ControlRecord::decode_record_body(&body, false)? {
+                ControlRecord::ProbeAck(ack) if ack == nonce => {
+                    Ok(start.elapsed().as_secs_f64() * 1000.0)
+                }
+                _ => Err(ErrorCode::InvalidFrame),
+            }
+        })
+        .await
+        .map_err(|_| ErrorCode::Expired)?
+    }
+}
+
 /// Measure real end-to-end RTT (ms) over an authenticated `BoundQuinnSession` using `StreamHeader::Control`.
 pub async fn ping_bound_session(
     session: &BoundQuinnSession,
@@ -1110,16 +1353,14 @@ pub async fn ping_bound_session(
     let start = Instant::now();
     tokio::time::timeout(timeout_dur, async {
         let stream = session
-            .open_stream()
+            .open_stream_with_priority(200)
             .await
             .map_err(|_| ErrorCode::NotFound)?;
         let (mut rx, mut tx) = stream.into_inner();
-        tx.write_all(&[StreamHeader::Control.encode()])
-            .await
-            .map_err(|_| ErrorCode::NotFound)?;
-        tx.write_all(&req_rec)
-            .await
-            .map_err(|_| ErrorCode::NotFound)?;
+        let mut pkt = Vec::with_capacity(1 + req_rec.len());
+        pkt.push(StreamHeader::Control.encode());
+        pkt.extend_from_slice(&req_rec);
+        tx.write_all(&pkt).await.map_err(|_| ErrorCode::NotFound)?;
         tx.flush().await.map_err(|_| ErrorCode::NotFound)?;
         let _ = tx.shutdown().await;
 

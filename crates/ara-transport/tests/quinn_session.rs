@@ -453,8 +453,8 @@ async fn mesh_configs_allowlist_bind_echo_and_reject_unauthorized_or_revoked_pee
         sb_sess.authorize_with_lock(&peer_b, ctx_b, &trust_b, timeout),
     )
     .unwrap();
-    assert_eq!(ba.require_alpn(ALPN_PEER_V2), Ok(()));
-    assert_eq!(bb.require_alpn(ALPN_PEER_V2), Ok(()));
+    assert_eq!(ba.require_peer_alpn(), Ok(()));
+    assert_eq!(bb.require_peer_alpn(), Ok(()));
     tokio::time::timeout(timeout, async {
         let client_fut = async {
             let mut st = ba.open_stream().await.unwrap();

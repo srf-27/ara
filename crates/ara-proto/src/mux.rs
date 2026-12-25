@@ -11,6 +11,7 @@ use crate::{
 };
 
 pub const ALPN_PEER_V2: &[u8] = b"ara-peer/2";
+pub const ALPN_PEER_V3: &[u8] = b"ara-peer/3";
 pub const ALPN_TR_V2: &[u8] = b"ara-tr/2";
 pub const ALPN_TB_V2: &[u8] = b"ara-tb/2";
 
@@ -39,6 +40,7 @@ pub enum StreamHeader {
     FileCoord = 0x02,
     FileData = 0x03,
     Split = 0x04,
+    BulkStream = 0x05,
 }
 
 impl StreamHeader {
@@ -52,6 +54,7 @@ impl StreamHeader {
             0x02 => Ok(Self::FileCoord),
             0x03 => Ok(Self::FileData),
             0x04 => Ok(Self::Split),
+            0x05 => Ok(Self::BulkStream),
             _ => Err(ErrorCode::InvalidFrame),
         }
     }

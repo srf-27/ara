@@ -4,13 +4,13 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use ara_proto::version::{Component, ProtocolSet, SemVer};
 
 use crate::{
-    http::{download_to_file_verified, fetch_bytes},
+    http::{download_to_file_verified, fetch_bytes, verify_file_sha256},
     manifest::{
         MAX_MANIFEST_BYTES, ReleaseAsset, ReleaseManifest, UpdateError, current_target_triple,
         manifest_url, verify_signed_manifest,
@@ -19,6 +19,37 @@ use crate::{
 
 pub const DEFAULT_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+const SMOKE_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn random_hex_16() -> Result<String, UpdateError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| UpdateError::Io(format!("CSPRNG failed: {e}")))?;
+    Ok(hex::encode(bytes))
+}
+
+/// Create a private CSPRNG-named `0700` staging directory beside `target_exe` (or temp fallback).
+pub fn create_private_staging_dir(target_exe: &Path, label: &str) -> Result<PathBuf, UpdateError> {
+    let rand = random_hex_16()?;
+    let dir_name = format!(".ara-stage-{label}-{rand}");
+    let try_create = |base: &Path| -> io::Result<PathBuf> {
+        let dir = base.join(&dir_name);
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir)?;
+        Ok(dir)
+    };
+    if let Some(parent) = target_exe.parent()
+        && let Ok(dir) = try_create(parent)
+    {
+        return Ok(dir);
+    }
+    try_create(&std::env::temp_dir()).map_err(Into::into)
+}
 
 #[derive(Debug, Clone)]
 pub struct UpdateConfig {
@@ -141,7 +172,22 @@ pub async fn download_and_stage(
     asset: &ReleaseAsset,
     staging_dir: &Path,
 ) -> Result<PathBuf, UpdateError> {
-    fs::create_dir_all(staging_dir)?;
+    if !staging_dir.exists() {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(staging_dir)?;
+    }
+    let meta = fs::symlink_metadata(staging_dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(UpdateError::InvalidTarget(
+            "staging dir must be a real non-symlink directory".to_owned(),
+        ));
+    }
     let staged = staging_dir.join(&asset.filename);
     download_to_file_verified(
         &asset.url,
@@ -152,24 +198,97 @@ pub async fn download_and_stage(
         cfg.allow_loopback_http,
     )
     .await?;
+    let binary_path = if let Some(member) = asset.archive_member.as_deref() {
+        if !crate::manifest::is_safe_archive_member(member) {
+            return Err(UpdateError::InvalidManifest(format!(
+                "unsafe archive member path: {member}"
+            )));
+        }
+        let expected_bin_sha = asset.binary_sha256.as_deref().ok_or_else(|| {
+            UpdateError::InvalidManifest("archive asset missing binary_sha256".to_owned())
+        })?;
+        let out = Command::new("tar")
+            .arg("-xf")
+            .arg(&staged)
+            .arg("-C")
+            .arg(staging_dir)
+            .arg(member)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| UpdateError::Io(format!("failed to invoke tar for extraction: {e}")))?;
+        if !out.status.success() {
+            return Err(UpdateError::Io(format!(
+                "failed to extract {member} from {}: {}",
+                asset.filename,
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        let extracted = staging_dir.join(member);
+        let emeta = fs::symlink_metadata(&extracted)?;
+        if emeta.file_type().is_symlink() || !emeta.is_file() {
+            return Err(UpdateError::InvalidTarget(
+                "extracted archive member must be a regular non-symlink file".to_owned(),
+            ));
+        }
+        verify_file_sha256(&extracted, expected_bin_sha)?;
+        extracted
+    } else {
+        staged
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&staged)?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&staged, perms)?;
+        let mut perms = fs::metadata(&binary_path)?.permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(&binary_path, perms)?;
     }
-    Ok(staged)
+    Ok(binary_path)
 }
 
 pub fn smoke_verify_binary(candidate: &Path, expected_version: &SemVer) -> Result<(), UpdateError> {
-    let output = Command::new(candidate)
-        .arg("--version")
+    let mut cmd = Command::new(candidate);
+    cmd.arg("--version")
+        .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+        .stderr(Stdio::piped());
+    // Windows DLL loader needs SYSTEMROOT/WINDIR/PATH even under minimal env.
+    #[cfg(windows)]
+    for key in ["SYSTEMROOT", "WINDIR", "PATH"] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    let mut child = cmd
+        .spawn()
         .map_err(|e| UpdateError::SmokeCheckFailed(format!("failed to execute candidate: {e}")))?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() < SMOKE_CHECK_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(UpdateError::SmokeCheckFailed(
+                    "candidate --version timed out after 10 s".to_owned(),
+                ));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(UpdateError::SmokeCheckFailed(format!(
+                    "failed waiting on candidate: {e}"
+                )));
+            }
+        }
+    }
+    let output = child.wait_with_output().map_err(|e| {
+        UpdateError::SmokeCheckFailed(format!("failed reading candidate output: {e}"))
+    })?;
     if !output.status.success() {
         return Err(UpdateError::SmokeCheckFailed(format!(
             "candidate --version exited with {}",
@@ -196,6 +315,15 @@ fn backup_path_for(target_exe: &Path) -> PathBuf {
 /// Atomically replaces `target_exe` with `staged_bin`, keeping a `.old` backup and rolling back
 /// if the swap fails partway through.
 pub fn install_binary_atomic(target_exe: &Path, staged_bin: &Path) -> Result<PathBuf, UpdateError> {
+    install_binary_atomic_verified(target_exe, staged_bin, None)
+}
+
+/// Same as `install_binary_atomic`, re-verifying `expected_sha256_hex` right before rename.
+pub fn install_binary_atomic_verified(
+    target_exe: &Path,
+    staged_bin: &Path,
+    expected_sha256_hex: Option<&str>,
+) -> Result<PathBuf, UpdateError> {
     let meta = fs::symlink_metadata(target_exe).map_err(|e| {
         UpdateError::InvalidTarget(format!("cannot stat {}: {e}", target_exe.display()))
     })?;
@@ -204,29 +332,47 @@ pub fn install_binary_atomic(target_exe: &Path, staged_bin: &Path) -> Result<Pat
             "target executable must be a regular non-symlink file".to_owned(),
         ));
     }
+    if let Some(expected) = expected_sha256_hex {
+        verify_file_sha256(staged_bin, expected)?;
+    }
     let parent = target_exe.parent().ok_or_else(|| {
         UpdateError::InvalidTarget("target executable has no parent dir".to_owned())
     })?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let temp_new = parent.join(format!(".ara-update-{}-{nanos}.new", std::process::id()));
+    let rand = random_hex_16()?;
+    let temp_new = parent.join(format!(".ara-update-{rand}.new"));
     let backup = backup_path_for(target_exe);
 
-    fs::copy(staged_bin, &temp_new)?;
-    #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&temp_new)?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&temp_new, perms)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(target_os = "linux")]
+            const O_NOFOLLOW: i32 = 0x20000;
+            #[cfg(not(target_os = "linux"))]
+            const O_NOFOLLOW: i32 = 0x0100;
+            opts.mode(0o755).custom_flags(O_NOFOLLOW);
+        }
+        let mut dst = opts.open(&temp_new)?;
+        let mut src = fs::File::open(staged_bin)?;
+        io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+    }
+    if let Some(expected) = expected_sha256_hex
+        && let Err(err) = verify_file_sha256(&temp_new, expected)
+    {
+        let _ = fs::remove_file(&temp_new);
+        return Err(err);
     }
 
-    if let Ok(bm) = fs::symlink_metadata(&backup)
-        && !bm.file_type().is_symlink()
-        && bm.is_file()
-    {
+    if let Ok(bm) = fs::symlink_metadata(&backup) {
+        if bm.file_type().is_symlink() || !bm.is_file() {
+            let _ = fs::remove_file(&temp_new);
+            return Err(UpdateError::InvalidTarget(
+                "backup path is not a regular non-symlink file".to_owned(),
+            ));
+        }
         let _ = fs::remove_file(&backup);
     }
 
@@ -249,12 +395,45 @@ pub fn install_binary_atomic(target_exe: &Path, staged_bin: &Path) -> Result<Pat
 
     #[cfg(not(windows))]
     {
-        if let Err(err) = fs::copy(target_exe, &backup) {
-            let _ = fs::remove_file(&temp_new);
-            return Err(UpdateError::Io(format!(
-                "failed to back up current binary: {err}"
-            )));
+        let backup_tmp = parent.join(format!(".ara-backup-{rand}.old"));
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(target_os = "linux")]
+            const O_NOFOLLOW: i32 = 0x20000;
+            #[cfg(not(target_os = "linux"))]
+            const O_NOFOLLOW: i32 = 0x0100;
+            let mut bdst = match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .custom_flags(O_NOFOLLOW)
+                .open(&backup_tmp)
+            {
+                Ok(f) => f,
+                Err(err) => {
+                    let _ = fs::remove_file(&temp_new);
+                    return Err(UpdateError::Io(format!("failed to create backup: {err}")));
+                }
+            };
+            let mut cur = match fs::File::open(target_exe) {
+                Ok(f) => f,
+                Err(err) => {
+                    let _ = fs::remove_file(&backup_tmp);
+                    let _ = fs::remove_file(&temp_new);
+                    return Err(UpdateError::Io(format!(
+                        "failed to read current binary: {err}"
+                    )));
+                }
+            };
+            if let Err(err) = io::copy(&mut cur, &mut bdst).and_then(|_| bdst.sync_all()) {
+                let _ = fs::remove_file(&backup_tmp);
+                let _ = fs::remove_file(&temp_new);
+                return Err(UpdateError::Io(format!(
+                    "failed to back up current binary: {err}"
+                )));
+            }
         }
+        let _ = fs::rename(&backup_tmp, &backup);
         if let Err(err) = fs::rename(&temp_new, target_exe) {
             let _ = fs::remove_file(&temp_new);
             return Err(UpdateError::Io(format!("failed to replace binary: {err}")));
@@ -287,19 +466,13 @@ pub async fn check_and_apply(
             asset,
             ..
         } => {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let staging = std::env::temp_dir().join(format!(
-                "ara-update-{}-{}-{nanos}",
-                cfg.component,
-                std::process::id()
-            ));
+            let staging = create_private_staging_dir(target_exe, cfg.component.as_str())?;
             let res = async {
                 let staged = download_and_stage(cfg, &asset, &staging).await?;
                 smoke_verify_binary(&staged, &latest)?;
-                let backup_path = install_binary_atomic(target_exe, &staged)?;
+                let expected_sha = asset.binary_sha256.as_deref().unwrap_or(&asset.sha256);
+                let backup_path =
+                    install_binary_atomic_verified(target_exe, &staged, Some(expected_sha))?;
                 Ok::<PathBuf, UpdateError>(backup_path)
             }
             .await;

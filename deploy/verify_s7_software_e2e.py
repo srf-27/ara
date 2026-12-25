@@ -276,7 +276,7 @@ def verify_relay_dynamic_flow(udp_addr: str, ctrl_addr: str, admin_key: bytes) -
         assert len(conf_req) == 73
         udp.sendto(conf_req, (host, int(port_s)))
         conf_resp, _ = udp.recvfrom(2048)
-        assert len(conf_resp) == 25 and conf_resp[:9] == UDP_CTRL_MAGIC + b"\x82", len(conf_resp)
+        assert len(conf_resp) == 57 and conf_resp[:9] == UDP_CTRL_MAGIC + b"\x82", len(conf_resp)
         alloc_id, ttl_ms = struct.unpack(">QQ", conf_resp[9:25])
         assert alloc_id > 0 and ttl_ms > 0, (alloc_id, ttl_ms)
 

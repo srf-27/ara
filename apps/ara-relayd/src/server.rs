@@ -26,16 +26,18 @@ use ara_relay::{
         RegionPeer, StaticRegionBridge,
     },
 };
-use rustls::crypto::ring;
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::{Semaphore, mpsc, oneshot, watch},
     time::timeout,
 };
+use zeroize::Zeroize;
 
 pub const UDP_CTRL_MAGIC: &[u8; 8] = b"ARACTRL1";
 pub const UDP_CTRL_MAGIC_HANDLE: u64 = u64::from_be_bytes(*UDP_CTRL_MAGIC);
+pub const UDP_ALLOC_PROOF_DOMAIN: &[u8] = b"Ara-Relay-Alloc-Proof-v1\0";
 pub const UDP_REQ_CHALLENGE: u8 = 0x01;
 pub const UDP_REQ_CONFIRM: u8 = 0x02;
 pub const UDP_REQ_REFLEXIVE: u8 = 0x03;
@@ -45,7 +47,7 @@ pub const UDP_RESP_REFLEXIVE: u8 = 0x83;
 pub const UDP_CHALLENGE_REQ_LEN: usize = 8 + 1 + 32; // 41 B
 pub const UDP_CHALLENGE_RESP_LEN: usize = 8 + 1 + 8 + 8 + 16; // 41 B (<= req!)
 pub const UDP_CONFIRM_REQ_LEN: usize = 8 + 1 + 32 + 8 + 8 + 16; // 73 B
-pub const UDP_CONFIRM_RESP_LEN: usize = 8 + 1 + 8 + 8; // 25 B (<= req!)
+pub const UDP_CONFIRM_RESP_LEN: usize = 8 + 1 + 8 + 8 + 16 + 16; // 57 B (<= 73 B req!)
 pub const UDP_REFLEXIVE_REQ_LEN: usize = 8 + 1 + 8 + 23; // 40 B
 pub const UDP_REFLEXIVE_RESP_LEN: usize = 8 + 1 + 8 + 1 + 16 + 2; // 36 B (<= req!)
 
@@ -66,6 +68,7 @@ pub const CMD_STATS: u8 = 0x09;
 pub const CMD_REVOKE_BRIDGE_ROUTE: u8 = 0x0a;
 pub const CMD_REVOKE_ALLOCATION_GEN: u8 = 0x0b;
 pub const CMD_REVOKE_ROUTE_GEN: u8 = 0x0c;
+pub const CMD_INSTALL_ROUTE_BOUND: u8 = 0x0d;
 
 const CTRL_REQ_DOMAIN: &[u8] = b"Ara-Relay-Ctrl-Req-v1\0";
 const CTRL_RESP_DOMAIN: &[u8] = b"Ara-Relay-Ctrl-Resp-v1\0";
@@ -111,13 +114,42 @@ impl fmt::Debug for DynamicRelayConfig {
     }
 }
 
-/// Read a 32-byte hex admin key strictly from a bounded file (never passed on argv or logged).
+/// Read a 32-byte hex admin key strictly from a bounded, private regular file (never symlinked or argv).
 pub fn read_admin_key_file(path: &Path) -> io::Result<[u8; 32]> {
     const MAX_KEY_FILE_BYTES: u64 = 256;
-    let file = std::fs::File::open(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const O_NOFOLLOW: i32 = 0x20000;
+        #[cfg(not(target_os = "linux"))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "admin key path must be a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "admin key file must not be accessible by group or others (expected 0600)",
+            ));
+        }
+    }
     let mut raw = String::new();
     file.take(MAX_KEY_FILE_BYTES + 1).read_to_string(&mut raw)?;
     if raw.len() as u64 > MAX_KEY_FILE_BYTES {
+        raw.zeroize();
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "admin key file exceeds 256 bytes",
@@ -125,6 +157,7 @@ pub fn read_admin_key_file(path: &Path) -> io::Result<[u8; 32]> {
     }
     let trimmed = raw.trim();
     if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        raw.zeroize();
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "admin key file must contain 64 hex characters",
@@ -132,21 +165,58 @@ pub fn read_admin_key_file(path: &Path) -> io::Result<[u8; 32]> {
     }
     let mut key = [0u8; 32];
     for (i, slot) in key.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid admin key hex"))?;
+        *slot = match u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16) {
+            Ok(b) => b,
+            Err(_) => {
+                key.zeroize();
+                raw.zeroize();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid admin key hex",
+                ));
+            }
+        };
     }
+    raw.zeroize();
     Ok(key)
 }
 
 pub fn random_secret_32() -> io::Result<[u8; 32]> {
     let mut out = [0u8; 32];
-    #[expect(deprecated, reason = "workspace pins rustls to ring")]
-    let provider = ring::default_provider();
-    provider
-        .secure_random
-        .fill(&mut out)
-        .map_err(|_| io::Error::other("OS secure random failed"))?;
+    getrandom::fill(&mut out).map_err(|_| io::Error::other("OS secure random failed"))?;
     Ok(out)
+}
+
+fn bind_udp_tuned(bind_addr: SocketAddr) -> io::Result<UdpSocket> {
+    let sock = Socket::new(
+        Domain::for_address(bind_addr),
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )?;
+    sock.set_nonblocking(true)?;
+    for size in [
+        8 * 1024 * 1024,
+        4 * 1024 * 1024,
+        2 * 1024 * 1024,
+        1024 * 1024,
+    ] {
+        if sock.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in [
+        8 * 1024 * 1024,
+        4 * 1024 * 1024,
+        2 * 1024 * 1024,
+        1024 * 1024,
+    ] {
+        if sock.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    sock.bind(&bind_addr.into())?;
+    let std_udp: std::net::UdpSocket = sock.into();
+    UdpSocket::from_std(std_udp)
 }
 
 /// Sign a control request envelope bound to this process's `boot_id` (`boot_id || nonce || body || mac`).
@@ -239,7 +309,7 @@ struct ControlRequest {
 /// Handle returned after binding the dynamic relay sockets.
 pub struct BoundDynamicRelay {
     udp: UdpSocket,
-    control: TcpListener,
+    control: Option<TcpListener>,
     udp_addr: SocketAddr,
     control_addr: SocketAddr,
     config: DynamicRelayConfig,
@@ -247,6 +317,12 @@ pub struct BoundDynamicRelay {
     bridge: Option<StaticRegionBridge>,
     epoch_origin: Instant,
     control_boot_id: [u8; CTRL_BOOT_ID_LEN],
+}
+
+impl Drop for BoundDynamicRelay {
+    fn drop(&mut self) {
+        self.config.admin_key.zeroize();
+    }
 }
 
 impl BoundDynamicRelay {
@@ -272,6 +348,7 @@ impl BoundDynamicRelay {
             secret,
             RelayEngineConfig {
                 max_allocations: config.max_allocations,
+                max_allocations_per_ip: ara_relay::allocation::DEFAULT_MAX_ALLOCATIONS_PER_IP,
                 max_routes: config.max_routes,
                 control_ops_per_sec: config.control_ops_per_sec,
                 global_bytes_per_sec: config.global_bytes_per_sec,
@@ -312,13 +389,13 @@ impl BoundDynamicRelay {
                 None
             }
         };
-        let udp = UdpSocket::bind(config.udp_bind).await?;
+        let udp = bind_udp_tuned(config.udp_bind)?;
         let control = TcpListener::bind(config.control_bind).await?;
         let udp_addr = udp.local_addr()?;
         let control_addr = control.local_addr()?;
         Ok(Self {
             udp,
-            control,
+            control: Some(control),
             udp_addr,
             control_addr,
             config,
@@ -343,7 +420,10 @@ impl BoundDynamicRelay {
         let (local_stop_tx, local_stop_rx) = watch::channel(false);
         let admin_key = self.config.admin_key;
         let control_boot_id = self.control_boot_id;
-        let control_listener = self.control;
+        let control_listener = self
+            .control
+            .take()
+            .ok_or_else(|| io::Error::other("control listener already moved"))?;
         let mut ctrl_shutdown = local_stop_rx;
         let control_task = tokio::spawn(async move {
             let permits = Arc::new(Semaphore::new(MAX_CONTROL_CONNS));
@@ -401,9 +481,9 @@ impl BoundDynamicRelay {
 
         loop {
             let has_pending = egress.counters().pending_packets > 0;
-            let flush_sleep = async {
+            let flush_ready = async {
                 if has_pending {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let _ = self.udp.writable().await;
                 } else {
                     std::future::pending::<()>().await;
                 }
@@ -425,7 +505,9 @@ impl BoundDynamicRelay {
                         now,
                     );
                     let _ = req.reply.send(resp);
-                    flush_egress(&self.udp, &self.engine, self.bridge.as_ref(), &mut egress, now);
+                    if egress.counters().pending_packets > 0 {
+                        flush_egress(&self.udp, &self.engine, self.bridge.as_ref(), &mut egress, now);
+                    }
                 }
                 _ = sweep_interval.tick() => {
                     let now = Instant::now();
@@ -433,63 +515,109 @@ impl BoundDynamicRelay {
                     if let Some(bridge) = self.bridge.as_mut() {
                         bridge.sweep_expired(&self.engine, now);
                     }
-                    flush_egress(&self.udp, &self.engine, self.bridge.as_ref(), &mut egress, now);
+                    if egress.counters().pending_packets > 0 {
+                        flush_egress(&self.udp, &self.engine, self.bridge.as_ref(), &mut egress, now);
+                    }
                 }
-                _ = flush_sleep => {
+                _ = flush_ready => {
                     flush_egress(&self.udp, &self.engine, self.bridge.as_ref(), &mut egress, Instant::now());
                 }
-                recv = self.udp.recv_from(&mut frame) => {
-                    let (len, from) = match recv {
-                        Ok(pair) => pair,
-                        Err(err) if cfg!(windows) && matches!(err.raw_os_error(), Some(10040 | 10054)) => continue,
-                        Err(err) => {
-                            let _ = local_stop_tx.send(true);
-                            drop(ctrl_rx);
-                            let _ = control_task.await;
-                            return Err(err);
-                        }
-                    };
+                recv_ready = self.udp.readable() => {
+                    if let Err(err) = recv_ready {
+                        let _ = local_stop_tx.send(true);
+                        drop(ctrl_rx);
+                        let _ = control_task.await;
+                        return Err(err);
+                    }
                     let now = Instant::now();
-                    if len >= UDP_CTRL_MAGIC.len() && &frame[..UDP_CTRL_MAGIC.len()] == UDP_CTRL_MAGIC {
-                        handle_udp_control(&self.udp, &mut self.engine, self.epoch_origin, from, &frame[..len], now);
-                        continue;
-                    }
-                    if !(RelayHeader::LEN + 1..=MAX_FRAME).contains(&len) {
-                        continue;
-                    }
-                    let packet = &mut frame[..len];
-                    let incoming_handle = match RelayHeader::decode(&packet[..RelayHeader::LEN]) {
-                        Ok(hdr) => hdr.route_handle,
-                        Err(_) => continue,
-                    };
-                    if let Some(bridge) = self.bridge.as_mut()
-                        && bridge.has_handle(incoming_handle)
-                    {
-                        if let Ok((next_hop, final_target, h, route_gen)) =
-                            bridge.forward_with_meta(&self.engine, from, packet, now)
+                    for _ in 0..64 {
+                        let (len, from) = match self.udp.try_recv_from(&mut frame) {
+                            Ok(pair) => pair,
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(err) if cfg!(windows) && matches!(err.raw_os_error(), Some(10040 | 10054)) => continue,
+                            Err(err) => {
+                                let _ = local_stop_tx.send(true);
+                                drop(ctrl_rx);
+                                let _ = control_task.await;
+                                return Err(err);
+                            }
+                        };
+                        if len >= UDP_CTRL_MAGIC.len() && &frame[..UDP_CTRL_MAGIC.len()] == UDP_CTRL_MAGIC {
+                            handle_udp_control(
+                                &self.udp,
+                                &mut self.engine,
+                                &admin_key,
+                                &control_boot_id,
+                                self.epoch_origin,
+                                from,
+                                &frame[..len],
+                                now,
+                            );
+                            continue;
+                        }
+                        if !(RelayHeader::LEN + 1..=MAX_FRAME).contains(&len) {
+                            continue;
+                        }
+                        let packet = &mut frame[..len];
+                        let incoming_handle = match RelayHeader::decode(&packet[..RelayHeader::LEN]) {
+                            Ok(hdr) => hdr.route_handle,
+                            Err(_) => continue,
+                        };
+                        if let Some(bridge) = self.bridge.as_mut()
+                            && bridge.has_handle(incoming_handle)
+                        {
+                            if let Ok((next_hop, final_target, h, route_gen)) =
+                                bridge.forward_with_meta(&self.engine, from, packet, now)
+                                && route_gen < BRIDGE_GEN_BIT
+                            {
+                                // Fast path: send in-place with zero heap allocation when target queue is empty.
+                                if !egress.has_pending_for(final_target) {
+                                    match self.udp.try_send_to(packet, next_hop) {
+                                        Ok(n) => {
+                                            metrics::counter!("ara_relay_packets_forwarded_total").increment(1);
+                                            metrics::counter!("ara_relay_bytes_forwarded_total").increment(n as u64);
+                                            continue;
+                                        }
+                                        Err(err) if err.kind() != io::ErrorKind::WouldBlock => continue,
+                                        Err(_) => {}
+                                    }
+                                }
+                                let _ = egress.enqueue_tagged_at(
+                                    final_target,
+                                    next_hop,
+                                    (h, route_gen | BRIDGE_GEN_BIT),
+                                    bytes::Bytes::copy_from_slice(packet),
+                                    now,
+                                );
+                            }
+                        } else if let Ok((dst, h, route_gen)) =
+                            self.engine.forward_with_meta(from, packet, now)
                             && route_gen < BRIDGE_GEN_BIT
                         {
+                            // Fast path: send in-place with zero heap allocation when target queue is empty.
+                            if !egress.has_pending_for(dst) {
+                                match self.udp.try_send_to(packet, dst) {
+                                    Ok(n) => {
+                                        metrics::counter!("ara_relay_packets_forwarded_total").increment(1);
+                                        metrics::counter!("ara_relay_bytes_forwarded_total").increment(n as u64);
+                                        continue;
+                                    }
+                                    Err(err) if err.kind() != io::ErrorKind::WouldBlock => continue,
+                                    Err(_) => {}
+                                }
+                            }
                             let _ = egress.enqueue_tagged_at(
-                                final_target,
-                                next_hop,
-                                (h, route_gen | BRIDGE_GEN_BIT),
+                                dst,
+                                dst,
+                                (h, route_gen),
                                 bytes::Bytes::copy_from_slice(packet),
                                 now,
                             );
                         }
-                    } else if let Ok((dst, h, route_gen)) =
-                        self.engine.forward_with_meta(from, packet, now)
-                        && route_gen < BRIDGE_GEN_BIT
-                    {
-                        let _ = egress.enqueue_tagged_at(
-                            dst,
-                            dst,
-                            (h, route_gen),
-                            bytes::Bytes::copy_from_slice(packet),
-                            now,
-                        );
                     }
-                    flush_egress(&self.udp, &self.engine, self.bridge.as_ref(), &mut egress, now);
+                    if egress.counters().pending_packets > 0 {
+                        flush_egress(&self.udp, &self.engine, self.bridge.as_ref(), &mut egress, now);
+                    }
                 }
             }
         }
@@ -521,15 +649,22 @@ fn flush_egress(
             }
         },
         |_target, next_hop, pkt| match udp.try_send_to(pkt, next_hop) {
-            Ok(_) => Ok(()),
+            Ok(n) => {
+                metrics::counter!("ara_relay_packets_forwarded_total").increment(1);
+                metrics::counter!("ara_relay_bytes_forwarded_total").increment(n as u64);
+                Ok(())
+            }
             Err(err) => Err(err),
         },
     );
 }
 
+#[expect(clippy::too_many_arguments)]
 fn handle_udp_control(
     udp: &UdpSocket,
     engine: &mut RelayEngine,
+    admin_key: &[u8; 32],
+    control_boot_id: &[u8; CTRL_BOOT_ID_LEN],
     epoch_origin: Instant,
     from: SocketAddr,
     datagram: &[u8],
@@ -574,18 +709,32 @@ fn handle_udp_control(
             if let Ok(lease) = engine.confirm_allocation(PeerId(peer_bytes), from, &challenge, now)
             {
                 let ttl_ms = lease.expires_at.saturating_duration_since(now).as_millis() as u64;
+                let alloc_id_be = lease.allocation_id.to_be_bytes();
+                let ttl_ms_be = ttl_ms.to_be_bytes();
+                let proof = hmac_sha256_128(
+                    admin_key,
+                    &[
+                        UDP_ALLOC_PROOF_DOMAIN,
+                        control_boot_id,
+                        &peer_bytes,
+                        &alloc_id_be,
+                        &ttl_ms_be,
+                    ],
+                );
                 let mut resp = [0u8; UDP_CONFIRM_RESP_LEN];
                 resp[..8].copy_from_slice(UDP_CTRL_MAGIC);
                 resp[8] = UDP_RESP_CONFIRM_OK;
-                resp[9..17].copy_from_slice(&lease.allocation_id.to_be_bytes());
-                resp[17..25].copy_from_slice(&ttl_ms.to_be_bytes());
+                resp[9..17].copy_from_slice(&alloc_id_be);
+                resp[17..25].copy_from_slice(&ttl_ms_be);
+                resp[25..41].copy_from_slice(control_boot_id);
+                resp[41..57].copy_from_slice(&proof);
                 debug_assert!(resp.len() <= datagram.len());
                 let _ = udp.try_send_to(&resp, from);
             }
         }
         Some(UDP_REQ_REFLEXIVE)
             if datagram.len() == UDP_REFLEXIVE_REQ_LEN
-                && engine.check_control_rate(from.ip()).is_ok() =>
+                && engine.check_control_rate(from.ip(), now).is_ok() =>
         {
             let mut resp = [0u8; UDP_REFLEXIVE_RESP_LEN];
             resp[..8].copy_from_slice(UDP_CTRL_MAGIC);
@@ -789,6 +938,45 @@ fn handle_control_cmd(
     let res: Result<Vec<u8>, ErrorCode> = (|| {
         let mut c = Cursor(body);
         match c.u8()? {
+            CMD_INSTALL_ROUTE_BOUND => {
+                let src_alloc = c.u64()?;
+                let dst_alloc = c.u64()?;
+                let src_peer = PeerId(c.key32()?);
+                let dst_peer = PeerId(c.key32()?);
+                let in_handle = c.u64()?;
+                let in_key = c.key32()?;
+                let out_handle = c.u64()?;
+                let out_key = c.key32()?;
+                let bps = NonZeroU32::new(c.u32()?).ok_or(ErrorCode::InvalidFrame)?;
+                let auth_ttl_ms = c.u64()?;
+                c.end()?;
+                check_handle_free(engine, bridge.as_deref(), in_handle)?;
+                check_handle_free(engine, bridge.as_deref(), out_handle)?;
+                let auth_exp = parse_auth_expiry(auth_ttl_ms, now)?;
+                let lease = engine.install_route_bound_with_expiry(
+                    RouteInstall {
+                        source_allocation: src_alloc,
+                        dest_allocation: dst_alloc,
+                        incoming_handle: in_handle,
+                        incoming_key: in_key,
+                        outgoing_handle: out_handle,
+                        outgoing_key: out_key,
+                        bytes_per_second: bps,
+                    },
+                    src_peer,
+                    dst_peer,
+                    auth_exp,
+                    now,
+                )?;
+                let route_gen = engine.route_generation(in_handle).unwrap_or(0);
+                let mut out = Vec::with_capacity(16);
+                out.extend_from_slice(
+                    &(lease.expires_at.saturating_duration_since(now).as_millis() as u64)
+                        .to_be_bytes(),
+                );
+                out.extend_from_slice(&route_gen.to_be_bytes());
+                Ok(out)
+            }
             CMD_INSTALL_ROUTE => {
                 let src_alloc = c.u64()?;
                 let dst_alloc = c.u64()?;

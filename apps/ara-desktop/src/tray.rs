@@ -14,6 +14,7 @@ use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::ara_logo::build_window_icon;
 use crate::backend::{AppBackend, AppScene};
+use crate::i18n::Language;
 use crate::model::{PolicyMode, format_rate};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +51,14 @@ pub struct AraTray {
     item_open_members: MenuItem,
     item_open_transfers: MenuItem,
     item_open_quality: MenuItem,
+    item_open_diag: MenuItem,
     item_leave_room: MenuItem,
+    submenu_policy: Submenu,
+    submenu_windows: Submenu,
+    item_show: MenuItem,
+    item_mini: MenuItem,
+    item_prefs: MenuItem,
+    item_quit: MenuItem,
     last_status: String,
     last_toggle_label: String,
     last_device_label: String,
@@ -62,6 +70,11 @@ pub struct AraTray {
     last_mode: Option<PolicyMode>,
     last_tcp_accel: Option<bool>,
     last_dual_path: Option<bool>,
+    last_p99_ms: u32,
+    last_tx_bps: u64,
+    last_room_name: Option<String>,
+    last_scene: Option<AppScene>,
+    last_lang: Option<Language>,
 }
 
 fn build_tray_icon(online: bool) -> Option<Icon> {
@@ -274,7 +287,14 @@ impl AraTray {
             item_open_members,
             item_open_transfers,
             item_open_quality,
+            item_open_diag,
             item_leave_room,
+            submenu_policy,
+            submenu_windows,
+            item_show,
+            item_mini,
+            item_prefs,
+            item_quit,
             last_status: String::new(),
             last_toggle_label: String::new(),
             last_device_label: String::new(),
@@ -286,6 +306,11 @@ impl AraTray {
             last_mode: None,
             last_tcp_accel: None,
             last_dual_path: None,
+            last_p99_ms: 0,
+            last_tx_bps: 0,
+            last_room_name: None,
+            last_scene: None,
+            last_lang: None,
         })
     }
 
@@ -298,8 +323,63 @@ impl AraTray {
     }
 
     pub fn sync_state(&mut self, backend: &AppBackend) {
+        let lang = backend.language();
         let online = backend.scene != AppScene::Offline;
         let in_room = backend.room_name.is_some();
+
+        // Fast-path skip string allocations when nothing affecting tray text changed.
+        if self.last_lang == Some(lang)
+            && self.last_online == Some(online)
+            && self.last_in_room == in_room
+            && self.last_scene == Some(backend.scene)
+            && self.last_p99_ms == backend.game_p99_ms
+            && self.last_tx_bps == backend.tx_bytes_per_sec
+            && self.last_room_name.as_deref() == backend.room_name.as_deref()
+            && self.last_mode == Some(backend.preferred.mode)
+            && self.last_tcp_accel == Some(backend.preferred.tcp_split)
+            && self.last_dual_path == Some(backend.preferred.redundancy)
+            && self.last_room_copy_enabled == (in_room && !backend.room_code.is_empty())
+        {
+            return;
+        }
+        if self.last_lang != Some(lang) {
+            self.last_lang = Some(lang);
+            self.submenu_policy
+                .set_text(lang.tr("传输策略", "Transport Policy"));
+            self.submenu_windows
+                .set_text(lang.tr("工作台窗口", "Workbench Windows"));
+            self.item_mode_auto
+                .set_text(PolicyMode::Auto.label_i18n(lang));
+            self.item_mode_low_lat
+                .set_text(PolicyMode::LowLatency.label_i18n(lang));
+            self.item_mode_throughput
+                .set_text(PolicyMode::Throughput.label_i18n(lang));
+            self.item_tcp_accel
+                .set_text(lang.tr("TCP 加速", "Split TCP"));
+            self.item_dual_path
+                .set_text(lang.tr("双路冗余", "Dual-path redundancy"));
+            self.item_open_members
+                .set_text(lang.tr("房间成员…", "Room peers…"));
+            self.item_open_transfers
+                .set_text(lang.tr("文件传输…", "File transfers…"));
+            self.item_open_quality
+                .set_text(lang.tr("链路质量…", "Link quality…"));
+            self.item_open_diag
+                .set_text(lang.tr("网络诊断…", "Diagnostics…"));
+            self.item_leave_room
+                .set_text(lang.tr("返回大厅（切换房间）", "Leave room"));
+            self.item_show
+                .set_text(lang.tr("打开主窗口", "Open window"));
+            self.item_mini
+                .set_text(lang.tr("收起为迷你状态条", "Mini status bar"));
+            self.item_prefs
+                .set_text(lang.tr("偏好设置…", "Preferences…"));
+            self.item_quit.set_text(lang.tr("退出", "Quit"));
+        }
+        self.last_p99_ms = backend.game_p99_ms;
+        self.last_tx_bps = backend.tx_bytes_per_sec;
+        self.last_room_name = backend.room_name.clone();
+        self.last_scene = Some(backend.scene);
 
         if self.last_online != Some(online) {
             if let Some(icon) = build_tray_icon(online) {
@@ -310,14 +390,19 @@ impl AraTray {
 
         let status = if let Some(room) = &backend.room_name {
             format!(
-                "已连接 · {room} ({} ms · {})",
+                "{} · {room} ({} ms · {})",
+                lang.tr("已连接", "Connected"),
                 backend.game_p99_ms,
                 format_rate(backend.tx_bytes_per_sec)
             )
         } else if online {
-            format!("{} · {}", backend.scene.label(), backend.server_name)
+            format!(
+                "{} · {}",
+                backend.scene.label_i18n(lang),
+                backend.server_name
+            )
         } else {
-            "未连接".to_owned()
+            lang.tr("未连接", "Offline").to_owned()
         };
         if status != self.last_status {
             self.item_status.set_text(&status);
@@ -325,9 +410,9 @@ impl AraTray {
         }
 
         let toggle_label = if online {
-            "断开服务"
+            lang.tr("断开服务", "Disconnect")
         } else {
-            "启动服务"
+            lang.tr("启动服务", "Start service")
         };
         if toggle_label != self.last_toggle_label {
             self.item_toggle_conn.set_text(toggle_label);
@@ -335,12 +420,19 @@ impl AraTray {
         }
 
         let device_label = if let Some(ip) = backend.local_virtual_ip() {
-            format!("本机：{} ({ip})  [点击复制]", backend.local_username)
+            format!(
+                "{}: {} ({ip})  [{}]",
+                lang.tr("本机", "This device"),
+                backend.local_username,
+                lang.tr("点击复制", "Click to copy")
+            )
         } else {
             format!(
-                "本机：{} (#{})  [点击复制]",
+                "{}: {} (#{})  [{}]",
+                lang.tr("本机", "This device"),
                 backend.local_username,
-                backend.local_short_id()
+                backend.local_short_id(),
+                lang.tr("点击复制", "Click to copy")
             )
         };
         if device_label != self.last_device_label {
@@ -350,12 +442,16 @@ impl AraTray {
 
         let room_label = if let Some(room) = &backend.room_name {
             if backend.room_code.is_empty() {
-                format!("房间：{room}")
+                format!("{}: {room}", lang.tr("房间", "Room"))
             } else {
-                format!("房间：{room}  [复制房间码]")
+                format!(
+                    "{}: {room}  [{}]",
+                    lang.tr("房间", "Room"),
+                    lang.tr("复制房间码", "Copy code")
+                )
             }
         } else {
-            "房间：未加入".to_owned()
+            lang.tr("房间：未加入", "Room: None").to_owned()
         };
         if room_label != self.last_room_label {
             self.item_room_copy.set_text(&room_label);

@@ -2,3 +2,7 @@
 **/__pycache__/
 /bench/harness/results/
 /docs/benchmarks/raw/
+/target-harness/
+/apps/ara-web/target/
+/apps/ara-web/dist/
+/apps/ara-web/assets/ara-cjk-subset.ttf

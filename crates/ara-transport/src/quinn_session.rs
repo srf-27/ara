@@ -185,7 +185,11 @@ pub fn quinn_mesh_configs(
         .with_client_cert_verifier(verifier.clone())
         .with_single_cert(vec![cert.clone()], private_key.clone_key())
         .map_err(|_| ErrorCode::Crypto)?;
-    server_tls.alpn_protocols = vec![alpn.to_vec()];
+    server_tls.alpn_protocols = if alpn == ara_proto::mux::ALPN_PEER_V2 {
+        vec![ara_proto::mux::ALPN_PEER_V3.to_vec(), alpn.to_vec()]
+    } else {
+        vec![alpn.to_vec()]
+    };
 
     let mut client_tls = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])
@@ -194,21 +198,13 @@ pub fn quinn_mesh_configs(
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(vec![cert], private_key)
         .map_err(|_| ErrorCode::Crypto)?;
-    client_tls.alpn_protocols = vec![alpn.to_vec()];
+    client_tls.alpn_protocols = if alpn == ara_proto::mux::ALPN_PEER_V2 {
+        vec![ara_proto::mux::ALPN_PEER_V3.to_vec(), alpn.to_vec()]
+    } else {
+        vec![alpn.to_vec()]
+    };
 
-    let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_secs(5)));
-    transport.max_idle_timeout(Some(
-        quinn::IdleTimeout::try_from(Duration::from_secs(20))
-            .map_err(|_| ErrorCode::Unspecified)?,
-    ));
-    transport.max_concurrent_bidi_streams(32u32.into());
-    transport.max_concurrent_uni_streams(0u32.into());
-    transport.datagram_receive_buffer_size(Some(64 * 1024));
-    // Keep UDP payloads <= 1200 B so they fit inside ara-relay::MAX_FRAME (RelayHeader + 1400 B).
-    transport.initial_mtu(1200);
-    transport.mtu_discovery_config(None);
-    let transport = Arc::new(transport);
+    let transport = ara_transport_config()?;
 
     let quic_server = QuicServerConfig::try_from(server_tls).map_err(|_| ErrorCode::Crypto)?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
@@ -219,6 +215,36 @@ pub fn quinn_mesh_configs(
     client_cfg.transport_config(transport);
 
     Ok((server_cfg, client_cfg))
+}
+
+/// Shared high-throughput, low-bufferbloat QUIC transport configuration using `AraBbr`.
+pub fn ara_transport_config() -> Result<Arc<quinn::TransportConfig>, ErrorCode> {
+    let mut transport = quinn::TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(crate::congestion::AraBbrConfig::default()));
+    transport.keep_alive_interval(Some(Duration::from_secs(3)));
+    transport.max_idle_timeout(Some(
+        quinn::IdleTimeout::try_from(Duration::from_secs(12))
+            .map_err(|_| ErrorCode::Unspecified)?,
+    ));
+    transport.initial_rtt(Duration::from_millis(40));
+    transport.receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
+    // Cap per-stream RX window to 2 MiB so worst-case 50% alternating loss stays under quinn-proto MAX_CHUNKS=1024 (2 MiB / 2400 B = 873).
+    transport.stream_receive_window(quinn::VarInt::from_u32(2 * 1024 * 1024));
+    transport.send_window(8 * 1024 * 1024);
+    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+    transport.datagram_send_buffer_size(2 * 1024 * 1024);
+    transport.max_concurrent_bidi_streams(128u32.into());
+    transport.max_concurrent_uni_streams(0u32.into());
+    let mut ack_cfg = quinn::AckFrequencyConfig::default();
+    ack_cfg.ack_eliciting_threshold(quinn::VarInt::from_u32(4));
+    ack_cfg.max_ack_delay(Some(Duration::from_millis(2)));
+    transport.ack_frequency_config(Some(ack_cfg));
+    // 1432 B fits safely inside ara-relay::MAX_FRAME (28 + 1444 = 1472 B) and PPPoE 1492 MTU.
+    transport.initial_mtu(1200);
+    let mut mtu_cfg = quinn::MtuDiscoveryConfig::default();
+    mtu_cfg.upper_bound(1432);
+    transport.mtu_discovery_config(Some(mtu_cfg));
+    Ok(Arc::new(transport))
 }
 
 /// Build a TLS 1.3 QUIC client config pinned to the peer's exact certificate and ALPN.
@@ -242,7 +268,9 @@ pub fn quinn_client_config(
         .map_err(|_| ErrorCode::Crypto)?;
     tls.alpn_protocols = vec![alpn.to_vec()];
     let quic = QuicClientConfig::try_from(tls).map_err(|_| ErrorCode::Crypto)?;
-    Ok(quinn::ClientConfig::new(Arc::new(quic)))
+    let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic));
+    client_cfg.transport_config(ara_transport_config()?);
+    Ok(client_cfg)
 }
 
 /// Build a TLS 1.3 QUIC server config pinned to the client's exact certificate and ALPN.
@@ -269,12 +297,48 @@ pub fn quinn_server_config(
         .map_err(|_| ErrorCode::Crypto)?;
     tls.alpn_protocols = vec![alpn.to_vec()];
     let quic = QuicServerConfig::try_from(tls).map_err(|_| ErrorCode::Crypto)?;
-    Ok(quinn::ServerConfig::with_crypto(Arc::new(quic)))
+    let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic));
+    server_cfg.transport_config(ara_transport_config()?);
+    Ok(server_cfg)
+}
+
+#[cfg(windows)]
+struct HighResTimerGuard(bool);
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(period: u32) -> u32;
+    fn timeEndPeriod(period: u32) -> u32;
+}
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        // Request 1 ms Windows timer resolution so quinn-proto's 2 ms pacer meets burst intervals.
+        // SAFETY: timeBeginPeriod takes a plain u32 duration and has no pointer/aliasing preconditions.
+        let rc = unsafe { timeBeginPeriod(1) };
+        Self(rc == 0)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: pairs strictly with a successful timeBeginPeriod(1) call in acquire().
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
 }
 
 /// Multi-path peer QUIC endpoint supporting non-loopback or custom UDP sockets and ALPN negotiation.
 pub struct PeerQuinnEndpoint {
     inner: quinn::Endpoint,
+    #[cfg(windows)]
+    _high_res_timer: HighResTimerGuard,
 }
 
 impl PeerQuinnEndpoint {
@@ -291,13 +355,21 @@ impl PeerQuinnEndpoint {
     pub fn client(local: SocketAddr, config: quinn::ClientConfig) -> Result<Self, ErrorCode> {
         let mut inner = quinn::Endpoint::client(local).map_err(|_| ErrorCode::NotFound)?;
         inner.set_default_client_config(config);
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            #[cfg(windows)]
+            _high_res_timer: HighResTimerGuard::acquire(),
+        })
     }
 
     pub fn server(local: SocketAddr, mut config: quinn::ServerConfig) -> Result<Self, ErrorCode> {
         Self::harden_server_config(&mut config);
         let inner = quinn::Endpoint::server(config, local).map_err(|_| ErrorCode::NotFound)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            #[cfg(windows)]
+            _high_res_timer: HighResTimerGuard::acquire(),
+        })
     }
 
     pub fn dual(
@@ -308,7 +380,11 @@ impl PeerQuinnEndpoint {
         Self::harden_server_config(&mut server);
         let mut inner = quinn::Endpoint::server(server, local).map_err(|_| ErrorCode::NotFound)?;
         inner.set_default_client_config(client);
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            #[cfg(windows)]
+            _high_res_timer: HighResTimerGuard::acquire(),
+        })
     }
 
     pub fn from_socket(
@@ -330,7 +406,11 @@ impl PeerQuinnEndpoint {
         if let Some(cfg) = client {
             inner.set_default_client_config(cfg);
         }
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            #[cfg(windows)]
+            _high_res_timer: HighResTimerGuard::acquire(),
+        })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, ErrorCode> {
@@ -750,6 +830,11 @@ impl BoundQuinnSession {
         self.connection.closed().await
     }
 
+    /// Return the connection close reason immediately, if the transport is closed.
+    pub fn close_reason(&self) -> Option<quinn::ConnectionError> {
+        self.connection.close_reason()
+    }
+
     /// A live scope proof from the exact loopback endpoint that established this connection.
     pub fn is_loopback(&self) -> bool {
         self.loopback
@@ -787,6 +872,17 @@ impl BoundQuinnSession {
             Ok(())
         } else {
             Err(ErrorCode::UnsupportedVersion)
+        }
+    }
+
+    pub fn is_peer_v3(&self) -> bool {
+        self.alpn().as_deref() == Some(ara_proto::mux::ALPN_PEER_V3)
+    }
+
+    pub fn require_peer_alpn(&self) -> Result<(), ErrorCode> {
+        match self.alpn().as_deref() {
+            Some(ara_proto::mux::ALPN_PEER_V3) | Some(ara_proto::mux::ALPN_PEER_V2) => Ok(()),
+            _ => Err(ErrorCode::UnsupportedVersion),
         }
     }
 
@@ -847,6 +943,15 @@ impl BoundQuinnSession {
 
     pub async fn open_stream(&self) -> Result<ReliableStream, quinn::ConnectionError> {
         let (send, recv) = self.connection.open_bi().await?;
+        Ok(join(Box::new(recv), Box::new(send)))
+    }
+
+    pub async fn open_stream_with_priority(
+        &self,
+        priority: i32,
+    ) -> Result<ReliableStream, quinn::ConnectionError> {
+        let (send, recv) = self.connection.open_bi().await?;
+        let _ = send.set_priority(priority);
         Ok(join(Box::new(recv), Box::new(send)))
     }
 

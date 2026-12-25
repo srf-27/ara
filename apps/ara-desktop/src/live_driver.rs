@@ -28,9 +28,8 @@ use ara_proto::{
     ipc::{
         AcceptFile, Body, Command, Envelope, MAX_REQUEST_LEN, MAX_RESPONSE_LEN, SendFile,
         v2::{
-            BodyV2, CommandV2, CreatePasskeyReq, CreatedPasskeyInfo, EnvelopeV2, GrantPurpose,
-            IssueFileGrant, NetStatus, PasskeySummary, PingResult, SetPeerFileGrant, SetPolicyCas,
-            peek_version,
+            BodyV2, CommandV2, EnvelopeV2, GrantPurpose, IssueFileGrant, NetStatus, PingResult,
+            SetPeerFileGrant, SetPolicyCas, peek_version,
         },
     },
     version::{DESKTOP_IPC_RANGE, ProtocolRange},
@@ -89,14 +88,6 @@ pub enum LiveCommand {
         peer_id: [u8; 32],
         allow_files: bool,
     },
-    RedeemPasskey(String),
-    CreateRoomPasskey {
-        label: String,
-        ttl_secs: u64,
-        max_uses: u32,
-    },
-    ListRoomPasskeys,
-    RevokeRoomPasskey(String),
     PingPeer([u8; 32]),
     GetNetStatus,
     RepairNetwork,
@@ -123,8 +114,6 @@ pub struct LiveDriverSnapshot {
     pub room_code: Option<String>,
     pub peer_virtual_ips: std::collections::HashMap<[u8; 32], String>,
     pub peer_allow_files: std::collections::HashMap<[u8; 32], bool>,
-    pub last_created_passkey: Option<CreatedPasskeyInfo>,
-    pub room_passkeys: Vec<PasskeySummary>,
     pub last_ping: Option<PingResult>,
     pub net_status: Option<NetStatus>,
 }
@@ -148,10 +137,6 @@ enum PendingKind {
     IssueGrantForSend { peer_id: [u8; 32] },
     IssueGrantForAccept { transfer_id: u64 },
     SetPeerFileGrant,
-    RedeemPasskey,
-    CreateRoomPasskey,
-    ListRoomPasskeys,
-    RevokeRoomPasskey,
     PingPeer,
     GetNetStatus,
     Write(WriteKind),
@@ -371,13 +356,6 @@ impl LiveC7Driver {
         }
     }
 
-    pub fn take_created_passkey(&self) -> Option<CreatedPasskeyInfo> {
-        self.meta
-            .lock()
-            .ok()
-            .and_then(|mut m| m.last_created_passkey.take())
-    }
-
     pub fn take_last_ping(&self) -> Option<PingResult> {
         self.meta.lock().ok().and_then(|mut m| m.last_ping.take())
     }
@@ -474,16 +452,18 @@ async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
         IncomingResponse::V1(id, Body::Snapshot(proto))
             if tracker.active_sub_id == Some(id) && !pending.contains_key(&id) =>
         {
-            match tracker.handle_push(generation, id, &proto) {
+            let (disp, view_opt) = tracker.handle_push_view(generation, id, &proto);
+            match disp {
                 TelemetryDisposition::AcceptAndAck(seq) => {
-                    let view = from_proto_snapshot(&proto).map_err(str::to_owned)?;
                     if let Some(ack_id) = ids.take() {
                         let ack = encode_c7_request(ack_id, Command::AckTelemetry(seq))
                             .map_err(|e| format!("encode AckTelemetry failed: {e}"))?;
                         send_frame(stream, &ack).await?;
                         pending.insert(ack_id, PendingKind::Ack(seq));
                     }
-                    slot.publish(generation, view);
+                    if let Some(view) = view_opt {
+                        slot.publish(generation, view);
+                    }
                 }
                 TelemetryDisposition::RetryAckOnly(seq) => {
                     if let Some(ack_id) = ids.take() {
@@ -507,10 +487,19 @@ async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
             match (kind, body) {
                 (PendingKind::Snapshot, Body::Snapshot(proto)) => {
                     let view = from_proto_snapshot(&proto).map_err(str::to_owned)?;
+                    let room_or_peers_changed = tracker.last_view.as_ref().is_none_or(|prev| {
+                        prev.room_name != view.room_name
+                            || prev.peers.len() != view.peers.len()
+                            || prev
+                                .peers
+                                .iter()
+                                .zip(view.peers.iter())
+                                .any(|(a, b)| a.peer_id != b.peer_id)
+                    });
                     if let Ok(mut m) = meta.lock() {
                         m.connected = true;
                     }
-                    if let Some(id_req) = ids.take() {
+                    if room_or_peers_changed && let Some(id_req) = ids.take() {
                         let req = encode_c7_v2_request(id_req, CommandV2::GetIdentityInfo(()))
                             .map_err(|e| format!("encode GetIdentityInfo failed: {e}"))?;
                         send_frame(stream, &req).await?;
@@ -743,45 +732,6 @@ async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     slot.wake_saved();
                 }
-                (PendingKind::RedeemPasskey, BodyV2::Success(())) => {
-                    enqueue_reply(reply_tx, id, None);
-                    if let Some(snap_id) = ids.take() {
-                        let req = encode_c7_request(snap_id, Command::GetSnapshot(()))
-                            .map_err(|e| format!("encode GetSnapshot failed: {e}"))?;
-                        send_frame(stream, &req).await?;
-                        pending.insert(snap_id, PendingKind::Snapshot);
-                    }
-                    slot.wake_saved();
-                }
-                (PendingKind::CreateRoomPasskey, BodyV2::CreatedPasskey(info)) => {
-                    if let Ok(mut m) = meta.lock() {
-                        m.last_created_passkey = Some(info);
-                    }
-                    enqueue_reply(reply_tx, id, None);
-                    if let Some(lid) = ids.take() {
-                        let req = encode_c7_v2_request(lid, CommandV2::ListRoomPasskeys(()))
-                            .map_err(|e| format!("encode ListRoomPasskeys failed: {e}"))?;
-                        send_frame(stream, &req).await?;
-                        pending.insert(lid, PendingKind::ListRoomPasskeys);
-                    }
-                    slot.wake_saved();
-                }
-                (PendingKind::ListRoomPasskeys, BodyV2::PasskeyList(list)) => {
-                    if let Ok(mut m) = meta.lock() {
-                        m.room_passkeys = list.items;
-                    }
-                    slot.wake_saved();
-                }
-                (PendingKind::RevokeRoomPasskey, BodyV2::Success(())) => {
-                    enqueue_reply(reply_tx, id, None);
-                    if let Some(lid) = ids.take() {
-                        let req = encode_c7_v2_request(lid, CommandV2::ListRoomPasskeys(()))
-                            .map_err(|e| format!("encode ListRoomPasskeys failed: {e}"))?;
-                        send_frame(stream, &req).await?;
-                        pending.insert(lid, PendingKind::ListRoomPasskeys);
-                    }
-                    slot.wake_saved();
-                }
                 (PendingKind::PingPeer, BodyV2::PingResult(res)) => {
                     if let Ok(mut m) = meta.lock() {
                         m.last_ping = Some(res);
@@ -795,12 +745,8 @@ async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     slot.wake_saved();
                 }
-                (PendingKind::GetNetStatus, BodyV2::Error(_))
-                | (PendingKind::ListRoomPasskeys, BodyV2::Error(_)) => {}
-                (PendingKind::RedeemPasskey, BodyV2::Error(code))
-                | (PendingKind::CreateRoomPasskey, BodyV2::Error(code))
-                | (PendingKind::RevokeRoomPasskey, BodyV2::Error(code))
-                | (PendingKind::PingPeer, BodyV2::Error(code))
+                (PendingKind::GetNetStatus, BodyV2::Error(_)) => {}
+                (PendingKind::PingPeer, BodyV2::Error(code))
                 | (PendingKind::PolicyState, BodyV2::Error(code))
                 | (PendingKind::IssueGrantForSend { .. }, BodyV2::Error(code))
                 | (PendingKind::IssueGrantForAccept { .. }, BodyV2::Error(code)) => {
@@ -1089,58 +1035,6 @@ async fn run_live_session(
                         send_frame(&mut stream, &f).await?;
                         pending.insert(id, PendingKind::SetPeerFileGrant);
                     }
-                    LiveCommand::RedeemPasskey(raw) => {
-                        let Some(id) = ids.take() else {
-                            enqueue_reply(&reply_tx, 0, Some("请求编号耗尽，请重试".to_owned()));
-                            slot.wake_saved();
-                            continue;
-                        };
-                        let f = encode_c7_v2_request(id, CommandV2::RedeemPasskey(raw))
-                            .map_err(|e| format!("encode RedeemPasskey failed: {e}"))?;
-                        send_frame(&mut stream, &f).await?;
-                        pending.insert(id, PendingKind::RedeemPasskey);
-                    }
-                    LiveCommand::CreateRoomPasskey {
-                        label,
-                        ttl_secs,
-                        max_uses,
-                    } => {
-                        let Some(id) = ids.take() else {
-                            enqueue_reply(&reply_tx, 0, Some("请求编号耗尽，请重试".to_owned()));
-                            slot.wake_saved();
-                            continue;
-                        };
-                        let f = encode_c7_v2_request(
-                            id,
-                            CommandV2::CreateRoomPasskey(CreatePasskeyReq {
-                                label,
-                                ttl_secs,
-                                max_uses,
-                            }),
-                        )
-                        .map_err(|e| format!("encode CreateRoomPasskey failed: {e}"))?;
-                        send_frame(&mut stream, &f).await?;
-                        pending.insert(id, PendingKind::CreateRoomPasskey);
-                    }
-                    LiveCommand::ListRoomPasskeys => {
-                        if let Some(id) = ids.take() {
-                            let f = encode_c7_v2_request(id, CommandV2::ListRoomPasskeys(()))
-                                .map_err(|e| format!("encode ListRoomPasskeys failed: {e}"))?;
-                            send_frame(&mut stream, &f).await?;
-                            pending.insert(id, PendingKind::ListRoomPasskeys);
-                        }
-                    }
-                    LiveCommand::RevokeRoomPasskey(key_id) => {
-                        let Some(id) = ids.take() else {
-                            enqueue_reply(&reply_tx, 0, Some("请求编号耗尽，请重试".to_owned()));
-                            slot.wake_saved();
-                            continue;
-                        };
-                        let f = encode_c7_v2_request(id, CommandV2::RevokeRoomPasskey(key_id))
-                            .map_err(|e| format!("encode RevokeRoomPasskey failed: {e}"))?;
-                        send_frame(&mut stream, &f).await?;
-                        pending.insert(id, PendingKind::RevokeRoomPasskey);
-                    }
                     LiveCommand::PingPeer(peer_id) => {
                         let Some(id) = ids.take() else {
                             enqueue_reply(&reply_tx, 0, Some("请求编号耗尽，请重试".to_owned()));
@@ -1185,10 +1079,6 @@ async fn run_live_session(
                             | LiveCommand::SendFile { .. }
                             | LiveCommand::AcceptFile { .. }
                             | LiveCommand::SetPeerFileGrant { .. }
-                            | LiveCommand::RedeemPasskey(_)
-                            | LiveCommand::CreateRoomPasskey { .. }
-                            | LiveCommand::ListRoomPasskeys
-                            | LiveCommand::RevokeRoomPasskey(_)
                             | LiveCommand::PingPeer(_)
                             | LiveCommand::GetNetStatus => unreachable!(),
                         };

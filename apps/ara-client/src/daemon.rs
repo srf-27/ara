@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -57,8 +57,10 @@ use crate::{
         service::{C7_IO_TIMEOUT, ensure_private_dir},
         write_c7_frame,
     },
-    peer_tun::{OptionalTunBridge, TunStatus},
-    relay_socket::{RelayMuxUdpSocket, discover_local_lan_ips, is_synthetic_relay_addr},
+    peer_tun::{OptionalTunBridge, TunStatus, parse_ip_endpoints},
+    relay_socket::{
+        RelayAllocationLease, RelayMuxUdpSocket, discover_local_lan_ips, is_synthetic_relay_addr,
+    },
 };
 
 pub const MAX_DAEMON_PEERS: usize = 1024;
@@ -89,6 +91,7 @@ pub struct DaemonConfig {
     pub relay_addr: Option<SocketAddr>,
     pub public_addr: Option<SocketAddr>,
     pub enable_tun: bool,
+    pub force_relay: bool,
     pub auto_update: bool,
     pub update_check_interval_secs: u64,
 }
@@ -1119,94 +1122,121 @@ where
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
                     }
                     C7IncomingFrame::V2(req_id, CommandV2::RedeemPasskey(raw)) => {
-                        let body = match ara_proto::passkey::parse_passkey_input(&raw) {
+                        let cmd = CommandV2::RedeemPasskey(raw.clone());
+                        let pre = {
+                            let mut svc = service.lock().await;
+                            svc.begin_v2_write(&conn, principal, session, req_id, &cmd)
+                        };
+                        let body = match pre {
+                            Ok(Some(cached)) => cached,
                             Err(code) => BodyV2::Error(code as i32),
-                            Ok(tok) => {
-                                let epoch = control.begin_room_op();
-                                match control.redeem_passkey_into_active(epoch, &tok).await {
-                                    Ok(Some(joined)) => {
-                                        let mut svc = service.lock().await;
-                                        match control.install_room(&joined) {
-                                            Ok(()) => match svc.backend_mut().set_verified_room(
-                                                joined.room_name,
-                                                None,
-                                                joined.peers,
-                                            ) {
-                                                Ok(()) => {
-                                                    svc.set_identity_info(build_identity_info(
-                                                        &control,
-                                                    ));
-                                                    BodyV2::Success(())
+                            Ok(None) => match ara_proto::passkey::parse_passkey_input(&raw) {
+                                Err(code) => service
+                                    .lock()
+                                    .await
+                                    .finish_v2_write(
+                                        principal,
+                                        req_id,
+                                        CachedWriteOutcome::Error(code),
+                                    ),
+                                Ok(tok) => {
+                                    let epoch = control.begin_room_op();
+                                    let outcome =
+                                        match control.redeem_passkey_into_active(epoch, &tok).await
+                                        {
+                                            Ok(Some(joined)) => {
+                                                let mut svc = service.lock().await;
+                                                match control.install_room(&joined) {
+                                                    Ok(()) => match svc
+                                                        .backend_mut()
+                                                        .set_verified_room(
+                                                            joined.room_name,
+                                                            None,
+                                                            joined.peers,
+                                                        ) {
+                                                        Ok(()) => {
+                                                            svc.set_identity_info(
+                                                                build_identity_info(&control),
+                                                            );
+                                                            CachedWriteOutcome::Success
+                                                        }
+                                                        Err(code) => CachedWriteOutcome::Error(code),
+                                                    },
+                                                    Err(code) => CachedWriteOutcome::Error(code),
                                                 }
-                                                Err(code) => BodyV2::Error(code as i32),
-                                            },
-                                            Err(code) => BodyV2::Error(code as i32),
-                                        }
-                                    }
-                                    Ok(None) => BodyV2::Success(()),
-                                    Err(code) => BodyV2::Error(code as i32),
-                                }
-                            }
-                        };
-                        encode_c7_v2_response(req_id, body)
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-                    }
-                    C7IncomingFrame::V2(req_id, CommandV2::CreateRoomPasskey(req)) => {
-                        let ttl_secs = (req.ttl_secs > 0).then_some(req.ttl_secs);
-                        let max_uses = (req.max_uses > 0).then_some(req.max_uses);
-                        let body = match control
-                            .create_room_passkey(&req.label, ttl_secs, max_uses)
-                            .await
-                        {
-                            Ok(info) => BodyV2::CreatedPasskey(info),
-                            Err(code) => BodyV2::Error(code as i32),
-                        };
-                        encode_c7_v2_response(req_id, body)
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-                    }
-                    C7IncomingFrame::V2(req_id, CommandV2::ListRoomPasskeys(())) => {
-                        let body = match control.list_room_passkeys().await {
-                            Ok(items) => {
-                                BodyV2::PasskeyList(ara_proto::ipc::v2::PasskeyList { items })
-                            }
-                            Err(code) => BodyV2::Error(code as i32),
-                        };
-                        encode_c7_v2_response(req_id, body)
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-                    }
-                    C7IncomingFrame::V2(req_id, CommandV2::RevokeRoomPasskey(key_id)) => {
-                        let body = match control.revoke_room_passkey(&key_id).await {
-                            Ok(()) => BodyV2::Success(()),
-                            Err(code) => BodyV2::Error(code as i32),
-                        };
-                        encode_c7_v2_response(req_id, body)
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-                    }
-                    C7IncomingFrame::V2(req_id, CommandV2::PingPeer(peer_bytes)) => {
-                        let body = match <[u8; 32]>::try_from(peer_bytes.as_ref()) {
-                            Err(_) => BodyV2::Error(ErrorCode::InvalidLength as i32),
-                            Ok(raw_peer) => match mesh.session_and_path(&PeerId(raw_peer)) {
-                                None => BodyV2::Error(ErrorCode::NotFound as i32),
-                                Some((sess, path_kind)) => {
-                                    match ping_bound_session(&sess, Duration::from_secs(3)).await {
-                                        Ok(rtt_ms) => {
-                                            BodyV2::PingResult(ara_proto::ipc::v2::PingResult {
-                                                peer_id: peer_bytes,
-                                                rtt_ms,
-                                                path: path_kind as i32,
-                                                remote_addr: sess.remote_address().to_string(),
-                                            })
-                                        }
-                                        Err(code) => BodyV2::Error(code as i32),
-                                    }
+                                            }
+                                            Ok(None) => CachedWriteOutcome::Success,
+                                            Err(code) => CachedWriteOutcome::Error(code),
+                                        };
+                                    service
+                                        .lock()
+                                        .await
+                                        .finish_v2_write(principal, req_id, outcome)
                                 }
                             },
                         };
                         encode_c7_v2_response(req_id, body)
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
                     }
+                    C7IncomingFrame::V2(req_id, CommandV2::PingPeer(peer_bytes)) => {
+                        let cmd = CommandV2::PingPeer(peer_bytes.clone());
+                        let pre = service
+                            .lock()
+                            .await
+                            .begin_v2_ctrl(&conn, principal, req_id, &cmd);
+                        let body = match pre {
+                            Ok(Some(cached)) => cached,
+                            Err(code) => BodyV2::Error(code as i32),
+                            Ok(None) => {
+                                let resp = match <[u8; 32]>::try_from(peer_bytes.as_ref()) {
+                                    Err(_) => BodyV2::Error(ErrorCode::InvalidLength as i32),
+                                    Ok(raw_peer) => match mesh.session_and_path(&PeerId(raw_peer)) {
+                                        None => BodyV2::Error(ErrorCode::NotFound as i32),
+                                        Some((sess, path_kind)) => {
+                                            match ping_bound_session(&sess, Duration::from_secs(3))
+                                                .await
+                                            {
+                                                Ok(rtt_ms) => BodyV2::PingResult(
+                                                    ara_proto::ipc::v2::PingResult {
+                                                        peer_id: peer_bytes,
+                                                        rtt_ms,
+                                                        path: path_kind as i32,
+                                                        remote_addr: sess
+                                                            .remote_address()
+                                                            .to_string(),
+                                                    },
+                                                ),
+                                                Err(code) => BodyV2::Error(code as i32),
+                                            }
+                                        }
+                                    },
+                                };
+                                service
+                                    .lock()
+                                    .await
+                                    .finish_v2_ctrl(&mut conn, req_id, &cmd, resp)
+                            }
+                        };
+                        encode_c7_v2_response(req_id, body)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                    }
                     C7IncomingFrame::V2(req_id, CommandV2::GetNetStatus(())) => {
-                        let body = BodyV2::NetStatus(mesh.net_status());
+                        let cmd = CommandV2::GetNetStatus(());
+                        let pre = service
+                            .lock()
+                            .await
+                            .begin_v2_ctrl(&conn, principal, req_id, &cmd);
+                        let body = match pre {
+                            Ok(Some(cached)) => cached,
+                            Err(code) => BodyV2::Error(code as i32),
+                            Ok(None) => {
+                                let resp = BodyV2::NetStatus(mesh.net_status());
+                                service
+                                    .lock()
+                                    .await
+                                    .finish_v2_ctrl(&mut conn, req_id, &cmd, resp)
+                            }
+                        };
                         encode_c7_v2_response(req_id, body)
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
                     }
@@ -1325,7 +1355,11 @@ impl Drop for DialGuard {
 /// Callback invoked after releasing `PeerMesh` locks when a live QUIC session is installed.
 pub type SessionAttachedHook = Arc<dyn Fn(PeerId, u64, u64, Arc<BoundQuinnSession>) + Send + Sync>;
 
+type TunBridgeSlot = Arc<StdMutex<Option<(String, Arc<OptionalTunBridge>)>>>;
+
 /// Bounded dual-role mTLS 1.3 QUIC mesh owning live `BoundQuinnSession` links for room peers.
+pub type DrainingSession = (PeerId, u64, Arc<BoundQuinnSession>, Instant);
+
 pub struct PeerMesh {
     endpoint: Arc<PeerQuinnEndpoint>,
     udp_socket: Arc<RelayMuxUdpSocket>,
@@ -1337,8 +1371,11 @@ pub struct PeerMesh {
     relay_addr: StdMutex<Option<SocketAddr>>,
     reflexive_addr: StdMutex<Option<SocketAddr>>,
     enable_tun: bool,
+    force_relay: AtomicBool,
     tun_status: StdMutex<TunStatus>,
-    tun_bridge: StdMutex<Option<(String, Arc<OptionalTunBridge>)>>,
+    tun_bridge: TunBridgeSlot,
+    peer_vips: Arc<StdMutex<HashMap<PeerId, IpAddr>>>,
+    vip_to_peer: Arc<StdMutex<HashMap<IpAddr, PeerId>>>,
     allowed: PeerAllowlist,
     active_epoch: AtomicU64,
     sessions: Arc<StdMutex<HashMap<PeerId, ActiveMeshSession>>>,
@@ -1347,6 +1384,9 @@ pub struct PeerMesh {
     accept_sem: Arc<Semaphore>,
     dialing: Arc<StdMutex<HashSet<PeerId>>>,
     next_dial_after: Arc<StdMutex<HashMap<PeerId, Instant>>>,
+    direct_backoff_until: Arc<StdMutex<HashMap<PeerId, Instant>>>,
+    draining_sessions: Arc<StdMutex<Vec<DrainingSession>>>,
+    failover_notify: Arc<tokio::sync::Notify>,
 }
 
 impl PeerMesh {
@@ -1393,8 +1433,11 @@ impl PeerMesh {
             relay_addr: StdMutex::new(relay_addr),
             reflexive_addr: StdMutex::new(None),
             enable_tun,
+            force_relay: AtomicBool::new(false),
             tun_status: StdMutex::new(TunStatus::disabled(None)),
-            tun_bridge: StdMutex::new(None),
+            tun_bridge: Arc::new(StdMutex::new(None)),
+            peer_vips: Arc::new(StdMutex::new(HashMap::new())),
+            vip_to_peer: Arc::new(StdMutex::new(HashMap::new())),
             allowed,
             active_epoch: AtomicU64::new(0),
             sessions: Arc::new(StdMutex::new(HashMap::new())),
@@ -1403,11 +1446,31 @@ impl PeerMesh {
             accept_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_MESH_HANDSHAKES)),
             dialing: Arc::new(StdMutex::new(HashSet::new())),
             next_dial_after: Arc::new(StdMutex::new(HashMap::new())),
+            direct_backoff_until: Arc::new(StdMutex::new(HashMap::new())),
+            draining_sessions: Arc::new(StdMutex::new(Vec::new())),
+            failover_notify: Arc::new(tokio::sync::Notify::new()),
         }))
     }
 
     pub fn relay_addr(&self) -> Option<SocketAddr> {
         *self.relay_addr.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_force_relay(&self, force: bool) {
+        self.force_relay.store(force, Ordering::Release);
+    }
+
+    pub fn force_relay(&self) -> bool {
+        self.force_relay.load(Ordering::Acquire)
+    }
+
+    pub fn sync_peer_vips(&self, map: HashMap<PeerId, IpAddr>) {
+        let mut rev = HashMap::with_capacity(map.len());
+        for (&peer, &ip) in &map {
+            rev.insert(ip, peer);
+        }
+        *self.peer_vips.lock().unwrap_or_else(|e| e.into_inner()) = map;
+        *self.vip_to_peer.lock().unwrap_or_else(|e| e.into_inner()) = rev;
     }
 
     pub fn set_reflexive_addr(&self, addr: Option<SocketAddr>) {
@@ -1517,12 +1580,43 @@ impl PeerMesh {
         let (opened, status) = OptionalTunBridge::try_open(vip);
         *self.tun_status.lock().unwrap_or_else(|e| e.into_inner()) = status;
         if let Some((bridge, mut rx)) = opened {
+            let local_ip = bridge.local_ip();
             let bridge = Arc::new(bridge);
             *self.tun_bridge.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((vip.to_owned(), bridge.clone()));
+            let sessions = self.sessions.clone();
+            let vip_to_peer = self.vip_to_peer.clone();
             tokio::spawn(async move {
-                while let Some(_pkt) = rx.recv().await {
-                    let _ = &bridge;
+                let mut framed = Vec::with_capacity(1400);
+                while let Some(pkt) = rx.recv().await {
+                    let raw: &[u8] = pkt.as_ref();
+                    let Some((src, dst)) = parse_ip_endpoints(raw) else {
+                        continue;
+                    };
+                    if src != local_ip {
+                        continue;
+                    }
+                    let Some(target_peer) = vip_to_peer
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&dst)
+                        .copied()
+                    else {
+                        continue;
+                    };
+                    let sess = sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&target_peer)
+                        .filter(|entry| !entry.session.is_closed())
+                        .map(|entry| entry.session.clone());
+                    let Some(sess) = sess else {
+                        continue;
+                    };
+                    framed.clear();
+                    framed.push(0x54);
+                    framed.extend_from_slice(raw);
+                    let _ = sess.try_send_datagram(Bytes::copy_from_slice(&framed));
                 }
             });
         } else {
@@ -1574,19 +1668,38 @@ impl PeerMesh {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        let drained: Vec<Arc<BoundQuinnSession>> = self
+        let mut drained: Vec<Arc<BoundQuinnSession>> = self
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .drain()
             .map(|(_, entry)| entry.session)
             .collect();
+        drained.extend(
+            self.draining_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
+                .map(|(_, _, sess, _)| sess),
+        );
         self.next_dial_after
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.direct_backoff_until
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.udp_socket.clear_routes();
         *self.tun_bridge.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.peer_vips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.vip_to_peer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         for session in drained {
             session.close(reason);
         }
@@ -1612,7 +1725,6 @@ impl PeerMesh {
         let is_canonical_side =
             (self.self_peer_id.0 < peer_id.0) == (bound.side() == quinn::Side::Client);
         let new_session = Arc::new(bound);
-        let mut upgraded_direct = false;
         let outcome = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let still_allowed = self.active_epoch.load(Ordering::Acquire) == room_epoch
@@ -1633,7 +1745,6 @@ impl PeerMesh {
                     Err((new_session.clone(), ErrorCode::Busy))
                 } else if existing.path_kind == PathKind::UdpRelay && path_kind == PathKind::Direct
                 {
-                    upgraded_direct = true;
                     let prev = guard
                         .insert(
                             peer_id,
@@ -1646,7 +1757,7 @@ impl PeerMesh {
                                 jitter_ms: 0,
                             },
                         )
-                        .map(|p| p.session);
+                        .map(|p| (p.room_epoch, p.session));
                     Ok(prev)
                 } else if is_canonical_side {
                     let prev = guard
@@ -1661,15 +1772,12 @@ impl PeerMesh {
                                 jitter_ms: 0,
                             },
                         )
-                        .map(|p| p.session);
+                        .map(|p| (p.room_epoch, p.session));
                     Ok(prev)
                 } else {
                     Err((new_session.clone(), ErrorCode::Busy))
                 }
             } else {
-                if path_kind == PathKind::Direct {
-                    upgraded_direct = true;
-                }
                 let prev = guard
                     .insert(
                         peer_id,
@@ -1682,7 +1790,7 @@ impl PeerMesh {
                             jitter_ms: 0,
                         },
                     )
-                    .map(|p| p.session);
+                    .map(|p| (p.room_epoch, p.session));
                 Ok(prev)
             }
         };
@@ -1692,12 +1800,105 @@ impl PeerMesh {
                 Err(err)
             }
             Ok(prev) => {
-                if upgraded_direct {
-                    self.udp_socket.remove_relay_route(peer_id);
+                // Keep standby relay route warm after Direct upgrade for 0-control-RTT failover,
+                // and gracefully drain same-epoch replaced sessions so in-flight streams finish.
+                if let Some((old_epoch, old)) = prev {
+                    if old_epoch == room_epoch {
+                        let evicted = {
+                            let mut draining = self
+                                .draining_sessions
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let evicted = if draining.len() >= 32 {
+                                Some(draining.remove(0).2)
+                            } else {
+                                None
+                            };
+                            draining.push((peer_id, old_epoch, old, Instant::now()));
+                            evicted
+                        };
+                        if let Some(ev) = evicted {
+                            ev.close(ErrorCode::NotFound);
+                        }
+                    } else {
+                        old.close(ErrorCode::NotFound);
+                    }
                 }
-                if let Some(old) = prev {
-                    old.close(ErrorCode::NotFound);
-                }
+                // Spawn per-session datagram handler for 250ms keepalive failover & L3 TUN packets.
+                let sess_dg = new_session.clone();
+                let peer_vips_dg = self.peer_vips.clone();
+                let tun_bridge_dg = self.tun_bridge.clone();
+                let monitor_direct = path_kind == PathKind::Direct && self.relay_addr().is_some();
+                let next_dial_dg = self.next_dial_after.clone();
+                let direct_backoff_dg = self.direct_backoff_until.clone();
+                let failover_notify_dg = self.failover_notify.clone();
+                tokio::spawn(async move {
+                    let mut ping_timer = tokio::time::interval(Duration::from_millis(250));
+                    ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    let mut missed = 0u8;
+                    let mut nonce = 1u64;
+                    let mut last_rx_bytes = sess_dg.stats_snapshot().udp_rx_bytes;
+                    loop {
+                        tokio::select! {
+                            res = sess_dg.read_datagram() => match res {
+                                Ok(dgram) if dgram.len() == 9 && dgram[0] == 0x50 => {
+                                    let mut pong = [0u8; 9];
+                                    pong[0] = 0x51;
+                                    pong[1..9].copy_from_slice(&dgram[1..9]);
+                                    let _ = sess_dg.try_send_datagram(Bytes::copy_from_slice(&pong));
+                                }
+                                Ok(dgram) if dgram.len() == 9 && dgram[0] == 0x51 => {
+                                    missed = 0;
+                                }
+                                Ok(dgram) if dgram.len() > 1 && dgram[0] == 0x54 => {
+                                    let bridge = tun_bridge_dg
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .as_ref()
+                                        .map(|(_, b)| b.clone());
+                                    if let Some(bridge) = bridge {
+                                        let expected_src = peer_vips_dg
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .get(&peer_id)
+                                            .copied();
+                                        if let Some(src_ip) = expected_src {
+                                            bridge.write_from_peer(src_ip, &dgram[1..]);
+                                        }
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(_) => break,
+                            },
+                            _ = ping_timer.tick(), if monitor_direct => {
+                                let cur_rx = sess_dg.stats_snapshot().udp_rx_bytes;
+                                if cur_rx > last_rx_bytes {
+                                    last_rx_bytes = cur_rx;
+                                    missed = 0;
+                                }
+                                if missed >= 3 {
+                                    direct_backoff_dg
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(peer_id, Instant::now() + Duration::from_secs(8));
+                                    next_dial_dg
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&peer_id);
+                                    sess_dg.close(ErrorCode::Expired);
+                                    failover_notify_dg.notify_waiters();
+                                    break;
+                                }
+                                let mut ping = [0u8; 9];
+                                ping[0] = 0x50;
+                                ping[1..9].copy_from_slice(&nonce.to_be_bytes());
+                                nonce = nonce.wrapping_add(1).max(1);
+                                let _ = sess_dg.try_send_datagram(Bytes::copy_from_slice(&ping));
+                                missed = missed.saturating_add(1);
+                            }
+                        }
+                    }
+                });
                 let hook = self
                     .session_hook
                     .lock()
@@ -1761,6 +1962,11 @@ impl PeerMesh {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|peer, _| peer_set.contains(peer));
+        self.direct_backoff_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|peer, _| peer_set.contains(peer));
+        self.udp_socket.retain_routes(&peer_set);
         let mut stale_sessions = Vec::new();
         let mut live_by_peer: HashMap<PeerId, PeerStatus> = HashMap::new();
 
@@ -1820,6 +2026,38 @@ impl PeerMesh {
         }
         for session in stale_sessions {
             session.close(ErrorCode::Forbidden);
+        }
+
+        let mut close_draining: Vec<(Arc<BoundQuinnSession>, ErrorCode)> = Vec::new();
+        {
+            let mut draining = self
+                .draining_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut idx = 0usize;
+            while idx < draining.len() {
+                let (pid, entry_epoch, ref sess, started_at) = draining[idx];
+                let authorized = ctx
+                    .verifier
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .bound_snapshot_version(sess.peer(), now_unix)
+                    .is_ok();
+                if entry_epoch != ctx.epoch || !peer_set.contains(&pid) || !authorized {
+                    let (_, _, s, _) = draining.swap_remove(idx);
+                    close_draining.push((s, ErrorCode::Forbidden));
+                } else if sess.is_closed() {
+                    let _ = draining.swap_remove(idx);
+                } else if started_at.elapsed() >= Duration::from_secs(60) {
+                    let (_, _, s, _) = draining.swap_remove(idx);
+                    close_draining.push((s, ErrorCode::NotFound));
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        for (sess, code) in close_draining {
+            sess.close(code);
         }
 
         ctx.peers
@@ -1885,7 +2123,7 @@ pub async fn run_mesh_accept_loop(mesh: Arc<PeerMesh>, control: Arc<ControlBridg
             else {
                 return;
             };
-            if bound.require_alpn(ALPN_PEER_V2).is_err() {
+            if bound.require_peer_alpn().is_err() {
                 bound.close(ErrorCode::UnsupportedVersion);
                 return;
             }
@@ -1948,7 +2186,7 @@ fn spawn_mesh_dial(
                     handshake_timeout,
                 )
                 .await?;
-            if bound.require_alpn(ALPN_PEER_V2).is_err() {
+            if bound.require_peer_alpn().is_err() {
                 bound.close(ErrorCode::UnsupportedVersion);
                 return Err(ErrorCode::UnsupportedVersion);
             }
@@ -1996,6 +2234,8 @@ pub async fn run_control_sync_loop(
     let mut last_published: Option<Instant> = None;
     let mut last_publish_attempt: Option<Instant> = None;
     let mut last_relay_poll: Option<Instant> = None;
+    let mut cached_relay_lease: Option<(SocketAddr, RelayAllocationLease, Instant)> = None;
+    let mut last_relay_route_renew: HashMap<PeerId, Instant> = HashMap::new();
     let mut first_direct_attempt: HashMap<PeerId, Instant> = HashMap::new();
     let mut direct_attempt_idx: HashMap<PeerId, usize> = HashMap::new();
     let mut last_relay_attempt: HashMap<PeerId, Instant> = HashMap::new();
@@ -2007,6 +2247,7 @@ pub async fn run_control_sync_loop(
         tokio::select! {
             _ = interval.tick() => {}
             _ = notify.notified() => {}
+            _ = mesh.failover_notify.notified() => {}
         }
 
         if last_poll.is_none_or(|t| t.elapsed() >= SNAPSHOT_POLL_INTERVAL) {
@@ -2046,6 +2287,8 @@ pub async fn run_control_sync_loop(
             last_published = None;
             last_publish_attempt = None;
             last_relay_poll = None;
+            cached_relay_lease = None;
+            last_relay_route_renew.clear();
             first_direct_attempt.clear();
             direct_attempt_idx.clear();
             last_relay_attempt.clear();
@@ -2057,6 +2300,7 @@ pub async fn run_control_sync_loop(
         };
 
         let (local_vip, _, _) = control.identity_snapshot();
+        mesh.sync_peer_vips(control.peer_virtual_ips());
         mesh.sync_tun(local_vip.as_deref());
 
         // Reconcile allowlist & revoke stale sessions before publishing our candidate endpoint.
@@ -2102,14 +2346,43 @@ pub async fn run_control_sync_loop(
                 {
                     mesh.set_reflexive_addr(Some(refl));
                 }
-                if let Ok((alloc_id, _ttl_ms)) = mesh
-                    .udp_socket()
-                    .allocate_on_relay(relay_ep, mesh.self_peer_id, Duration::from_secs(2))
-                    .await
+                let need_alloc = match cached_relay_lease.as_ref() {
+                    Some((ep, lease, obtained)) => {
+                        *ep != relay_ep
+                            || obtained.elapsed() >= Duration::from_millis(lease.ttl_ms * 60 / 100)
+                    }
+                    None => true,
+                };
+                if need_alloc {
+                    match mesh
+                        .udp_socket()
+                        .allocate_on_relay(relay_ep, mesh.self_peer_id, Duration::from_secs(2))
+                        .await
+                    {
+                        Ok(lease) => {
+                            cached_relay_lease = Some((relay_ep, lease, Instant::now()));
+                        }
+                        Err(_) => {
+                            cached_relay_lease = None;
+                        }
+                    }
+                }
+                if let Some((ep, lease, _)) = cached_relay_lease.as_ref()
+                    && *ep == relay_ep
                 {
-                    let _ = control
-                        .upsert_relay_allocation(ctx.network_id, alloc_id, 120)
-                        .await;
+                    let ttl_secs = (lease.ttl_ms / 1000).clamp(30, 120);
+                    if control
+                        .upsert_relay_allocation(
+                            ctx.network_id,
+                            lease.allocation_id,
+                            ttl_secs,
+                            Some((lease.boot_id, lease.ttl_ms, lease.proof_mac)),
+                        )
+                        .await
+                        .is_err()
+                    {
+                        cached_relay_lease = None;
+                    }
                 }
             }
             let cand_gen = control.next_candidate_generation();
@@ -2134,7 +2407,35 @@ pub async fn run_control_sync_loop(
         first_direct_attempt.retain(|p, _| ctx.peers.contains(p));
         direct_attempt_idx.retain(|p, _| ctx.peers.contains(p));
         last_relay_attempt.retain(|p, _| ctx.peers.contains(p));
+        last_relay_route_renew.retain(|p, _| ctx.peers.contains(p));
         last_direct_upgrade_probe.retain(|p, _| ctx.peers.contains(p));
+
+        // Proactively renew active/standby relay routes every 30s so RelayBroker runs CMD_RENEW_ROUTE in place.
+        if mesh.relay_addr().is_some() {
+            for remote in ctx.peers.iter().copied() {
+                if mesh.self_peer_id.0 >= remote.0 {
+                    continue;
+                }
+                let has_relay = mesh.udp_socket().synthetic_addr_for(remote).is_some();
+                if has_relay
+                    && last_relay_route_renew
+                        .get(&remote)
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                {
+                    last_relay_route_renew.insert(remote, now_inst);
+                    if let Ok(route) = control.request_relay_route(ctx.network_id, remote).await {
+                        let _ = mesh.udp_socket().install_relay_route(
+                            remote,
+                            route.relay_udp_endpoint,
+                            route.tx_handle,
+                            route.tx_key,
+                            route.rx_handle,
+                            route.rx_key,
+                        );
+                    }
+                }
+            }
+        }
 
         if mesh.relay_addr().is_some()
             && last_relay_poll.is_none_or(|t| t.elapsed() >= SNAPSHOT_POLL_INTERVAL)
@@ -2142,9 +2443,7 @@ pub async fn run_control_sync_loop(
             last_relay_poll = Some(now_inst);
             if let Ok(routes) = control.list_relay_routes(ctx.network_id).await {
                 for r in routes {
-                    if !ctx.peers.contains(&r.peer_id)
-                        || mesh.session_path_kind(&r.peer_id, ctx.epoch) == Some(PathKind::Direct)
-                    {
+                    if !ctx.peers.contains(&r.peer_id) {
                         continue;
                     }
                     if let Ok(synth) = mesh.udp_socket().install_relay_route(
@@ -2155,6 +2454,7 @@ pub async fn run_control_sync_loop(
                         r.rx_handle,
                         r.rx_key,
                     ) && !mesh.has_live_session(&r.peer_id, ctx.epoch)
+                        && (mesh.self_peer_id.0 < r.peer_id.0 || mesh.force_relay())
                     {
                         spawn_mesh_dial(
                             mesh.clone(),
@@ -2169,92 +2469,144 @@ pub async fn run_control_sync_loop(
             }
         }
 
-        let (wanted_dials, upgrade_probes): (HashSet<PeerId>, HashSet<PeerId>) =
-            if mesh.session_count() >= MAX_MESH_SESSIONS {
-                (HashSet::new(), HashSet::new())
-            } else {
-                let dialing = mesh.dialing.lock().unwrap_or_else(|e| e.into_inner());
-                let backoff = mesh
-                    .next_dial_after
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let mut direct = HashSet::new();
-                let mut probes = HashSet::new();
-                for remote in ctx.peers.iter().copied() {
-                    if dialing.contains(&remote) {
-                        continue;
-                    }
-                    match mesh.session_path_kind(&remote, ctx.epoch) {
-                        None => {
-                            if backoff.get(&remote).is_none_or(|until| now_inst >= *until) {
-                                direct.insert(remote);
-                            }
+        let (wanted_dials, upgrade_probes, direct_backed_off_peers): (
+            HashSet<PeerId>,
+            HashSet<PeerId>,
+            HashSet<PeerId>,
+        ) = if mesh.session_count() >= MAX_MESH_SESSIONS {
+            (HashSet::new(), HashSet::new(), HashSet::new())
+        } else {
+            let dialing = mesh.dialing.lock().unwrap_or_else(|e| e.into_inner());
+            let backoff = mesh
+                .next_dial_after
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let direct_backoff = mesh
+                .direct_backoff_until
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut direct = HashSet::new();
+            let mut probes = HashSet::new();
+            let mut backed_off = HashSet::new();
+            for remote in ctx.peers.iter().copied() {
+                if direct_backoff
+                    .get(&remote)
+                    .is_some_and(|until| now_inst < *until)
+                {
+                    backed_off.insert(remote);
+                }
+                if dialing.contains(&remote) {
+                    continue;
+                }
+                match mesh.session_path_kind(&remote, ctx.epoch) {
+                    None => {
+                        if backoff.get(&remote).is_none_or(|until| now_inst >= *until) {
+                            direct.insert(remote);
                         }
-                        Some(PathKind::UdpRelay) => {
-                            if last_direct_upgrade_probe
+                    }
+                    Some(PathKind::UdpRelay) => {
+                        if !mesh.force_relay()
+                            && !backed_off.contains(&remote)
+                            && last_direct_upgrade_probe
                                 .get(&remote)
                                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
-                            {
-                                probes.insert(remote);
-                            }
-                        }
-                        Some(PathKind::Direct) | Some(_) => {
-                            first_direct_attempt.remove(&remote);
+                        {
+                            probes.insert(remote);
                         }
                     }
+                    Some(PathKind::Direct) | Some(_) => {
+                        first_direct_attempt.remove(&remote);
+                    }
                 }
-                (direct, probes)
-            };
+            }
+            (direct, probes, backed_off)
+        };
 
         if !wanted_dials.is_empty() || !upgrade_probes.is_empty() {
-            if let Ok(candidates) = control.list_quic_candidates_multi(ctx.network_id).await
+            let force_relay_mode = mesh.force_relay();
+            let any_direct_needed = wanted_dials
+                .iter()
+                .any(|p| !direct_backed_off_peers.contains(p))
+                || upgrade_probes
+                    .iter()
+                    .any(|p| !direct_backed_off_peers.contains(p));
+            if !force_relay_mode
+                && any_direct_needed
+                && let Ok(candidates) = control.list_quic_candidates_multi(ctx.network_id).await
                 && control.active_room_epoch() == Some(ctx.epoch)
             {
                 for (remote, addrs) in candidates {
-                    if wanted_dials.contains(&remote) {
-                        let first = *first_direct_attempt.entry(remote).or_insert(now_inst);
-                        let force_relay = mesh.relay_addr().is_some()
-                            && now_inst.duration_since(first) >= Duration::from_secs(2)
+                    if direct_backed_off_peers.contains(&remote) {
+                        continue;
+                    }
+                    if wanted_dials.contains(&remote) && !addrs.is_empty() {
+                        first_direct_attempt.entry(remote).or_insert(now_inst);
+                        // Pre-install standby relay route so failover or NAT-blocked dial completes fast.
+                        if mesh.relay_addr().is_some()
+                            && mesh.udp_socket().synthetic_addr_for(remote).is_none()
                             && mesh.self_peer_id.0 < remote.0
                             && last_relay_attempt
                                 .get(&remote)
-                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
-                        if force_relay {
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+                        {
                             last_relay_attempt.insert(remote, now_inst);
                             if let Ok(route) =
                                 control.request_relay_route(ctx.network_id, remote).await
-                                && let Ok(synth) = mesh.udp_socket().install_relay_route(
+                            {
+                                let _ = mesh.udp_socket().install_relay_route(
                                     remote,
                                     route.relay_udp_endpoint,
                                     route.tx_handle,
                                     route.tx_key,
                                     route.rx_handle,
                                     route.rx_key,
-                                )
-                            {
-                                spawn_mesh_dial(
-                                    mesh.clone(),
-                                    control.clone(),
-                                    ctx.clone(),
-                                    remote,
-                                    synth,
-                                    MESH_HANDSHAKE_TIMEOUT,
                                 );
-                                continue;
                             }
                         }
-                        if !addrs.is_empty() {
-                            let idx = direct_attempt_idx.entry(remote).or_insert(0);
-                            let addr = addrs[*idx % addrs.len()];
-                            *idx = idx.wrapping_add(1);
-                            spawn_mesh_dial(
-                                mesh.clone(),
-                                control.clone(),
-                                ctx.clone(),
-                                remote,
-                                addr,
-                                DIRECT_DIAL_TIMEOUT,
-                            );
+                        // Fire parallel ARAPUNCH probes to up to 4 peer candidates.
+                        let udp = mesh.udp_socket().clone();
+                        let punch_targets: Vec<SocketAddr> =
+                            addrs.iter().copied().take(4).collect();
+                        let mut token = [0u8; 8];
+                        token.copy_from_slice(&mesh.self_peer_id.0[..8]);
+                        tokio::spawn(async move {
+                            for _ in 0..3 {
+                                for &t in &punch_targets {
+                                    let _ = udp.send_hole_punch(t, token).await;
+                                }
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                        });
+                        // Happy Eyeballs staggered direct dial.
+                        let idx = direct_attempt_idx.entry(remote).or_insert(0);
+                        let addr = addrs[*idx % addrs.len()];
+                        *idx = idx.wrapping_add(1);
+                        spawn_mesh_dial(
+                            mesh.clone(),
+                            control.clone(),
+                            ctx.clone(),
+                            remote,
+                            addr,
+                            DIRECT_DIAL_TIMEOUT,
+                        );
+                        if addrs.len() > 1 {
+                            let second = addrs[(*idx) % addrs.len()];
+                            let m2 = mesh.clone();
+                            let c2 = control.clone();
+                            let ctx2 = ctx.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                                if !m2.has_live_session(&remote, ctx2.epoch) {
+                                    spawn_mesh_dial(
+                                        m2,
+                                        c2,
+                                        ctx2,
+                                        remote,
+                                        second,
+                                        DIRECT_DIAL_TIMEOUT,
+                                    );
+                                }
+                            });
                         }
                     } else if upgrade_probes.contains(&remote) && !addrs.is_empty() {
                         last_direct_upgrade_probe.insert(remote, now_inst);
@@ -2274,18 +2626,34 @@ pub async fn run_control_sync_loop(
             }
             if mesh.relay_addr().is_some() {
                 for remote in wanted_dials {
-                    if mesh.has_live_session(&remote, ctx.epoch) || mesh.self_peer_id.0 >= remote.0
-                    {
+                    if mesh.has_live_session(&remote, ctx.epoch) {
                         continue;
                     }
                     let first = *first_direct_attempt.entry(remote).or_insert(now_inst);
-                    if now_inst.duration_since(first) >= Duration::from_secs(2)
-                        && last_relay_attempt
+                    let direct_backed_off = direct_backed_off_peers.contains(&remote);
+                    let relay_due = force_relay_mode
+                        || direct_backed_off
+                        || (mesh.self_peer_id.0 < remote.0
+                            && now_inst.duration_since(first) >= Duration::from_millis(400));
+                    let relay_side_ok =
+                        force_relay_mode || direct_backed_off || mesh.self_peer_id.0 < remote.0;
+                    let relay_cooldown_ok = direct_backed_off
+                        || last_relay_attempt
                             .get(&remote)
-                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
-                    {
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+                    if relay_due && relay_side_ok && relay_cooldown_ok {
                         last_relay_attempt.insert(remote, now_inst);
-                        if let Ok(route) = control.request_relay_route(ctx.network_id, remote).await
+                        if let Some(synth) = mesh.udp_socket().synthetic_addr_for(remote) {
+                            spawn_mesh_dial(
+                                mesh.clone(),
+                                control.clone(),
+                                ctx.clone(),
+                                remote,
+                                synth,
+                                MESH_HANDSHAKE_TIMEOUT,
+                            );
+                        } else if let Ok(route) =
+                            control.request_relay_route(ctx.network_id, remote).await
                             && let Ok(synth) = mesh.udp_socket().install_relay_route(
                                 remote,
                                 route.relay_udp_endpoint,
@@ -2295,6 +2663,7 @@ pub async fn run_control_sync_loop(
                                 route.rx_key,
                             )
                         {
+                            last_relay_route_renew.insert(remote, now_inst);
                             spawn_mesh_dial(
                                 mesh.clone(),
                                 control.clone(),
@@ -2311,7 +2680,7 @@ pub async fn run_control_sync_loop(
     }
 }
 
-fn read_passkey_file_bounded(path: &Path, delete_after: bool) -> io::Result<String> {
+pub fn read_passkey_file_bounded(path: &Path, delete_after: bool) -> io::Result<String> {
     use std::io::Read;
     let res = (|| {
         let meta = std::fs::symlink_metadata(path)?;
@@ -2497,7 +2866,7 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
             )
         })?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
+        .worker_threads(2)
         .enable_all()
         .build()?;
     runtime.block_on(async move {
@@ -2511,6 +2880,7 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
                     config.public_addr,
                     config.enable_tun,
                 )?;
+                m.set_force_relay(config.force_relay);
                 if let Some(joined) = initial_room
                     && c.install_room(&joined).is_ok()
                 {
@@ -2583,16 +2953,7 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
                 let p = i32::try_from(pid).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidInput, "parent_pid out of range")
                 })?;
-                // Verify same-UID ownership of --parent-pid before opening pidfd (allows sibling supervisor PIDs).
-                let status = std::fs::read_to_string(format!("/proc/{p}/status"))
-                    .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "parent_pid not accessible"))?;
-                let my_uid = unsafe { libc::getuid() };
-                let same_uid = status.lines().find_map(|l| l.strip_prefix("Uid:")).is_some_and(|rest| {
-                    rest.split_whitespace().next().and_then(|u| u.parse::<u32>().ok()) == Some(my_uid)
-                });
-                if !same_uid {
-                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "parent_pid UID mismatch"));
-                }
+                // Open pidfd FIRST to pin the exact process instance and eliminate PID-reuse TOCTOU.
                 // SAFETY: pidfd_open takes no pointers and returns a fresh owned fd.
                 let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, p, 0u32) };
                 if fd < 0 {
@@ -2602,6 +2963,24 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
                 let owned = unsafe {
                     <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd as i32)
                 };
+                // Verify same-UID ownership while holding the pidfd, then verify pidfd is still alive.
+                let status = std::fs::read_to_string(format!("/proc/{p}/status"))
+                    .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "parent_pid not accessible"))?;
+                let my_uid = unsafe { libc::getuid() };
+                let same_uid = status.lines().find_map(|l| l.strip_prefix("Uid:")).is_some_and(|rest| {
+                    rest.split_whitespace().next().and_then(|u| u.parse::<u32>().ok()) == Some(my_uid)
+                });
+                if !same_uid {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "parent_pid UID mismatch"));
+                }
+                let mut pfd = libc::pollfd {
+                    fd: std::os::fd::AsRawFd::as_raw_fd(&owned),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                if unsafe { libc::poll(&mut pfd, 1, 0) } != 0 {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "parent_pid already exited"));
+                }
                 // SAFETY: `owned` is a valid non-blocking-compatible pidfd exclusively owned here.
                 Some(unsafe {
                     tokio::io::unix::AsyncFd::register_with_interest(
@@ -2678,7 +3057,7 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
         None => None,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
+        .worker_threads(2)
         .enable_all()
         .build()?;
     runtime.block_on(async move {
@@ -2692,6 +3071,7 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
                     config.public_addr,
                     config.enable_tun,
                 )?;
+                m.set_force_relay(config.force_relay);
                 if let Some(joined) = initial_room
                     && c.install_room(&joined).is_ok()
                 {

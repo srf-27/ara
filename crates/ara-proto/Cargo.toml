@@ -9,3 +9,4 @@ publish.workspace = true
 [dependencies]
 bytes = { workspace = true }
 prost = { workspace = true }
+zeroize = { workspace = true }

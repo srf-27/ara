@@ -59,7 +59,9 @@ impl SingleInstanceGuard {
                 fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
                 fn SetForegroundWindow(hwnd: isize) -> i32;
             }
-            let name = to_wide("Local\\AraDesktopSingleInstance");
+            let sid =
+                ara_client::ipc::current_user_sid_string().unwrap_or_else(|_| "unknown".to_owned());
+            let name = to_wide(&format!("Local\\AraDesktopSingleInstance-{sid}"));
             let max_attempts = if wait_for_previous { 100 } else { 1 };
             for attempt in 0..max_attempts {
                 unsafe {
@@ -174,19 +176,64 @@ pub fn is_process_elevated() -> bool {
 /// Releases the single-instance lock immediately upon UAC approval and passes `--wait-relaunch`
 /// so the elevated instance cleanly takes over without colliding with the exiting process.
 #[cfg(windows)]
+fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"')) {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..backslashes * 2 + 1 {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(windows)]
 pub fn restart_as_admin() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
-    let mut args: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|a| a != "--wait-relaunch")
-        .map(|a| {
-            if a.contains(' ') {
-                format!("\"{a}\"")
-            } else {
-                a
-            }
-        })
-        .collect();
+    const ALLOWED_VAL_FLAGS: &[&str] = &[
+        "--daemon-pid",
+        "--pipe-name",
+        "--control-url",
+        "--state-dir",
+    ];
+    const ALLOWED_BARE_FLAGS: &[&str] = &["--start-daemon", "--enable-tun", "--hidden"];
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = Vec::new();
+    let mut i = 0usize;
+    while i < raw_args.len() {
+        let a = &raw_args[i];
+        if ALLOWED_BARE_FLAGS.contains(&a.as_str()) {
+            args.push(quote_win_arg(a));
+        } else if ALLOWED_VAL_FLAGS.contains(&a.as_str())
+            && let Some(val) = raw_args.get(i + 1)
+            && !val.chars().any(|c| c.is_control())
+        {
+            args.push(quote_win_arg(a));
+            args.push(quote_win_arg(val));
+            i += 1;
+        }
+        i += 1;
+    }
     args.push("--wait-relaunch".to_owned());
     let params = args.join(" ");
     let verb = to_wide("runas");
@@ -222,12 +269,18 @@ pub fn restart_as_admin() -> Result<(), String> {
     }
 }
 
-/// Opens an external HTTP/HTTPS URL using the OS default browser.
+/// Opens an external HTTPS URL using the OS default browser.
 pub fn open_external_url(url: &str) {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://")
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return;
+    }
     #[cfg(windows)]
     {
         let verb = to_wide("open");
-        let target = to_wide(url);
+        let target = to_wide(trimmed);
         unsafe extern "system" {
             fn ShellExecuteW(
                 hwnd: isize,
@@ -251,7 +304,7 @@ pub fn open_external_url(url: &str) {
     }
     #[cfg(not(windows))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
     }
 }
 

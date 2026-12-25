@@ -11,7 +11,101 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
+
+/// Persistence policy for multi-stream chunk commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommitPolicy {
+    /// Per-chunk `sync_all`, read-back SHA-256 verification, and atomic bitmap commit.
+    PerChunkStrict,
+    /// Pre-allocate staging, verify chunk SHA-256 in memory, positional write, and batch
+    /// `sync_data` + bitmap checkpointing before a final `sync_all` + full-file SHA-256 publish.
+    #[default]
+    BatchedCheckpoint,
+}
+
+/// Shareable positional writer for `staging.part` avoiding per-chunk seeks and global locks on Unix.
+#[derive(Clone)]
+pub struct StagingWriter {
+    #[cfg(unix)]
+    file: Arc<File>,
+    #[cfg(not(unix))]
+    file: Arc<std::sync::Mutex<File>>,
+}
+
+impl StagingWriter {
+    fn from_file(file: File) -> Self {
+        Self {
+            #[cfg(unix)]
+            file: Arc::new(file),
+            #[cfg(not(unix))]
+            file: Arc::new(std::sync::Mutex::new(file)),
+        }
+    }
+
+    pub fn write_all_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.write_all_at(data, offset)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let file = self
+                .file
+                .lock()
+                .map_err(|_| io::Error::other("staging writer lock poisoned"))?;
+            let mut pos = 0usize;
+            while pos < data.len() {
+                let n = file.seek_write(&data[pos..], offset + pos as u64)?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write whole chunk",
+                    ));
+                }
+                pos += n;
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let mut file = self
+                .file
+                .lock()
+                .map_err(|_| io::Error::other("staging writer lock poisoned"))?;
+            file.seek(SeekFrom::Start(offset))?;
+            file.write_all(data)
+        }
+    }
+}
+
+/// Verify one complete chunk in memory against `expected_hash` and write it positionally.
+/// Performs no `fsync` and no disk read-back; callers checkpoint before final publish.
+pub fn write_chunk_positional(
+    writer: &StagingWriter,
+    expected_size: u64,
+    chunk: u64,
+    expected_hash: &[u8; 32],
+    chunk_data: &[u8],
+) -> Result<usize, ErrorCode> {
+    let clen = chunk_len(expected_size, chunk).ok_or(ErrorCode::InvalidFrame)?;
+    if chunk_data.len() != clen {
+        return Err(ErrorCode::InvalidLength);
+    }
+    if Sha256::digest(chunk_data)[..] != expected_hash[..] {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    let chunk_start = chunk
+        .checked_mul(u64::from(CHUNK_SIZE))
+        .ok_or(ErrorCode::InvalidLength)?;
+    writer
+        .write_all_at(chunk_start, chunk_data)
+        .map_err(io_err)?;
+    Ok(clen)
+}
 
 pub const BITMAP_BYTES_PER_PAGE: usize = (CHUNKS_PER_PAGE as usize) / 8; // 256 B
 pub const METADATA_OVERHEAD_BYTES: u64 = 64 * 1024;
@@ -787,6 +881,35 @@ impl ReceiverTaskStore {
         &self.dir
     }
 
+    /// Pre-allocate `staging.part` to the exact target size to avoid fragmented writes and metadata churn.
+    pub fn preallocate_staging(&mut self) -> Result<(), ErrorCode> {
+        let staging = self.staging.as_mut().ok_or(ErrorCode::Forbidden)?;
+        let meta = staging.metadata().map_err(io_err)?;
+        if !meta.is_file() || meta.len() > self.binding.size {
+            return Err(ErrorCode::InvalidLength);
+        }
+        if meta.len() < self.binding.size {
+            staging.set_len(self.binding.size).map_err(io_err)?;
+        }
+        Ok(())
+    }
+
+    /// Duplicate the staging handle for concurrent positional chunk writes.
+    /// Callers MUST drop all returned `StagingWriter` clones before calling `publish_verified`.
+    pub fn staging_writer(&self) -> Result<StagingWriter, ErrorCode> {
+        let staging = self.staging.as_ref().ok_or(ErrorCode::Forbidden)?;
+        Ok(StagingWriter::from_file(
+            staging.try_clone().map_err(io_err)?,
+        ))
+    }
+
+    /// Flush buffered chunk writes (`sync_data`) and atomically persist the page bitmap.
+    pub fn checkpoint_page(&mut self, bitmap: &mut PageBitmap) -> Result<(), ErrorCode> {
+        let staging = self.staging.as_mut().ok_or(ErrorCode::Forbidden)?;
+        staging.sync_data().map_err(io_err)?;
+        self.save_page_bitmap(bitmap)
+    }
+
     fn page_file_name(page_index: u64) -> String {
         format!("page-{page_index}.bmp")
     }
@@ -1129,9 +1252,12 @@ impl ReceiverTaskStore {
             }
             Err(err) if is_cross_device_error(&err) => {
                 let parent = dest_path.parent().ok_or(ErrorCode::InvalidFrame)?;
+                let mut rand_suffix = [0u8; 8];
+                ara_identity::fill_secure_random(&mut rand_suffix)?;
                 let tmp_path = parent.join(format!(
-                    ".ara-pub-{}-{attempt}.tmp",
-                    self.binding.task_key.transfer_id
+                    ".ara-pub-{}-{attempt}-{:016x}.tmp",
+                    self.binding.task_key.transfer_id,
+                    u64::from_be_bytes(rand_suffix)
                 ));
                 let mut tmp = OpenOptions::new()
                     .read(true)
@@ -1155,8 +1281,7 @@ impl ReceiverTaskStore {
                     }
                 };
                 drop(tmp);
-                self.binding.staging_file_id = copy_id;
-                self.binding.commit_seq = self
+                let next_seq = self
                     .binding
                     .commit_seq
                     .checked_add(1)
@@ -1165,22 +1290,29 @@ impl ReceiverTaskStore {
                 updated_intent.staging_file_id = copy_id;
                 atomic_write_record(
                     &self.dir,
-                    "binding.bin",
-                    self.binding.commit_seq,
-                    &self.binding.encode(),
-                )
-                .map_err(io_err)?;
-                atomic_write_record(
-                    &self.dir,
                     "publish.intent",
-                    self.binding.commit_seq,
+                    next_seq,
                     &updated_intent.encode(),
                 )
-                .map_err(io_err)?;
+                .map_err(|e| {
+                    let _ = fs::remove_file(&tmp_path);
+                    io_err(e)
+                })?;
                 let link_res = fs::hard_link(&tmp_path, dest_path);
                 let _ = fs::remove_file(&tmp_path);
                 match link_res {
-                    Ok(()) => published_id = copy_id,
+                    Ok(()) => {
+                        published_id = copy_id;
+                        self.binding.staging_file_id = copy_id;
+                        self.binding.commit_seq = next_seq;
+                        atomic_write_record(
+                            &self.dir,
+                            "binding.bin",
+                            self.binding.commit_seq,
+                            &self.binding.encode(),
+                        )
+                        .map_err(io_err)?;
+                    }
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                         return Err(ErrorCode::Forbidden);
                     }
@@ -1229,5 +1361,93 @@ impl ReceiverTaskStore {
             &intent.encode(),
         )
         .map_err(io_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ara-storage-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn batched_checkpoint_writes_verifies_and_never_overwrites() {
+        let dir = test_temp_dir("batched");
+        let state_dir = dir.join("state");
+        let dest = dir.join("out.bin");
+        let cs = CHUNK_SIZE as usize;
+        let data: Vec<u8> = (0..(cs + 1234)).map(|i| (i * 31 % 251) as u8).collect();
+        let full_hash: [u8; 32] = Sha256::digest(&data).into();
+        let c0_hash: [u8; 32] = Sha256::digest(&data[..cs]).into();
+        let c1_hash: [u8; 32] = Sha256::digest(&data[cs..]).into();
+        let mut hashes = Vec::with_capacity(64);
+        hashes.extend_from_slice(&c0_hash);
+        hashes.extend_from_slice(&c1_hash);
+
+        let key = TransferTaskKey {
+            network_id: [1; 16],
+            sender: PeerId([2; 32]),
+            receiver: PeerId([3; 32]),
+            transfer_id: 42,
+        };
+        let principal = LocalPrincipalBinding {
+            local_user_id: [4; 32],
+            target_dir_id: [5; 32],
+            target_name_hash: [6; 32],
+        };
+        let mut store = ReceiverTaskStore::open_or_create(
+            state_dir,
+            key,
+            data.len() as u64,
+            full_hash,
+            principal,
+            1,
+        )
+        .unwrap();
+        store.preallocate_staging().unwrap();
+        let (mut bmp, _) = store
+            .verify_page_against_manifest(0, &hashes, |_| {})
+            .unwrap();
+        let writer = store.staging_writer().unwrap();
+
+        // Corrupt chunk payload must fail in-memory hash verification before writing.
+        let mut bad = data[cs..].to_vec();
+        bad[0] ^= 0x55;
+        assert_eq!(
+            write_chunk_positional(&writer, data.len() as u64, 1, &c1_hash, &bad),
+            Err(ErrorCode::InvalidFrame)
+        );
+        // Write out of order positionally.
+        assert_eq!(
+            write_chunk_positional(&writer, data.len() as u64, 1, &c1_hash, &data[cs..]),
+            Ok(1234)
+        );
+        assert_eq!(
+            write_chunk_positional(&writer, data.len() as u64, 0, &c0_hash, &data[..cs]),
+            Ok(cs)
+        );
+        drop(writer);
+        bmp.set(0, true).unwrap();
+        bmp.set(1, true).unwrap();
+        store.checkpoint_page(&mut bmp).unwrap();
+        let _receipt = store.publish_verified(&dest, 1, || Ok(()), |_| {}).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), data);
+        // Already-published file cannot be overwritten.
+        assert_eq!(
+            store.publish_verified(&dest, 1, || Ok(()), |_| {}),
+            Err(ErrorCode::Forbidden)
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 }

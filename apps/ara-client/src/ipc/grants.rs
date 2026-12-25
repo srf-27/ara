@@ -82,8 +82,28 @@ pub fn current_user_id_hash() -> io::Result<[u8; 32]> {
 pub fn hash_dir_identity(dir: &Path) -> io::Result<[u8; 32]> {
     let canonical = fs::canonicalize(dir)?;
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"ara-target-dir:");
+    hasher.update(b"ara-target-dir-v2:");
     hasher.update(canonical.to_string_lossy().as_bytes());
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const O_NOFOLLOW: i32 = 0x20000;
+        #[cfg(not(target_os = "linux"))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    let handle = opts.open(&canonical)?;
+    let id = file_identity(&handle)?;
+    hasher.update(&format!(":{id:?}").into_bytes());
     Ok(*hasher.finalize().as_bytes())
 }
 
@@ -281,6 +301,10 @@ impl FileGrantStore {
             return Err(ErrorCode::Forbidden);
         }
         let parent = entry.path.parent().ok_or(ErrorCode::Forbidden)?;
+        let sym_parent = fs::symlink_metadata(parent).map_err(|_| ErrorCode::Forbidden)?;
+        if sym_parent.file_type().is_symlink() || !sym_parent.file_type().is_dir() {
+            return Err(ErrorCode::Forbidden);
+        }
         let current_dir_hash = hash_dir_identity(parent).map_err(|_| ErrorCode::Forbidden)?;
         if current_dir_hash != entry.dir_identity_hash {
             return Err(ErrorCode::Forbidden);

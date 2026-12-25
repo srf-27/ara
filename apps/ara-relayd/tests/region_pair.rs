@@ -42,6 +42,11 @@ fn temp_key_file(tag: &str, key: &[u8; 32]) -> PathBuf {
     ));
     let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
     fs::write(&path, hex).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     path
 }
 

@@ -917,6 +917,10 @@ pub struct CreatePasskeyRequest {
     pub ttl_secs: Option<u64>,
     #[serde(default)]
     pub max_uses: Option<u32>,
+    #[serde(default)]
+    pub create_download_link: bool,
+    #[serde(default)]
+    pub download_once: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -930,6 +934,10 @@ pub struct CreatePasskeyResponse {
     pub expires_at_unix_secs: Option<u64>,
     pub max_uses: Option<u32>,
     pub created_at_unix_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_expires_at_unix_secs: Option<u64>,
 }
 
 impl fmt::Debug for CreatePasskeyResponse {
@@ -1009,6 +1017,12 @@ pub struct UpsertRelayAllocationRequest {
     pub allocation_id: u64,
     #[serde(default = "default_relay_alloc_ttl")]
     pub ttl_secs: u64,
+    #[serde(default)]
+    pub proof_boot_id_hex: Option<String>,
+    #[serde(default)]
+    pub proof_ttl_ms: Option<u64>,
+    #[serde(default)]
+    pub proof_mac_hex: Option<String>,
 }
 
 const fn default_relay_alloc_ttl() -> u64 {
@@ -1056,4 +1070,8 @@ pub struct NetcheckResponse {
     pub public_https: bool,
     pub relay_udp_endpoint: Option<String>,
     pub server_time_unix_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge_sig_hex: Option<String>,
 }

@@ -1,23 +1,22 @@
 //! Transparent TCP 443 byte bridge (S4-3).
 //!
-//! Forwards opaque TCP byte streams without terminating end-to-end TLS, with strict
-//! 16-32 KiB per-direction buffers, 2-5 s write timeouts, bounded concurrency, and
-//! per-IP connection rate limiting.
+//! Forwards opaque TCP byte streams without terminating end-to-end TLS, with bounded
+//! 16-256 KiB per-direction buffers, 2-5 s write timeouts, 60 s idle read timeouts,
+//! bounded concurrency, and memory-bounded per-IP connection rate limiting.
 
+use crate::{BoundedIpLimiter, MAX_LIMITER_KEYS};
 use ara_identity::{hmac_sha256_128, verify_hmac_sha256_128};
 use ara_proto::ErrorCode;
-use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
-use rustls::crypto::ring;
 use std::{
     collections::HashMap,
     fmt, io,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     num::NonZeroU32,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -25,10 +24,12 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     time::timeout,
 };
+use zeroize::Zeroizing;
 
 pub const MIN_BUFFER_BYTES: usize = 16 * 1024;
-pub const MAX_BUFFER_BYTES: usize = 32 * 1024;
-pub const DEFAULT_BUFFER_BYTES: usize = 32 * 1024;
+pub const MAX_BUFFER_BYTES: usize = 256 * 1024;
+pub const DEFAULT_BUFFER_BYTES: usize = 128 * 1024;
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub const MIN_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -140,7 +141,7 @@ impl TcpBridgeMetrics {
 pub struct TcpBridgeServer {
     listener: TcpListener,
     config: TcpBridgeConfig,
-    limiter: Arc<DefaultKeyedRateLimiter<IpAddr>>,
+    limiter: BoundedIpLimiter,
     permits: Arc<Semaphore>,
     stats: Arc<TcpBridgeStats>,
 }
@@ -157,9 +158,11 @@ impl TcpBridgeServer {
         Ok(Self {
             listener,
             config,
-            limiter: Arc::new(RateLimiter::keyed(Quota::per_second(
+            limiter: BoundedIpLimiter::new(
                 config.connects_per_sec_per_ip,
-            ))),
+                MAX_LIMITER_KEYS,
+                Instant::now(),
+            ),
             permits: Arc::new(Semaphore::new(config.max_connections)),
             stats: Arc::new(TcpBridgeStats::default()),
         })
@@ -176,7 +179,7 @@ impl TcpBridgeServer {
     }
 
     /// Run the accept loop until `shutdown` transitions to `true`.
-    pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> io::Result<()> {
+    pub async fn serve(mut self, mut shutdown: watch::Receiver<bool>) -> io::Result<()> {
         loop {
             let accepted = tokio::select! {
                 changed = shutdown.changed() => {
@@ -195,7 +198,7 @@ impl TcpBridgeServer {
                     continue;
                 }
             };
-            if self.limiter.check_key(&peer_addr.ip()).is_err() {
+            if !self.limiter.check_key(peer_addr.ip(), Instant::now()) {
                 self.stats
                     .rejected_rate_limit
                     .fetch_add(1, Ordering::Relaxed);
@@ -297,7 +300,11 @@ where
     let initial = MIN_BUFFER_BYTES.min(max_buf_len);
     let mut buf = vec![0u8; initial];
     loop {
-        let n = reader.read(&mut buf).await?;
+        let n = timeout(DEFAULT_IDLE_TIMEOUT, reader.read(&mut buf))
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "tcp bridge idle read timeout")
+            })??;
         if n == 0 {
             let _ = timeout(write_timeout, writer.shutdown()).await;
             return Ok(());
@@ -497,13 +504,8 @@ fn unix_secs_now() -> u64 {
 
 fn random_nonzero_boot_id() -> io::Result<u64> {
     let mut buf = [0u8; 8];
-    #[expect(deprecated, reason = "workspace pins rustls to ring")]
-    let provider = ring::default_provider();
     loop {
-        provider
-            .secure_random
-            .fill(&mut buf)
-            .map_err(|_| io::Error::other("OS secure random failed"))?;
+        getrandom::fill(&mut buf).map_err(|_| io::Error::other("OS secure random failed"))?;
         let val = u64::from_be_bytes(buf);
         if val != 0 {
             return Ok(val);
@@ -640,7 +642,7 @@ struct WaitingSlot {
     purpose: BridgePurpose,
     expires_at: u64,
     stream: TcpStream,
-    _hs_permit: OwnedSemaphorePermit,
+    _waiting_permit: OwnedSemaphorePermit,
 }
 
 struct PairingTable {
@@ -656,8 +658,6 @@ enum PairAction {
     Paired {
         stream_a: TcpStream,
         stream_b: TcpStream,
-        hs_a: OwnedSemaphorePermit,
-        hs_b: OwnedSemaphorePermit,
         bridge_permit: OwnedSemaphorePermit,
     },
     Conflict(TcpStream, Option<WaitingSlot>),
@@ -686,7 +686,7 @@ impl PairingTable {
         ticket: BridgeTicket,
         purpose: BridgePurpose,
         stream: TcpStream,
-        hs_permit: OwnedSemaphorePermit,
+        waiting_permits: &Arc<Semaphore>,
         bridge_permits: &Arc<Semaphore>,
         now_unix: u64,
     ) -> (PairAction, usize) {
@@ -715,17 +715,15 @@ impl PairingTable {
             if self.tombstones.len() < self.max_tombstones {
                 self.tombstones.insert(ticket.pair_id, exp);
             }
-            let (stream_a, stream_b, hs_a, hs_b) = if existing.role == PairRole::SideA {
-                (existing.stream, stream, existing._hs_permit, hs_permit)
+            let (stream_a, stream_b) = if existing.role == PairRole::SideA {
+                (existing.stream, stream)
             } else {
-                (stream, existing.stream, hs_permit, existing._hs_permit)
+                (stream, existing.stream)
             };
             return (
                 PairAction::Paired {
                     stream_a,
                     stream_b,
-                    hs_a,
-                    hs_b,
                     bridge_permit,
                 },
                 self.waiting.len(),
@@ -736,14 +734,19 @@ impl PairingTable {
         {
             return (PairAction::Capacity(stream, None), self.waiting.len());
         }
+        let Ok(waiting_permit) = Arc::clone(waiting_permits).try_acquire_owned() else {
+            return (PairAction::Capacity(stream, None), self.waiting.len());
+        };
+        // Bound unpaired wait lifetime strictly so valid tickets cannot pin waiting slots for long.
+        let wait_expires_at = ticket.expires_at_unix_secs.min(now_unix.saturating_add(15));
         self.waiting.insert(
             ticket.pair_id,
             WaitingSlot {
                 role: ticket.role,
                 purpose,
-                expires_at: ticket.expires_at_unix_secs,
+                expires_at: wait_expires_at,
                 stream,
-                _hs_permit: hs_permit,
+                _waiting_permit: waiting_permit,
             },
         );
         (PairAction::Wait, self.waiting.len())
@@ -766,12 +769,15 @@ impl Drop for GaugeGuard<'_> {
     }
 }
 
-/// Ticket-paired transparent TCP 443 bridge with separate handshake, control, and bridge caps.
+/// Ticket-paired transparent TCP 443 bridge with separate handshake, waiting, control, and bridge caps.
 pub struct PairedTcpBridgeServer {
     listener: TcpListener,
     config: PairedTcpBridgeConfig,
+    ticket_secret: Arc<Zeroizing<[u8; 32]>>,
     boot_id: u64,
+    limiter: BoundedIpLimiter,
     handshake_permits: Arc<Semaphore>,
+    waiting_permits: Arc<Semaphore>,
     control_permits: Arc<Semaphore>,
     bridge_permits: Arc<Semaphore>,
     table: Arc<Mutex<PairingTable>>,
@@ -792,17 +798,28 @@ impl PairedTcpBridgeServer {
         };
         let listener = TcpListener::bind(bind_addr).await?;
         let max_waiting = config.max_bridges.min(config.max_handshakes);
+        let max_handshakes = config.max_handshakes;
+        let max_control_conns = config.max_control_conns;
+        let max_bridges = config.max_bridges;
+        let max_tombstones = config.max_tombstones;
+        let ticket_secret = Arc::new(Zeroizing::new(config.ticket_secret));
+        let mut scrubbed_cfg = config;
+        scrubbed_cfg.ticket_secret = [0u8; 32];
         Ok(Self {
             listener,
-            config: config.clone(),
+            config: scrubbed_cfg,
+            ticket_secret,
             boot_id,
-            handshake_permits: Arc::new(Semaphore::new(config.max_handshakes)),
-            control_permits: Arc::new(Semaphore::new(config.max_control_conns)),
-            bridge_permits: Arc::new(Semaphore::new(config.max_bridges)),
-            table: Arc::new(Mutex::new(PairingTable::new(
-                max_waiting,
-                config.max_tombstones,
-            ))),
+            limiter: BoundedIpLimiter::new(
+                NonZeroU32::new(32).expect("non-zero"),
+                MAX_LIMITER_KEYS,
+                Instant::now(),
+            ),
+            handshake_permits: Arc::new(Semaphore::new(max_handshakes)),
+            waiting_permits: Arc::new(Semaphore::new(max_waiting)),
+            control_permits: Arc::new(Semaphore::new(max_control_conns)),
+            bridge_permits: Arc::new(Semaphore::new(max_bridges)),
+            table: Arc::new(Mutex::new(PairingTable::new(max_waiting, max_tombstones))),
             stats: Arc::new(PairedTcpBridgeStats::default()),
         })
     }
@@ -821,7 +838,7 @@ impl PairedTcpBridgeServer {
         }
     }
 
-    pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> io::Result<()> {
+    pub async fn serve(mut self, mut shutdown: watch::Receiver<bool>) -> io::Result<()> {
         let mut sweep = tokio::time::interval(Duration::from_millis(500));
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -843,7 +860,7 @@ impl PairedTcpBridgeServer {
                 }
                 res = self.listener.accept() => res,
             };
-            let (mut stream, _) = match accepted {
+            let (mut stream, peer_addr) = match accepted {
                 Ok(pair) => pair,
                 Err(err) => {
                     tracing::warn!(error = %err, "paired tcp bridge accept error; backing off");
@@ -851,6 +868,13 @@ impl PairedTcpBridgeServer {
                     continue;
                 }
             };
+            if !self.limiter.check_key(peer_addr.ip(), Instant::now()) {
+                self.stats
+                    .rejected_handshake_cap
+                    .fetch_add(1, Ordering::Relaxed);
+                drop(stream);
+                continue;
+            }
             let Ok(hs_permit) = Arc::clone(&self.handshake_permits).try_acquire_owned() else {
                 self.stats
                     .rejected_handshake_cap
@@ -860,7 +884,9 @@ impl PairedTcpBridgeServer {
             };
             let _ = stream.set_nodelay(true);
             let config = self.config.clone();
+            let ticket_secret = Arc::clone(&self.ticket_secret);
             let boot_id = self.boot_id;
+            let waiting_permits = Arc::clone(&self.waiting_permits);
             let control_permits = Arc::clone(&self.control_permits);
             let bridge_permits = Arc::clone(&self.bridge_permits);
             let table = Arc::clone(&self.table);
@@ -878,31 +904,27 @@ impl PairedTcpBridgeServer {
                     return;
                 };
                 let now_unix = unix_secs_now();
-                let ticket = match BridgeTicket::verify(
-                    &config.ticket_secret,
-                    boot_id,
-                    now_unix,
-                    &ticket_buf,
-                ) {
-                    Ok(t) => t,
-                    Err(ErrorCode::Expired) => {
-                        stats.rejected_ticket.fetch_add(1, Ordering::Relaxed);
-                        let _ = timeout(
-                            Duration::from_millis(250),
-                            stream.write_all(&[STATUS_EXPIRED]),
-                        )
-                        .await;
-                        drop(hs_guard.take());
-                        drop(hs_permit);
-                        return;
-                    }
-                    Err(_) => {
-                        stats.rejected_ticket.fetch_add(1, Ordering::Relaxed);
-                        drop(hs_guard.take());
-                        drop(hs_permit);
-                        return;
-                    }
-                };
+                let ticket =
+                    match BridgeTicket::verify(&ticket_secret, boot_id, now_unix, &ticket_buf) {
+                        Ok(t) => t,
+                        Err(ErrorCode::Expired) => {
+                            stats.rejected_ticket.fetch_add(1, Ordering::Relaxed);
+                            let _ = timeout(
+                                Duration::from_millis(250),
+                                stream.write_all(&[STATUS_EXPIRED]),
+                            )
+                            .await;
+                            drop(hs_guard.take());
+                            drop(hs_permit);
+                            return;
+                        }
+                        Err(_) => {
+                            stats.rejected_ticket.fetch_add(1, Ordering::Relaxed);
+                            drop(hs_guard.take());
+                            drop(hs_permit);
+                            return;
+                        }
+                    };
                 match ticket.kind.purpose() {
                     None => {
                         let Ok(ctrl_permit) = control_permits.try_acquire_owned() else {
@@ -951,13 +973,16 @@ impl PairedTcpBridgeServer {
                         }
                     }
                     Some(purpose) => {
+                        // Release the handshake permit immediately once the ticket is verified so
+                        // unpaired peers only consume dedicated waiting_permits.
+                        drop(hs_permit);
                         let (action, waiting_len) = {
                             let mut guard = table.lock().expect("pairing table mutex poisoned");
                             guard.step(
                                 ticket,
                                 purpose,
                                 stream,
-                                hs_permit,
+                                &waiting_permits,
                                 &bridge_permits,
                                 now_unix,
                             )
@@ -965,8 +990,6 @@ impl PairedTcpBridgeServer {
                         stats.waiting_pairs.store(waiting_len, Ordering::Relaxed);
                         match action {
                             PairAction::Wait => {
-                                // `hs_permit` and `stream` are owned by `PairingTable::waiting`
-                                // until paired, swept on expiry, or dropped on shutdown.
                                 drop(hs_guard.take());
                             }
                             PairAction::Conflict(mut rejected, existing) => {
@@ -1010,13 +1033,8 @@ impl PairedTcpBridgeServer {
                             PairAction::Paired {
                                 mut stream_a,
                                 mut stream_b,
-                                hs_a,
-                                hs_b,
                                 bridge_permit,
                             } => {
-                                // Both handshake permits are released before entering steady bridge mode.
-                                drop(hs_a);
-                                drop(hs_b);
                                 drop(hs_guard.take());
                                 let _bridge_permit = bridge_permit;
                                 let _bridge_guard = GaugeGuard::enter(&stats.active_bridges);

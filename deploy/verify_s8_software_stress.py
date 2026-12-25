@@ -361,7 +361,7 @@ def stress_relay(relay_bin: Path, root: Path, peer_ids: list[bytes]) -> dict:
                 conf_req = UDP_CTRL_MAGIC + b"\x02" + peer + struct.pack(">QQ", nonce, expiry_ms) + token
                 udp.sendto(conf_req, (host, port))
                 conf_resp, _ = udp.recvfrom(2048)
-                assert len(conf_resp) == 25 and len(conf_resp) <= len(conf_req)
+                assert len(conf_resp) == 57 and len(conf_resp) <= len(conf_req)
                 assert conf_resp[:9] == UDP_CTRL_MAGIC + b"\x82"
                 alloc_id, ttl_ms = struct.unpack(">QQ", conf_resp[9:25])
                 assert alloc_id > 0 and ttl_ms > 0

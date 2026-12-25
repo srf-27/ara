@@ -231,7 +231,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "ara-client"
-version = "0.2.0"
+version = "0.2.6"
 dependencies = [
  "ara-core",
  "ara-identity",
@@ -263,11 +263,12 @@ dependencies = [
  "tracing-subscriber",
  "webpki-roots",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
 name = "ara-control"
-version = "0.2.0"
+version = "0.2.6"
 dependencies = [
  "ara-core",
  "ara-identity",
@@ -293,17 +294,19 @@ dependencies = [
  "sha2",
  "socket2",
  "sqlx",
+ "subtle",
  "tokio",
  "tokio-rustls",
  "tokio-util",
  "tower",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
 name = "ara-core"
-version = "0.1.0"
+version = "0.2.6"
 dependencies = [
  "ara-identity",
  "ara-proto",
@@ -322,10 +325,11 @@ dependencies = [
 
 [[package]]
 name = "ara-desktop"
-version = "0.2.0"
+version = "0.2.6"
 dependencies = [
  "ara-client",
  "ara-proto",
+ "ara-transfer",
  "ara-update",
  "bytes",
  "clap",
@@ -342,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "ara-identity"
-version = "0.1.0"
+version = "0.2.6"
 dependencies = [
  "ara-proto",
  "blake3",
@@ -353,11 +357,12 @@ dependencies = [
  "rustls",
  "sha2",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
 name = "ara-platform"
-version = "0.1.0"
+version = "0.2.6"
 dependencies = [
  "ara-proto",
  "bytes",
@@ -373,15 +378,16 @@ dependencies = [
 
 [[package]]
 name = "ara-proto"
-version = "0.1.0"
+version = "0.2.6"
 dependencies = [
  "bytes",
  "prost",
+ "zeroize",
 ]
 
 [[package]]
 name = "ara-proxy"
-version = "0.1.0"
+version = "0.2.6"
 dependencies = [
  "ara-core",
  "ara-identity",
@@ -404,12 +410,13 @@ dependencies = [
 
 [[package]]
 name = "ara-relay"
-version = "0.1.0"
+version = "0.2.6"
 dependencies = [
  "ara-identity",
  "ara-proto",
  "blake3",
  "bytes",
+ "getrandom 0.3.4",
  "governor",
  "hmac",
  "metrics",
@@ -422,32 +429,32 @@ dependencies = [
  "tokio-util",
  "tracing",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
 name = "ara-relayd"
-version = "0.1.0"
+version = "0.2.6"
 dependencies = [
  "ara-identity",
  "ara-proto",
  "ara-relay",
  "bytes",
  "clap",
- "governor",
+ "getrandom 0.3.4",
  "metrics",
  "metrics-exporter-prometheus",
- "rustls",
  "socket2",
  "tokio",
- "tokio-rustls",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
 name = "ara-transfer"
-version = "0.1.0"
+version = "0.2.6"
 dependencies = [
  "ara-core",
  "ara-identity",
@@ -465,13 +472,14 @@ dependencies = [
 
 [[package]]
 name = "ara-transport"
-version = "0.1.0"
+version = "0.2.6"
 dependencies = [
  "ara-identity",
  "ara-proto",
  "bytes",
  "governor",
  "quinn",
+ "quinn-proto",
  "rustls",
  "smoltcp",
  "socket2",
@@ -484,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "ara-update"
-version = "0.1.0"
+version = "0.2.6"
 dependencies = [
  "ara-proto",
  "clap",
