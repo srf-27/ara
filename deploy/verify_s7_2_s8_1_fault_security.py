@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Cross-process S7-2 fault injection & S8-1 security/compatibility verifier.
 
-Exercises REAL compiled binaries (`ara-control`, `ara-client`, `ara-desktop-cpui`,
+Exercises REAL compiled binaries (`ara-control`, `ara-client`, `ara-desktop`,
 `ara-relayd`, `ara-tcp-bridge`) strictly over isolated loopback endpoints:
 1. s7_2_control_kill_lease_continuity
 2. s7_2_member_revocation_teardown
-3. s7_2_ipc_crash_and_cpui_concurrency
+3. s7_2_ipc_crash_and_desktop_concurrency
 4. s7_2_relay_restart_boot_id_isolation
 5. s8_1_c7_v1_interop_and_diagnostics_redaction
 6. s8_1_c7_wire_and_grant_hardening
@@ -428,7 +428,7 @@ def _check_member_revocation_teardown(control_bin: Path, client_bin: Path, root:
         s7.terminate_proc(ctrl_proc)
 
 
-def _check_ipc_crash_and_cpui_concurrency(client_bin: Path, cpui_bin: Path, root: Path) -> dict:
+def _check_ipc_crash_and_desktop_concurrency(client_bin: Path, desktop_bin: Path, root: Path) -> dict:
     proc = None
     cli_sub = None
     cli_v1 = None
@@ -449,9 +449,9 @@ def _check_ipc_crash_and_cpui_concurrency(client_bin: Path, cpui_bin: Path, root
         _, rc_k, rc_val = cli_v1.call(1, 14, b"Concurrent IPC Room")
         assert rc_k == "room_code" and isinstance(rc_val, str)
 
-        # Spawn truncated rogue client and CPUI offscreen smoke concurrently (tracked for cleanup).
-        cpui_proc = subprocess.Popen(
-            [str(cpui_bin), "--offscreen-smoke"],
+        # Spawn truncated rogue client and desktop offscreen smoke concurrently (tracked for cleanup).
+        desktop_proc = subprocess.Popen(
+            [str(desktop_bin), "--offscreen-smoke"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -464,8 +464,8 @@ def _check_ipc_crash_and_cpui_concurrency(client_bin: Path, cpui_bin: Path, root
         cli_sub.close()
         cli_sub = None
 
-        cpui_rc = cpui_proc.wait(timeout=30)
-        assert cpui_rc == 0, f"cpui --offscreen-smoke rc={cpui_rc}"
+        desktop_rc = desktop_proc.wait(timeout=30)
+        assert desktop_rc == 0, f"ara-desktop --offscreen-smoke rc={desktop_rc}"
 
         # Daemon must still serve fresh C7 v1 and C7 v2 requests with room intact.
         _, s_k, snap = cli_v1.call(2, 10)
@@ -478,12 +478,12 @@ def _check_ipc_crash_and_cpui_concurrency(client_bin: Path, cpui_bin: Path, root
             "status": "OK",
             "truncated_client_survived": True,
             "dropped_subscriber_survived": True,
-            "cpui_offscreen_smoke_rc": cpui_rc,
+            "desktop_offscreen_smoke_rc": desktop_rc,
             "room_preserved": True,
         }
     finally:
-        if "cpui_proc" in locals():
-            s7.terminate_proc(cpui_proc)
+        if "desktop_proc" in locals():
+            s7.terminate_proc(desktop_proc)
         if cli_sub is not None:
             cli_sub.close()
         if cli_v1 is not None:
@@ -841,7 +841,7 @@ def main() -> int:
     release_dir = args.release_dir.resolve()
     control_bin = s7.bin_path(release_dir, "ara-control")
     client_bin = s7.bin_path(release_dir, "ara-client")
-    cpui_bin = s7.bin_path(release_dir, "ara-desktop-cpui")
+    desktop_bin = s7.bin_path(release_dir, "ara-desktop")
     relay_bin = s7.bin_path(release_dir, "ara-relayd")
     bridge_bin = s7.bin_path(release_dir, "ara-tcp-bridge")
 
@@ -854,8 +854,8 @@ def main() -> int:
         results["s7_2_member_revocation_teardown"] = _check_member_revocation_teardown(
             control_bin, client_bin, root
         )
-        results["s7_2_ipc_crash_and_cpui_concurrency"] = _check_ipc_crash_and_cpui_concurrency(
-            client_bin, cpui_bin, root
+        results["s7_2_ipc_crash_and_desktop_concurrency"] = _check_ipc_crash_and_desktop_concurrency(
+            client_bin, desktop_bin, root
         )
         results["s7_2_relay_restart_boot_id_isolation"] = _check_relay_restart_boot_id_isolation(
             relay_bin, root

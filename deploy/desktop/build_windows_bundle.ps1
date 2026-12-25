@@ -1,13 +1,15 @@
 # Build and verify an isolated portable Windows x86_64 release ZIP bundle for Ara's 5 binaries.
 # Produces no MSI/NSIS installer (those remain NOT_EVALUATED when WiX/NSIS/ISCC are absent).
-# Never modifies host Registry, Services, or Program Files; extracts to temp dir, verifies SHA-256,
-# and runs `ara-desktop-cpui.exe --offscreen-smoke` and `--verify-daemon-launch`.
+# Never modifies host Registry, Services, or Program Files; extracts to temp dir and verifies SHA-256.
+# Pass -VerifyHarness only for test-harness builds (`--features ara-desktop/test-harness`) to also run
+# `ara-desktop.exe --offscreen-smoke` and `--verify-daemon-launch`.
 param(
     [Parameter(Mandatory = $true)]
     [string]$ReleaseDir,
     [Parameter(Mandatory = $true)]
     [string]$OutZip,
-    [string]$Version = "0.1.0-rc1"
+    [string]$Version = "0.1.0-rc1",
+    [switch]$VerifyHarness
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,7 +30,7 @@ if ($Version -notmatch '^[0-9][A-Za-z0-9.+~-]*$') {
 $resolvedRelease = (Resolve-Path -LiteralPath $ReleaseDir).Path
 $bins = @(
     "ara-client.exe",
-    "ara-desktop-cpui.exe",
+    "ara-desktop.exe",
     "ara-control.exe",
     "ara-relayd.exe",
     "ara-tcp-bridge.exe"
@@ -50,10 +52,10 @@ $stage = Join-Path $work "pkg"
 $bundleRoot = Join-Path $stage "ara-suite-$Version"
 $binDir = Join-Path $bundleRoot "bin"
 $extract = Join-Path $work "extract"
-$cpuiState = Join-Path $work "cpui-state"
+$desktopState = Join-Path $work "desktop-state"
 
 try {
-    New-Item -ItemType Directory -Path $binDir, $extract, $cpuiState -Force | Out-Null
+    New-Item -ItemType Directory -Path $binDir, $extract, $desktopState -Force | Out-Null
 
     $sumLines = New-Object System.Collections.Generic.List[string]
     $srcHashes = @{}
@@ -112,32 +114,34 @@ This bundle contains no pre-seeded keys, credentials, or active daemon state.
         }
     }
 
-    $extCpui = Join-Path (Join-Path $extRoot "bin") "ara-desktop-cpui.exe"
-    $smokeOut = (& $extCpui --offscreen-smoke | Select-Object -Last 1)
-    if ($LASTEXITCODE -ne 0) {
-        throw "Extracted ara-desktop-cpui.exe --offscreen-smoke failed rc=$LASTEXITCODE"
-    }
-    Write-Output "WIN_BUNDLE_SMOKE=$smokeOut"
-    $smokeObj = $smokeOut | ConvertFrom-Json
-    if ($smokeObj.status -ne "OK") {
-        throw "offscreen smoke status != OK: $smokeOut"
-    }
-
-    $launchOut = (& $extCpui --verify-daemon-launch --state-dir $cpuiState | Select-Object -Last 1)
-    if ($LASTEXITCODE -ne 0) {
-        throw "Extracted ara-desktop-cpui.exe --verify-daemon-launch failed rc=$LASTEXITCODE"
-    }
-    Write-Output "WIN_BUNDLE_LAUNCH=$launchOut"
-    $launchObj = $launchOut | ConvertFrom-Json
-    if ($launchObj.status -ne "OK" -or $launchObj.policy_revision -ne 1) {
-        throw "daemon launch check failed: $launchOut"
-    }
-    $exitDeadline = (Get-Date).AddSeconds(3)
-    while ($null -ne (Get-Process -Id ([int]$launchObj.daemon_pid) -ErrorAction SilentlyContinue)) {
-        if ((Get-Date) -ge $exitDeadline) {
-            throw "daemon PID $($launchObj.daemon_pid) still running after --verify-daemon-launch"
+    if ($VerifyHarness) {
+        $extDesktop = Join-Path (Join-Path $extRoot "bin") "ara-desktop.exe"
+        $smokeOut = (& $extDesktop --offscreen-smoke | Select-Object -Last 1)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Extracted ara-desktop.exe --offscreen-smoke failed rc=$LASTEXITCODE"
         }
-        Start-Sleep -Milliseconds 50
+        Write-Output "WIN_BUNDLE_SMOKE=$smokeOut"
+        $smokeObj = $smokeOut | ConvertFrom-Json
+        if ($smokeObj.status -ne "OK") {
+            throw "offscreen smoke status != OK: $smokeOut"
+        }
+
+        $launchOut = (& $extDesktop --verify-daemon-launch --state-dir $desktopState | Select-Object -Last 1)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Extracted ara-desktop.exe --verify-daemon-launch failed rc=$LASTEXITCODE"
+        }
+        Write-Output "WIN_BUNDLE_LAUNCH=$launchOut"
+        $launchObj = $launchOut | ConvertFrom-Json
+        if ($launchObj.status -ne "OK" -or $launchObj.policy_revision -ne 1) {
+            throw "daemon launch check failed: $launchOut"
+        }
+        $exitDeadline = (Get-Date).AddSeconds(3)
+        while ($null -ne (Get-Process -Id ([int]$launchObj.daemon_pid) -ErrorAction SilentlyContinue)) {
+            if ((Get-Date) -ge $exitDeadline) {
+                throw "daemon PID $($launchObj.daemon_pid) still running after --verify-daemon-launch"
+            }
+            Start-Sleep -Milliseconds 50
+        }
     }
 
     $zipItem = Get-Item -LiteralPath $OutZip

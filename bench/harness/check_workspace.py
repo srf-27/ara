@@ -9,7 +9,7 @@ import subprocess
 
 LIBS = {"ara-proto", "ara-identity", "ara-transport", "ara-core", "ara-platform",
         "ara-proxy", "ara-transfer", "ara-relay"}
-APPS = {"ara-client", "ara-control", "ara-desktop-cpui", "ara-relayd"}
+APPS = {"ara-client", "ara-control", "ara-desktop", "ara-relayd"}
 
 
 def check_tree(lines):

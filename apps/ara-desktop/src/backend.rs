@@ -1,0 +1,1578 @@
+//! Unified production backend bridging live C7 v1+v2 IPC (`LiveC7Driver` + `OwnedDaemon`)
+//! and local interactive Demo mode (`--dev` or Launcher demo button).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[cfg(any(target_os = "linux", windows))]
+use crate::launcher::{OwnedDaemon, default_state_dir, start_owned_daemon};
+#[cfg(any(target_os = "linux", windows))]
+use crate::live_driver::{LiveC7Driver, LiveCommand, LiveEndpoint};
+#[cfg(feature = "test-harness")]
+use crate::model::{MIB, format_iec_bytes, peer_hex_from_index};
+use crate::model::{
+    CloseBehavior, FileConflictPolicy, LogEntry, LogLevel, MAX_HISTORY_SAMPLES, MAX_PATH_CHANGES,
+    PathChange, PathKind, PeerStatus, Policy, RateUnit, ReceiveMode, SortColumn, TransferState,
+    TransferStatus, format_rate, normalize_room_code, parse_canonical_u64, valid_room_code,
+    validate_control_url, validate_server_name, validate_username,
+};
+use crate::prefs::{UiPrefs, resolve_receive_path};
+use crate::win_platform::is_process_elevated;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppScene {
+    Offline,
+    StartingDaemon,
+    Lobby,
+    InRoom,
+    Reconnecting,
+    Error,
+}
+
+impl AppScene {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Offline => "未连接",
+            Self::StartingDaemon => "正在启动",
+            Self::Lobby => "大厅",
+            Self::InRoom => "已连接",
+            Self::Reconnecting => "正在重连",
+            Self::Error => "连接异常",
+        }
+    }
+
+    pub const fn is_frozen(self) -> bool {
+        matches!(self, Self::Reconnecting | Self::Error)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferAction {
+    Accept,
+    Decline,
+    Pause,
+    Resume,
+    Cancel,
+}
+
+#[derive(Debug, Clone)]
+pub enum ControlProbeState {
+    Idle,
+    Checking,
+    Reachable { rtt_ms: u128, addr: String },
+    Unreachable(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct DiagnosticsState {
+    pub tun_elevated: bool,
+    pub control_probe: Arc<Mutex<ControlProbeState>>,
+    pub last_daemon_diag: Option<String>,
+    pub last_checked_label: String,
+}
+
+impl DiagnosticsState {
+    pub fn new() -> Self {
+        Self {
+            tun_elevated: is_process_elevated(),
+            control_probe: Arc::new(Mutex::new(ControlProbeState::Idle)),
+            last_daemon_diag: None,
+            last_checked_label: "未检测".to_owned(),
+        }
+    }
+
+    pub fn probe_state(&self) -> ControlProbeState {
+        self.control_probe
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(ControlProbeState::Idle)
+    }
+}
+
+pub struct AppBackend {
+    #[cfg(feature = "test-harness")]
+    #[allow(dead_code)]
+    pub dev_mode: bool,
+    #[cfg(feature = "test-harness")]
+    pub demo_mode: bool,
+    pub scene: AppScene,
+
+    // Persistent user preferences
+    pub prefs: UiPrefs,
+
+    // Editable fields with non-empty revert protection
+    pub local_username: String,
+    last_valid_username: String,
+    pub server_name: String,
+    last_valid_server_name: String,
+    pub control_url: String,
+    last_valid_control_url: String,
+    pub authority_peer_id: Option<String>,
+    pub custom_state_dir: Option<PathBuf>,
+
+    // Identity & runtime state
+    pub local_peer_hex: String,
+    pub daemon_pid: Option<u64>,
+    pub sequence: u64,
+    pub policy_revision: Option<u64>,
+    pub room_name: Option<String>,
+    pub room_code: String,
+    pub game_p99_ms: u32,
+    pub tx_bytes_per_sec: u64,
+    pub preferred: Policy,
+    pub effective: Policy,
+
+    // Live driver + owned daemon
+    #[cfg(any(target_os = "linux", windows))]
+    owned_daemon: Option<OwnedDaemon>,
+    #[cfg(any(target_os = "linux", windows))]
+    live_driver: Option<LiveC7Driver>,
+    connection_generation: u64,
+    auto_reconnect_attempted: bool,
+    auto_accepted_transfers: HashSet<u64>,
+
+    // Peers & Transfers
+    pub peers: Vec<PeerStatus>,
+    pub peer_acl: HashMap<[u8; 32], bool>,
+    pub peer_switch_notes: HashMap<[u8; 32], String>,
+    pub transfers: Vec<TransferStatus>,
+    pub saved_transfer_paths: HashMap<u64, PathBuf>,
+    pub p99_history: VecDeque<Option<u32>>,
+    pub path_changes: VecDeque<PathChange>,
+
+    // UI selection / filters / modals
+    pub selected_peer_id: Option<[u8; 32]>,
+    pub search_query: String,
+    pub path_filter: Option<PathKind>,
+    pub sort_col: SortColumn,
+    pub sort_asc: bool,
+    #[cfg(feature = "test-harness")]
+    pub stress_1024: bool,
+
+    // Lobby / Create room / Policy inputs
+    pub join_code_input: String,
+    pub room_password_input: String,
+    pub show_room_password: bool,
+    pub join_error: Option<String>,
+    pending_join_code: Option<String>,
+    pub expired_favorite_codes: HashSet<String>,
+    pub replace_favorite_code: Option<String>,
+    pub create_room_name: String,
+    pub create_room_password: String,
+    pub create_room_error: Option<String>,
+    pub rate_input: String,
+    pub rate_unit: RateUnit,
+    pub rate_error: Option<String>,
+    #[allow(dead_code)]
+    pub send_file_peer_id: Option<[u8; 32]>,
+    pub pending_cancel_transfer: Option<u64>,
+    pub last_error: Option<String>,
+
+    // Logs & Toast
+    pub logs: VecDeque<LogEntry>,
+    pub log_filter_level: Option<LogLevel>,
+    pub log_search: String,
+    pub log_auto_scroll: bool,
+    pub log_wrap: bool,
+    pub toast_msg: Option<(String, f64)>,
+
+    // Diagnostics
+    pub diagnostics: DiagnosticsState,
+
+    // Demo simulation clock (test-harness only)
+    #[cfg(feature = "test-harness")]
+    pub sim_running: bool,
+    #[cfg(feature = "test-harness")]
+    last_tick_secs: f64,
+    #[cfg(feature = "test-harness")]
+    next_transfer_id: u64,
+    #[cfg(feature = "test-harness")]
+    rng_state: u64,
+}
+
+impl AppBackend {
+    #[inline]
+    const fn is_demo_mode(&self) -> bool {
+        #[cfg(feature = "test-harness")]
+        {
+            self.demo_mode
+        }
+        #[cfg(not(feature = "test-harness"))]
+        {
+            false
+        }
+    }
+
+    pub fn new(#[allow(unused_variables)] dev_mode: bool) -> Self {
+        let prefs = UiPrefs::load();
+        let username = prefs.username.clone();
+        let server_name = prefs.server_name.clone();
+        let control_url = prefs.control_url.clone();
+        let preferred = Policy::default();
+        let effective = preferred;
+
+        let mut backend = Self {
+            #[cfg(feature = "test-harness")]
+            dev_mode,
+            #[cfg(feature = "test-harness")]
+            demo_mode: false,
+            scene: AppScene::Offline,
+            prefs,
+            local_username: username.clone(),
+            last_valid_username: username,
+            server_name: server_name.clone(),
+            last_valid_server_name: server_name,
+            control_url: control_url.clone(),
+            last_valid_control_url: control_url,
+            authority_peer_id: None,
+            custom_state_dir: None,
+            local_peer_hex: "a4f90c128b3e47d1c502984e71a6f30bc2198de4407fa13b66e8d21990cc4a01"
+                .to_owned(),
+            daemon_pid: None,
+            sequence: 0,
+            policy_revision: None,
+            room_name: None,
+            room_code: String::new(),
+            game_p99_ms: 0,
+            tx_bytes_per_sec: 0,
+            preferred,
+            effective,
+            #[cfg(any(target_os = "linux", windows))]
+            owned_daemon: None,
+            #[cfg(any(target_os = "linux", windows))]
+            live_driver: None,
+            connection_generation: 0,
+            auto_reconnect_attempted: false,
+            auto_accepted_transfers: HashSet::new(),
+            peers: Vec::new(),
+            peer_acl: HashMap::new(),
+            peer_switch_notes: HashMap::new(),
+            transfers: Vec::new(),
+            saved_transfer_paths: HashMap::new(),
+            p99_history: VecDeque::with_capacity(MAX_HISTORY_SAMPLES),
+            path_changes: VecDeque::with_capacity(MAX_PATH_CHANGES),
+            selected_peer_id: None,
+            search_query: String::new(),
+            path_filter: None,
+            sort_col: SortColumn::Latency,
+            sort_asc: true,
+            #[cfg(feature = "test-harness")]
+            stress_1024: false,
+            join_code_input: String::new(),
+            room_password_input: String::new(),
+            show_room_password: false,
+            join_error: None,
+            pending_join_code: None,
+            expired_favorite_codes: HashSet::new(),
+            replace_favorite_code: None,
+            create_room_name: "周末联机室".to_owned(),
+            create_room_password: String::new(),
+            create_room_error: None,
+            rate_input: "0".to_owned(),
+            rate_unit: RateUnit::Mib,
+            rate_error: None,
+            send_file_peer_id: None,
+            pending_cancel_transfer: None,
+            last_error: None,
+            logs: VecDeque::with_capacity(256),
+            log_filter_level: None,
+            log_search: String::new(),
+            log_auto_scroll: true,
+            log_wrap: false,
+            toast_msg: None,
+            diagnostics: DiagnosticsState::new(),
+            #[cfg(feature = "test-harness")]
+            sim_running: true,
+            #[cfg(feature = "test-harness")]
+            last_tick_secs: 0.0,
+            #[cfg(feature = "test-harness")]
+            next_transfer_id: 9001,
+            #[cfg(feature = "test-harness")]
+            rng_state: 0x9E37_79B9_7F4A_7C15,
+        };
+
+        backend.push_log(
+            LogLevel::Info,
+            "ara::ui",
+            format!(
+                "Ara 桌面端就绪（TUN 权限：{}）",
+                if backend.diagnostics.tun_elevated {
+                    "已具备管理员权限"
+                } else {
+                    "标准用户权限"
+                }
+            ),
+            0.0,
+        );
+        backend
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn attach_owned_daemon(
+        &mut self,
+        owned: OwnedDaemon,
+        state_dir: PathBuf,
+        control_url: Option<String>,
+    ) {
+        let pid = owned.pid();
+        let ep = owned.endpoint();
+        self.custom_state_dir = Some(state_dir);
+        if let Some(url) = control_url {
+            self.control_url = url.clone();
+            self.last_valid_control_url = url;
+        }
+        self.owned_daemon = Some(owned);
+        self.connect_live_driver(pid, ep, 0.0);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn attach_live_daemon(&mut self, pid: u64, endpoint: LiveEndpoint) {
+        self.connect_live_driver(pid, endpoint, 0.0);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn connect_live_driver(&mut self, pid: u64, endpoint: LiveEndpoint, now: f64) {
+        #[cfg(feature = "test-harness")]
+        {
+            self.demo_mode = false;
+        }
+        self.connection_generation = self.connection_generation.saturating_add(1);
+        match LiveC7Driver::connect(pid, endpoint, self.connection_generation, None) {
+            Ok(driver) => {
+                self.live_driver = Some(driver);
+                self.daemon_pid = Some(pid);
+                self.scene = AppScene::StartingDaemon;
+                self.last_error = None;
+                self.push_log(
+                    LogLevel::Info,
+                    "ara::ipc",
+                    format!("正在连接本机守护进程（PID {pid}，C7 v1+v2）"),
+                    now,
+                );
+            }
+            Err(err) => {
+                self.scene = AppScene::Offline;
+                self.last_error = Some(err.clone());
+                self.push_log(LogLevel::Error, "ara::ipc", format!("连接失败：{err}"), now);
+                self.notify("连接守护进程失败", now);
+            }
+        }
+    }
+
+    pub fn local_short_id(&self) -> &str {
+        &self.local_peer_hex[..8.min(self.local_peer_hex.len())]
+    }
+
+    pub fn local_virtual_ip(&self) -> Option<&'static str> {
+        if self.room_name.is_some() {
+            Some("10.100.0.1")
+        } else {
+            None
+        }
+    }
+
+    pub fn nat_path_summary(&self) -> (&'static str, bool) {
+        if self.room_name.is_none() || self.peers.is_empty() {
+            return ("待检测", false);
+        }
+        let online: Vec<&PeerStatus> = self
+            .peers
+            .iter()
+            .filter(|p| p.path != PathKind::Offline)
+            .collect();
+        if online.is_empty() {
+            return ("无在线对端", false);
+        }
+        let direct = online
+            .iter()
+            .filter(|p| p.path == PathKind::Direct)
+            .count();
+        if direct == online.len() {
+            ("直连畅通", true)
+        } else if direct > 0 {
+            ("部分直连", true)
+        } else {
+            ("中继回退", false)
+        }
+    }
+
+    pub fn commit_username_or_revert(&mut self) {
+        if validate_username(&self.local_username).is_ok() {
+            let trimmed = self.local_username.trim().to_owned();
+            self.local_username = trimmed.clone();
+            self.last_valid_username = trimmed.clone();
+            self.prefs.username = trimmed;
+            self.prefs.save();
+        } else {
+            self.local_username = self.last_valid_username.clone();
+        }
+    }
+
+    pub fn commit_server_name_or_revert(&mut self) {
+        if validate_server_name(&self.server_name).is_ok() {
+            let trimmed = self.server_name.trim().to_owned();
+            self.server_name = trimmed.clone();
+            self.last_valid_server_name = trimmed.clone();
+            self.prefs.server_name = trimmed;
+            self.prefs.save();
+        } else {
+            self.server_name = self.last_valid_server_name.clone();
+        }
+    }
+
+    pub fn commit_control_url_or_revert(&mut self) {
+        if validate_control_url(&self.control_url).is_ok() {
+            let trimmed = self.control_url.trim().to_owned();
+            self.control_url = trimmed.clone();
+            self.last_valid_control_url = trimmed.clone();
+            self.prefs.control_url = trimmed;
+            self.prefs.save();
+        } else {
+            self.control_url = self.last_valid_control_url.clone();
+        }
+    }
+
+    pub fn start_daemon(&mut self, now: f64) {
+        self.commit_username_or_revert();
+        self.commit_server_name_or_revert();
+        self.commit_control_url_or_revert();
+        self.prefs
+            .record_recent_server(&self.server_name, &self.control_url);
+        self.last_error = None;
+        self.auto_reconnect_attempted = false;
+
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            self.stop_live_backend();
+            let dir = match &self.custom_state_dir {
+                Some(d) => d.clone(),
+                None => match default_state_dir() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        self.last_error = Some(msg.clone());
+                        self.push_log(LogLevel::Error, "ara::daemon", msg, now);
+                        return;
+                    }
+                },
+            };
+            let url = self.control_url.trim().to_owned();
+            match start_owned_daemon(
+                &dir,
+                (!url.is_empty()).then_some(url.as_str()),
+                self.authority_peer_id.as_deref(),
+            ) {
+                Ok(owned) => {
+                    let pid = owned.pid();
+                    let ep = owned.endpoint();
+                    self.owned_daemon = Some(owned);
+                    self.connect_live_driver(pid, ep, now);
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.scene = AppScene::Offline;
+                    self.last_error = Some(msg.clone());
+                    self.push_log(
+                        LogLevel::Error,
+                        "ara::daemon",
+                        format!("启动本机服务失败：{msg}"),
+                        now,
+                    );
+                    self.notify("启动本机服务失败", now);
+                }
+            }
+        }
+        #[cfg(all(feature = "test-harness", not(any(target_os = "linux", windows))))]
+        {
+            self.enter_demo_mode(now);
+        }
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn enter_demo_mode(&mut self, now: f64) {
+        self.stop_live_backend();
+        self.demo_mode = true;
+        self.daemon_pid = Some(18472);
+        self.scene = AppScene::Lobby;
+        self.room_name = None;
+        self.room_code.clear();
+        self.peers.clear();
+        self.transfers.clear();
+        self.p99_history.clear();
+        self.path_changes.clear();
+        self.last_error = None;
+        self.push_log(
+            LogLevel::Info,
+            "ara::demo",
+            "已进入本地演示模式（无需真实守护进程）",
+            now,
+        );
+        self.notify("已进入演示模式", now);
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn enter_demo_room(&mut self, now: f64) {
+        if !self.demo_mode {
+            self.enter_demo_mode(now);
+        }
+        self.scene = AppScene::InRoom;
+        self.room_name = Some("山谷联机室".to_owned());
+        self.room_code = "072491".to_owned();
+        self.populate_demo_room();
+        self.push_log(
+            LogLevel::Info,
+            "ara::demo",
+            "已加入演示房间「山谷联机室」（虚拟地址 10.100.0.1）",
+            now,
+        );
+    }
+
+    pub fn disconnect(&mut self, now: f64) {
+        self.stop_live_backend();
+        #[cfg(feature = "test-harness")]
+        {
+            self.demo_mode = false;
+        }
+        self.scene = AppScene::Offline;
+        self.daemon_pid = None;
+        self.room_name = None;
+        self.room_code.clear();
+        self.peers.clear();
+        self.transfers.clear();
+        self.p99_history.clear();
+        self.path_changes.clear();
+        self.last_error = None;
+        self.push_log(LogLevel::Info, "ara::ipc", "已断开本机服务连接", now);
+    }
+
+    fn stop_live_backend(&mut self) {
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            if let Some(drv) = self.live_driver.take() {
+                drv.request_shutdown();
+            }
+            if let Some(owned) = self.owned_daemon.take() {
+                owned.shutdown();
+            }
+        }
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context, now: f64) {
+        #[cfg(feature = "test-harness")]
+        if self.demo_mode {
+            self.tick_demo(now);
+            return;
+        }
+
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            let mut snap_update = None;
+            let mut replies = Vec::new();
+            let mut meta_opt = None;
+
+            if let Some(driver) = &mut self.live_driver {
+                let wake_ctx = ctx.clone();
+                driver.ensure_waker(move || {
+                    Arc::new(move || {
+                        wake_ctx.request_repaint();
+                    })
+                });
+                snap_update = driver.take_latest_snapshot();
+                while let Some(r) = driver.try_recv_reply() {
+                    replies.push(r);
+                }
+                meta_opt = Some(driver.meta());
+            }
+
+            for reply in replies {
+                if let Some(err) = reply.error {
+                    if self.scene == AppScene::Lobby
+                        && let Some(code) = self.pending_join_code.take()
+                    {
+                        self.join_error = Some(format!("房间 [{code}] 无法加入（可能已超时关闭）：{err}"));
+                        if self.prefs.is_favorite_room(&code) {
+                            self.expired_favorite_codes.insert(code.clone());
+                        }
+                        if self.prefs.last_room_code.as_deref() == Some(code.as_str()) {
+                            self.prefs.last_room_code = None;
+                            self.prefs.save();
+                        }
+                    }
+                    self.push_log(
+                        LogLevel::Warn,
+                        "ara::ipc",
+                        format!("请求 #{} 失败：{err}", reply.request_id),
+                        now,
+                    );
+                    self.notify(err, now);
+                }
+            }
+
+            if let Some(meta) = meta_opt {
+                self.policy_revision = meta.policy_revision;
+                if let Some(pref) = meta.preferred {
+                    self.preferred = pref;
+                }
+                if let Some(eff) = meta.effective {
+                    self.effective = eff;
+                }
+                if let Some(code) = meta.created_room_code {
+                    self.room_code = code.clone();
+                    self.prefs.last_room_code = Some(code.clone());
+                    if let Some(old_code) = self.replace_favorite_code.take() {
+                        self.expired_favorite_codes.remove(&old_code);
+                        let new_name = self.create_room_name.trim().to_owned();
+                        self.prefs.replace_favorite_code(&old_code, &code, &new_name);
+                    } else {
+                        self.prefs.save();
+                    }
+                    if let Some(driver) = &self.live_driver {
+                        driver.clear_created_room_code();
+                    }
+                    self.push_log(
+                        LogLevel::Info,
+                        "ara::room",
+                        "房间创建成功，已生成 6 位邀请码（出于隐私保护不写入日志）",
+                        now,
+                    );
+                    self.notify("已创建房间，邀请码就绪", now);
+                }
+                if let Some(diag) = meta.diagnostics_status {
+                    if self.diagnostics.last_daemon_diag.as_deref() != Some(diag.as_str()) {
+                        self.diagnostics.last_daemon_diag = Some(diag.clone());
+                        self.push_log(LogLevel::Info, "ara::diag", diag, now);
+                    }
+                }
+                if let Some(reason) = meta.disconnected_reason {
+                    if self.scene != AppScene::Error && self.scene != AppScene::Offline {
+                        self.scene = AppScene::Error;
+                        self.last_error = Some(reason.clone());
+                        self.push_log(
+                            LogLevel::Error,
+                            "ara::ipc",
+                            format!("守护进程连接中断：{reason}"),
+                            now,
+                        );
+                    }
+                } else if meta.connected && self.scene == AppScene::StartingDaemon {
+                    self.scene = if self.room_name.is_some() {
+                        AppScene::InRoom
+                    } else {
+                        AppScene::Lobby
+                    };
+                    self.push_log(
+                        LogLevel::Info,
+                        "ara::ipc",
+                        "已建立 C7 v1+v2 实时双向连接",
+                        now,
+                    );
+                }
+            }
+
+            if let Some((_gen, snap)) = snap_update {
+                self.apply_live_snapshot(snap, now);
+            }
+
+            // Optional auto-reconnect last room once on entering Lobby
+            if self.scene == AppScene::Lobby
+                && self.prefs.auto_reconnect_last_room
+                && !self.auto_reconnect_attempted
+            {
+                self.auto_reconnect_attempted = true;
+                if let Some(code) = self.prefs.last_room_code.clone()
+                    && valid_room_code(&code)
+                {
+                    self.push_log(
+                        LogLevel::Info,
+                        "ara::room",
+                        "正在自动重连上次加入的房间…",
+                        now,
+                    );
+                    self.join_room_code(&code, now);
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn apply_live_snapshot(&mut self, snap: crate::ipc_driver::SnapshotView, now: f64) {
+        self.sequence = snap.sequence;
+        self.game_p99_ms = snap.game_p99_ms;
+        self.tx_bytes_per_sec = snap.tx_bytes_per_sec;
+        if let Some(pref) = snap.preferred {
+            self.preferred = pref;
+        }
+        if let Some(eff) = snap.effective {
+            self.effective = eff;
+        }
+
+        // Detect path switches against previous peers
+        let prev_paths: HashMap<[u8; 32], PathKind> =
+            self.peers.iter().map(|p| (p.peer_id, p.path)).collect();
+        for p in &snap.peers {
+            if let Some(&old_path) = prev_paths.get(&p.peer_id)
+                && old_path != p.path
+            {
+                let note = format!("{} → {}", old_path.label(), p.path.label());
+                self.peer_switch_notes.insert(p.peer_id, note.clone());
+                self.path_changes.push_front(PathChange {
+                    sequence: snap.sequence,
+                    peer_label: p.label.clone(),
+                    from: old_path,
+                    to: p.path,
+                });
+                while self.path_changes.len() > MAX_PATH_CHANGES {
+                    self.path_changes.pop_back();
+                }
+                self.push_log(
+                    LogLevel::Info,
+                    "ara::path",
+                    format!("节点 {} 路径切换：{note}", p.label),
+                    now,
+                );
+            }
+        }
+
+        self.peers = snap.peers;
+        self.transfers = snap.transfers;
+        self.room_name = snap.room_name;
+
+        if self.room_name.is_some() {
+            if let Some(code) = self.pending_join_code.take() {
+                self.expired_favorite_codes.remove(&code);
+            }
+            if self.scene != AppScene::Error && self.scene != AppScene::Reconnecting {
+                self.scene = AppScene::InRoom;
+            }
+            if self.p99_history.len() >= MAX_HISTORY_SAMPLES {
+                self.p99_history.pop_front();
+            }
+            self.p99_history.push_back(Some(self.game_p99_ms));
+        } else if self.scene == AppScene::InRoom || self.scene == AppScene::StartingDaemon {
+            self.scene = AppScene::Lobby;
+        }
+
+        // Auto-accept incoming offered transfers if configured
+        if self.prefs.receive_mode == ReceiveMode::AutoAccept {
+            let to_accept: Vec<(u64, String)> = self
+                .transfers
+                .iter()
+                .filter(|t| {
+                    t.incoming
+                        && t.state == TransferState::Offered
+                        && !self.auto_accepted_transfers.contains(&t.transfer_id)
+                })
+                .map(|t| (t.transfer_id, t.display_name.clone()))
+                .collect();
+            for (tid, name) in to_accept {
+                self.auto_accepted_transfers.insert(tid);
+                let dest = resolve_receive_path(
+                    &self.prefs.default_save_dir,
+                    &name,
+                    self.prefs.file_conflict_policy,
+                );
+                self.accept_transfer(tid, dest, now);
+            }
+        }
+    }
+
+    pub fn create_room(&mut self, now: f64) -> bool {
+        let name = self.create_room_name.trim().to_owned();
+        if name.is_empty() {
+            self.create_room_error = Some("房间名称不能为空".to_owned());
+            return false;
+        }
+        self.create_room_error = None;
+
+        #[cfg(feature = "test-harness")]
+        if self.demo_mode {
+            self.room_name = Some(name.clone());
+            self.room_code = format!("{:06}", (self.next_u64() % 900_000) + 100_000);
+            self.scene = AppScene::InRoom;
+            self.populate_demo_room();
+            self.prefs.last_room_code = Some(self.room_code.clone());
+            if let Some(old_code) = self.replace_favorite_code.take() {
+                self.expired_favorite_codes.remove(&old_code);
+                self.prefs.replace_favorite_code(&old_code, &self.room_code, &name);
+            } else {
+                self.prefs.save();
+            }
+            self.push_log(
+                LogLevel::Info,
+                "ara::room",
+                format!("已创建演示房间「{name}」"),
+                now,
+            );
+            return true;
+        }
+
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver {
+            match driver.send(LiveCommand::CreateRoom(name.clone())) {
+                Ok(()) => {
+                    self.push_log(
+                        LogLevel::Info,
+                        "ara::room",
+                        format!("正在创建房间「{name}」…"),
+                        now,
+                    );
+                    return true;
+                }
+                Err(e) => {
+                    self.create_room_error = Some(e.to_owned());
+                    return false;
+                }
+            }
+        }
+
+        self.create_room_error = Some("未连接到本机服务".to_owned());
+        false
+    }
+
+    pub fn join_room_code(&mut self, raw_code: &str, now: f64) -> bool {
+        let code = normalize_room_code(raw_code);
+        if !valid_room_code(&code) {
+            self.join_error = Some("请输入 6 位数字房间码".to_owned());
+            return false;
+        }
+        self.join_error = None;
+        self.room_code = code.clone();
+        self.prefs.last_room_code = Some(code.clone());
+        self.prefs.save();
+
+        #[cfg(feature = "test-harness")]
+        if self.demo_mode {
+            let fav_name = self
+                .prefs
+                .favorite_rooms
+                .iter()
+                .find(|r| r.code == code)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| format!("联机室 {code}"));
+            self.room_name = Some(fav_name.clone());
+            self.scene = AppScene::InRoom;
+            self.populate_demo_room();
+            self.push_log(
+                LogLevel::Info,
+                "ara::room",
+                format!("已加入演示房间「{fav_name}」"),
+                now,
+            );
+            return true;
+        }
+
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver {
+            self.pending_join_code = Some(code.clone());
+            match driver.send(LiveCommand::JoinRoom(code)) {
+                Ok(()) => {
+                    self.push_log(LogLevel::Info, "ara::room", "正在加入房间…", now);
+                    return true;
+                }
+                Err(e) => {
+                    self.join_error = Some(e.to_owned());
+                    return false;
+                }
+            }
+        }
+
+        self.join_error = Some("未连接到本机服务".to_owned());
+        false
+    }
+
+    pub fn leave_room(&mut self, now: f64) {
+        #[cfg(feature = "test-harness")]
+        if self.demo_mode {
+            self.room_name = None;
+            self.room_code.clear();
+            self.peers.clear();
+            self.transfers.clear();
+            self.scene = AppScene::Lobby;
+            self.push_log(LogLevel::Info, "ara::room", "已退出当前房间，返回大厅", now);
+            return;
+        }
+
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver {
+            let _ = driver.send(LiveCommand::LeaveRoom);
+            self.room_code.clear();
+            self.push_log(LogLevel::Info, "ara::room", "正在退出当前房间…", now);
+        }
+    }
+
+    pub fn apply_policy(&mut self, now: f64) {
+        let trimmed = self.rate_input.trim();
+        let bytes_per_sec = if trimmed.is_empty() || trimmed == "0" {
+            self.rate_error = None;
+            0
+        } else if let Some(val) = parse_canonical_u64(trimmed) {
+            self.rate_error = None;
+            val.saturating_mul(self.rate_unit.multiplier())
+        } else {
+            self.rate_error = Some("请输入有效非负整数".to_owned());
+            return;
+        };
+        self.preferred.file_bytes_per_sec = bytes_per_sec;
+
+        #[cfg(feature = "test-harness")]
+        if self.demo_mode {
+            self.effective = self.preferred.simulated_effective();
+            self.push_log(
+                LogLevel::Info,
+                "ara::policy",
+                format!(
+                    "已更新传输策略：模式={}，限速={}",
+                    self.preferred.mode.label(),
+                    if bytes_per_sec == 0 {
+                        "不限".to_owned()
+                    } else {
+                        format_rate(bytes_per_sec)
+                    }
+                ),
+                now,
+            );
+            self.notify("已应用传输策略", now);
+            return;
+        }
+
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver {
+            let expected = self.policy_revision.unwrap_or(0);
+            match driver.send(LiveCommand::SetPolicyCas {
+                expected_revision: expected,
+                policy: self.preferred,
+            }) {
+                Ok(()) => {
+                    self.push_log(
+                        LogLevel::Info,
+                        "ara::policy",
+                        format!("已提交策略更新（rev {expected}）"),
+                        now,
+                    );
+                }
+                Err(e) => self.notify(e, now),
+            }
+        }
+    }
+
+    pub fn send_file_path(&mut self, peer_id: [u8; 32], path: PathBuf, now: f64) {
+        let display = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        #[cfg(feature = "test-harness")]
+        if self.demo_mode {
+            let size = std::fs::metadata(&path)
+                .map(|m| m.len().max(MIB))
+                .unwrap_or(64 * MIB);
+            let peer_hex = self
+                .peers
+                .iter()
+                .find(|p| p.peer_id == peer_id)
+                .map(|p| p.peer_hex.clone())
+                .unwrap_or_default();
+            let tid = self.next_transfer_id;
+            self.next_transfer_id += 1;
+            self.saved_transfer_paths.insert(tid, path);
+            self.transfers.insert(
+                0,
+                TransferStatus {
+                    transfer_id: tid,
+                    peer_hex,
+                    display_name: display.clone(),
+                    size,
+                    persisted: 0,
+                    incoming: false,
+                    state: TransferState::Active,
+                    bytes_per_sec: 4 * MIB,
+                },
+            );
+            self.push_log(
+                LogLevel::Info,
+                "ara::xfer",
+                format!("开始发送文件：{display} ({})", format_iec_bytes(size)),
+                now,
+            );
+            self.notify("已发起文件传输", now);
+            return;
+        }
+
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver {
+            let source_path = path.to_string_lossy().into_owned();
+            match driver.send(LiveCommand::SendFile {
+                peer_id,
+                source_path,
+            }) {
+                Ok(()) => {
+                    self.push_log(
+                        LogLevel::Info,
+                        "ara::xfer",
+                        format!("已提交文件发送请求：{display}"),
+                        now,
+                    );
+                    self.notify("已提交发送请求", now);
+                }
+                Err(e) => self.notify(e, now),
+            }
+        }
+    }
+
+    pub fn accept_transfer(&mut self, transfer_id: u64, dest: PathBuf, now: f64) {
+        self.saved_transfer_paths.insert(transfer_id, dest.clone());
+        #[cfg(feature = "test-harness")]
+        if self.demo_mode {
+            if let Some(t) = self
+                .transfers
+                .iter_mut()
+                .find(|t| t.transfer_id == transfer_id)
+            {
+                t.state = TransferState::Active;
+                t.bytes_per_sec = 5 * MIB;
+            }
+            self.push_log(
+                LogLevel::Info,
+                "ara::xfer",
+                format!("已接受传输 #{transfer_id}，保存至 {}", dest.display()),
+                now,
+            );
+            return;
+        }
+
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver {
+            let dest_path = dest.to_string_lossy().into_owned();
+            match driver.send(LiveCommand::AcceptFile {
+                transfer_id,
+                dest_path: dest_path.clone(),
+            }) {
+                Ok(()) => {
+                    self.push_log(
+                        LogLevel::Info,
+                        "ara::xfer",
+                        format!("已接受传输 #{transfer_id} → {dest_path}"),
+                        now,
+                    );
+                }
+                Err(e) => self.notify(e, now),
+            }
+        }
+    }
+
+    pub fn apply_transfer_action(&mut self, transfer_id: u64, action: TransferAction, now: f64) {
+        if action == TransferAction::Accept {
+            let name = self
+                .transfers
+                .iter()
+                .find(|t| t.transfer_id == transfer_id)
+                .map(|t| t.display_name.clone())
+                .unwrap_or_else(|| format!("transfer_{transfer_id}.bin"));
+            let dest = resolve_receive_path(
+                &self.prefs.default_save_dir,
+                &name,
+                self.prefs.file_conflict_policy,
+            );
+            self.accept_transfer(transfer_id, dest, now);
+            return;
+        }
+
+        #[cfg(feature = "test-harness")]
+        if self.demo_mode {
+            if let Some(t) = self
+                .transfers
+                .iter_mut()
+                .find(|t| t.transfer_id == transfer_id)
+            {
+                match action {
+                    TransferAction::Decline | TransferAction::Cancel => {
+                        t.state = TransferState::Cancelled;
+                        t.bytes_per_sec = 0;
+                    }
+                    TransferAction::Pause => {
+                        t.state = TransferState::Paused;
+                        t.bytes_per_sec = 0;
+                    }
+                    TransferAction::Resume => {
+                        t.state = TransferState::Active;
+                        t.bytes_per_sec = 4 * MIB;
+                    }
+                    TransferAction::Accept => {}
+                }
+            }
+            return;
+        }
+
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver {
+            let cmd = match action {
+                TransferAction::Decline => LiveCommand::DeclineFile(transfer_id),
+                TransferAction::Pause => LiveCommand::PauseTransfer(transfer_id),
+                TransferAction::Resume => LiveCommand::ResumeTransfer(transfer_id),
+                TransferAction::Cancel => LiveCommand::CancelTransfer(transfer_id),
+                TransferAction::Accept => return,
+            };
+            if let Err(e) = driver.send(cmd) {
+                self.notify(e, now);
+            }
+        }
+    }
+
+    pub fn toggle_peer_acl(&mut self, peer_id: [u8; 32], now: f64) {
+        let next = !self.peer_allows_files(&peer_id);
+        self.peer_acl.insert(peer_id, next);
+
+        #[cfg(any(target_os = "linux", windows))]
+        if !self.is_demo_mode()
+            && let Some(driver) = &self.live_driver
+            && let Err(e) = driver.send(LiveCommand::SetPeerFileGrant {
+                peer_id,
+                allow_files: next,
+            })
+        {
+            self.notify(e, now);
+            return;
+        }
+
+        self.push_log(
+            LogLevel::Info,
+            "ara::acl",
+            format!(
+                "已{}节点的文件接收授权",
+                if next { "开启" } else { "关闭" }
+            ),
+            now,
+        );
+    }
+
+    pub fn peer_allows_files(&self, peer_id: &[u8; 32]) -> bool {
+        *self.peer_acl.get(peer_id).unwrap_or(&true)
+    }
+
+    pub fn repair_network(&mut self, now: f64) {
+        #[cfg(feature = "test-harness")]
+        if self.demo_mode {
+            self.push_log(
+                LogLevel::Info,
+                "ara::net",
+                "已执行网络路径探测与隧道刷新（演示）",
+                now,
+            );
+            self.notify("网络修复已完成", now);
+            return;
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver {
+            match driver.send(LiveCommand::RepairNetwork) {
+                Ok(()) => {
+                    self.push_log(LogLevel::Info, "ara::net", "已发送网络修复指令", now);
+                    self.notify("正在修复网络连接…", now);
+                }
+                Err(e) => self.notify(e, now),
+            }
+        } else {
+            self.notify("请先启动本机服务", now);
+        }
+    }
+
+    pub fn export_diagnostics(&mut self, now: f64) {
+        #[cfg(feature = "test-harness")]
+        if self.demo_mode {
+            self.diagnostics.last_daemon_diag =
+                Some("已生成演示诊断快照（不含房间码与私钥）".to_owned());
+            self.notify("已生成诊断快照", now);
+            return;
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver {
+            match driver.send(LiveCommand::ExportDiagnostics) {
+                Ok(()) => {
+                    self.push_log(LogLevel::Info, "ara::diag", "已请求守护进程导出诊断包", now);
+                    self.notify("正在导出诊断包…", now);
+                }
+                Err(e) => self.notify(e, now),
+            }
+        } else {
+            self.notify("未连接守护进程", now);
+        }
+    }
+
+    pub fn run_diagnostics_check(&mut self, ctx: &egui::Context, now: f64) {
+        self.diagnostics.tun_elevated = is_process_elevated();
+        self.diagnostics.last_checked_label = format_clock_secs(now);
+        let url = self.control_url.clone();
+        let probe_arc = self.diagnostics.control_probe.clone();
+        if let Ok(mut g) = probe_arc.lock() {
+            *g = ControlProbeState::Checking;
+        }
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let result = probe_control_plane_tcp(&url);
+            if let Ok(mut g) = probe_arc.lock() {
+                *g = result;
+            }
+            wake.request_repaint();
+        });
+        self.push_log(LogLevel::Info, "ara::diag", "已触发本机与控制面连通性诊断", now);
+    }
+
+    pub fn format_diagnostics_report(&self) -> String {
+        let probe = match self.diagnostics.probe_state() {
+            ControlProbeState::Idle => "未检测".to_owned(),
+            ControlProbeState::Checking => "检测中…".to_owned(),
+            ControlProbeState::Reachable { rtt_ms, addr } => {
+                format!("可达（{addr}，TCP 建连 {rtt_ms} ms）")
+            }
+            ControlProbeState::Unreachable(err) => format!("不可达（{err}）"),
+        };
+        let (nat_text, _) = self.nat_path_summary();
+        format!(
+            "=== Ara 网络诊断报告 ===\n\
+             版本: v{}\n\
+             运行模式: {}\n\
+             连接状态: {}\n\
+             守护进程 PID: {}\n\
+             控制面地址: {}\n\
+             控制面探测: {}\n\
+             虚拟网卡(TUN)权限: {}\n\
+             房间状态: {}\n\
+             在线节点数: {}\n\
+             NAT/路径评估: {}\n\
+             当前 P99 延迟: {} ms\n\
+             当前上行速率: {}\n\
+             最近检测时间: {}\n",
+            env!("CARGO_PKG_VERSION"),
+            if self.is_demo_mode() { "演示模式" } else { "实机 C7 IPC" },
+            self.scene.label(),
+            self.daemon_pid
+                .map_or_else(|| "未启动".to_owned(), |p| p.to_string()),
+            self.control_url,
+            probe,
+            if self.diagnostics.tun_elevated {
+                "就绪（管理员权限）"
+            } else {
+                "缺少管理员权限（建议提权重启）"
+            },
+            self.room_name.as_deref().unwrap_or("未加入"),
+            self.peers.len(),
+            nat_text,
+            self.game_p99_ms,
+            format_rate(self.tx_bytes_per_sec),
+            self.diagnostics.last_checked_label,
+        )
+    }
+
+    pub fn set_window_hidden(&self, hidden: bool) {
+        #[cfg(any(target_os = "linux", windows))]
+        if !self.is_demo_mode()
+            && let Some(driver) = &self.live_driver
+        {
+            let _ = driver.send(LiveCommand::SetHidden(hidden));
+        }
+    }
+
+    pub fn notify(&mut self, msg: impl Into<String>, now: f64) {
+        self.toast_msg = Some((msg.into(), now + 3.0));
+    }
+
+    pub fn current_toast(&self, now: f64) -> Option<&str> {
+        self.toast_msg
+            .as_ref()
+            .and_then(|(m, until)| (now < *until).then_some(m.as_str()))
+    }
+
+    pub fn push_log(
+        &mut self,
+        level: LogLevel,
+        target: &'static str,
+        message: impl Into<String>,
+        now: f64,
+    ) {
+        self.logs.push_back(LogEntry {
+            time_label: format_clock_secs(now),
+            level,
+            target,
+            message: message.into(),
+        });
+        self.trim_logs_to_cap();
+    }
+
+    pub fn trim_logs_to_cap(&mut self) {
+        let cap = self.prefs.log_max_entries.clamp(200, 5000);
+        while self.logs.len() > cap {
+            self.logs.pop_front();
+        }
+    }
+
+    pub fn export_logs_text(&self) -> String {
+        let mut out = String::new();
+        for e in &self.logs {
+            use std::fmt::Write;
+            let _ = writeln!(
+                &mut out,
+                "[{}] {} {:<12} {}",
+                e.time_label,
+                e.level.tag(),
+                e.target,
+                e.message
+            );
+        }
+        out
+    }
+
+    pub fn path_counts(&self) -> [usize; 5] {
+        let mut counts = [0usize; 5];
+        for p in &self.peers {
+            counts[p.path as usize] += 1;
+        }
+        counts
+    }
+
+    pub fn filtered_sorted_peer_indices(&self) -> Vec<usize> {
+        let q = self.search_query.trim().to_lowercase();
+        let mut indices: Vec<usize> = self
+            .peers
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                if let Some(pf) = self.path_filter
+                    && p.path != pf
+                {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                p.label.to_lowercase().contains(&q)
+                    || p.peer_hex.contains(&q)
+                    || p.virtual_ip().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        indices.sort_by(|&a, &b| {
+            let pa = &self.peers[a];
+            let pb = &self.peers[b];
+            let ord = match self.sort_col {
+                SortColumn::Member => pa.label.cmp(&pb.label),
+                SortColumn::Path => (pa.path as u8).cmp(&(pb.path as u8)),
+                SortColumn::Latency => {
+                    let ra = if pa.path == PathKind::Offline { u32::MAX } else { pa.rtt_ms };
+                    let rb = if pb.path == PathKind::Offline { u32::MAX } else { pb.rtt_ms };
+                    ra.cmp(&rb)
+                }
+                SortColumn::Jitter => pa.jitter_ms.cmp(&pb.jitter_ms),
+                SortColumn::Loss => pa.loss_ppm.cmp(&pb.loss_ppm),
+            };
+            if self.sort_asc { ord } else { ord.reverse() }
+        });
+        indices
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn toggle_stress_1024(&mut self, enable: bool, now: f64) {
+        if !self.demo_mode {
+            return;
+        }
+        self.stress_1024 = enable;
+        if enable {
+            self.peers = (0..1024usize)
+                .map(|i| {
+                    let (peer_id, peer_hex, label) = peer_hex_from_index(i);
+                    let path = PathKind::ALL[i % 5];
+                    PeerStatus {
+                        peer_id,
+                        peer_hex,
+                        label: format!("node-{label}"),
+                        path,
+                        path_id: 2000 + i as u64,
+                        rtt_ms: if path == PathKind::Offline { 0 } else { 10 + (i as u32 % 85) },
+                        jitter_ms: if path == PathKind::Offline { 0 } else { 1 + (i as u32 % 14) },
+                        loss_ppm: if path == PathKind::Offline { 0 } else { (i as u32 % 12) * 500 },
+                    }
+                })
+                .collect();
+            self.push_log(LogLevel::Info, "ara::demo", "已切换至 1,024 节点压测视图", now);
+        } else {
+            self.populate_demo_room();
+        }
+    }
+
+    #[cfg(feature = "test-harness")]
+    fn populate_demo_room(&mut self) {
+        let names = ["阿澈", "云帆", "星澜", "晚风", "青禾"];
+        self.peers = (0..5usize)
+            .map(|i| {
+                let (peer_id, peer_hex, _) = peer_hex_from_index(i);
+                let path = PathKind::ALL[i];
+                PeerStatus {
+                    peer_id,
+                    peer_hex,
+                    label: names[i].to_owned(),
+                    path,
+                    path_id: 1001 + i as u64,
+                    rtt_ms: if path == PathKind::Offline { 0 } else { 14 + i as u32 * 15 },
+                    jitter_ms: if path == PathKind::Offline { 0 } else { 1 + i as u32 * 2 },
+                    loss_ppm: if path == PathKind::Offline { 0 } else { i as u32 * 1200 },
+                }
+            })
+            .collect();
+        self.transfers = vec![
+            TransferStatus {
+                transfer_id: 4001,
+                peer_hex: self.peers[0].peer_hex.clone(),
+                display_name: "palworld_save_pack.zip".to_owned(),
+                size: 128 * MIB,
+                persisted: 74 * MIB,
+                incoming: true,
+                state: TransferState::Active,
+                bytes_per_sec: 6 * MIB,
+            },
+            TransferStatus {
+                transfer_id: 4002,
+                peer_hex: self.peers[1].peer_hex.clone(),
+                display_name: "shader_cache_v2.bin".to_owned(),
+                size: 48 * MIB,
+                persisted: 0,
+                incoming: true,
+                state: TransferState::Offered,
+                bytes_per_sec: 0,
+            },
+            TransferStatus {
+                transfer_id: 4003,
+                peer_hex: self.peers[2].peer_hex.clone(),
+                display_name: "replay_clip_01.mp4".to_owned(),
+                size: 32 * MIB,
+                persisted: 32 * MIB,
+                incoming: false,
+                state: TransferState::Complete,
+                bytes_per_sec: 0,
+            },
+        ];
+        self.game_p99_ms = 22;
+        self.tx_bytes_per_sec = 6 * MIB;
+        self.effective = self.preferred.simulated_effective();
+        self.p99_history.clear();
+        for ms in [26, 24, 23, 25, 22, 21, 22] {
+            self.p99_history.push_back(Some(ms));
+        }
+    }
+
+    #[cfg(feature = "test-harness")]
+    fn tick_demo(&mut self, now: f64) {
+        if !self.sim_running || self.scene != AppScene::InRoom {
+            return;
+        }
+        if now - self.last_tick_secs < 1.0 {
+            return;
+        }
+        self.last_tick_secs = now;
+        self.sequence = self.sequence.saturating_add(1);
+
+        let jitter = (self.next_u64() % 9) as i32 - 4;
+        self.game_p99_ms = (22 + jitter).clamp(11, 68) as u32;
+        if self.p99_history.len() >= MAX_HISTORY_SAMPLES {
+            self.p99_history.pop_front();
+        }
+        self.p99_history.push_back(Some(self.game_p99_ms));
+
+        let mut total_tx = 0u64;
+        for t in &mut self.transfers {
+            if t.state == TransferState::Active {
+                let step = t.bytes_per_sec.max(2 * MIB);
+                t.persisted = t.persisted.saturating_add(step).min(t.size);
+                total_tx = total_tx.saturating_add(step);
+                if t.persisted >= t.size {
+                    t.state = TransferState::Complete;
+                    t.bytes_per_sec = 0;
+                }
+            }
+        }
+        self.tx_bytes_per_sec = total_tx.max(384 * 1024);
+    }
+
+    #[cfg(feature = "test-harness")]
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        x
+    }
+
+    pub fn set_close_behavior(&mut self, behavior: CloseBehavior) {
+        self.prefs.close_behavior = behavior;
+        self.prefs.save();
+    }
+
+    pub fn set_receive_mode(&mut self, mode: ReceiveMode) {
+        self.prefs.receive_mode = mode;
+        self.prefs.save();
+    }
+
+    pub fn set_conflict_policy(&mut self, policy: FileConflictPolicy) {
+        self.prefs.file_conflict_policy = policy;
+        self.prefs.save();
+    }
+
+    pub fn set_default_save_dir(&mut self, dir: String) {
+        self.prefs.default_save_dir = dir;
+        self.prefs.save();
+    }
+}
+
+impl Drop for AppBackend {
+    fn drop(&mut self) {
+        self.stop_live_backend();
+    }
+}
+
+fn format_clock_secs(secs: f64) -> String {
+    let total = secs.max(0.0) as u64;
+    let h = (total / 3600) % 24;
+    let m = (total / 60) % 60;
+    let s = total % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn probe_control_plane_tcp(url: &str) -> ControlProbeState {
+    let stripped = url
+        .trim()
+        .strip_prefix("https://")
+        .map(|rest| (rest, 443u16))
+        .or_else(|| {
+            url.trim()
+                .strip_prefix("http://")
+                .map(|rest| (rest, 80u16))
+        });
+    let Some((rest, default_port)) = stripped else {
+        return ControlProbeState::Unreachable("URL 格式无效".to_owned());
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return ControlProbeState::Unreachable("缺少主机地址".to_owned());
+    }
+    let host_port = if authority.contains(':') {
+        authority.to_owned()
+    } else {
+        format!("{authority}:{default_port}")
+    };
+    let Ok(mut addrs) = host_port.to_socket_addrs() else {
+        return ControlProbeState::Unreachable(format!("DNS 解析失败：{host_port}"));
+    };
+    let Some(addr) = addrs.next() else {
+        return ControlProbeState::Unreachable("未解析到可用 IP".to_owned());
+    };
+    let t0 = std::time::Instant::now();
+    match TcpStream::connect_timeout(&addr, Duration::from_millis(1500)) {
+        Ok(_) => ControlProbeState::Reachable {
+            rtt_ms: t0.elapsed().as_millis(),
+            addr: addr.to_string(),
+        },
+        Err(e) => ControlProbeState::Unreachable(format!("{addr} ({e})")),
+    }
+}

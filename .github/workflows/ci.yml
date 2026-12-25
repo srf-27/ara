@@ -46,17 +46,20 @@ jobs:
       - name: Check formatting
         run: cargo +1.95.0 fmt --all -- --check
 
-      - name: Build workspace (x86_64-unknown-linux-gnu)
+      - name: Build clean production workspace (x86_64-unknown-linux-gnu)
         run: cargo +1.95.0 build --workspace --target x86_64-unknown-linux-gnu --locked
+
+      - name: Build desktop test-harness binary (x86_64-unknown-linux-gnu)
+        run: cargo +1.95.0 build -p ara-desktop --features test-harness --target x86_64-unknown-linux-gnu --locked
 
       - name: Inspect native dependencies and start command-line binaries
         run: python3 -B bench/harness/check_workspace.py target/x86_64-unknown-linux-gnu/debug
 
       - name: Test workspace (x86_64-unknown-linux-gnu)
-        run: cargo +1.95.0 test --workspace --target x86_64-unknown-linux-gnu --locked
+        run: cargo +1.95.0 test --workspace --features ara-desktop/test-harness --target x86_64-unknown-linux-gnu --locked
 
-      - name: Smoke-test native CPUI desktop offscreen rendering
-        run: target/x86_64-unknown-linux-gnu/debug/ara-desktop-cpui --offscreen-smoke
+      - name: Smoke-test native egui desktop offscreen rendering
+        run: target/x86_64-unknown-linux-gnu/debug/ara-desktop --offscreen-smoke
 
       - name: Exercise Linux C7 CLI and service in private namespaces
         run: |
@@ -95,7 +98,7 @@ jobs:
       - name: Check build_deb.sh syntax and verify isolated .deb packaging
         run: |
           bash -n deploy/desktop/build_deb.sh
-          bash deploy/desktop/build_deb.sh target/x86_64-unknown-linux-gnu/debug "${RUNNER_TEMP}/ara-ci.deb"
+          bash deploy/desktop/build_deb.sh --verify-harness target/x86_64-unknown-linux-gnu/debug "${RUNNER_TEMP}/ara-ci.deb"
 
       - name: Run S8 software loopback concurrency stress verifier
         run: python3 deploy/verify_s8_software_stress.py --release-dir target/x86_64-unknown-linux-gnu/debug
@@ -150,21 +153,25 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Build Windows workspace
+      - name: Build clean production Windows workspace
         shell: pwsh
         run: cargo +1.95.0 build --workspace --locked
+
+      - name: Build Windows desktop test-harness binary
+        shell: pwsh
+        run: cargo +1.95.0 build -p ara-desktop --features test-harness --locked
 
       - name: Inspect native dependencies and start command-line binaries
         shell: pwsh
         run: python -B bench/harness/check_workspace.py target/debug
 
-      - name: Test ara-client, ara-desktop-cpui & ara-platform
+      - name: Test ara-client, ara-desktop & ara-platform
         shell: pwsh
-        run: cargo +1.95.0 test -p ara-client -p ara-desktop-cpui -p ara-platform --locked
+        run: cargo +1.95.0 test -p ara-client -p ara-desktop -p ara-platform --features ara-desktop/test-harness --locked
 
-      - name: Smoke-test native CPUI desktop offscreen rendering (Windows)
+      - name: Smoke-test native egui desktop offscreen rendering (Windows)
         shell: pwsh
-        run: target/debug/ara-desktop-cpui.exe --offscreen-smoke
+        run: target/debug/ara-desktop.exe --offscreen-smoke
 
       - name: Run weak-network harness regression tests (Windows)
         shell: pwsh
@@ -192,7 +199,7 @@ jobs:
 
       - name: Verify isolated Windows portable bundle packaging
         shell: pwsh
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File deploy/desktop/build_windows_bundle.ps1 -ReleaseDir target/debug -OutZip "$env:RUNNER_TEMP/ara-ci.zip"
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File deploy/desktop/build_windows_bundle.ps1 -ReleaseDir target/debug -OutZip "$env:RUNNER_TEMP/ara-ci.zip" -VerifyHarness
 
       - name: Run S8 software loopback concurrency stress verifier (Windows)
         shell: pwsh

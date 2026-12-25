@@ -166,7 +166,7 @@ class DeploymentSafety(unittest.TestCase):
             self.assertFalse(ha.build_input(name), name)
         for name in ("Cargo.lock", "Cargo.toml", "apps/ara-control/src/main.rs",
                      "crates/ara-proto/src/ipc/mod.rs", "migrations/0002_repair.sql",
-                     "apps/ara-desktop-cpui/Cargo.toml"):
+                     "apps/ara-desktop/Cargo.toml"):
             self.assertTrue(ha.build_input(name), name)
 
     def test_driver_does_not_run_implicitly(self):
