@@ -32,8 +32,8 @@
 > **当前项目状态说明**
 > Ara 处于活跃工程收敛阶段，全仓 5 个可执行程序与 8 个核心库已完成跨进程软件端到端验证（Windows & Linux）及双 VPS 跨地域公网验证（详见 [公网验证报告](docs/benchmarks/reports/vps-wan-verification.md) 与 [软件收敛报告](docs/benchmarks/reports/gate-3-4-convergence.md)）。
 >
-> - **现已可实机运行**：纯 Rust 原生桌面（`ara-desktop`）↔ 本机后台服务（`ara-client daemon`）↔ 控制面（`ara-control`，支持本地或经 SSH 隧道远程接入）↔ 双向 mTLS 1.3 QUIC 点对点房间网格与 C6 v2 多流文件传输；以及独立的 `ara-relayd --dynamic`（含跨区双跳）和 `ara-tcp-bridge --paired` 服务进程、无头 CLI 文件传输工具与隔离 Linux TUN 观测。
-> - **尚未全部闭环的边界**：当前 `ara-client daemon` 仅允许回环控制面 URL（跨网控制面建议通过 SSH 隧道接入），生产级公网 mTLS 控制面入口、自动多跳中继与系统 L3 TUN 全链路收敛及物理机/72 小时压测仍在按 [双泳道清单](WORKPLAN-CHECKLIST.md) 持续推进。
+> - **现已可实机运行**：纯 Rust 原生桌面（`ara-desktop`）↔ 本机后台服务（`ara-client daemon`）↔ 控制面（`ara-control`，支持回环明文或公网 HTTPS TLS 1.3 直连与 `ara-relayd` 动态中继编排）↔ 双向 mTLS 1.3 QUIC 点对点房间网格（直连失败自动回退 `ara-relayd` UDP 中继）与 C6 v2 多流文件传输；支持 Tailscale 风格通行密钥（`arakey1_...` 字符串与 `.arakey` 文件，桌面端支持直接拖入 `.arakey` 一键连接）、实时端到端 `ping` / `netcheck`、无头 CLI 与可选 L3 TUN。
+> - **尚未全部闭环的边界**：自动跨区多跳中继、默认开启的系统 L3 TUN 全链路转发收敛及物理机/72 小时压测仍在按 [双泳道清单](WORKPLAN-CHECKLIST.md) 持续推进。
 
 ---
 
@@ -49,6 +49,8 @@
   文件数据不经 TUN 隧道，而是使用独立授权的 4–8 条 QUIC 持久流并发传输；按 1 MiB 分块、64 KiB 分段，支持持久化位图断点续传、单次有效 OS 用户绑定授权句柄、全文件 SHA-256 校验与无覆盖原子发布。房间成员默认 `allow_files=false`，须由房主显式授权后方可传输。
 - **多路径传输与弱网降级体系**
   支持 `直连 (Direct)`、`UDP 中继 (ara-relayd)`、`跨区双中继 (R1 → R2)` 与 `TCP 443 透明桥接 (ara-tcp-bridge)`，其中 UDP 中继采用非放大地址校验、逐跳 BLAKE3-128 重签与 128 位重放窗；TCP 443 桥接采用绑定 `boot_id` 的一次性配对票据，不终止端到端 TLS。
+- **公网 HTTPS 与通行密钥直连（`0.2.0`）**
+  `ara-control` 支持 `--tls-self-signed` 或 `--tls-cert` + `--tls-key` 直接终止 TLS 1.3 并编排 `ara-relayd`；支持限时/永久、单次/限次/无限次通行密钥（`arakey1_...` 字符串或 `.arakey` JSON 文件）。`ara-desktop` 支持将 `.arakey` 文件直接拖入窗口或粘贴字符串连接，内置房间通行密钥管理弹窗、节点 `Ping 测试` 与可选 `--enable-tun`（无管理员权限时自动降级为用户态模式）。
 
 ---
 
@@ -275,6 +277,40 @@ Ara 采用默认拒绝（Fail-Closed）的文件访问控制，防止房间内�
 ## 服务端与 CLI 用法
 
 除桌面一键托管外，Ara 的每个组件均可独立以命令行方式运行，适合服务器部署、无头设备与自动化脚本。
+
+### 0. 公网 HTTPS 控制面、中继编排与通行密钥（Tailscale 风格 CLI）
+
+```bash
+# 公网 HTTPS 控制面（自签证书自动绑定 authority_peer_id，并导出引导注册密钥）
+./target/release/ara-control \
+  --tls-self-signed \
+  --bind 0.0.0.0:8443 \
+  --tls-san ctrl.example.com \
+  --public-url https://ctrl.example.com:8443 \
+  --bootstrap-passkey-file bootstrap.arakey \
+  --relay-udp-endpoint <PUBLIC_IP>:51820 \
+  --relay-control-addr 127.0.0.1:19001 \
+  --relay-admin-key-file /path/to/admin.key
+
+# 使用 CA/ACME 证书时替换为 --tls-cert cert.pem --tls-key key.pem
+# 仅内网联调无密钥注册时可追加 --open-enrollment
+
+# 一步连接（支持 --auth-key arakey1_... 或 --auth-key-file invite.arakey，可选 --enable-tun 无管理员时自动降级用户态）
+./target/release/ara-client up --auth-key-file invite.arakey --delete-auth-key-file
+
+# 房间通行密钥管理（房主权限：限时/永久、单次/限次/无限次、输出 token 或 .arakey 文件）
+./target/release/ara-client passkey create --daemon-pid <PID> --label friend --ttl-secs 3600 --once --out invite.arakey
+./target/release/ara-client passkey create --daemon-pid <PID> --label team --permanent --unlimited
+./target/release/ara-client passkey list --daemon-pid <PID>
+./target/release/ara-client passkey revoke <KEY_ID_16HEX> --daemon-pid <PID>
+./target/release/ara-client passkey inspect invite.arakey
+
+# 实时状态、端到端 Ping、网络探测与快捷发文件
+./target/release/ara-client status --daemon-pid <PID>
+./target/release/ara-client ping <PEER_ID_OR_VIP> --daemon-pid <PID> --count 3
+./target/release/ara-client netcheck --control-url https://ctrl.example.com:8443 --authority-peer-id <64-hex>
+./target/release/ara-client send <PEER_ID_OR_VIP> ./file.bin --daemon-pid <PID>
+```
 
 ### 1. 独立守护进程模式（关闭窗口不断开传输）
 

@@ -41,6 +41,8 @@ pub struct UiPrefs {
     pub receive_mode: ReceiveMode,
     pub file_conflict_policy: FileConflictPolicy,
     pub log_max_entries: usize,
+    #[serde(default)]
+    pub enable_tun: bool,
 }
 
 impl Default for UiPrefs {
@@ -63,10 +65,12 @@ impl Default for UiPrefs {
             receive_mode: ReceiveMode::Prompt,
             file_conflict_policy: FileConflictPolicy::AutoRename,
             log_max_entries: MAX_LOG_ENTRIES,
+            enable_tun: false,
         }
     }
 }
 
+#[cfg(not(test))]
 pub fn prefs_file_path() -> PathBuf {
     #[cfg(windows)]
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -85,33 +89,43 @@ pub fn prefs_file_path() -> PathBuf {
 
 impl UiPrefs {
     pub fn load() -> Self {
-        let path = prefs_file_path();
-        if let Ok(text) = std::fs::read_to_string(&path)
-            && let Ok(mut prefs) = serde_json::from_str::<UiPrefs>(&text)
+        #[cfg(test)]
+        return Self::default();
+        #[cfg(not(test))]
         {
-            if prefs.default_save_dir.trim().is_empty() {
-                prefs.default_save_dir = default_downloads_dir().to_string_lossy().into_owned();
-            }
-            prefs.log_max_entries = prefs.log_max_entries.clamp(200, 5000);
-            #[cfg(not(windows))]
+            let path = prefs_file_path();
+            if let Ok(text) = std::fs::read_to_string(&path)
+                && let Ok(mut prefs) = serde_json::from_str::<UiPrefs>(&text)
             {
-                if prefs.close_behavior == CloseBehavior::HideToTray {
-                    prefs.close_behavior = CloseBehavior::Ask;
+                if prefs.default_save_dir.trim().is_empty() {
+                    prefs.default_save_dir = default_downloads_dir().to_string_lossy().into_owned();
                 }
-                prefs.start_hidden_to_tray = false;
+                prefs.log_max_entries = prefs.log_max_entries.clamp(200, 5000);
+                #[cfg(not(windows))]
+                {
+                    if prefs.close_behavior == CloseBehavior::HideToTray {
+                        prefs.close_behavior = CloseBehavior::Ask;
+                    }
+                    prefs.start_hidden_to_tray = false;
+                }
+                return prefs;
             }
-            return prefs;
+            Self::default()
         }
-        Self::default()
     }
 
     pub fn save(&self) {
-        let path = prefs_file_path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
+        #[cfg(test)]
+        return;
+        #[cfg(not(test))]
+        {
+            let path = prefs_file_path();
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(json) = serde_json::to_string_pretty(self) {
+                let _ = std::fs::write(path, json);
+            }
         }
     }
 

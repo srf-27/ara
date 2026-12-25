@@ -39,7 +39,10 @@ pub struct EnvelopeV2 {
     pub version: u32,
     #[prost(uint64, tag = "2")]
     pub request_id: u64,
-    #[prost(oneof = "BodyV2", tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12")]
+    #[prost(
+        oneof = "BodyV2",
+        tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16"
+    )]
     pub body: Option<BodyV2>,
 }
 
@@ -65,11 +68,22 @@ pub enum BodyV2 {
     DiagnosticsText(String),
     #[prost(message, tag = "12")]
     IdentityInfo(IdentityInfo),
+    #[prost(message, tag = "13")]
+    CreatedPasskey(CreatedPasskeyInfo),
+    #[prost(message, tag = "14")]
+    PasskeyList(PasskeyList),
+    #[prost(message, tag = "15")]
+    PingResult(PingResult),
+    #[prost(message, tag = "16")]
+    NetStatus(NetStatus),
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct RequestV2 {
-    #[prost(oneof = "CommandV2", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18")]
+    #[prost(
+        oneof = "CommandV2",
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24"
+    )]
     pub command: Option<CommandV2>,
 }
 
@@ -122,10 +136,104 @@ pub enum CommandV2 {
     RedeemDiagnostics(Bytes),
     #[prost(message, tag = "18")]
     GetIdentityInfo(()),
+    #[prost(string, tag = "19")]
+    RedeemPasskey(String),
+    #[prost(message, tag = "20")]
+    CreateRoomPasskey(CreatePasskeyReq),
+    #[prost(message, tag = "21")]
+    ListRoomPasskeys(()),
+    #[prost(string, tag = "22")]
+    RevokeRoomPasskey(String),
+    #[prost(bytes = "bytes", tag = "23")]
+    PingPeer(Bytes),
+    #[prost(message, tag = "24")]
+    GetNetStatus(()),
 }
 
 pub const MAX_DIAGNOSTICS_TEXT_LEN: usize = 65_536;
 pub const MAX_IDENTITY_PEERS: usize = 2_048;
+pub const MAX_PASSKEY_LIST_ITEMS: usize = 256;
+pub const MAX_PASSKEY_TTL_SECS: u64 = 365 * 24 * 3600;
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CreatePasskeyReq {
+    #[prost(string, tag = "1")]
+    pub label: String,
+    /// 0 means permanent (no expiration).
+    #[prost(uint64, tag = "2")]
+    pub ttl_secs: u64,
+    /// 0 means unlimited uses.
+    #[prost(uint32, tag = "3")]
+    pub max_uses: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CreatedPasskeyInfo {
+    #[prost(string, tag = "1")]
+    pub key_id_hex: String,
+    #[prost(string, tag = "2")]
+    pub token: String,
+    #[prost(string, tag = "3")]
+    pub file_document: String,
+    #[prost(string, tag = "4")]
+    pub label: String,
+    #[prost(uint64, optional, tag = "5")]
+    pub expires_at_unix_secs: Option<u64>,
+    #[prost(uint32, optional, tag = "6")]
+    pub max_uses: Option<u32>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct PasskeySummary {
+    #[prost(string, tag = "1")]
+    pub key_id_hex: String,
+    #[prost(string, tag = "2")]
+    pub kind: String,
+    #[prost(string, tag = "3")]
+    pub label: String,
+    #[prost(uint32, tag = "4")]
+    pub use_count: u32,
+    #[prost(uint32, optional, tag = "5")]
+    pub max_uses: Option<u32>,
+    #[prost(uint64, optional, tag = "6")]
+    pub expires_at_unix_secs: Option<u64>,
+    #[prost(bool, tag = "7")]
+    pub revoked: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct PasskeyList {
+    #[prost(message, repeated, tag = "1")]
+    pub items: Vec<PasskeySummary>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct PingResult {
+    #[prost(bytes = "bytes", tag = "1")]
+    pub peer_id: Bytes,
+    #[prost(uint32, tag = "2")]
+    pub rtt_ms: u32,
+    #[prost(enumeration = "super::PathKind", tag = "3")]
+    pub path: i32,
+    #[prost(string, tag = "4")]
+    pub remote_addr: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct NetStatus {
+    #[prost(bool, tag = "1")]
+    pub tun_active: bool,
+    #[prost(string, tag = "2")]
+    pub tun_status: String,
+    #[prost(bool, tag = "3")]
+    pub relay_connected: bool,
+    #[prost(string, optional, tag = "4")]
+    pub relay_addr: Option<String>,
+    #[prost(string, optional, tag = "5")]
+    pub public_addr: Option<String>,
+    #[prost(string, repeated, tag = "6")]
+    pub local_addrs: Vec<String>,
+}
 
 #[derive(Clone, PartialEq, Message)]
 pub struct PeerMeta {
@@ -227,8 +335,26 @@ fn valid_stable_id(id: &str) -> bool {
 impl CommandV2 {
     fn valid(&self) -> bool {
         match self {
-            Self::GetPolicyState(()) | Self::GetVersionInfo(()) | Self::GetIdentityInfo(()) => true,
+            Self::GetPolicyState(())
+            | Self::GetVersionInfo(())
+            | Self::GetIdentityInfo(())
+            | Self::ListRoomPasskeys(())
+            | Self::GetNetStatus(()) => true,
             Self::RedeemDiagnostics(token) => token.len() == FILE_GRANT_TOKEN_LEN,
+            Self::RedeemPasskey(raw) => crate::passkey::parse_passkey_input(raw).is_ok(),
+            Self::CreateRoomPasskey(req) => {
+                req.label.chars().count() <= crate::passkey::MAX_PASSKEY_LABEL_LEN
+                    && !req
+                        .label
+                        .chars()
+                        .any(|c| c == '\0' || c == '\r' || c == '\n')
+                    && req.ttl_secs <= MAX_PASSKEY_TTL_SECS
+            }
+            Self::RevokeRoomPasskey(key_id) => {
+                key_id.len() == crate::passkey::PASSKEY_KEY_ID_LEN * 2
+                    && key_id.bytes().all(|b| b.is_ascii_hexdigit())
+            }
+            Self::PingPeer(peer_id) => peer_id.len() == 32,
             Self::SetPolicyCas(cas) => cas.policy.as_ref().is_some_and(valid_policy),
             Self::QueryOperation(id) => *id != 0,
             Self::AllocateRequestRange(count) => (1..=MAX_RANGE_ALLOC_COUNT).contains(count),
@@ -337,6 +463,34 @@ impl EnvelopeV2 {
                                 .as_deref()
                                 .is_none_or(|s| !s.is_empty() && s.len() <= 64)
                     })
+            }
+            BodyV2::CreatedPasskey(p) => {
+                p.key_id_hex.len() == crate::passkey::PASSKEY_KEY_ID_LEN * 2
+                    && p.key_id_hex.bytes().all(|b| b.is_ascii_hexdigit())
+                    && crate::passkey::PasskeyToken::decode_token(&p.token).is_ok()
+                    && crate::passkey::parse_passkey_input(&p.file_document).is_ok()
+                    && p.label.chars().count() <= crate::passkey::MAX_PASSKEY_LABEL_LEN
+            }
+            BodyV2::PasskeyList(list) => {
+                list.items.len() <= MAX_PASSKEY_LIST_ITEMS
+                    && list.items.iter().all(|item| {
+                        item.key_id_hex.len() == crate::passkey::PASSKEY_KEY_ID_LEN * 2
+                            && item.key_id_hex.bytes().all(|b| b.is_ascii_hexdigit())
+                            && matches!(item.kind.as_str(), "enrollment" | "room")
+                            && item.label.chars().count() <= crate::passkey::MAX_PASSKEY_LABEL_LEN
+                    })
+            }
+            BodyV2::PingResult(p) => {
+                p.peer_id.len() == 32
+                    && super::PathKind::try_from(p.path).is_ok()
+                    && p.remote_addr.len() <= 128
+            }
+            BodyV2::NetStatus(ns) => {
+                ns.tun_status.len() <= 256
+                    && ns.relay_addr.as_deref().is_none_or(|s| s.len() <= 128)
+                    && ns.public_addr.as_deref().is_none_or(|s| s.len() <= 128)
+                    && ns.local_addrs.len() <= 32
+                    && ns.local_addrs.iter().all(|s| s.len() <= 128)
             }
         };
         if !valid {

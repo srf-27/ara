@@ -27,6 +27,7 @@ pub(crate) mod floor;
 pub mod idempotency;
 pub mod model;
 pub mod pg;
+pub mod relay_broker;
 #[cfg(target_os = "linux")]
 pub mod session_probe;
 pub mod store;

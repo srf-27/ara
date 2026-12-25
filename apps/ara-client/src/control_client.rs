@@ -1,15 +1,16 @@
-//! Bounded loopback HTTP/1.1 client for `ara-control` with persistent `DeviceKey`
+//! Bounded HTTP/1.1 & HTTPS (TLS 1.3) client for `ara-control` with persistent `DeviceKey`
 //! (`0600` BLAKE3-verified `device-key.bin`), session token cache (`control-session.bin`),
 //! strict Ed25519 `SnapshotVerifier` enforcement, and zero locks held across `.await`.
 //!
-//! Only loopback IP literals (`http://127.0.0.1:<port>` or `http://[::1]:<port>`) are permitted
-//! until a production mTLS/C1 transport adapter is attached.
+//! Plaintext HTTP is permitted ONLY for loopback IP literals (`http://127.0.0.1:<port>` or
+//! `http://[::1]:<port>`). Remote hosts require `https://` verified via WebPKI roots or a
+//! pinned Ed25519 control authority certificate.
 
 use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{self, Read},
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     sync::{
         Arc, Mutex, RwLock,
@@ -18,13 +19,24 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use ara_identity::{DeviceKey, SnapshotVerifier, fill_secure_random};
+use ara_identity::{DeviceKey, SnapshotVerifier, fill_secure_random, peer_id_from_certificate};
 use ara_proto::{
     ErrorCode, Message, PeerId,
     control::{NetworkSnapshot, SignedSnapshot},
+    passkey::PasskeyToken,
     version::{CONTROL_API_RANGE, ProtocolRange},
 };
 use bytes::Bytes;
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    client::{
+        WebPkiServerVerifier,
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    },
+    crypto::{WebPkiSupportedAlgorithms, verify_tls13_signature},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+    version::TLS13,
+};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -32,14 +44,15 @@ use tokio::{
     sync::Notify,
     time::timeout,
 };
+use tokio_rustls::TlsConnector;
 
 use crate::ipc::service::{atomic_write_verified, ensure_private_dir};
 
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const IO_TIMEOUT: Duration = Duration::from_secs(8);
 pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
-pub const MAX_CONTROL_URL_LEN: usize = 128;
+pub const MAX_CONTROL_URL_LEN: usize = 256;
 
 const DEVICE_KEY_FILE_NAME: &str = "device-key.bin";
 const DEVICE_KEY_MAGIC: &[u8; 4] = b"ADK1";
@@ -76,10 +89,14 @@ fn read_private_file_bounded(path: &Path, max_len: usize) -> Result<Option<Vec<u
     }
 }
 
-/// Strictly validated plaintext loopback endpoint for `ara-control` `isolated-development`.
+/// Validated endpoint for `ara-control`: `https://<host>[:<port>]` or loopback `http://`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlEndpoint {
-    addr: SocketAddr,
+    is_tls: bool,
+    host: String,
+    port: u16,
+    base_path: String,
+    addr: Option<SocketAddr>,
     host_header: String,
     canonical_url: String,
 }
@@ -87,34 +104,108 @@ pub struct ControlEndpoint {
 impl ControlEndpoint {
     pub fn parse(raw: &str) -> Result<Self, ErrorCode> {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.len() > MAX_CONTROL_URL_LEN {
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_CONTROL_URL_LEN
+            || trimmed
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b < 0x21 || b == 0x7f)
+        {
             return Err(ErrorCode::InvalidFrame);
         }
-        let rest = trimmed
-            .strip_prefix("http://")
-            .ok_or(ErrorCode::InvalidFrame)?;
-        let authority = rest.strip_suffix('/').unwrap_or(rest);
-        if authority.is_empty() || authority.contains(['/', '?', '#', '@', ' ', '\r', '\n', '\t']) {
+        let (is_tls, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
+            (true, r, 443u16)
+        } else if let Some(r) = trimmed.strip_prefix("http://") {
+            (false, r, 80u16)
+        } else {
             return Err(ErrorCode::InvalidFrame);
-        }
-        let addr: SocketAddr = authority.parse().map_err(|_| ErrorCode::InvalidFrame)?;
-        if !addr.ip().is_loopback() || addr.port() == 0 {
-            return Err(ErrorCode::Forbidden);
-        }
-        let host_header = match addr {
-            SocketAddr::V4(v4) => format!("{}:{}", v4.ip(), v4.port()),
-            SocketAddr::V6(v6) => format!("[{}]:{}", v6.ip(), v6.port()),
         };
-        let canonical_url = format!("http://{host_header}");
+        let (authority, raw_path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        if authority.is_empty() || authority.contains(['?', '#', '@']) {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let base_path = raw_path.trim_end_matches('/').to_owned();
+        if !base_path.is_empty() && base_path.contains(['?', '#']) {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let (host, port, host_header) = if let Some(bracketed) = authority.strip_prefix('[') {
+            let Some((ip_part, tail)) = bracketed.split_once(']') else {
+                return Err(ErrorCode::InvalidFrame);
+            };
+            let port = if tail.is_empty() {
+                default_port
+            } else if let Some(p) = tail.strip_prefix(':') {
+                p.parse::<u16>().map_err(|_| ErrorCode::InvalidFrame)?
+            } else {
+                return Err(ErrorCode::InvalidFrame);
+            };
+            let hdr = if port == default_port {
+                format!("[{ip_part}]")
+            } else {
+                format!("[{ip_part}]:{port}")
+            };
+            (ip_part.to_owned(), port, hdr)
+        } else if let Some((h, p)) = authority.rsplit_once(':') {
+            let port = p.parse::<u16>().map_err(|_| ErrorCode::InvalidFrame)?;
+            let hdr = if port == default_port {
+                h.to_owned()
+            } else {
+                format!("{h}:{port}")
+            };
+            (h.to_owned(), port, hdr)
+        } else {
+            (authority.to_owned(), default_port, authority.to_owned())
+        };
+        if host.is_empty() || port == 0 {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let addr = host
+            .parse::<IpAddr>()
+            .ok()
+            .map(|ip| SocketAddr::new(ip, port));
+        if !is_tls {
+            let Some(sock) = addr else {
+                return Err(ErrorCode::Forbidden);
+            };
+            if !sock.ip().is_loopback() || !base_path.is_empty() {
+                return Err(ErrorCode::Forbidden);
+            }
+        }
+        let scheme = if is_tls { "https" } else { "http" };
+        let canonical_url = format!("{scheme}://{host_header}{base_path}");
         Ok(Self {
+            is_tls,
+            host,
+            port,
+            base_path,
             addr,
             host_header,
             canonical_url,
         })
     }
 
+    pub fn is_tls(&self) -> bool {
+        self.is_tls
+    }
+
+    pub fn is_loopback(&self) -> bool {
+        self.addr.is_some_and(|a| a.ip().is_loopback())
+            || self.host.eq_ignore_ascii_case("localhost")
+    }
+
     pub fn addr(&self) -> SocketAddr {
         self.addr
+            .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.port))
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
     }
 
     pub fn canonical_url(&self) -> &str {
@@ -268,8 +359,164 @@ fn decode_chunked_bounded(raw: &[u8], max_len: usize) -> Result<Vec<u8>, ErrorCo
     }
 }
 
+#[derive(Debug)]
+struct ControlServerVerifier {
+    webpki: Arc<WebPkiServerVerifier>,
+    pinned_authority: Option<PeerId>,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for ControlServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if let Ok(ok) = self.webpki.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            return Ok(ok);
+        }
+        if let Some(expected) = self.pinned_authority
+            && intermediates.is_empty()
+            && peer_id_from_certificate(end_entity).ok() == Some(expected)
+        {
+            return Ok(ServerCertVerified::assertion());
+        }
+        Err(rustls::Error::InvalidCertificate(
+            CertificateError::UnknownIssuer,
+        ))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.2 disabled".to_owned()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        if self.pinned_authority.is_some() && dss.scheme == SignatureScheme::ED25519 {
+            return verify_tls13_signature(message, cert, dss, &self.algorithms);
+        }
+        self.webpki.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        let mut schemes = self.webpki.supported_verify_schemes();
+        if !schemes.contains(&SignatureScheme::ED25519) {
+            schemes.push(SignatureScheme::ED25519);
+        }
+        schemes
+    }
+}
+
+fn build_tls_connector(pinned_authority: Option<PeerId>) -> Result<TlsConnector, ErrorCode> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[expect(deprecated, reason = "workspace pins rustls to ring")]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = if let Some(pin) = pinned_authority {
+        let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+            .build()
+            .map_err(|_| ErrorCode::Crypto)?;
+        let verifier = Arc::new(ControlServerVerifier {
+            webpki,
+            pinned_authority: Some(pin),
+            algorithms: provider.signature_verification_algorithms,
+        });
+        ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&TLS13])
+            .map_err(|_| ErrorCode::Crypto)?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth()
+    } else {
+        ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&TLS13])
+            .map_err(|_| ErrorCode::Crypto)?
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    };
+    Ok(TlsConnector::from(Arc::new(cfg)))
+}
+
+enum ControlStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl ControlStream {
+    async fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.write_all(data).await,
+            Self::Tls(s) => s.write_all(data).await,
+        }
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush().await,
+            Self::Tls(s) => s.flush().await,
+        }
+    }
+
+    async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf).await,
+            Self::Tls(s) => s.read(buf).await,
+        }
+    }
+}
+
+async fn connect_endpoint(
+    endpoint: &ControlEndpoint,
+    pinned_authority: Option<PeerId>,
+) -> Result<ControlStream, ErrorCode> {
+    let target_addr = if let Some(addr) = endpoint.addr {
+        addr
+    } else {
+        let addr_str = format!("{}:{}", endpoint.host, endpoint.port);
+        timeout(CONNECT_TIMEOUT, tokio::net::lookup_host(addr_str))
+            .await
+            .map_err(|_| ErrorCode::Busy)?
+            .map_err(|_| ErrorCode::NotFound)?
+            .next()
+            .ok_or(ErrorCode::NotFound)?
+    };
+    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(target_addr))
+        .await
+        .map_err(|_| ErrorCode::Busy)?
+        .map_err(|_| ErrorCode::NotFound)?;
+    if !endpoint.is_tls {
+        return Ok(ControlStream::Plain(tcp));
+    }
+    let connector = build_tls_connector(pinned_authority)?;
+    let server_name =
+        ServerName::try_from(endpoint.host.clone()).map_err(|_| ErrorCode::InvalidFrame)?;
+    let tls = timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| ErrorCode::Busy)?
+        .map_err(|_| ErrorCode::Unauthenticated)?;
+    Ok(ControlStream::Tls(Box::new(tls)))
+}
+
 async fn read_to_eof_bounded(
-    stream: &mut TcpStream,
+    stream: &mut ControlStream,
     buf: &mut Vec<u8>,
     max_len: usize,
 ) -> Result<(), ErrorCode> {
@@ -291,6 +538,7 @@ async fn read_to_eof_bounded(
 
 async fn http_request(
     endpoint: &ControlEndpoint,
+    pinned_authority: Option<PeerId>,
     method: &str,
     path: &str,
     auth: Option<(&str, &str)>,
@@ -299,8 +547,13 @@ async fn http_request(
     if !path.starts_with('/') || path.contains(['\r', '\n', ' ']) {
         return Err(ErrorCode::InvalidFrame);
     }
+    let full_path = if endpoint.base_path.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{}{path}", endpoint.base_path)
+    };
     let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: */*\r\nX-Ara-Client-Version: {}\r\nX-Ara-Api-Range: {}\r\n",
+        "{method} {full_path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: */*\r\nX-Ara-Client-Version: {}\r\nX-Ara-Api-Range: {}\r\n",
         endpoint.host_header,
         env!("CARGO_PKG_VERSION"),
         CONTROL_API_RANGE.format_header(),
@@ -323,10 +576,7 @@ async fn http_request(
     req.push_str("\r\n");
 
     let run = async {
-        let mut stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(endpoint.addr))
-            .await
-            .map_err(|_| ErrorCode::Busy)?
-            .map_err(|_| ErrorCode::NotFound)?;
+        let mut stream = connect_endpoint(endpoint, pinned_authority).await?;
         stream
             .write_all(req.as_bytes())
             .await
@@ -483,6 +733,103 @@ fn map_http_error(resp: &HttpResponse) -> ErrorCode {
 struct RegisterDeviceReq<'a> {
     peer_id: &'a str,
     display_name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    passkey_secret_hex: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct RedeemPasskeyReq<'a> {
+    peer_id: &'a str,
+    display_name: &'a str,
+    passkey_secret_hex: &'a str,
+}
+
+#[derive(Deserialize)]
+struct RedeemPasskeyResp {
+    peer_id: String,
+    auth_token: Option<String>,
+    authority_peer_id: String,
+    room: Option<JoinRoomResp>,
+}
+
+#[derive(Serialize)]
+struct CreatePasskeyReq<'a> {
+    label: &'a str,
+    ttl_secs: Option<u64>,
+    max_uses: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct CreatePasskeyResp {
+    key_id: String,
+    label: String,
+    passkey_token: String,
+    arakey_document: String,
+    expires_at_unix_secs: Option<u64>,
+    max_uses: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct PasskeySummaryResp {
+    key_id: String,
+    kind: String,
+    label: String,
+    expires_at_unix_secs: Option<u64>,
+    max_uses: Option<u32>,
+    use_count: u32,
+    revoked_at_unix_secs: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct UpsertRelayAllocReq {
+    allocation_id: u64,
+    ttl_secs: u64,
+}
+
+#[derive(Deserialize)]
+struct UpsertRelayAllocResp {
+    relay_udp_endpoint: String,
+}
+
+#[derive(Serialize)]
+struct RequestRelayRouteReq<'a> {
+    target_peer_id: &'a str,
+}
+
+#[derive(Deserialize)]
+struct RelayRouteLeaseResp {
+    route_id: String,
+    relay_id: String,
+    relay_udp_endpoint: SocketAddr,
+    peer_id: String,
+    tx_handle: u64,
+    tx_key_hex: String,
+    rx_handle: u64,
+    rx_key_hex: String,
+    expires_at_unix_secs: u64,
+}
+
+#[derive(Clone)]
+pub struct RelayRouteInfo {
+    pub route_id: String,
+    pub relay_id: String,
+    pub relay_udp_endpoint: SocketAddr,
+    pub peer_id: PeerId,
+    pub tx_handle: u64,
+    pub tx_key: [u8; 32],
+    pub rx_handle: u64,
+    pub rx_key: [u8; 32],
+    pub expires_at_unix_secs: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ControlNetcheckInfo {
+    pub region: String,
+    pub authority_peer_id: String,
+    pub observed_ip: String,
+    pub public_https: bool,
+    pub relay_udp_endpoint: Option<String>,
+    pub server_time_unix_secs: u64,
 }
 
 #[derive(Deserialize)]
@@ -628,6 +975,7 @@ pub struct ControlBridge {
     device_key: Arc<DeviceKey>,
     self_peer_id: PeerId,
     self_peer_hex: String,
+    display_name: String,
     authority_peer_id: PeerId,
     auth_token_hex: String,
     room_op_epoch: AtomicU64,
@@ -646,49 +994,103 @@ impl ControlBridge {
         display_name: &str,
         pinned_authority: Option<PeerId>,
     ) -> Result<Self, ErrorCode> {
+        let (bridge, _) =
+            Self::connect_with_passkey(state_dir, endpoint, display_name, pinned_authority, None)
+                .await?;
+        Ok(bridge)
+    }
+
+    /// Connect using an optional Tailscale-style `PasskeyToken` (enrollment or room passkey).
+    /// When a room passkey is redeemed, returns the verified initial room join for immediate install.
+    pub async fn connect_with_passkey(
+        state_dir: &Path,
+        endpoint: ControlEndpoint,
+        display_name: &str,
+        pinned_authority: Option<PeerId>,
+        passkey: Option<&PasskeyToken>,
+    ) -> Result<(Self, Option<VerifiedRoomJoin>), ErrorCode> {
         let device_key = open_or_create_device_key(state_dir)?;
         let self_peer_id = device_key.peer_id();
         let self_peer_hex = hex::encode(self_peer_id.0);
         let cached = load_control_session(state_dir)?;
         let cached_for_endpoint = cached.as_ref().filter(|s| s.url == endpoint.canonical_url);
-        // Never send a cached bearer token if the caller's explicit authority pin already conflicts.
-        if let (Some(expected), Some(prev)) = (pinned_authority, cached_for_endpoint)
+        let effective_pin = pinned_authority.or_else(|| passkey.map(|t| t.authority_peer_id));
+        if let (Some(expected), Some(prev)) = (effective_pin, cached_for_endpoint)
             && prev.authority != expected
         {
             return Err(ErrorCode::Unauthenticated);
         }
         let cached_token_hex = cached_for_endpoint.map(|s| hex::encode(s.auth_token));
-
-        let payload = serde_json::to_vec(&RegisterDeviceReq {
-            peer_id: &self_peer_hex,
-            display_name,
-        })
-        .map_err(|_| ErrorCode::InvalidFrame)?;
         let auth_hdr = cached_token_hex
             .as_deref()
             .map(|tok| (self_peer_hex.as_str(), tok));
-        let resp = http_request(&endpoint, "POST", "/v1/devices", auth_hdr, Some(&payload)).await?;
-        if resp.status != 201 {
-            return Err(map_http_error(&resp));
-        }
-        let body: RegisterDeviceResp =
-            serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
-        if parse_hex_fixed::<32>(&body.peer_id)? != self_peer_id.0 {
-            return Err(ErrorCode::Unauthenticated);
-        }
-        let auth_token = parse_hex_fixed::<16>(&body.auth_token)?;
-        let authority_peer_id = PeerId(parse_hex_fixed::<32>(&body.authority_peer_id)?);
+
+        let (auth_token, authority_peer_id, initial_room) = if let Some(tok) = passkey {
+            let secret_hex = tok.secret_hex();
+            let payload = serde_json::to_vec(&RedeemPasskeyReq {
+                peer_id: &self_peer_hex,
+                display_name,
+                passkey_secret_hex: &secret_hex,
+            })
+            .map_err(|_| ErrorCode::InvalidFrame)?;
+            let resp = http_request(
+                &endpoint,
+                effective_pin,
+                "POST",
+                "/v1/passkeys/redeem",
+                auth_hdr,
+                Some(&payload),
+            )
+            .await?;
+            if resp.status != 200 {
+                return Err(map_http_error(&resp));
+            }
+            let body: RedeemPasskeyResp =
+                serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+            if parse_hex_fixed::<32>(&body.peer_id)? != self_peer_id.0 {
+                return Err(ErrorCode::Unauthenticated);
+            }
+            let token_hex = body.auth_token.ok_or(ErrorCode::Unauthenticated)?;
+            let auth_token = parse_hex_fixed::<16>(&token_hex)?;
+            let authority_peer_id = PeerId(parse_hex_fixed::<32>(&body.authority_peer_id)?);
+            (auth_token, authority_peer_id, body.room)
+        } else {
+            let payload = serde_json::to_vec(&RegisterDeviceReq {
+                peer_id: &self_peer_hex,
+                display_name,
+                passkey_secret_hex: None,
+            })
+            .map_err(|_| ErrorCode::InvalidFrame)?;
+            let resp = http_request(
+                &endpoint,
+                effective_pin,
+                "POST",
+                "/v1/devices",
+                auth_hdr,
+                Some(&payload),
+            )
+            .await?;
+            if resp.status != 201 {
+                return Err(map_http_error(&resp));
+            }
+            let body: RegisterDeviceResp =
+                serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+            if parse_hex_fixed::<32>(&body.peer_id)? != self_peer_id.0 {
+                return Err(ErrorCode::Unauthenticated);
+            }
+            let auth_token = parse_hex_fixed::<16>(&body.auth_token)?;
+            let authority_peer_id = PeerId(parse_hex_fixed::<32>(&body.authority_peer_id)?);
+            (auth_token, authority_peer_id, None)
+        };
         if authority_peer_id == self_peer_id {
             return Err(ErrorCode::Forbidden);
         }
-        // Validate authority key is a strong Ed25519 key via SnapshotVerifier.
         let _ = SnapshotVerifier::new(authority_peer_id, [0u8; 16], 0)?;
-        if let Some(expected) = pinned_authority
+        if let Some(expected) = effective_pin
             && authority_peer_id != expected
         {
             return Err(ErrorCode::Unauthenticated);
         }
-        // Enforce persisted authority pinning for the same control URL across restarts.
         if let Some(prev) = cached_for_endpoint
             && authority_peer_id != prev.authority
         {
@@ -705,7 +1107,7 @@ impl ControlBridge {
         )?;
 
         let (control_version, control_api_range) =
-            match http_request(&endpoint, "GET", "/v1/version", None, None).await {
+            match http_request(&endpoint, effective_pin, "GET", "/v1/version", None, None).await {
                 Ok(vresp) if vresp.status == 200 => {
                     let info: ControlVersionResp =
                         serde_json::from_slice(&vresp.body).map_err(|_| ErrorCode::InvalidFrame)?;
@@ -721,11 +1123,12 @@ impl ControlBridge {
             };
 
         let candidate_gen = AtomicU64::new(unix_now_secs()?);
-        Ok(Self {
+        let bridge = Self {
             endpoint,
             device_key: Arc::new(device_key),
             self_peer_id,
             self_peer_hex,
+            display_name: display_name.to_owned(),
             authority_peer_id,
             auth_token_hex: hex::encode(auth_token),
             room_op_epoch: AtomicU64::new(0),
@@ -734,7 +1137,52 @@ impl ControlBridge {
             active_room: Mutex::new(None),
             control_api_range,
             control_version,
-        })
+        };
+        let verified_room = if let Some(room) = initial_room {
+            let epoch = bridge.begin_room_op();
+            Some(bridge.verify_envelope(
+                epoch,
+                &room.network_id,
+                room.room_name,
+                None,
+                &room.snapshot,
+            )?)
+        } else {
+            None
+        };
+        Ok((bridge, verified_room))
+    }
+
+    /// Lightweight unauthenticated `GET /v1/netcheck` probe against `ara-control`.
+    pub async fn netcheck_control(
+        endpoint: &ControlEndpoint,
+        pinned_authority: Option<PeerId>,
+    ) -> Result<ControlNetcheckInfo, ErrorCode> {
+        let resp = http_request(
+            endpoint,
+            pinned_authority,
+            "GET",
+            "/v1/netcheck",
+            None,
+            None,
+        )
+        .await?;
+        if resp.status != 200 {
+            return Err(map_http_error(&resp));
+        }
+        serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)
+    }
+
+    pub fn endpoint_is_loopback(&self) -> bool {
+        self.endpoint.is_loopback()
+    }
+
+    pub fn endpoint_is_tls(&self) -> bool {
+        self.endpoint.is_tls()
+    }
+
+    pub fn endpoint_canonical_url(&self) -> &str {
+        self.endpoint.canonical_url()
     }
 
     pub fn control_api_range(&self) -> Option<ProtocolRange> {
@@ -861,6 +1309,7 @@ impl ControlBridge {
             .map_err(|_| ErrorCode::InvalidFrame)?;
         let resp = http_request(
             &self.endpoint,
+            Some(self.authority_peer_id),
             "POST",
             "/v1/rooms",
             Some((&self.self_peer_hex, &self.auth_token_hex)),
@@ -892,6 +1341,7 @@ impl ControlBridge {
             .map_err(|_| ErrorCode::InvalidFrame)?;
         let resp = http_request(
             &self.endpoint,
+            Some(self.authority_peer_id),
             "POST",
             "/v1/rooms/join",
             Some((&self.self_peer_hex, &self.auth_token_hex)),
@@ -956,6 +1406,7 @@ impl ControlBridge {
             // Tolerate legacy/minimal control stubs (404/405/network errors) so local leave always completes.
             let _ = http_request(
                 &self.endpoint,
+                Some(self.authority_peer_id),
                 "POST",
                 &path,
                 Some((&self.self_peer_hex, &self.auth_token_hex)),
@@ -1018,6 +1469,7 @@ impl ControlBridge {
         .map_err(|_| ErrorCode::InvalidFrame)?;
         let resp = http_request(
             &self.endpoint,
+            Some(self.authority_peer_id),
             "PUT",
             &path,
             Some((&self.self_peer_hex, &self.auth_token_hex)),
@@ -1099,29 +1551,49 @@ impl ControlBridge {
         addr: SocketAddr,
         ttl_secs: u64,
     ) -> Result<(), ErrorCode> {
-        if !(5..=120).contains(&ttl_secs)
-            || addr.port() == 0
-            || addr.ip().is_unspecified()
-            || addr.ip().is_multicast()
-        {
+        self.upsert_quic_candidates_multi(network_id, generation, &[addr], ttl_secs)
+            .await
+    }
+
+    /// Publish up to 16 QUIC candidate endpoints (direct LAN, reflexive WAN, explicit public).
+    pub async fn upsert_quic_candidates_multi(
+        &self,
+        network_id: [u8; 16],
+        generation: u64,
+        addrs: &[SocketAddr],
+        ttl_secs: u64,
+    ) -> Result<(), ErrorCode> {
+        if !(5..=120).contains(&ttl_secs) || addrs.is_empty() {
             return Err(ErrorCode::InvalidFrame);
         }
-        if self.endpoint.addr().ip().is_loopback() && !addr.ip().is_loopback() {
+        let require_loopback = !self.endpoint.is_tls() && self.endpoint.is_loopback();
+        let mut candidates = Vec::new();
+        for (idx, addr) in addrs.iter().copied().take(16).enumerate() {
+            if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast() {
+                continue;
+            }
+            if require_loopback && !addr.ip().is_loopback() {
+                continue;
+            }
+            candidates.push(CandidateEndpointReq {
+                addr,
+                transport: "quic",
+                priority: 120u32.saturating_sub(idx as u32 * 10),
+            });
+        }
+        if candidates.is_empty() {
             return Err(ErrorCode::Forbidden);
         }
         let path = format!("/v1/rooms/{}/candidates", hex::encode(network_id));
         let payload = serde_json::to_vec(&UpsertCandidatesReq {
             generation,
             ttl_secs,
-            candidates: vec![CandidateEndpointReq {
-                addr,
-                transport: "quic",
-                priority: 100,
-            }],
+            candidates,
         })
         .map_err(|_| ErrorCode::InvalidFrame)?;
         let resp = http_request(
             &self.endpoint,
+            Some(self.authority_peer_id),
             "PUT",
             &path,
             Some((&self.self_peer_hex, &self.auth_token_hex)),
@@ -1143,9 +1615,23 @@ impl ControlBridge {
         &self,
         network_id: [u8; 16],
     ) -> Result<Vec<(PeerId, SocketAddr)>, ErrorCode> {
+        Ok(self
+            .list_quic_candidates_multi(network_id)
+            .await?
+            .into_iter()
+            .filter_map(|(peer, addrs)| addrs.first().copied().map(|a| (peer, a)))
+            .collect())
+    }
+
+    /// Fetch all valid QUIC candidate endpoints per remote room peer, sorted highest priority first.
+    pub async fn list_quic_candidates_multi(
+        &self,
+        network_id: [u8; 16],
+    ) -> Result<Vec<(PeerId, Vec<SocketAddr>)>, ErrorCode> {
         let path = format!("/v1/rooms/{}/candidates", hex::encode(network_id));
         let resp = http_request(
             &self.endpoint,
+            Some(self.authority_peer_id),
             "GET",
             &path,
             Some((&self.self_peer_hex, &self.auth_token_hex)),
@@ -1157,8 +1643,8 @@ impl ControlBridge {
         }
         let leases: Vec<CandidateLeaseResp> =
             serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
-        let require_loopback = self.endpoint.addr().ip().is_loopback();
-        let mut best: BTreeMap<[u8; 32], (u32, SocketAddr)> = BTreeMap::new();
+        let require_loopback = !self.endpoint.is_tls() && self.endpoint.is_loopback();
+        let mut by_peer: BTreeMap<[u8; 32], Vec<(u32, SocketAddr)>> = BTreeMap::new();
         for lease in leases {
             let Ok(raw_peer) = parse_hex_fixed::<32>(&lease.peer_id) else {
                 continue;
@@ -1167,9 +1653,10 @@ impl ControlBridge {
             if peer_id == self.self_peer_id {
                 continue;
             }
-            if !best.contains_key(&raw_peer) && best.len() >= MAX_CANDIDATE_PEERS {
+            if !by_peer.contains_key(&raw_peer) && by_peer.len() >= MAX_CANDIDATE_PEERS {
                 continue;
             }
+            let entry = by_peer.entry(raw_peer).or_default();
             for cand in lease.candidates {
                 if cand.transport != "quic"
                     || cand.addr.port() == 0
@@ -1181,17 +1668,253 @@ impl ControlBridge {
                 if require_loopback && !cand.addr.ip().is_loopback() {
                     continue;
                 }
-                let replace = best
-                    .get(&raw_peer)
-                    .is_none_or(|(prev_prio, _)| cand.priority > *prev_prio);
-                if replace {
-                    best.insert(raw_peer, (cand.priority, cand.addr));
+                if !entry.iter().any(|(_, a)| *a == cand.addr) {
+                    entry.push((cand.priority, cand.addr));
                 }
             }
         }
-        Ok(best
+        Ok(by_peer
             .into_iter()
-            .map(|(raw, (_, addr))| (PeerId(raw), addr))
+            .filter_map(|(raw, mut list)| {
+                if list.is_empty() {
+                    None
+                } else {
+                    list.sort_by_key(|b| std::cmp::Reverse(b.0));
+                    Some((PeerId(raw), list.into_iter().map(|(_, a)| a).collect()))
+                }
+            })
+            .collect())
+    }
+
+    pub async fn redeem_passkey_into_active(
+        &self,
+        epoch: u64,
+        tok: &PasskeyToken,
+    ) -> Result<Option<VerifiedRoomJoin>, ErrorCode> {
+        if tok.authority_peer_id != self.authority_peer_id {
+            return Err(ErrorCode::Unauthenticated);
+        }
+        let secret_hex = tok.secret_hex();
+        let payload = serde_json::to_vec(&RedeemPasskeyReq {
+            peer_id: &self.self_peer_hex,
+            display_name: &self.display_name,
+            passkey_secret_hex: &secret_hex,
+        })
+        .map_err(|_| ErrorCode::InvalidFrame)?;
+        let resp = http_request(
+            &self.endpoint,
+            Some(self.authority_peer_id),
+            "POST",
+            "/v1/passkeys/redeem",
+            Some((&self.self_peer_hex, &self.auth_token_hex)),
+            Some(&payload),
+        )
+        .await?;
+        if resp.status != 200 {
+            return Err(map_http_error(&resp));
+        }
+        let body: RedeemPasskeyResp =
+            serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+        if let Some(room) = body.room {
+            Ok(Some(self.verify_envelope(
+                epoch,
+                &room.network_id,
+                room.room_name,
+                None,
+                &room.snapshot,
+            )?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub async fn create_room_passkey(
+        &self,
+        label: &str,
+        ttl_secs: Option<u64>,
+        max_uses: Option<u32>,
+    ) -> Result<ara_proto::ipc::v2::CreatedPasskeyInfo, ErrorCode> {
+        let nid = {
+            let guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .map(|r| hex::encode(r.network_id))
+                .ok_or(ErrorCode::NotFound)?
+        };
+        let path = format!("/v1/rooms/{nid}/passkeys");
+        let payload = serde_json::to_vec(&CreatePasskeyReq {
+            label,
+            ttl_secs,
+            max_uses,
+        })
+        .map_err(|_| ErrorCode::InvalidFrame)?;
+        let resp = http_request(
+            &self.endpoint,
+            Some(self.authority_peer_id),
+            "POST",
+            &path,
+            Some((&self.self_peer_hex, &self.auth_token_hex)),
+            Some(&payload),
+        )
+        .await?;
+        if resp.status != 201 {
+            return Err(map_http_error(&resp));
+        }
+        let dto: CreatePasskeyResp =
+            serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+        Ok(ara_proto::ipc::v2::CreatedPasskeyInfo {
+            key_id_hex: dto.key_id,
+            token: dto.passkey_token,
+            file_document: dto.arakey_document,
+            label: dto.label,
+            expires_at_unix_secs: dto.expires_at_unix_secs,
+            max_uses: dto.max_uses,
+        })
+    }
+
+    pub async fn list_room_passkeys(
+        &self,
+    ) -> Result<Vec<ara_proto::ipc::v2::PasskeySummary>, ErrorCode> {
+        let nid = {
+            let guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .map(|r| hex::encode(r.network_id))
+                .ok_or(ErrorCode::NotFound)?
+        };
+        let path = format!("/v1/rooms/{nid}/passkeys");
+        let resp = http_request(
+            &self.endpoint,
+            Some(self.authority_peer_id),
+            "GET",
+            &path,
+            Some((&self.self_peer_hex, &self.auth_token_hex)),
+            None,
+        )
+        .await?;
+        if resp.status != 200 {
+            return Err(map_http_error(&resp));
+        }
+        let items: Vec<PasskeySummaryResp> =
+            serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+        Ok(items
+            .into_iter()
+            .map(|p| ara_proto::ipc::v2::PasskeySummary {
+                key_id_hex: p.key_id,
+                kind: p.kind,
+                label: p.label,
+                use_count: p.use_count,
+                max_uses: p.max_uses,
+                expires_at_unix_secs: p.expires_at_unix_secs,
+                revoked: p.revoked_at_unix_secs.is_some(),
+            })
+            .collect())
+    }
+
+    pub async fn revoke_room_passkey(&self, key_id_hex: &str) -> Result<(), ErrorCode> {
+        let nid = {
+            let guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .map(|r| hex::encode(r.network_id))
+                .ok_or(ErrorCode::NotFound)?
+        };
+        let _ = parse_hex_fixed::<8>(key_id_hex)?;
+        let path = format!("/v1/rooms/{nid}/passkeys/{key_id_hex}");
+        let resp = http_request(
+            &self.endpoint,
+            Some(self.authority_peer_id),
+            "DELETE",
+            &path,
+            Some((&self.self_peer_hex, &self.auth_token_hex)),
+            None,
+        )
+        .await?;
+        if resp.status != 204 {
+            return Err(map_http_error(&resp));
+        }
+        Ok(())
+    }
+
+    pub async fn upsert_relay_allocation(
+        &self,
+        network_id: [u8; 16],
+        allocation_id: u64,
+        ttl_secs: u64,
+    ) -> Result<Option<SocketAddr>, ErrorCode> {
+        let path = format!("/v1/rooms/{}/relay-allocation", hex::encode(network_id));
+        let payload = serde_json::to_vec(&UpsertRelayAllocReq {
+            allocation_id,
+            ttl_secs,
+        })
+        .map_err(|_| ErrorCode::InvalidFrame)?;
+        let resp = http_request(
+            &self.endpoint,
+            Some(self.authority_peer_id),
+            "PUT",
+            &path,
+            Some((&self.self_peer_hex, &self.auth_token_hex)),
+            Some(&payload),
+        )
+        .await?;
+        if resp.status != 200 {
+            return Err(map_http_error(&resp));
+        }
+        let body: UpsertRelayAllocResp =
+            serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+        Ok(body.relay_udp_endpoint.parse().ok())
+    }
+
+    pub async fn request_relay_route(
+        &self,
+        network_id: [u8; 16],
+        target: PeerId,
+    ) -> Result<RelayRouteInfo, ErrorCode> {
+        let path = format!("/v1/rooms/{}/relay-routes", hex::encode(network_id));
+        let target_hex = hex::encode(target.0);
+        let payload = serde_json::to_vec(&RequestRelayRouteReq {
+            target_peer_id: &target_hex,
+        })
+        .map_err(|_| ErrorCode::InvalidFrame)?;
+        let resp = http_request(
+            &self.endpoint,
+            Some(self.authority_peer_id),
+            "POST",
+            &path,
+            Some((&self.self_peer_hex, &self.auth_token_hex)),
+            Some(&payload),
+        )
+        .await?;
+        if resp.status != 200 {
+            return Err(map_http_error(&resp));
+        }
+        let dto: RelayRouteLeaseResp =
+            serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+        parse_relay_route_dto(dto)
+    }
+
+    pub async fn list_relay_routes(
+        &self,
+        network_id: [u8; 16],
+    ) -> Result<Vec<RelayRouteInfo>, ErrorCode> {
+        let path = format!("/v1/rooms/{}/relay-routes", hex::encode(network_id));
+        let resp = http_request(
+            &self.endpoint,
+            Some(self.authority_peer_id),
+            "GET",
+            &path,
+            Some((&self.self_peer_hex, &self.auth_token_hex)),
+            None,
+        )
+        .await?;
+        if resp.status != 200 {
+            return Err(map_http_error(&resp));
+        }
+        let list: Vec<RelayRouteLeaseResp> =
+            serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+        Ok(list
+            .into_iter()
+            .filter_map(|d| parse_relay_route_dto(d).ok())
             .collect())
     }
 
@@ -1211,6 +1934,7 @@ impl ControlBridge {
         let path = format!("/v1/rooms/{}/snapshots/latest.pb", target.network_id_hex);
         let resp = http_request(
             &self.endpoint,
+            Some(self.authority_peer_id),
             "GET",
             &path,
             Some((&self.self_peer_hex, &self.auth_token_hex)),
@@ -1305,6 +2029,20 @@ impl ControlBridge {
             peers,
         })
     }
+}
+
+fn parse_relay_route_dto(dto: RelayRouteLeaseResp) -> Result<RelayRouteInfo, ErrorCode> {
+    Ok(RelayRouteInfo {
+        route_id: dto.route_id,
+        relay_id: dto.relay_id,
+        relay_udp_endpoint: dto.relay_udp_endpoint,
+        peer_id: PeerId(parse_hex_fixed::<32>(&dto.peer_id)?),
+        tx_handle: dto.tx_handle,
+        tx_key: parse_hex_fixed::<32>(&dto.tx_key_hex)?,
+        rx_handle: dto.rx_handle,
+        rx_key: parse_hex_fixed::<32>(&dto.rx_key_hex)?,
+        expires_at_unix_secs: dto.expires_at_unix_secs,
+    })
 }
 
 fn format_member_ip(raw: &[u8]) -> Option<String> {

@@ -45,15 +45,151 @@ impl DeviceKey {
     pub fn tls_identity(
         &self,
     ) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), ErrorCode> {
+        self.tls_identity_for_sans(&["peer.ara".to_owned()])
+    }
+
+    /// Generate a self-signed TLS certificate carrying `sans` while keeping this key's `PeerId`.
+    pub fn tls_identity_for_sans(
+        &self,
+        sans: &[String],
+    ) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), ErrorCode> {
+        let mut names: Vec<String> = Vec::with_capacity(sans.len().max(1));
+        for s in sans {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !names.iter().any(|existing| existing == trimmed) {
+                names.push(trimmed.to_owned());
+            }
+        }
+        if names.is_empty() {
+            names.push("peer.ara".to_owned());
+        }
         let der = self.0.to_pkcs8_der().map_err(|_| ErrorCode::Crypto)?;
         let key = PrivatePkcs8KeyDer::from(der.as_bytes().to_vec());
         let pair = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&key, &rcgen::PKCS_ED25519)
             .map_err(|_| ErrorCode::Crypto)?;
-        let cert = rcgen::CertificateParams::new(vec!["peer.ara".to_owned()])
+        let cert = rcgen::CertificateParams::new(names)
             .and_then(|params| params.self_signed(&pair))
             .map_err(|_| ErrorCode::Crypto)?;
         Ok((cert.der().clone(), key.into()))
     }
+}
+
+/// Read bounded PEM certificate chain and private key files without extra crates.
+pub fn load_pem_cert_and_key(
+    cert_path: &std::path::Path,
+    key_path: &std::path::Path,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), ErrorCode> {
+    use std::io::Read;
+    const MAX_PEM_BYTES: u64 = 64 * 1024;
+    let read_bounded = |p: &std::path::Path| -> Result<String, ErrorCode> {
+        let mut buf = String::new();
+        std::fs::File::open(p)
+            .and_then(|f| f.take(MAX_PEM_BYTES + 1).read_to_string(&mut buf))
+            .map_err(|_| ErrorCode::NotFound)?;
+        if buf.len() as u64 > MAX_PEM_BYTES {
+            return Err(ErrorCode::InvalidLength);
+        }
+        Ok(buf)
+    };
+    let cert_pem = read_bounded(cert_path)?;
+    let key_pem = read_bounded(key_path)?;
+    let certs: Vec<CertificateDer<'static>> = parse_pem_blocks(&cert_pem, &["CERTIFICATE"])?
+        .into_iter()
+        .map(|(_, der)| CertificateDer::from(der))
+        .collect();
+    if certs.is_empty() {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    let keys = parse_pem_blocks(
+        &key_pem,
+        &["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"],
+    )?;
+    if keys.len() != 1 {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    let (label, der) = keys.into_iter().next().expect("checked len == 1");
+    let key = match label.as_str() {
+        "PRIVATE KEY" => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)),
+        "RSA PRIVATE KEY" => PrivateKeyDer::Pkcs1(der.into()),
+        "EC PRIVATE KEY" => PrivateKeyDer::Sec1(der.into()),
+        _ => return Err(ErrorCode::InvalidFrame),
+    };
+    Ok((certs, key))
+}
+
+fn parse_pem_blocks(pem: &str, allowed: &[&str]) -> Result<Vec<(String, Vec<u8>)>, ErrorCode> {
+    let mut blocks = Vec::new();
+    let mut current_label: Option<String> = None;
+    let mut b64 = String::new();
+    for raw_line in pem.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line
+            .strip_prefix("-----BEGIN ")
+            .and_then(|s| s.strip_suffix("-----"))
+        {
+            if current_label.is_some() {
+                return Err(ErrorCode::InvalidFrame);
+            }
+            if allowed.contains(&rest) {
+                current_label = Some(rest.to_owned());
+                b64.clear();
+            }
+        } else if let Some(rest) = line
+            .strip_prefix("-----END ")
+            .and_then(|s| s.strip_suffix("-----"))
+        {
+            if let Some(label) = current_label.take() {
+                if label != rest {
+                    return Err(ErrorCode::InvalidFrame);
+                }
+                blocks.push((label, decode_base64_std(&b64)?));
+                b64.clear();
+            }
+        } else if current_label.is_some() && !line.is_empty() {
+            b64.push_str(line);
+        }
+    }
+    if current_label.is_some() {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    Ok(blocks)
+}
+
+fn decode_base64_std(input: &str) -> Result<Vec<u8>, ErrorCode> {
+    let val = |b: u8| -> Result<u8, ErrorCode> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(ErrorCode::InvalidFrame),
+        }
+    };
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return Err(ErrorCode::InvalidLength);
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == bytes.len() / 4;
+        let a = u32::from(val(chunk[0])?);
+        let b = u32::from(val(chunk[1])?);
+        if chunk[2] == b'=' && chunk[3] == b'=' && is_last {
+            out.push(((a << 2) | (b >> 4)) as u8);
+        } else if chunk[3] == b'=' && is_last {
+            let c = u32::from(val(chunk[2])?);
+            out.push(((a << 2) | (b >> 4)) as u8);
+            out.push((((b & 0x0f) << 4) | (c >> 2)) as u8);
+        } else {
+            let c = u32::from(val(chunk[2])?);
+            let d = u32::from(val(chunk[3])?);
+            out.push(((a << 2) | (b >> 4)) as u8);
+            out.push((((b & 0x0f) << 4) | (c >> 2)) as u8);
+            out.push((((c & 0x03) << 6) | d) as u8);
+        }
+    }
+    Ok(out)
 }
 
 pub fn fill_secure_random(dest: &mut [u8]) -> Result<(), ErrorCode> {

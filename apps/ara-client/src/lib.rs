@@ -15,6 +15,12 @@ pub mod daemon;
 #[cfg(any(target_os = "linux", windows))]
 pub mod daemon_transfer;
 
+#[cfg(any(target_os = "linux", windows))]
+pub mod peer_tun;
+
+#[cfg(any(target_os = "linux", windows))]
+pub mod relay_socket;
+
 use ara_core::PeerSessionHandle;
 use ara_platform::TunDevice;
 use ara_proto::{ErrorCode, IpPacket, PacketBuffer};

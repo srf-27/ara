@@ -2,16 +2,22 @@ mod prearranged;
 
 use std::{
     env,
-    io::{self, Write},
+    io::{self, Read, Write},
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
 };
 
 use ara_control::{
     ControlConfig, ControlState, MemStore, PgStore, Store, build_router,
-    model::{BootstrapDirectoryConfig, parse_hex_fixed, parse_peer_id, random_bytes},
+    model::{
+        BootstrapDirectoryConfig, CreatePasskeyRequest, parse_hex_fixed, parse_peer_id,
+        random_bytes,
+    },
+    relay_broker::{RelayBroker, RelayControlConfig},
 };
-use ara_identity::{DeviceKey, SnapshotVerifier};
+use ara_identity::{DeviceKey, SnapshotVerifier, load_pem_cert_and_key};
 use ara_proto::{
     ErrorCode,
     version::{Component, SemVer},
@@ -22,7 +28,11 @@ use ara_update::{
 };
 use clap::{Parser, Subcommand};
 use metrics_exporter_prometheus::PrometheusBuilder;
-use tokio::net::TcpListener;
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::{Semaphore, mpsc},
+};
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -55,6 +65,50 @@ struct Cli {
     /// Serve externally prearranged TLS peers using a bounded public profile on stdin.
     #[arg(long, conflicts_with_all = ["migrate_only", "bootstrap_json"])]
     prearranged_profile: bool,
+
+    /// Terminate HTTPS TLS 1.3 using a self-signed cert derived from the authority key.
+    #[arg(long, conflicts_with_all = ["prearranged_profile", "tls_cert", "tls_key"])]
+    tls_self_signed: bool,
+
+    /// PEM certificate chain path for HTTPS TLS 1.3 termination.
+    #[arg(long, requires = "tls_key", conflicts_with = "prearranged_profile")]
+    tls_cert: Option<PathBuf>,
+
+    /// PEM private key path for HTTPS TLS 1.3 termination.
+    #[arg(long, requires = "tls_cert", conflicts_with = "prearranged_profile")]
+    tls_key: Option<PathBuf>,
+
+    /// Additional DNS/IP SAN entries when using `--tls-self-signed`.
+    #[arg(long = "tls-san")]
+    tls_sans: Vec<String>,
+
+    /// Public HTTPS base URL embedded in minted `.arakey` passkeys.
+    #[arg(long)]
+    public_url: Option<String>,
+
+    /// Allow open device registration in TLS mode without an enrollment passkey.
+    #[arg(long)]
+    open_enrollment: bool,
+
+    /// Write a bootstrap enrollment `.arakey` document at startup (never logged).
+    #[arg(long)]
+    bootstrap_passkey_file: Option<PathBuf>,
+
+    /// Optional dynamic `ara-relayd` logical ID.
+    #[arg(long)]
+    relay_id: Option<String>,
+
+    /// Optional dynamic `ara-relayd` public UDP endpoint (`host:port` / `ip:port`).
+    #[arg(long)]
+    relay_udp_endpoint: Option<SocketAddr>,
+
+    /// Optional dynamic `ara-relayd` loopback TCP control endpoint.
+    #[arg(long)]
+    relay_control_addr: Option<SocketAddr>,
+
+    /// Path to the 64-hex `ara-relayd` admin key file (never passed on argv).
+    #[arg(long)]
+    relay_admin_key_file: Option<PathBuf>,
 
     /// Automatically download, verify, install, and restart on compatible GitHub Release updates.
     #[arg(long)]
@@ -244,6 +298,178 @@ fn opt_or_env(flag: Option<String>, key: &str) -> Option<String> {
     flag.or_else(|| env::var(key).ok().filter(|v| !v.trim().is_empty()))
 }
 
+fn read_hex_key_file(path: &Path) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+    const MAX_BYTES: u64 = 256;
+    let file = std::fs::File::open(path)?;
+    let mut raw = String::new();
+    file.take(MAX_BYTES + 1).read_to_string(&mut raw)?;
+    if raw.len() as u64 > MAX_BYTES {
+        return Err("relay admin key file exceeds 256 bytes".into());
+    }
+    let key = parse_hex_fixed::<32>(
+        &raw,
+        ara_control::ControlError::bad_request(
+            ErrorCode::InvalidLength,
+            "relay admin key file must contain 64 hex characters",
+        ),
+    )?;
+    Ok(key)
+}
+
+fn write_secret_file(path: &Path, content: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(path)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TlsPeerAddr(SocketAddr);
+
+struct TlsAxumListener {
+    local_addr: SocketAddr,
+    rx: mpsc::Receiver<(TlsStream<TcpStream>, TlsPeerAddr)>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TlsAxumListener {
+    fn new(listener: TcpListener, acceptor: TlsAcceptor) -> io::Result<Self> {
+        let local_addr = listener.local_addr()?;
+        let (tx, rx) = mpsc::channel(64);
+        let permits = Arc::new(Semaphore::new(64));
+        let task = tokio::spawn(async move {
+            loop {
+                let (tcp, peer) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "TLS accept error; backing off");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                    drop(tcp);
+                    continue;
+                };
+                let acceptor = acceptor.clone();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Ok(Ok(tls)) =
+                        tokio::time::timeout(Duration::from_secs(5), acceptor.accept(tcp)).await
+                    {
+                        let _ = tx.send((tls, TlsPeerAddr(peer))).await;
+                    }
+                });
+            }
+        });
+        Ok(Self {
+            local_addr,
+            rx,
+            task,
+        })
+    }
+}
+
+impl Drop for TlsAxumListener {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl axum::serve::Listener for TlsAxumListener {
+    type Io = TlsStream<TcpStream>;
+    type Addr = TlsPeerAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.rx.recv().await {
+            Some(pair) => pair,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        Ok(TlsPeerAddr(self.local_addr))
+    }
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsAxumListener>>
+    for TlsPeerAddr
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, TlsAxumListener>) -> Self {
+        *stream.remote_addr()
+    }
+}
+
+fn build_tls_acceptor(
+    authority_key: &DeviceKey,
+    self_signed: bool,
+    cert_path: Option<&Path>,
+    key_path: Option<&Path>,
+    extra_sans: &[String],
+    bind: SocketAddr,
+) -> Result<TlsAcceptor, Box<dyn std::error::Error>> {
+    #[expect(deprecated, reason = "workspace pins rustls to ring")]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (certs, key) = if self_signed {
+        let mut sans = vec![
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+            "::1".to_owned(),
+        ];
+        if !bind.ip().is_unspecified() {
+            let ip_s = bind.ip().to_string();
+            if !sans.contains(&ip_s) {
+                sans.push(ip_s);
+            }
+        }
+        for s in extra_sans {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !sans.iter().any(|x| x == trimmed) {
+                sans.push(trimmed.to_owned());
+            }
+        }
+        let (cert_der, key_der) = authority_key.tls_identity_for_sans(&sans)?;
+        (vec![cert_der], key_der)
+    } else {
+        load_pem_cert_and_key(
+            cert_path.ok_or("missing --tls-cert")?,
+            key_path.ok_or("missing --tls-key")?,
+        )?
+    };
+    #[expect(deprecated, reason = "workspace pins rustls to ring")]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(TlsAcceptor::from(Arc::new(tls_cfg)))
+}
+
 fn isolated_development(mode: Option<&str>, bind: SocketAddr) -> Result<bool, &'static str> {
     match mode {
         Some("isolated-development") => Ok(true),
@@ -316,8 +542,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let region =
         opt_or_env(cli.region, "ARA_CONTROL_REGION").unwrap_or_else(|| "region-a".to_owned());
     let database_url = opt_or_env(None, "DATABASE_URL");
+    let tls_enabled = cli.tls_self_signed || cli.tls_cert.is_some();
     let isolated = !cli.migrate_only
+        && !tls_enabled
         && isolated_development(opt_or_env(None, "ARA_CONTROL_MODE").as_deref(), bind)?;
+    if tls_enabled
+        && opt_or_env(None, "ARA_CONTROL_MODE").as_deref() == Some("isolated-development")
+    {
+        return Err("cannot combine TLS mode with ARA_CONTROL_MODE=isolated-development".into());
+    }
     if isolated {
         tracing::warn!(
             "isolated-development: test-only plaintext API; do not expose or use production credentials"
@@ -412,9 +645,76 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let prom_handle = PrometheusBuilder::new().install_recorder().ok();
+    let tls_acceptor = if tls_enabled {
+        Some(build_tls_acceptor(
+            &authority_key,
+            cli.tls_self_signed,
+            cli.tls_cert.as_deref(),
+            cli.tls_key.as_deref(),
+            &cli.tls_sans,
+            bind,
+        )?)
+    } else {
+        None
+    };
+    let relay_broker = match (
+        cli.relay_udp_endpoint,
+        cli.relay_control_addr,
+        cli.relay_admin_key_file.as_deref(),
+    ) {
+        (Some(udp_ep), Some(ctrl_addr), Some(key_file)) => {
+            let admin_key = read_hex_key_file(key_file)?;
+            let relay_id = cli.relay_id.clone().unwrap_or_else(|| "relay-1".to_owned());
+            Some(Arc::new(RelayBroker::new(RelayControlConfig {
+                relay_id,
+                relay_udp_endpoint: udp_ep,
+                control_addr: ctrl_addr,
+                admin_key,
+            })?))
+        }
+        (None, None, None) => None,
+        _ => {
+            return Err(
+                "relay broker requires --relay-udp-endpoint, --relay-control-addr, and --relay-admin-key-file"
+                    .into(),
+            );
+        }
+    };
+    let listener = TcpListener::bind(bind).await?;
+    let bound_addr = listener.local_addr()?;
+    let public_url = match cli.public_url.as_deref().map(str::trim) {
+        Some(u) if !u.is_empty() => {
+            if !ara_proto::passkey::valid_control_url(u) {
+                return Err("--public-url must be https:// or loopback http://".into());
+            }
+            Some(u.trim_end_matches('/').to_owned())
+        }
+        _ if tls_enabled => {
+            let host = if let Some(first_san) = cli.tls_sans.first().map(|s| s.trim())
+                && !first_san.is_empty()
+            {
+                first_san.to_owned()
+            } else if bound_addr.ip().is_unspecified() {
+                "127.0.0.1".to_owned()
+            } else {
+                bound_addr.ip().to_string()
+            };
+            let formatted = if host.contains(':') && !host.starts_with('[') {
+                format!("https://[{host}]:{}", bound_addr.port())
+            } else {
+                format!("https://{host}:{}", bound_addr.port())
+            };
+            Some(formatted)
+        }
+        _ => Some(format!("http://{bound_addr}")),
+    };
     let mut cfg = ControlConfig::new(region.clone(), authority_key, hmac_secret);
     cfg.prometheus = prom_handle;
     cfg.isolated_development = isolated;
+    cfg.public_https = tls_enabled;
+    cfg.require_passkey = tls_enabled && !cli.open_enrollment;
+    cfg.public_url = public_url.clone();
+    cfg.relay_broker = relay_broker;
     let state = ControlState::new(store, cfg);
 
     if let Some(profile) = profile {
@@ -428,9 +728,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .seed_directory(&bootstrap, state.authority_peer_id(), state.now())
             .await?;
     }
+    if let Some(passkey_path) = &cli.bootstrap_passkey_file {
+        let url = public_url.as_deref().unwrap_or("http://127.0.0.1:8080");
+        let created = state
+            .store()
+            .create_passkey(
+                None,
+                None,
+                CreatePasskeyRequest {
+                    label: "bootstrap".to_owned(),
+                    ttl_secs: None,
+                    max_uses: None,
+                },
+                url,
+                state.authority_peer_id(),
+                &hmac_secret,
+                state.now(),
+            )
+            .await?;
+        write_secret_file(passkey_path, &created.arakey_document)?;
+        info!(
+            key_id = %created.key_id,
+            path = %passkey_path.display(),
+            "bootstrap enrollment passkey written"
+        );
+    }
 
     let app = build_router(state.clone());
-    let listener = TcpListener::bind(bind).await?;
     if let Ok(exe) = std::env::current_exe() {
         cleanup_stale_backup(&exe);
     }
@@ -484,7 +808,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     info!(
-        bind = %bind,
+        bind = %bound_addr,
+        tls = tls_enabled,
+        require_passkey = tls_enabled && !cli.open_enrollment,
         region = %region,
         authority_peer_id = %hex::encode(state.authority_peer_id().0),
         version = env!("CARGO_PKG_VERSION"),
@@ -508,12 +834,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = shutdown_notify.notified() => {}
         }
     };
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_wait)
-    .await?;
+    if let Some(acceptor) = tls_acceptor {
+        let tls_listener = TlsAxumListener::new(listener, acceptor)?;
+        let app = app.layer(axum::middleware::from_fn(
+            |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
+                if let Some(axum::extract::ConnectInfo(TlsPeerAddr(addr))) = req
+                    .extensions()
+                    .get::<axum::extract::ConnectInfo<TlsPeerAddr>>()
+                    .copied()
+                {
+                    req.extensions_mut()
+                        .insert(axum::extract::ConnectInfo(addr));
+                }
+                next.run(req).await
+            },
+        ));
+        axum::serve(
+            tls_listener,
+            app.into_make_service_with_connect_info::<TlsPeerAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_wait)
+        .await?;
+    } else {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_wait)
+        .await?;
+    }
     if let Some(task) = update_task {
         task.abort();
     }

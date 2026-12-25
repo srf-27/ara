@@ -354,11 +354,7 @@ fn open_private_new(path: &Path) -> io::Result<File> {
     opts.open(path)
 }
 
-pub(crate) fn atomic_write_verified(
-    dir: &Path,
-    file_name: &str,
-    data: &[u8],
-) -> Result<(), ErrorCode> {
+pub fn atomic_write_verified(dir: &Path, file_name: &str, data: &[u8]) -> Result<(), ErrorCode> {
     ensure_private_dir(dir)?;
     let mut nonce = [0u8; 8];
     fill_secure_random(&mut nonce)?;
@@ -2054,7 +2050,13 @@ impl<B: C7Backend> C7Service<B> {
                             }
                         }
                     }
-                    CommandV2::SetPeerFileGrant(_) => BodyV2::Error(ErrorCode::NotFound as i32),
+                    CommandV2::SetPeerFileGrant(_)
+                    | CommandV2::RedeemPasskey(_)
+                    | CommandV2::CreateRoomPasskey(_)
+                    | CommandV2::ListRoomPasskeys(())
+                    | CommandV2::RevokeRoomPasskey(_)
+                    | CommandV2::PingPeer(_)
+                    | CommandV2::GetNetStatus(()) => BodyV2::Error(ErrorCode::NotFound as i32),
                     CommandV2::SetPolicyCas(_) => unreachable!(),
                 };
                 conn.record_v2_ctrl(request_id, digest, body.clone());

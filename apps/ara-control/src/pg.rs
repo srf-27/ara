@@ -1,7 +1,11 @@
 use std::{collections::HashSet, path::Path, str::FromStr, sync::Arc};
 
 use ara_identity::DeviceKey;
-use ara_proto::{ErrorCode, Message, PeerId, control::SignedSnapshot};
+use ara_proto::{
+    ErrorCode, Message, PeerId,
+    control::SignedSnapshot,
+    passkey::{PASSKEY_KEY_ID_LEN, PASSKEY_SECRET_LEN, PasskeyKind},
+};
 use axum::http::StatusCode;
 use bytes::Bytes;
 use ipnet::IpNet;
@@ -14,18 +18,22 @@ use crate::{
     },
     model::{
         AclRuleDto, BootstrapDirectoryConfig, CandidateEndpoint, CandidateLeaseDto, ControlError,
-        CreateRoomRequest, CreateRoomResponse, DEFAULT_OFFLINE_GRACE_SECS,
-        DEFAULT_ROOM_CODE_TTL_SECS, DEFAULT_SNAPSHOT_TTL_SECS, DeleteAclRuleRequest,
-        DirectoryResponse, FileGrantEntryDto, FileGrantRequest, IngressEndpoint, JoinRoomResponse,
-        MAX_ROOM_CODE_ATTEMPTS, PublishSnapshotRequest, PublishedSnapshot, RedactedRoomCode,
+        CreatePasskeyRequest, CreatePasskeyResponse, CreateRoomRequest, CreateRoomResponse,
+        DEFAULT_OFFLINE_GRACE_SECS, DEFAULT_ROOM_CODE_TTL_SECS, DEFAULT_SNAPSHOT_TTL_SECS,
+        DeleteAclRuleRequest, DirectoryResponse, FileGrantEntryDto, FileGrantRequest,
+        IngressEndpoint, JoinRoomResponse, MAX_ROOM_CODE_ATTEMPTS, PasskeySummaryDto,
+        PublishSnapshotRequest, PublishedSnapshot, RedactedRoomCode, RedeemPasskeyResponse,
         RegisterDeviceResponse, RelayDirectoryEntry, RelayHeartbeatRequest,
         RelayInterconnectPolicy, RoomSummaryDto, RotateRoomCodeResponse, SnapshotEnvelopeDto,
         SnapshotMemberInput, UpsertCandidatesRequest, allocate_virtual_ip, compute_device_token,
-        compute_room_code_mac, default_room_subnet, format_virtual_ip, i64_from_u64,
-        mint_and_verify_snapshot, parse_network_id, parse_peer_id, random_bytes,
+        compute_passkey_mac, compute_room_code_mac, default_room_subnet, format_virtual_ip,
+        i64_from_u64, mint_and_verify_snapshot, parse_network_id, parse_peer_id, random_bytes,
         validate_peer_public_key, validate_snapshot_windows, validate_subnet, verify_device_token,
     },
-    store::{validate_candidates_req, validate_display_name, validate_room_name},
+    store::{
+        MAX_PASSKEYS_PER_SCOPE, build_created_passkey_response, validate_candidates_req,
+        validate_display_name, validate_passkey_create_req, validate_room_name,
+    },
 };
 
 #[derive(Clone)]
@@ -276,6 +284,33 @@ impl PgStore {
         now: u64,
         idem_key: Option<&IdempotencyKey>,
     ) -> Result<IdempotentOutcome<RegisterDeviceResponse>, ControlError> {
+        self.register_device_with_passkey(
+            peer_id,
+            display_name,
+            presented_token,
+            false,
+            None,
+            authority_id,
+            hmac_secret,
+            now,
+            idem_key,
+        )
+        .await
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub async fn register_device_with_passkey(
+        &self,
+        peer_id: PeerId,
+        display_name: &str,
+        presented_token: Option<&[u8]>,
+        require_enrollment_passkey: bool,
+        enrollment_secret: Option<&[u8]>,
+        authority_id: PeerId,
+        hmac_secret: &[u8; 32],
+        now: u64,
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<RegisterDeviceResponse>, ControlError> {
         validate_peer_public_key(peer_id, authority_id)?;
         let display_name = validate_display_name(display_name)?.to_owned();
         let now_i64 = i64_from_u64(now)?;
@@ -363,6 +398,44 @@ impl PgStore {
                 StatusCode::CONFLICT,
                 "idempotency key already bound to missing device",
             ));
+        }
+        if require_enrollment_passkey {
+            let secret = enrollment_secret.ok_or_else(|| {
+                ControlError::unauthenticated("enrollment passkey required to register new device")
+            })?;
+            let mac = compute_passkey_mac(hmac_secret, secret);
+            let pk_row = sqlx::query(
+                "SELECT key_id, kind, expires_at_unix_secs, max_uses, use_count, revoked_at_unix_secs
+                 FROM passkeys WHERE secret_mac = $1 FOR UPDATE",
+            )
+            .bind(&mac[..])
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| ControlError::unauthenticated("invalid enrollment passkey"))?;
+            let kind: String = pk_row.try_get("kind").map_err(db_err)?;
+            if kind != "enrollment" {
+                return Err(ControlError::forbidden("enrollment passkey required"));
+            }
+            let revoked: Option<i64> = pk_row.try_get("revoked_at_unix_secs").map_err(db_err)?;
+            if revoked.is_some() {
+                return Err(ControlError::forbidden("passkey has been revoked"));
+            }
+            let exp: Option<i64> = pk_row.try_get("expires_at_unix_secs").map_err(db_err)?;
+            if exp.is_some_and(|e| e <= now_i64) {
+                return Err(ControlError::expired("passkey has expired"));
+            }
+            let max_uses: Option<i32> = pk_row.try_get("max_uses").map_err(db_err)?;
+            let use_count: i32 = pk_row.try_get("use_count").map_err(db_err)?;
+            if max_uses.is_some_and(|m| use_count >= m) {
+                return Err(ControlError::forbidden("passkey usage limit reached"));
+            }
+            let key_id: Vec<u8> = pk_row.try_get("key_id").map_err(db_err)?;
+            sqlx::query("UPDATE passkeys SET use_count = use_count + 1 WHERE key_id = $1")
+                .bind(&key_id[..])
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
         }
         let nonce = random_bytes::<16>()?;
         sqlx::query(
@@ -2045,6 +2118,437 @@ impl PgStore {
             lease_expires_at_unix_secs: u64_from_i64(
                 row.try_get("lease_expires_at_unix_secs").map_err(db_err)?,
             )?,
+        })
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub async fn create_passkey(
+        &self,
+        caller: Option<PeerId>,
+        network_id: Option<[u8; 16]>,
+        req: CreatePasskeyRequest,
+        control_url: &str,
+        authority_peer_id: PeerId,
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<CreatePasskeyResponse, ControlError> {
+        let (label, expires_at, max_uses) = validate_passkey_create_req(&req, now)?;
+        let kind = if network_id.is_some() {
+            PasskeyKind::Room
+        } else {
+            PasskeyKind::Enrollment
+        };
+        let key_id = random_bytes::<PASSKEY_KEY_ID_LEN>()?;
+        let secret = random_bytes::<PASSKEY_SECRET_LEN>()?;
+        let secret_mac = compute_passkey_mac(hmac_secret, &secret);
+        let resp = build_created_passkey_response(
+            kind,
+            network_id,
+            key_id,
+            secret,
+            label.clone(),
+            expires_at,
+            max_uses,
+            now,
+            control_url,
+            authority_peer_id,
+        )?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        if let Some(nid) = network_id {
+            let caller =
+                caller.ok_or_else(|| ControlError::forbidden("room owner privilege required"))?;
+            let meta = lock_room_and_check_member_tx(&mut tx, nid, caller).await?;
+            if meta.owner_peer_id != caller {
+                return Err(ControlError::forbidden("room owner privilege required"));
+            }
+        }
+        let count: i64 = if let Some(nid) = network_id {
+            sqlx::query_scalar("SELECT COUNT(*) FROM passkeys WHERE network_id = $1")
+                .bind(&nid[..])
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?
+        } else {
+            sqlx::query_scalar("SELECT COUNT(*) FROM passkeys WHERE network_id IS NULL")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?
+        };
+        if count as usize >= MAX_PASSKEYS_PER_SCOPE {
+            return Err(ControlError::busy(
+                StatusCode::TOO_MANY_REQUESTS,
+                "passkey limit reached",
+            ));
+        }
+        sqlx::query(
+            "INSERT INTO passkeys
+             (key_id, kind, network_id, created_by_peer_id, label, secret_mac, expires_at_unix_secs, max_uses, use_count, created_at_unix_secs)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9)",
+        )
+        .bind(&key_id[..])
+        .bind(if network_id.is_some() {
+            "room"
+        } else {
+            "enrollment"
+        })
+        .bind(network_id.as_ref().map(|n| &n[..]))
+        .bind(caller.as_ref().map(|p| &p.0[..]))
+        .bind(&label)
+        .bind(&secret_mac[..])
+        .bind(expires_at.map(i64_from_u64).transpose()?)
+        .bind(max_uses.map(|m| m as i32))
+        .bind(i64_from_u64(now)?)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(resp)
+    }
+
+    pub async fn list_passkeys(
+        &self,
+        caller: Option<PeerId>,
+        network_id: Option<[u8; 16]>,
+    ) -> Result<Vec<PasskeySummaryDto>, ControlError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::raw_sql("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        if let Some(nid) = network_id {
+            let caller =
+                caller.ok_or_else(|| ControlError::forbidden("room owner privilege required"))?;
+            let meta = check_room_member_ro_tx(&mut tx, nid, caller).await?;
+            if meta.owner_peer_id != caller {
+                return Err(ControlError::forbidden("room owner privilege required"));
+            }
+        }
+        let rows = if let Some(nid) = network_id {
+            sqlx::query(
+                "SELECT key_id, kind, network_id, label, expires_at_unix_secs, max_uses, use_count, created_at_unix_secs, revoked_at_unix_secs
+                 FROM passkeys WHERE network_id = $1
+                 ORDER BY created_at_unix_secs DESC, key_id ASC",
+            )
+            .bind(&nid[..])
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?
+        } else {
+            sqlx::query(
+                "SELECT key_id, kind, network_id, label, expires_at_unix_secs, max_uses, use_count, created_at_unix_secs, revoked_at_unix_secs
+                 FROM passkeys WHERE network_id IS NULL
+                 ORDER BY created_at_unix_secs DESC, key_id ASC",
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?
+        };
+        tx.commit().await.map_err(db_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let kid: Vec<u8> = r.try_get("key_id").map_err(db_err)?;
+            let nid: Option<Vec<u8>> = r.try_get("network_id").map_err(db_err)?;
+            let exp: Option<i64> = r.try_get("expires_at_unix_secs").map_err(db_err)?;
+            let max_u: Option<i32> = r.try_get("max_uses").map_err(db_err)?;
+            let use_c: i32 = r.try_get("use_count").map_err(db_err)?;
+            let rev: Option<i64> = r.try_get("revoked_at_unix_secs").map_err(db_err)?;
+            out.push(PasskeySummaryDto {
+                key_id: hex::encode(kid),
+                kind: r.try_get("kind").map_err(db_err)?,
+                network_id: nid.map(hex::encode),
+                label: r.try_get("label").map_err(db_err)?,
+                expires_at_unix_secs: exp.map(u64_from_i64).transpose()?,
+                max_uses: max_u.map(|m| m as u32),
+                use_count: use_c.max(0) as u32,
+                created_at_unix_secs: u64_from_i64(
+                    r.try_get("created_at_unix_secs").map_err(db_err)?,
+                )?,
+                revoked_at_unix_secs: rev.map(u64_from_i64).transpose()?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn revoke_passkey(
+        &self,
+        caller: Option<PeerId>,
+        network_id: Option<[u8; 16]>,
+        key_id: [u8; PASSKEY_KEY_ID_LEN],
+        now: u64,
+    ) -> Result<(), ControlError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        if let Some(nid) = network_id {
+            let caller =
+                caller.ok_or_else(|| ControlError::forbidden("room owner privilege required"))?;
+            let meta = lock_room_and_check_member_tx(&mut tx, nid, caller).await?;
+            if meta.owner_peer_id != caller {
+                return Err(ControlError::forbidden("room owner privilege required"));
+            }
+        }
+        let res = if let Some(nid) = network_id {
+            sqlx::query(
+                "UPDATE passkeys SET revoked_at_unix_secs = COALESCE(revoked_at_unix_secs, $3)
+                 WHERE key_id = $1 AND network_id = $2",
+            )
+            .bind(&key_id[..])
+            .bind(&nid[..])
+            .bind(i64_from_u64(now)?)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?
+        } else {
+            sqlx::query(
+                "UPDATE passkeys SET revoked_at_unix_secs = COALESCE(revoked_at_unix_secs, $2)
+                 WHERE key_id = $1 AND network_id IS NULL",
+            )
+            .bind(&key_id[..])
+            .bind(i64_from_u64(now)?)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?
+        };
+        if res.rows_affected() == 0 {
+            return Err(ControlError::not_found("passkey not found"));
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub async fn redeem_passkey(
+        &self,
+        peer_id: PeerId,
+        display_name: &str,
+        presented_token: Option<&[u8]>,
+        secret: &[u8; PASSKEY_SECRET_LEN],
+        authority_key: &DeviceKey,
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<RedeemPasskeyResponse, ControlError> {
+        validate_peer_public_key(peer_id, authority_key.peer_id())?;
+        let display_name = validate_display_name(display_name)?.to_owned();
+        let now_i64 = i64_from_u64(now)?;
+        let mac = compute_passkey_mac(hmac_secret, secret);
+
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        claim_role(&mut tx, peer_id, "device").await?;
+        let pk_row = sqlx::query(
+            "SELECT key_id, kind, network_id, expires_at_unix_secs, max_uses, use_count, revoked_at_unix_secs
+             FROM passkeys WHERE secret_mac = $1 FOR UPDATE",
+        )
+        .bind(&mac[..])
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| ControlError::unauthenticated("invalid passkey"))?;
+
+        let key_id: Vec<u8> = pk_row.try_get("key_id").map_err(db_err)?;
+        let kind: String = pk_row.try_get("kind").map_err(db_err)?;
+        let net_opt: Option<Vec<u8>> = pk_row.try_get("network_id").map_err(db_err)?;
+        let exp: Option<i64> = pk_row.try_get("expires_at_unix_secs").map_err(db_err)?;
+        let max_uses: Option<i32> = pk_row.try_get("max_uses").map_err(db_err)?;
+        let use_count: i32 = pk_row.try_get("use_count").map_err(db_err)?;
+        let revoked: Option<i64> = pk_row.try_get("revoked_at_unix_secs").map_err(db_err)?;
+        if revoked.is_some() {
+            return Err(ControlError::forbidden("passkey has been revoked"));
+        }
+        if exp.is_some_and(|e| e <= now_i64) {
+            return Err(ControlError::expired("passkey has expired"));
+        }
+        if max_uses.is_some_and(|m| use_count >= m) {
+            return Err(ControlError::forbidden("passkey usage limit reached"));
+        }
+
+        let existing_dev = sqlx::query(
+            "SELECT credential_nonce, registered_at_unix_secs, revoked_at_unix_secs
+             FROM devices WHERE peer_id = $1 FOR UPDATE",
+        )
+        .bind(&peer_id.0[..])
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let (nonce, reg_at) = if let Some(row) = existing_dev {
+            let dev_rev: Option<i64> = row.try_get("revoked_at_unix_secs").map_err(db_err)?;
+            if dev_rev.is_some() {
+                return Err(ControlError::forbidden("device identity is revoked"));
+            }
+            let nonce_vec: Vec<u8> = row.try_get("credential_nonce").map_err(db_err)?;
+            let nonce: [u8; 16] = nonce_vec
+                .try_into()
+                .map_err(|_| ControlError::internal("corrupt credential_nonce"))?;
+            let Some(tag) = presented_token else {
+                return Err(ControlError::forbidden(
+                    "peer_id already registered; valid bearer token required",
+                ));
+            };
+            verify_device_token(hmac_secret, peer_id, &nonce, tag)?;
+            sqlx::query("UPDATE devices SET display_name = $2 WHERE peer_id = $1")
+                .bind(&peer_id.0[..])
+                .bind(&display_name)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            (
+                nonce,
+                u64_from_i64(row.try_get("registered_at_unix_secs").map_err(db_err)?)?,
+            )
+        } else {
+            let nonce = random_bytes::<16>()?;
+            sqlx::query(
+                "INSERT INTO devices (peer_id, credential_nonce, display_name, registered_at_unix_secs)
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(&peer_id.0[..])
+            .bind(&nonce[..])
+            .bind(&display_name)
+            .bind(now_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            (nonce, now)
+        };
+
+        let room_resp = if kind == "room" {
+            let net_vec = net_opt.ok_or_else(|| ControlError::internal("corrupt room passkey"))?;
+            let network_id: [u8; 16] = net_vec
+                .try_into()
+                .map_err(|_| ControlError::internal("corrupt network_id"))?;
+            let room_row = sqlx::query(
+                "SELECT room_name, subnet_cidr::text AS subnet_cidr, next_host_offset,
+                        snapshot_version, snapshot_ttl_secs, offline_grace_secs
+                 FROM rooms WHERE network_id = $1 FOR UPDATE",
+            )
+            .bind(&network_id[..])
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| ControlError::not_found("room no longer exists"))?;
+            let room_name: String = room_row.try_get("room_name").map_err(db_err)?;
+            let subnet_str: String = room_row.try_get("subnet_cidr").map_err(db_err)?;
+            let subnet = IpNet::from_str(&subnet_str)
+                .map_err(|_| ControlError::internal("corrupt room subnet_cidr"))?;
+            let next_host_offset =
+                u64_from_i64(room_row.try_get("next_host_offset").map_err(db_err)?)?;
+            let prev_version = u64_from_i64(room_row.try_get("snapshot_version").map_err(db_err)?)?;
+            let ttl_secs = u64_from_i64(room_row.try_get("snapshot_ttl_secs").map_err(db_err)?)?;
+            let grace_secs = u64_from_i64(room_row.try_get("offline_grace_secs").map_err(db_err)?)?;
+
+            let existing_m = sqlx::query(
+                "SELECT virtual_ip, revoked_at_unix_secs FROM room_members WHERE network_id = $1 AND peer_id = $2",
+            )
+            .bind(&network_id[..])
+            .bind(&peer_id.0[..])
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if let Some(m) = existing_m {
+                let rev: Option<i64> = m.try_get("revoked_at_unix_secs").map_err(db_err)?;
+                if rev.is_some() {
+                    return Err(ControlError::forbidden("member has been revoked from room"));
+                }
+                let vip: Vec<u8> = m.try_get("virtual_ip").map_err(db_err)?;
+                let vip_str = format_virtual_ip(&vip)?.to_string();
+                let latest = load_snapshot_tx(&mut tx, network_id, prev_version).await?;
+                let current = refresh_if_stale_tx(
+                    &mut tx,
+                    latest,
+                    authority_key,
+                    (ttl_secs, grace_secs),
+                    now,
+                )
+                .await?;
+                Some(JoinRoomResponse {
+                    network_id: hex::encode(network_id),
+                    room_name,
+                    virtual_ip: vip_str,
+                    snapshot: SnapshotEnvelopeDto::from_published(
+                        &current,
+                        authority_key.peer_id(),
+                    ),
+                })
+            } else {
+                let occupied_rows =
+                    sqlx::query("SELECT virtual_ip FROM room_members WHERE network_id = $1")
+                        .bind(&network_id[..])
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                let mut occupied = HashSet::with_capacity(occupied_rows.len());
+                for r in occupied_rows {
+                    let ip: Vec<u8> = r.try_get("virtual_ip").map_err(db_err)?;
+                    occupied.insert(ip);
+                }
+                let (assigned_ip, updated_offset) =
+                    allocate_virtual_ip(subnet, next_host_offset, &occupied)?;
+                let assigned_ip_str = format_virtual_ip(&assigned_ip)?.to_string();
+                sqlx::query(
+                    "INSERT INTO room_members (network_id, peer_id, role, virtual_ip, allow_files, joined_at_unix_secs)
+                     VALUES ($1, $2, 'member', $3, FALSE, $4)",
+                )
+                .bind(&network_id[..])
+                .bind(&peer_id.0[..])
+                .bind(&assigned_ip)
+                .bind(now_i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                let members = load_active_members_tx(&mut tx, network_id).await?;
+                let next_ver = prev_version + 1;
+                let published = mint_and_verify_snapshot(
+                    authority_key,
+                    network_id,
+                    (prev_version, next_ver),
+                    now,
+                    (ttl_secs, grace_secs),
+                    members,
+                )?;
+                let updated = sqlx::query(
+                    "UPDATE rooms SET next_host_offset = $2, snapshot_version = $3
+                     WHERE network_id = $1 AND snapshot_version = $4",
+                )
+                .bind(&network_id[..])
+                .bind(i64_from_u64(updated_offset)?)
+                .bind(i64_from_u64(next_ver)?)
+                .bind(i64_from_u64(prev_version)?)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                if updated.rows_affected() != 1 {
+                    return Err(ControlError::rollback(
+                        "concurrent snapshot version conflict",
+                    ));
+                }
+                insert_snapshot_tx(&mut tx, &published).await?;
+                Some(JoinRoomResponse {
+                    network_id: hex::encode(network_id),
+                    room_name,
+                    virtual_ip: assigned_ip_str,
+                    snapshot: SnapshotEnvelopeDto::from_published(
+                        &published,
+                        authority_key.peer_id(),
+                    ),
+                })
+            }
+        } else {
+            None
+        };
+
+        sqlx::query("UPDATE passkeys SET use_count = use_count + 1 WHERE key_id = $1")
+            .bind(&key_id[..])
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+
+        let token = compute_device_token(hmac_secret, peer_id, &nonce);
+        Ok(RedeemPasskeyResponse {
+            kind,
+            peer_id: hex::encode(peer_id.0),
+            auth_token: Some(hex::encode(token)),
+            authority_peer_id: hex::encode(authority_key.peer_id().0),
+            registered_at_unix_secs: reg_at,
+            room: room_resp,
         })
     }
 }

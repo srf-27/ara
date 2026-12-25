@@ -69,6 +69,14 @@ pub fn room_code_pill_ui(ui: &mut Ui, backend: &mut AppBackend) {
                 }
             }
         }
+        if ui
+            .small_button("🔑 通行密钥")
+            .on_hover_text("生成/管理房间通行密钥")
+            .clicked()
+        {
+            backend.passkey_modal_open = true;
+            backend.refresh_room_passkeys();
+        }
         if ui.small_button("离开").on_hover_text("返回大厅").clicked() {
             backend.leave_room(now);
         }
@@ -434,15 +442,24 @@ pub fn peer_inspector_ui(ui: &mut Ui, backend: &mut AppBackend) {
     }
 
     ui.add_space(8.0);
-    ui.add_enabled_ui(!frozen && peer.path != PathKind::Offline, |ui| {
-        if ui.button("发送文件…").clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .set_title("选择要发送的文件")
-                .pick_file()
-        {
-            backend.send_file_path(peer_id, path, now);
-        }
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(!frozen && peer.path != PathKind::Offline, |ui| {
+            if ui.button("发送文件…").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_title("选择要发送的文件")
+                    .pick_file()
+            {
+                backend.send_file_path(peer_id, path, now);
+            }
+            if ui.button("Ping 测试").clicked() {
+                backend.ping_peer(peer_id, now);
+            }
+        });
     });
+    if let Some((rtt_ms, path_kind)) = backend.peer_ping_results.get(&peer_id).copied() {
+        ui.add_space(4.0);
+        ui.label(format!("最近 Ping：{rtt_ms} ms ({})", path_kind.label()));
+    }
 }
 
 pub fn transfers_list_ui(ui: &mut Ui, backend: &mut AppBackend) {

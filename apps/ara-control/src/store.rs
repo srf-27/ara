@@ -6,7 +6,12 @@ use std::{
 };
 
 use ara_identity::DeviceKey;
-use ara_proto::{ErrorCode, PeerId};
+use ara_proto::{
+    ErrorCode, PeerId,
+    passkey::{
+        MAX_PASSKEY_LABEL_LEN, PASSKEY_KEY_ID_LEN, PASSKEY_SECRET_LEN, PasskeyKind, PasskeyToken,
+    },
+};
 use ipnet::IpNet;
 
 use crate::{
@@ -17,20 +22,24 @@ use crate::{
     },
     model::{
         AclRuleDto, BootstrapDirectoryConfig, CandidateEndpoint, CandidateLeaseDto, ControlError,
-        CreateRoomRequest, CreateRoomResponse, DEFAULT_OFFLINE_GRACE_SECS,
-        DEFAULT_ROOM_CODE_TTL_SECS, DEFAULT_SNAPSHOT_TTL_SECS, DeleteAclRuleRequest,
-        DirectoryResponse, FileGrantEntryDto, FileGrantRequest, IngressEndpoint, JoinRoomResponse,
-        MAX_CANDIDATE_LEASE_SECS, MAX_CANDIDATES_PER_PEER, MAX_ROOM_CODE_ATTEMPTS,
-        MIN_CANDIDATE_LEASE_SECS, PublishSnapshotRequest, PublishedSnapshot, RedactedRoomCode,
+        CreatePasskeyRequest, CreatePasskeyResponse, CreateRoomRequest, CreateRoomResponse,
+        DEFAULT_OFFLINE_GRACE_SECS, DEFAULT_ROOM_CODE_TTL_SECS, DEFAULT_SNAPSHOT_TTL_SECS,
+        DeleteAclRuleRequest, DirectoryResponse, FileGrantEntryDto, FileGrantRequest,
+        IngressEndpoint, JoinRoomResponse, MAX_CANDIDATE_LEASE_SECS, MAX_CANDIDATES_PER_PEER,
+        MAX_ROOM_CODE_ATTEMPTS, MIN_CANDIDATE_LEASE_SECS, PasskeySummaryDto,
+        PublishSnapshotRequest, PublishedSnapshot, RedactedRoomCode, RedeemPasskeyResponse,
         RegisterDeviceResponse, RelayDirectoryEntry, RelayHeartbeatRequest,
         RelayInterconnectPolicy, RoomSummaryDto, RotateRoomCodeResponse, SnapshotEnvelopeDto,
         SnapshotMemberInput, UpsertCandidatesRequest, allocate_virtual_ip, compute_device_token,
-        compute_room_code_mac, default_room_subnet, format_virtual_ip, i64_from_u64,
-        mint_and_verify_snapshot, parse_network_id, parse_peer_id, random_bytes,
+        compute_passkey_mac, compute_room_code_mac, default_room_subnet, format_virtual_ip,
+        i64_from_u64, mint_and_verify_snapshot, parse_network_id, parse_peer_id, random_bytes,
         validate_peer_public_key, validate_snapshot_windows, validate_subnet, verify_device_token,
     },
     pg::PgStore,
 };
+
+pub const MAX_PASSKEY_TTL_SECS: u64 = 365 * 24 * 3600;
+pub const MAX_PASSKEYS_PER_SCOPE: usize = 256;
 
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
@@ -564,6 +573,246 @@ impl Store {
             Self::Postgres(pg) => pg.heartbeat_relay(relay_id, req, now).await,
         }
     }
+
+    #[expect(clippy::too_many_arguments)]
+    pub async fn register_device_with_passkey(
+        &self,
+        peer_id: PeerId,
+        display_name: &str,
+        presented_token: Option<&[u8]>,
+        require_enrollment_passkey: bool,
+        enrollment_secret: Option<&[u8]>,
+        authority_id: PeerId,
+        hmac_secret: &[u8; 32],
+        now: u64,
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<RegisterDeviceResponse>, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.register_device_with_passkey(
+                peer_id,
+                display_name,
+                presented_token,
+                require_enrollment_passkey,
+                enrollment_secret,
+                authority_id,
+                hmac_secret,
+                now,
+                idem_key,
+            ),
+            Self::Postgres(pg) => {
+                pg.register_device_with_passkey(
+                    peer_id,
+                    display_name,
+                    presented_token,
+                    require_enrollment_passkey,
+                    enrollment_secret,
+                    authority_id,
+                    hmac_secret,
+                    now,
+                    idem_key,
+                )
+                .await
+            }
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub async fn create_passkey(
+        &self,
+        caller: Option<PeerId>,
+        network_id: Option<[u8; 16]>,
+        req: CreatePasskeyRequest,
+        control_url: &str,
+        authority_peer_id: PeerId,
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<CreatePasskeyResponse, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.create_passkey(
+                caller,
+                network_id,
+                req,
+                control_url,
+                authority_peer_id,
+                hmac_secret,
+                now,
+            ),
+            Self::Postgres(pg) => {
+                pg.create_passkey(
+                    caller,
+                    network_id,
+                    req,
+                    control_url,
+                    authority_peer_id,
+                    hmac_secret,
+                    now,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn list_passkeys(
+        &self,
+        caller: Option<PeerId>,
+        network_id: Option<[u8; 16]>,
+    ) -> Result<Vec<PasskeySummaryDto>, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.list_passkeys(caller, network_id),
+            Self::Postgres(pg) => pg.list_passkeys(caller, network_id).await,
+        }
+    }
+
+    pub async fn revoke_passkey(
+        &self,
+        caller: Option<PeerId>,
+        network_id: Option<[u8; 16]>,
+        key_id: [u8; PASSKEY_KEY_ID_LEN],
+        now: u64,
+    ) -> Result<(), ControlError> {
+        match self {
+            Self::Memory(mem) => mem.revoke_passkey(caller, network_id, key_id, now),
+            Self::Postgres(pg) => pg.revoke_passkey(caller, network_id, key_id, now).await,
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub async fn redeem_passkey(
+        &self,
+        peer_id: PeerId,
+        display_name: &str,
+        presented_token: Option<&[u8]>,
+        secret: &[u8; PASSKEY_SECRET_LEN],
+        authority_key: &DeviceKey,
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<RedeemPasskeyResponse, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.redeem_passkey(
+                peer_id,
+                display_name,
+                presented_token,
+                secret,
+                authority_key,
+                hmac_secret,
+                now,
+            ),
+            Self::Postgres(pg) => {
+                pg.redeem_passkey(
+                    peer_id,
+                    display_name,
+                    presented_token,
+                    secret,
+                    authority_key,
+                    hmac_secret,
+                    now,
+                )
+                .await
+            }
+        }
+    }
+}
+
+pub(crate) fn validate_passkey_create_req(
+    req: &CreatePasskeyRequest,
+    now: u64,
+) -> Result<(String, Option<u64>, Option<u32>), ControlError> {
+    let label = req.label.trim().to_owned();
+    if label.chars().count() > MAX_PASSKEY_LABEL_LEN {
+        return Err(ControlError::bad_request(
+            ErrorCode::InvalidLength,
+            "passkey label exceeds 128 characters",
+        ));
+    }
+    let expires_at = match req.ttl_secs {
+        Some(0) => {
+            return Err(ControlError::bad_request(
+                ErrorCode::InvalidFrame,
+                "passkey ttl_secs must be positive",
+            ));
+        }
+        Some(ttl) if ttl > MAX_PASSKEY_TTL_SECS => {
+            return Err(ControlError::bad_request(
+                ErrorCode::InvalidFrame,
+                "passkey ttl_secs exceeds 365 days",
+            ));
+        }
+        Some(ttl) => {
+            let exp = now.checked_add(ttl).ok_or_else(|| {
+                ControlError::bad_request(ErrorCode::InvalidFrame, "timestamp overflow")
+            })?;
+            i64_from_u64(exp)?;
+            Some(exp)
+        }
+        None => None,
+    };
+    let max_uses = match req.max_uses {
+        Some(0) => {
+            return Err(ControlError::bad_request(
+                ErrorCode::InvalidFrame,
+                "passkey max_uses must be positive",
+            ));
+        }
+        Some(m) if i32::try_from(m).is_err() => {
+            return Err(ControlError::bad_request(
+                ErrorCode::InvalidFrame,
+                "passkey max_uses exceeds i32::MAX",
+            ));
+        }
+        other => other,
+    };
+    i64_from_u64(now)?;
+    Ok((label, expires_at, max_uses))
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn build_created_passkey_response(
+    kind: PasskeyKind,
+    network_id: Option<[u8; 16]>,
+    key_id: [u8; PASSKEY_KEY_ID_LEN],
+    secret: [u8; PASSKEY_SECRET_LEN],
+    label: String,
+    expires_at_unix_secs: Option<u64>,
+    max_uses: Option<u32>,
+    created_at_unix_secs: u64,
+    control_url: &str,
+    authority_peer_id: PeerId,
+) -> Result<CreatePasskeyResponse, ControlError> {
+    let tok = PasskeyToken {
+        version: ara_proto::passkey::PASSKEY_VERSION,
+        kind,
+        control_url: control_url.trim_end_matches('/').to_owned(),
+        authority_peer_id,
+        secret,
+        key_id,
+        label: label.clone(),
+        expires_at_unix_secs,
+        max_uses,
+    };
+    let passkey_token = tok
+        .encode_token()
+        .map_err(|_| ControlError::bad_request(ErrorCode::InvalidFrame, "invalid passkey url"))?;
+    let arakey_document = tok
+        .encode_file_document()
+        .map_err(|_| ControlError::bad_request(ErrorCode::InvalidFrame, "invalid passkey file"))?;
+    let kind_str = match kind {
+        PasskeyKind::Enrollment => "enrollment",
+        PasskeyKind::Room => "room",
+        PasskeyKind::Unspecified => {
+            return Err(ControlError::internal("invalid passkey kind"));
+        }
+    };
+    Ok(CreatePasskeyResponse {
+        key_id: hex::encode(key_id),
+        kind: kind_str.to_owned(),
+        network_id: network_id.map(hex::encode),
+        label,
+        passkey_token,
+        arakey_document,
+        expires_at_unix_secs,
+        max_uses,
+        created_at_unix_secs,
+    })
 }
 
 pub(crate) fn validate_display_name(name: &str) -> Result<&str, ControlError> {
@@ -628,6 +877,55 @@ struct MemInner {
     reserved_relay_ids: HashSet<PeerId>,
     interconnects: BTreeMap<(String, String), RelayInterconnectPolicy>,
     idempotency: HashMap<(PeerId, String), StoredIdempotency>,
+    passkeys: HashMap<[u8; PASSKEY_KEY_ID_LEN], PasskeyRow>,
+    passkey_mac_index: HashMap<[u8; 16], [u8; PASSKEY_KEY_ID_LEN]>,
+}
+
+#[derive(Clone)]
+struct PasskeyRow {
+    key_id: [u8; PASSKEY_KEY_ID_LEN],
+    kind: PasskeyKind,
+    network_id: Option<[u8; 16]>,
+    label: String,
+    expires_at_unix_secs: Option<u64>,
+    max_uses: Option<u32>,
+    use_count: u32,
+    created_at_unix_secs: u64,
+    revoked_at_unix_secs: Option<u64>,
+}
+
+impl PasskeyRow {
+    fn summary(&self) -> PasskeySummaryDto {
+        PasskeySummaryDto {
+            key_id: hex::encode(self.key_id),
+            kind: match self.kind {
+                PasskeyKind::Enrollment => "enrollment",
+                PasskeyKind::Room => "room",
+                PasskeyKind::Unspecified => "unspecified",
+            }
+            .to_owned(),
+            network_id: self.network_id.map(hex::encode),
+            label: self.label.clone(),
+            expires_at_unix_secs: self.expires_at_unix_secs,
+            max_uses: self.max_uses,
+            use_count: self.use_count,
+            created_at_unix_secs: self.created_at_unix_secs,
+            revoked_at_unix_secs: self.revoked_at_unix_secs,
+        }
+    }
+
+    fn check_usable(&self, now: u64) -> Result<(), ControlError> {
+        if self.revoked_at_unix_secs.is_some() {
+            return Err(ControlError::forbidden("passkey has been revoked"));
+        }
+        if self.expires_at_unix_secs.is_some_and(|exp| exp <= now) {
+            return Err(ControlError::expired("passkey has expired"));
+        }
+        if self.max_uses.is_some_and(|max| self.use_count >= max) {
+            return Err(ControlError::forbidden("passkey usage limit reached"));
+        }
+        Ok(())
+    }
 }
 
 fn check_mem_idem(
@@ -885,6 +1183,32 @@ impl MemStore {
         now: u64,
         idem_key: Option<&IdempotencyKey>,
     ) -> Result<IdempotentOutcome<RegisterDeviceResponse>, ControlError> {
+        self.register_device_with_passkey(
+            peer_id,
+            display_name,
+            presented_token,
+            false,
+            None,
+            authority_id,
+            hmac_secret,
+            now,
+            idem_key,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn register_device_with_passkey(
+        &self,
+        peer_id: PeerId,
+        display_name: &str,
+        presented_token: Option<&[u8]>,
+        require_enrollment_passkey: bool,
+        enrollment_secret: Option<&[u8]>,
+        authority_id: PeerId,
+        hmac_secret: &[u8; 32],
+        now: u64,
+        idem_key: Option<&IdempotencyKey>,
+    ) -> Result<IdempotentOutcome<RegisterDeviceResponse>, ControlError> {
         validate_peer_public_key(peer_id, authority_id)?;
         let display_name = validate_display_name(display_name)?.to_owned();
         i64_from_u64(now)?;
@@ -951,6 +1275,27 @@ impl MemStore {
                 "idempotency key already bound to missing device",
             ));
         }
+        let passkey_id = if require_enrollment_passkey {
+            let secret = enrollment_secret.ok_or_else(|| {
+                ControlError::unauthenticated("enrollment passkey required to register new device")
+            })?;
+            let mac = compute_passkey_mac(hmac_secret, secret);
+            let key_id = *guard
+                .passkey_mac_index
+                .get(&mac)
+                .ok_or_else(|| ControlError::unauthenticated("invalid enrollment passkey"))?;
+            let row = guard
+                .passkeys
+                .get(&key_id)
+                .ok_or_else(|| ControlError::unauthenticated("invalid enrollment passkey"))?;
+            if row.kind != PasskeyKind::Enrollment {
+                return Err(ControlError::forbidden("enrollment passkey required"));
+            }
+            row.check_usable(now)?;
+            Some(key_id)
+        } else {
+            None
+        };
         let nonce = random_bytes::<16>()?;
         let token = compute_device_token(hmac_secret, peer_id, &nonce);
         let resp = RegisterDeviceResponse {
@@ -964,6 +1309,11 @@ impl MemStore {
             stored_resp.auth_token.clear();
             let body = encode_json_bounded(&stored_resp)?;
             save_mem_idem(&mut guard.idempotency, peer_id, c, 201, body, now)?;
+        }
+        if let Some(kid) = passkey_id
+            && let Some(row) = guard.passkeys.get_mut(&kid)
+        {
+            row.use_count = row.use_count.saturating_add(1);
         }
         guard.devices.insert(
             peer_id,
@@ -2218,6 +2568,307 @@ impl MemStore {
         relay.entry.healthy = req.healthy;
         relay.entry.lease_expires_at_unix_secs = expires;
         Ok(relay.entry.clone())
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn create_passkey(
+        &self,
+        caller: Option<PeerId>,
+        network_id: Option<[u8; 16]>,
+        req: CreatePasskeyRequest,
+        control_url: &str,
+        authority_peer_id: PeerId,
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<CreatePasskeyResponse, ControlError> {
+        let (label, expires_at, max_uses) = validate_passkey_create_req(&req, now)?;
+        let kind = if network_id.is_some() {
+            PasskeyKind::Room
+        } else {
+            PasskeyKind::Enrollment
+        };
+        let key_id = random_bytes::<PASSKEY_KEY_ID_LEN>()?;
+        let secret = random_bytes::<PASSKEY_SECRET_LEN>()?;
+        let secret_mac = compute_passkey_mac(hmac_secret, &secret);
+        let resp = build_created_passkey_response(
+            kind,
+            network_id,
+            key_id,
+            secret,
+            label.clone(),
+            expires_at,
+            max_uses,
+            now,
+            control_url,
+            authority_peer_id,
+        )?;
+        let mut guard = self.lock();
+        if let Some(nid) = network_id {
+            let caller =
+                caller.ok_or_else(|| ControlError::forbidden("room owner privilege required"))?;
+            let room = guard
+                .rooms
+                .get(&nid)
+                .ok_or_else(|| ControlError::not_found("room not found"))?;
+            room.ensure_owner(&guard.devices, caller)?;
+        }
+        let scope_count = guard
+            .passkeys
+            .values()
+            .filter(|p| p.network_id == network_id)
+            .count();
+        if scope_count >= MAX_PASSKEYS_PER_SCOPE {
+            return Err(ControlError::busy(
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "passkey limit reached",
+            ));
+        }
+        guard.passkey_mac_index.insert(secret_mac, key_id);
+        guard.passkeys.insert(
+            key_id,
+            PasskeyRow {
+                key_id,
+                kind,
+                network_id,
+                label,
+                expires_at_unix_secs: expires_at,
+                max_uses,
+                use_count: 0,
+                created_at_unix_secs: now,
+                revoked_at_unix_secs: None,
+            },
+        );
+        Ok(resp)
+    }
+
+    pub fn list_passkeys(
+        &self,
+        caller: Option<PeerId>,
+        network_id: Option<[u8; 16]>,
+    ) -> Result<Vec<PasskeySummaryDto>, ControlError> {
+        let guard = self.lock();
+        if let Some(nid) = network_id {
+            let caller =
+                caller.ok_or_else(|| ControlError::forbidden("room owner privilege required"))?;
+            let room = guard
+                .rooms
+                .get(&nid)
+                .ok_or_else(|| ControlError::not_found("room not found"))?;
+            room.ensure_owner(&guard.devices, caller)?;
+        }
+        let mut list: Vec<PasskeySummaryDto> = guard
+            .passkeys
+            .values()
+            .filter(|p| p.network_id == network_id)
+            .map(PasskeyRow::summary)
+            .collect();
+        list.sort_by(|a, b| {
+            b.created_at_unix_secs
+                .cmp(&a.created_at_unix_secs)
+                .then_with(|| a.key_id.cmp(&b.key_id))
+        });
+        Ok(list)
+    }
+
+    pub fn revoke_passkey(
+        &self,
+        caller: Option<PeerId>,
+        network_id: Option<[u8; 16]>,
+        key_id: [u8; PASSKEY_KEY_ID_LEN],
+        now: u64,
+    ) -> Result<(), ControlError> {
+        let mut guard = self.lock();
+        if let Some(nid) = network_id {
+            let caller =
+                caller.ok_or_else(|| ControlError::forbidden("room owner privilege required"))?;
+            let room = guard
+                .rooms
+                .get(&nid)
+                .ok_or_else(|| ControlError::not_found("room not found"))?;
+            room.ensure_owner(&guard.devices, caller)?;
+        }
+        let row = guard
+            .passkeys
+            .get_mut(&key_id)
+            .ok_or_else(|| ControlError::not_found("passkey not found"))?;
+        if row.network_id != network_id {
+            return Err(ControlError::not_found("passkey not found"));
+        }
+        if row.revoked_at_unix_secs.is_none() {
+            row.revoked_at_unix_secs = Some(now);
+        }
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn redeem_passkey(
+        &self,
+        peer_id: PeerId,
+        display_name: &str,
+        presented_token: Option<&[u8]>,
+        secret: &[u8; PASSKEY_SECRET_LEN],
+        authority_key: &DeviceKey,
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<RedeemPasskeyResponse, ControlError> {
+        validate_peer_public_key(peer_id, authority_key.peer_id())?;
+        let display_name = validate_display_name(display_name)?.to_owned();
+        i64_from_u64(now)?;
+        let mac = compute_passkey_mac(hmac_secret, secret);
+
+        let mut guard = self.lock();
+        if guard.reserved_relay_ids.contains(&peer_id) {
+            return Err(ControlError::forbidden(
+                "relay node peer_id cannot be registered as a client device",
+            ));
+        }
+        let key_id = *guard
+            .passkey_mac_index
+            .get(&mac)
+            .ok_or_else(|| ControlError::unauthenticated("invalid passkey"))?;
+        let pk_snapshot = guard
+            .passkeys
+            .get(&key_id)
+            .cloned()
+            .ok_or_else(|| ControlError::unauthenticated("invalid passkey"))?;
+        pk_snapshot.check_usable(now)?;
+
+        // If device already exists, require its valid Bearer token so a leaked passkey cannot hijack it.
+        let (is_new_device, nonce, reg_at) = if let Some(existing) = guard.devices.get(&peer_id) {
+            if existing.revoked_at_unix_secs.is_some() {
+                return Err(ControlError::forbidden("device identity is revoked"));
+            }
+            let Some(tag) = presented_token else {
+                return Err(ControlError::forbidden(
+                    "peer_id already registered; valid bearer token required",
+                ));
+            };
+            verify_device_token(hmac_secret, peer_id, &existing.credential_nonce, tag)?;
+            (
+                false,
+                existing.credential_nonce,
+                existing.registered_at_unix_secs,
+            )
+        } else {
+            (true, random_bytes::<16>()?, now)
+        };
+
+        let token = compute_device_token(hmac_secret, peer_id, &nonce);
+        let auth_token = Some(hex::encode(token));
+
+        let room_resp = match pk_snapshot.kind {
+            PasskeyKind::Enrollment => None,
+            PasskeyKind::Room => {
+                let nid = pk_snapshot
+                    .network_id
+                    .ok_or_else(|| ControlError::internal("corrupt room passkey"))?;
+                let MemInner { devices, rooms, .. } = &mut *guard;
+                let room = rooms
+                    .get_mut(&nid)
+                    .ok_or_else(|| ControlError::not_found("room no longer exists"))?;
+                if let Some(existing_member) = room.members.get(&peer_id) {
+                    if existing_member.revoked_at_unix_secs.is_some() {
+                        return Err(ControlError::forbidden("member has been revoked from room"));
+                    }
+                    let ip_str = format_virtual_ip(&existing_member.virtual_ip)?.to_string();
+                    room.refresh_if_stale(devices, authority_key, now)?;
+                    Some(JoinRoomResponse {
+                        network_id: hex::encode(nid),
+                        room_name: room.room_name.clone(),
+                        virtual_ip: ip_str,
+                        snapshot: SnapshotEnvelopeDto::from_published(
+                            &room.latest_snapshot,
+                            authority_key.peer_id(),
+                        ),
+                    })
+                } else {
+                    let occupied: HashSet<Vec<u8>> = room
+                        .members
+                        .values()
+                        .map(|m| m.virtual_ip.clone())
+                        .collect();
+                    let (assigned_ip, next_offset) =
+                        allocate_virtual_ip(room.subnet, room.next_host_offset, &occupied)?;
+                    let assigned_ip_str = format_virtual_ip(&assigned_ip)?.to_string();
+                    let mut inputs = room.active_member_inputs(devices);
+                    inputs.push(SnapshotMemberInput {
+                        peer_id,
+                        virtual_ip: assigned_ip.clone(),
+                        allow_files: false,
+                        file_grant_expires_at_unix_secs: None,
+                    });
+                    let next_ver = room
+                        .snapshot_version
+                        .checked_add(1)
+                        .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+                    let published = mint_and_verify_snapshot(
+                        authority_key,
+                        nid,
+                        (room.snapshot_version, next_ver),
+                        now,
+                        (room.snapshot_ttl_secs, room.offline_grace_secs),
+                        inputs,
+                    )?;
+                    let join_resp = JoinRoomResponse {
+                        network_id: hex::encode(nid),
+                        room_name: room.room_name.clone(),
+                        virtual_ip: assigned_ip_str,
+                        snapshot: SnapshotEnvelopeDto::from_published(
+                            &published,
+                            authority_key.peer_id(),
+                        ),
+                    };
+                    room.next_host_offset = next_offset;
+                    room.members.insert(
+                        peer_id,
+                        MemberRow {
+                            role: "member",
+                            virtual_ip: assigned_ip,
+                            allow_files: false,
+                            file_grant_expires_at_unix_secs: None,
+                            revoked_at_unix_secs: None,
+                        },
+                    );
+                    room.snapshot_version = next_ver;
+                    room.latest_snapshot = published;
+                    Some(join_resp)
+                }
+            }
+            PasskeyKind::Unspecified => {
+                return Err(ControlError::internal("corrupt passkey kind"));
+            }
+        };
+
+        if is_new_device {
+            guard.devices.insert(
+                peer_id,
+                DeviceRow {
+                    credential_nonce: nonce,
+                    display_name,
+                    registered_at_unix_secs: now,
+                    revoked_at_unix_secs: None,
+                },
+            );
+        } else if let Some(existing) = guard.devices.get_mut(&peer_id) {
+            existing.display_name = display_name;
+        }
+        if let Some(row) = guard.passkeys.get_mut(&key_id) {
+            row.use_count = row.use_count.saturating_add(1);
+        }
+
+        let kind_str = match pk_snapshot.kind {
+            PasskeyKind::Enrollment => "enrollment",
+            PasskeyKind::Room => "room",
+            PasskeyKind::Unspecified => unreachable!(),
+        };
+        Ok(RedeemPasskeyResponse {
+            kind: kind_str.to_owned(),
+            peer_id: hex::encode(peer_id.0),
+            auth_token,
+            authority_peer_id: hex::encode(authority_key.peer_id().0),
+            registered_at_unix_secs: reg_at,
+            room: room_resp,
+        })
     }
 }
 

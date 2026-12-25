@@ -132,6 +132,21 @@ impl AraWorkbenchApp {
         // Poll backend (live C7 IPC or demo tick)
         self.backend.poll(&ctx, now);
 
+        // Window-wide `.arakey` file drag-and-drop handler
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            let path = file.path();
+            if !path.as_os_str().is_empty() && path.is_file() {
+                self.backend.import_dropped_file(path, now);
+                break;
+            }
+            if let Ok(bytes) = file.bytes() {
+                self.backend.import_passkey_bytes(&bytes, now);
+                break;
+            }
+        }
+        let hovering_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
+
         // Trigger one silent background update check after startup.
         if !self.backend.auto_update_checked {
             self.backend.auto_update_checked = true;
@@ -214,6 +229,9 @@ impl AraWorkbenchApp {
             egui::CentralPanel::default().show(ui, |ui| {
                 self.mini_bar_ui(ui, now);
             });
+            if hovering_file {
+                paint_drop_overlay(&ctx, screen_rect);
+            }
             let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
             ctx.debug_painter()
                 .rect_stroke(screen_rect, 0.0, stroke, egui::StrokeKind::Inside);
@@ -237,6 +255,9 @@ impl AraWorkbenchApp {
             shared_modals_ui(&ctx, &mut self.backend, &mut self.create_room_open);
             if self.close_prompt_open {
                 self.close_prompt_modal_ui(&ctx, now);
+            }
+            if hovering_file {
+                paint_drop_overlay(&ctx, screen_rect);
             }
             if !is_maximized {
                 let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
@@ -415,6 +436,14 @@ impl AraWorkbenchApp {
         }
 
         shared_modals_ui(&ctx, &mut self.backend, &mut self.create_room_open);
+
+        if self.backend.passkey_modal_open {
+            self.passkey_modal_ui(&ctx, now);
+        }
+
+        if hovering_file {
+            paint_drop_overlay(&ctx, screen_rect);
+        }
 
         if !is_maximized {
             let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
@@ -658,8 +687,10 @@ impl AraWorkbenchApp {
                                                 &mut self.backend.control_url,
                                             )
                                             .desired_width(220.0)
-                                            .char_limit(128)
-                                            .hint_text("http://127.0.0.1:8080")
+                                            .char_limit(256)
+                                            .hint_text(
+                                                "https://ctrl.example.com 或 http://127.0.0.1:8080",
+                                            )
                                             .font(egui::TextStyle::Monospace),
                                         );
                                         if let Some(err) = url_err {
@@ -668,6 +699,9 @@ impl AraWorkbenchApp {
                                     });
                                     ui.end_row();
                                 });
+
+                            ui.add_space(6.0);
+                            self.passkey_quick_connect_ui(ui, now);
 
                             if let Some(err) = &self.backend.last_error {
                                 ui.add_space(6.0);
@@ -877,7 +911,181 @@ impl AraWorkbenchApp {
                         self.backend.join_room_code(&code, now);
                     }
                 });
+                ui.add_space(6.0);
+                self.passkey_quick_connect_ui(ui, now);
             });
+    }
+
+    fn passkey_quick_connect_ui(&mut self, ui: &mut Ui, now: f64) {
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.backend.passkey_input)
+                    .desired_width(184.0)
+                    .password(true)
+                    .hint_text("🔑 粘贴通行密钥或拖入 .arakey")
+                    .font(egui::TextStyle::Monospace),
+            );
+            if resp.changed() {
+                self.backend.preview_passkey_input();
+            }
+            if ui
+                .small_button("导入 .arakey…")
+                .on_hover_text("选择 .arakey 通行密钥文件并自动连接")
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_title("选择 .arakey 通行密钥文件")
+                    .add_filter("Ara Passkey", &["arakey", "json", "txt"])
+                    .pick_file()
+            {
+                self.backend.import_dropped_file(&path, now);
+            }
+            let can_connect = !self.backend.passkey_input.trim().is_empty();
+            ui.add_enabled_ui(can_connect, |ui| {
+                if ui.small_button("密钥连接").clicked() {
+                    self.backend.connect_with_passkey(now);
+                }
+            });
+        });
+        if let Some(err) = &self.backend.passkey_error {
+            ui.colored_label(ui.visuals().error_fg_color, err);
+        } else if let Some(tok) = &self.backend.passkey_preview {
+            let kind_lbl = match tok.kind {
+                ara_proto::passkey::PasskeyKind::Enrollment => "设备接入",
+                ara_proto::passkey::PasskeyKind::Room => "房间通行",
+                ara_proto::passkey::PasskeyKind::Unspecified => "未知",
+            };
+            let uses_lbl = match tok.max_uses {
+                Some(1) => "单次".to_owned(),
+                Some(m) => format!("限 {m} 次"),
+                None => "不限次".to_owned(),
+            };
+            let exp_lbl = if tok.expires_at_unix_secs.is_some() {
+                "限时"
+            } else {
+                "永久"
+            };
+            ui.weak(format!(
+                "已识别：{kind_lbl} · {} · {exp_lbl} · {uses_lbl}",
+                tok.control_url
+            ));
+        }
+    }
+
+    fn passkey_modal_ui(&mut self, ctx: &egui::Context, now: f64) {
+        let mut open = self.backend.passkey_modal_open;
+        egui::Window::new("🔑 房间通行密钥")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("标签");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.backend.pk_label_input)
+                            .desired_width(140.0)
+                            .hint_text("例如：朋友电脑"),
+                    );
+                    egui::ComboBox::from_id_salt("ara_pk_ttl")
+                        .selected_text(self.backend.pk_ttl_choice.label())
+                        .width(92.0)
+                        .show_ui(ui, |ui| {
+                            for opt in crate::backend::PasskeyTtlChoice::ALL {
+                                ui.selectable_value(
+                                    &mut self.backend.pk_ttl_choice,
+                                    opt,
+                                    opt.label(),
+                                );
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("ara_pk_uses")
+                        .selected_text(self.backend.pk_uses_choice.label())
+                        .width(92.0)
+                        .show_ui(ui, |ui| {
+                            for opt in crate::backend::PasskeyUsesChoice::ALL {
+                                ui.selectable_value(
+                                    &mut self.backend.pk_uses_choice,
+                                    opt,
+                                    opt.label(),
+                                );
+                            }
+                        });
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("生成通行密钥").clicked() {
+                        self.backend.create_room_passkey(now);
+                    }
+                    if ui.small_button("刷新列表").clicked() {
+                        self.backend.refresh_room_passkeys();
+                    }
+                });
+
+                if let Some(created) = self.backend.created_passkey.clone() {
+                    ui.add_space(6.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.strong(format!(
+                            "新密钥 #{}（仅显示一次，请妥善保管）",
+                            created.key_id_hex
+                        ));
+                        ui.horizontal(|ui| {
+                            if ui.button("复制密钥字符串").clicked() {
+                                ui.ctx().copy_text(created.token.clone());
+                                self.backend.notify("已复制 arakey1_ 通行密钥", now);
+                            }
+                            if ui.button("导出 .arakey 文件…").clicked()
+                                && let Some(path) = rfd::FileDialog::new()
+                                    .set_title("导出 .arakey 通行密钥")
+                                    .set_file_name("room.arakey")
+                                    .add_filter("Ara Passkey", &["arakey"])
+                                    .save_file()
+                            {
+                                match std::fs::write(&path, created.file_document.as_bytes()) {
+                                    Ok(()) => self.backend.notify("已导出 .arakey 文件", now),
+                                    Err(e) => self.backend.notify(format!("导出失败：{e}"), now),
+                                }
+                            }
+                            if ui.small_button("隐藏").clicked() {
+                                self.backend.created_passkey = None;
+                            }
+                        });
+                    });
+                }
+
+                ui.separator();
+                let list = self.backend.room_passkeys.clone();
+                if list.is_empty() {
+                    ui.weak("暂无通行密钥（仅房主可生成和管理）");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(200.0)
+                        .show(ui, |ui| {
+                            for pk in list {
+                                ui.horizontal(|ui| {
+                                    ui.monospace(&pk.key_id_hex);
+                                    if !pk.label.is_empty() {
+                                        ui.label(&pk.label);
+                                    }
+                                    let max_lbl = pk
+                                        .max_uses
+                                        .map_or_else(|| "不限".to_owned(), |m| m.to_string());
+                                    ui.weak(format!("{}/{max_lbl}", pk.use_count));
+                                    if pk.expires_at_unix_secs.is_some() {
+                                        ui.weak("限时");
+                                    } else {
+                                        ui.weak("永久");
+                                    }
+                                    if pk.revoked {
+                                        ui.colored_label(ui.visuals().error_fg_color, "已吊销");
+                                    } else if ui.small_button("吊销").clicked() {
+                                        self.backend
+                                            .revoke_room_passkey(pk.key_id_hex.clone(), now);
+                                    }
+                                });
+                            }
+                        });
+                }
+            });
+        self.backend.passkey_modal_open = open;
     }
 
     fn mini_bar_ui(&mut self, ui: &mut Ui, now: f64) {
@@ -1264,6 +1472,23 @@ impl AraWorkbenchApp {
                             ui.weak(nat_text);
                         }
                         ui.end_row();
+
+                        if let Some(ns) = &self.backend.net_status {
+                            ui.weak("隧道模式");
+                            ui.label(&ns.tun_status);
+                            ui.end_row();
+
+                            if let Some(pub_addr) = &ns.public_addr {
+                                ui.weak("公网映射");
+                                ui.monospace(pub_addr);
+                                ui.end_row();
+                            }
+                            if let Some(relay_addr) = &ns.relay_addr {
+                                ui.weak("中继节点");
+                                ui.monospace(relay_addr);
+                                ui.end_row();
+                            }
+                        }
                     });
 
                 ui.separator();
@@ -1746,8 +1971,8 @@ impl AraWorkbenchApp {
                                                         &mut self.backend.control_url,
                                                     )
                                                     .desired_width(220.0)
-                                                    .char_limit(128)
-                                                    .hint_text("http://127.0.0.1:8080")
+                                                    .char_limit(256)
+                                                    .hint_text("https://ctrl.example.com 或 http://127.0.0.1:8080")
                                                     .font(egui::TextStyle::Monospace),
                                                 );
                                                 if resp.lost_focus() {
@@ -1791,6 +2016,22 @@ impl AraWorkbenchApp {
                                                         "修改将在重新启动本机服务后生效",
                                                     );
                                                 }
+                                            });
+                                            ui.end_row();
+
+                                            ui.label("L3 虚拟网卡");
+                                            ui.vertical(|ui| {
+                                                if ui
+                                                    .checkbox(
+                                                        &mut self.backend.prefs.enable_tun,
+                                                        "启用 L3 虚拟网卡 (TUN，可选)",
+                                                    )
+                                                    .changed()
+                                                {
+                                                    self.backend.prefs.save();
+                                                    self.backend.daemon_config_dirty = true;
+                                                }
+                                                ui.weak("无管理员权限或缺失 WinTun 时自动回退到用户态模式");
                                             });
                                             ui.end_row();
                                         });
@@ -2803,10 +3044,35 @@ fn handle_border_resize(ctx: &egui::Context, rect: Rect, margin: f32) {
     }
 }
 
+fn paint_drop_overlay(ctx: &egui::Context, screen_rect: Rect) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("ara_drop_overlay"),
+    ));
+    painter.rect_filled(
+        screen_rect,
+        0.0,
+        egui::Color32::from_rgba_unmultiplied(18, 48, 88, 175),
+    );
+    painter.rect_stroke(
+        screen_rect.shrink(12.0),
+        10.0,
+        egui::Stroke::new(2.0, egui::Color32::from_rgb(110, 190, 255)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        screen_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "释放 .arakey 通行密钥文件以自动连接",
+        egui::FontId::proportional(18.0),
+        egui::Color32::WHITE,
+    );
+}
+
 fn mode_target_size(mode: WindowMode) -> (f32, f32) {
     match mode {
-        WindowMode::Launcher => (460.0, 300.0),
-        WindowMode::Lobby => (480.0, 410.0),
+        WindowMode::Launcher => (460.0, 380.0),
+        WindowMode::Lobby => (480.0, 440.0),
         WindowMode::Workbench => (1180.0, 740.0),
         WindowMode::MiniBar => (340.0, 44.0),
     }
@@ -2814,8 +3080,8 @@ fn mode_target_size(mode: WindowMode) -> (f32, f32) {
 
 fn mode_min_size(mode: WindowMode) -> (f32, f32) {
     match mode {
-        WindowMode::Launcher => (420.0, 280.0),
-        WindowMode::Lobby => (440.0, 360.0),
+        WindowMode::Launcher => (420.0, 340.0),
+        WindowMode::Lobby => (440.0, 380.0),
         WindowMode::Workbench => (860.0, 560.0),
         WindowMode::MiniBar => (280.0, 40.0),
     }
@@ -2859,10 +3125,22 @@ mod tests {
         );
         out.textures_delta.clear();
 
-        // In-room workbench + config tab + floating windows
+        // In-room workbench + config tab + floating windows + passkey modal
         app.backend.enter_demo_room(0.2);
         app.win_members = true;
         app.win_transfers = true;
+        app.backend.passkey_modal_open = true;
+        app.backend
+            .room_passkeys
+            .push(ara_proto::ipc::v2::PasskeySummary {
+                key_id_hex: "0102030405060708".to_owned(),
+                kind: "room".to_owned(),
+                label: "demo".to_owned(),
+                use_count: 1,
+                max_uses: Some(5),
+                expires_at_unix_secs: None,
+                revoked: false,
+            });
         app.active_anchor = WorkspaceAnchor::Config;
         let mut out = ctx.run_ui(
             egui::RawInput {

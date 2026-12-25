@@ -202,6 +202,13 @@ impl RelayEngine {
         self.active_handles.contains(&handle)
     }
 
+    /// Enforce the per-IP control rate limiter for stateless reflexive queries.
+    pub fn check_control_rate(&self, ip: IpAddr) -> Result<(), ErrorCode> {
+        self.control_limiter
+            .check_key(&ip)
+            .map_err(|_| ErrorCode::Busy)
+    }
+
     pub fn is_route_live(&self, incoming_handle: u64, generation: u64, now: Instant) -> bool {
         let Some(route) = self.routes.get(&incoming_handle) else {
             return false;

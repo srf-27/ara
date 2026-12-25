@@ -10,10 +10,16 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use ara_proto::version::{Component, ProtocolRange, ProtocolSet, SemVer};
+use ara_proto::{
+    ipc::v2::{CreatedPasskeyInfo, NetStatus, PasskeySummary},
+    passkey::{MAX_PASSKEY_INPUT_BYTES, PasskeyToken, parse_passkey_input},
+    version::{Component, ProtocolRange, ProtocolSet, SemVer},
+};
 
 #[cfg(any(target_os = "linux", windows))]
-use crate::launcher::{OwnedDaemon, default_state_dir, start_owned_daemon};
+use crate::launcher::{
+    OwnedDaemon, default_state_dir, start_owned_daemon_with_opts, write_pending_passkey_file,
+};
 #[cfg(any(target_os = "linux", windows))]
 use crate::live_driver::{LiveC7Driver, LiveCommand, LiveEndpoint};
 use crate::model::{
@@ -120,6 +126,75 @@ impl DiagnosticsState {
 #[cfg(any(target_os = "linux", windows))]
 type DaemonLaunchResult = Result<OwnedDaemon, String>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasskeyTtlChoice {
+    Min15,
+    Hour1,
+    Hour24,
+    Day7,
+    Permanent,
+}
+
+impl PasskeyTtlChoice {
+    pub const ALL: [Self; 5] = [
+        Self::Min15,
+        Self::Hour1,
+        Self::Hour24,
+        Self::Day7,
+        Self::Permanent,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Min15 => "15 分钟",
+            Self::Hour1 => "1 小时",
+            Self::Hour24 => "24 小时",
+            Self::Day7 => "7 天",
+            Self::Permanent => "永久",
+        }
+    }
+
+    pub const fn secs(self) -> u64 {
+        match self {
+            Self::Min15 => 15 * 60,
+            Self::Hour1 => 3600,
+            Self::Hour24 => 24 * 3600,
+            Self::Day7 => 7 * 24 * 3600,
+            Self::Permanent => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasskeyUsesChoice {
+    Once,
+    Five,
+    Ten,
+    Unlimited,
+}
+
+impl PasskeyUsesChoice {
+    pub const ALL: [Self; 4] = [Self::Once, Self::Five, Self::Ten, Self::Unlimited];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Once => "单次 (1)",
+            Self::Five => "5 次",
+            Self::Ten => "10 次",
+            Self::Unlimited => "不限次",
+        }
+    }
+
+    pub const fn max_uses(self) -> u32 {
+        match self {
+            Self::Once => 1,
+            Self::Five => 5,
+            Self::Ten => 10,
+            Self::Unlimited => 0,
+        }
+    }
+}
+
 pub struct AppBackend {
     #[cfg(feature = "test-harness")]
     pub dev_mode: bool,
@@ -220,6 +295,19 @@ pub struct AppBackend {
     pub update_state: Arc<Mutex<UpdateUiState>>,
     pub auto_update_checked: bool,
     relaunch_ready: Arc<AtomicBool>,
+
+    // Tailscale-style passkeys, Ping & live NetStatus
+    pub passkey_input: String,
+    pub passkey_preview: Option<PasskeyToken>,
+    pub passkey_error: Option<String>,
+    pub passkey_modal_open: bool,
+    pub pk_label_input: String,
+    pub pk_ttl_choice: PasskeyTtlChoice,
+    pub pk_uses_choice: PasskeyUsesChoice,
+    pub created_passkey: Option<CreatedPasskeyInfo>,
+    pub room_passkeys: Vec<PasskeySummary>,
+    pub peer_ping_results: HashMap<[u8; 32], (u32, PathKind)>,
+    pub net_status: Option<NetStatus>,
 
     // Demo simulation clock (test-harness only)
     #[cfg(feature = "test-harness")]
@@ -337,6 +425,17 @@ impl AppBackend {
             update_state: Arc::new(Mutex::new(UpdateUiState::Idle)),
             auto_update_checked: false,
             relaunch_ready: Arc::new(AtomicBool::new(false)),
+            passkey_input: String::new(),
+            passkey_preview: None,
+            passkey_error: None,
+            passkey_modal_open: false,
+            pk_label_input: String::new(),
+            pk_ttl_choice: PasskeyTtlChoice::Hour1,
+            pk_uses_choice: PasskeyUsesChoice::Once,
+            created_passkey: None,
+            room_passkeys: Vec::new(),
+            peer_ping_results: HashMap::new(),
+            net_status: None,
             #[cfg(feature = "test-harness")]
             sim_running: true,
             #[cfg(feature = "test-harness")]
@@ -574,6 +673,7 @@ impl AppBackend {
             let url = self.control_url.trim().to_owned();
             let auth = self.authority_peer_id.clone();
             let display_name = self.local_username.trim().to_owned();
+            let enable_tun = self.prefs.enable_tun;
             let (tx, rx) = std::sync::mpsc::channel();
             self.daemon_launch_rx = Some(rx);
             self.scene = AppScene::StartingDaemon;
@@ -581,11 +681,13 @@ impl AppBackend {
             std::thread::Builder::new()
                 .name("ara-daemon-launch".to_owned())
                 .spawn(move || {
-                    let res = start_owned_daemon(
+                    let res = start_owned_daemon_with_opts(
                         &dir,
                         (!url.is_empty()).then_some(url.as_str()),
                         auth.as_deref(),
                         (!display_name.is_empty()).then_some(display_name.as_str()),
+                        None,
+                        enable_tun,
                     )
                     .map_err(|e| e.to_string());
                     let _ = tx.send(res);
@@ -740,6 +842,8 @@ impl AppBackend {
             let mut snap_update = None;
             let mut replies = Vec::new();
             let mut meta_opt = None;
+            let mut created_pk = None;
+            let mut ping_res = None;
 
             if let Some(driver) = &mut self.live_driver {
                 let wake_ctx = ctx.clone();
@@ -752,7 +856,26 @@ impl AppBackend {
                 while let Some(r) = driver.try_recv_reply() {
                     replies.push(r);
                 }
+                created_pk = driver.take_created_passkey();
+                ping_res = driver.take_last_ping();
                 meta_opt = Some(driver.meta());
+            }
+            if let Some(pk) = created_pk {
+                self.created_passkey = Some(pk);
+                self.push_log(LogLevel::Info, "ara::passkey", "已生成房间通行密钥", now);
+                self.notify("通行密钥已生成（可复制或导出 .arakey）", now);
+            }
+            if let Some(ping) = ping_res
+                && let Ok(peer_id) = <[u8; 32]>::try_from(ping.peer_id.as_ref())
+            {
+                let path = match ara_proto::ipc::PathKind::try_from(ping.path) {
+                    Ok(ara_proto::ipc::PathKind::Direct) => PathKind::Direct,
+                    Ok(ara_proto::ipc::PathKind::UdpRelay) => PathKind::UdpRelay,
+                    Ok(ara_proto::ipc::PathKind::TcpRelay) => PathKind::TcpRelay,
+                    _ => PathKind::Offline,
+                };
+                self.peer_ping_results.insert(peer_id, (ping.rtt_ms, path));
+                self.notify(format!("Ping: {} ms ({})", ping.rtt_ms, path.label()), now);
             }
 
             for reply in replies {
@@ -812,6 +935,10 @@ impl AppBackend {
                 }
                 if !meta.peer_allow_files.is_empty() || self.peers.is_empty() {
                     self.peer_acl = meta.peer_allow_files;
+                }
+                self.room_passkeys = meta.room_passkeys;
+                if meta.net_status.is_some() {
+                    self.net_status = meta.net_status;
                 }
                 if let Some(code) = meta.created_room_code {
                     self.room_code = code.clone();
@@ -1363,6 +1490,243 @@ impl AppBackend {
 
     pub fn peer_allows_files(&self, peer_id: &[u8; 32]) -> bool {
         *self.peer_acl.get(peer_id).unwrap_or(&false)
+    }
+
+    pub fn preview_passkey_input(&mut self) {
+        let trimmed = self.passkey_input.trim();
+        if trimmed.is_empty() {
+            self.passkey_preview = None;
+            self.passkey_error = None;
+            return;
+        }
+        match parse_passkey_input(trimmed) {
+            Ok(tok) => {
+                self.passkey_preview = Some(tok);
+                self.passkey_error = None;
+            }
+            Err(_) => {
+                self.passkey_preview = None;
+                self.passkey_error =
+                    Some("通行密钥格式无效（需 arakey1_... 或 .arakey JSON）".to_owned());
+            }
+        }
+    }
+
+    pub fn import_passkey_bytes(&mut self, bytes: &[u8], now: f64) {
+        if bytes.len() > MAX_PASSKEY_INPUT_BYTES {
+            self.passkey_error = Some("通行密钥文件超过 16 KiB 上限".to_owned());
+            self.notify("通行密钥文件过大", now);
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            self.passkey_error = Some("通行密钥文件不是有效的 UTF-8 文本".to_owned());
+            self.notify("文件编码无效", now);
+            return;
+        };
+        match parse_passkey_input(text) {
+            Ok(tok) => {
+                self.passkey_input = text.to_owned();
+                self.passkey_preview = Some(tok);
+                self.passkey_error = None;
+                self.notify("已解析 .arakey 通行密钥，正在连接…", now);
+                self.connect_with_passkey(now);
+            }
+            Err(_) => {
+                self.passkey_error = Some("无法识别的 .arakey 通行密钥文件".to_owned());
+                self.notify("无效的通行密钥文件", now);
+            }
+        }
+    }
+
+    pub fn import_dropped_file(&mut self, path: &std::path::Path, now: f64) {
+        use std::io::Read;
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            self.passkey_error = Some("无法读取拖入的文件".to_owned());
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            self.passkey_error = Some("仅支持拖入普通 .arakey 文件".to_owned());
+            return;
+        }
+        let mut buf = Vec::new();
+        let Ok(file) = std::fs::File::open(path) else {
+            self.passkey_error = Some("打开通行密钥文件失败".to_owned());
+            return;
+        };
+        if file
+            .take((MAX_PASSKEY_INPUT_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            self.passkey_error = Some("读取通行密钥文件失败".to_owned());
+            return;
+        }
+        self.import_passkey_bytes(&buf, now);
+    }
+
+    pub fn connect_with_passkey(&mut self, now: f64) {
+        let raw = self.passkey_input.trim().to_owned();
+        let tok = match parse_passkey_input(&raw) {
+            Ok(t) => t,
+            Err(_) => {
+                self.passkey_preview = None;
+                self.passkey_error = Some("通行密钥无效，请检查内容".to_owned());
+                return;
+            }
+        };
+        self.passkey_error = None;
+        let target_url = tok.control_url.clone();
+        let target_pin = ara_proto::passkey::encode_hex(&tok.authority_peer_id.0);
+        // Clear plaintext passkey input immediately after extracting payload so secrets never linger.
+        self.passkey_input.clear();
+        self.passkey_preview = Some(tok);
+
+        let same_target = matches!(self.scene, AppScene::Lobby | AppScene::InRoom)
+            && self.control_url.trim().trim_end_matches('/') == target_url.trim_end_matches('/')
+            && self.authority_peer_id.as_deref() == Some(target_pin.as_str());
+
+        #[cfg(any(target_os = "linux", windows))]
+        if same_target
+            && !self.is_demo_mode()
+            && let Some(driver) = &self.live_driver
+        {
+            match driver.send(LiveCommand::RedeemPasskey(raw)) {
+                Ok(()) => {
+                    self.push_log(LogLevel::Info, "ara::passkey", "正在通过通行密钥加入…", now);
+                    self.notify("正在使用通行密钥连接房间…", now);
+                }
+                Err(e) => self.notify(e, now),
+            }
+            return;
+        }
+
+        self.control_url = target_url.clone();
+        self.last_valid_control_url = target_url.clone();
+        self.authority_peer_id_input = target_pin.clone();
+        self.authority_peer_id = Some(target_pin.clone());
+        self.authority_peer_id_error = None;
+        self.prefs.control_url = target_url.clone();
+        self.prefs.authority_peer_id = target_pin.clone();
+        self.prefs
+            .record_recent_server(&self.server_name, &target_url);
+
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            self.stop_live_backend();
+            let dir = match &self.custom_state_dir {
+                Some(d) => d.clone(),
+                None => match default_state_dir() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.last_error = Some(e.to_string());
+                        return;
+                    }
+                },
+            };
+            let staged_path = match write_pending_passkey_file(&dir, &raw) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.passkey_error = Some(format!("写入临时密钥失败：{e}"));
+                    return;
+                }
+            };
+            let display_name = self.local_username.trim().to_owned();
+            let enable_tun = self.prefs.enable_tun;
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.daemon_launch_rx = Some(rx);
+            self.scene = AppScene::StartingDaemon;
+            self.push_log(
+                LogLevel::Info,
+                "ara::passkey",
+                "正在使用通行密钥启动服务并连接…",
+                now,
+            );
+            std::thread::Builder::new()
+                .name("ara-daemon-launch".to_owned())
+                .spawn(move || {
+                    let res = start_owned_daemon_with_opts(
+                        &dir,
+                        Some(target_url.as_str()),
+                        Some(target_pin.as_str()),
+                        (!display_name.is_empty()).then_some(display_name.as_str()),
+                        Some(&staged_path),
+                        enable_tun,
+                    )
+                    .map_err(|e| e.to_string());
+                    let _ = tx.send(res);
+                })
+                .ok();
+        }
+    }
+
+    pub fn create_room_passkey(&mut self, now: f64) {
+        #[cfg(any(target_os = "linux", windows))]
+        if !self.is_demo_mode()
+            && let Some(driver) = &self.live_driver
+        {
+            let label = self.pk_label_input.trim().to_owned();
+            let ttl_secs = self.pk_ttl_choice.secs();
+            let max_uses = self.pk_uses_choice.max_uses();
+            match driver.send(LiveCommand::CreateRoomPasskey {
+                label,
+                ttl_secs,
+                max_uses,
+            }) {
+                Ok(()) => self.notify("正在生成通行密钥…", now),
+                Err(e) => self.notify(e, now),
+            }
+            return;
+        }
+        self.notify("演示模式或未连接真实控制面，无法签发通行密钥", now);
+    }
+
+    pub fn refresh_room_passkeys(&mut self) {
+        #[cfg(any(target_os = "linux", windows))]
+        if !self.is_demo_mode()
+            && let Some(driver) = &self.live_driver
+        {
+            let _ = driver.send(LiveCommand::ListRoomPasskeys);
+        }
+    }
+
+    pub fn revoke_room_passkey(&mut self, key_id_hex: String, now: f64) {
+        #[cfg(any(target_os = "linux", windows))]
+        if !self.is_demo_mode()
+            && let Some(driver) = &self.live_driver
+        {
+            match driver.send(LiveCommand::RevokeRoomPasskey(key_id_hex)) {
+                Ok(()) => self.notify("正在吊销通行密钥…", now),
+                Err(e) => self.notify(e, now),
+            }
+        }
+    }
+
+    pub fn ping_peer(&mut self, peer_id: [u8; 32], now: f64) {
+        #[cfg(feature = "test-harness")]
+        if self.demo_mode {
+            if let Some(p) = self.peers.iter().find(|p| p.peer_id == peer_id) {
+                self.peer_ping_results.insert(peer_id, (p.rtt_ms, p.path));
+                self.notify(format!("Ping (演示): {} ms", p.rtt_ms), now);
+            }
+            return;
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver {
+            match driver.send(LiveCommand::PingPeer(peer_id)) {
+                Ok(()) => self.notify("正在发送 Ping 探测…", now),
+                Err(e) => self.notify(e, now),
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn refresh_net_status(&mut self) {
+        #[cfg(any(target_os = "linux", windows))]
+        if !self.is_demo_mode()
+            && let Some(driver) = &self.live_driver
+        {
+            let _ = driver.send(LiveCommand::GetNetStatus);
+        }
     }
 
     pub fn repair_network(&mut self, now: f64) {
@@ -2122,5 +2486,39 @@ mod tests {
         assert_eq!(backend.authority_peer_id, Some("ab".repeat(32)));
         let clock = format_wall_clock_now();
         assert_eq!(clock.len(), 8);
+    }
+
+    #[test]
+    fn passkey_preview_and_prefs_never_persist_secret() {
+        let mut backend = AppBackend::new(false);
+        let auth = ara_proto::PeerId([0x33; 32]);
+        let tok = PasskeyToken {
+            version: 1,
+            kind: ara_proto::passkey::PasskeyKind::Room,
+            control_url: "https://ctrl.example.com".to_owned(),
+            authority_peer_id: auth,
+            secret: [0x9a; 24],
+            key_id: [0x12; 8],
+            label: "friend".to_owned(),
+            expires_at_unix_secs: None,
+            max_uses: Some(1),
+        };
+        let encoded = tok.encode_token().unwrap();
+        backend.passkey_input = encoded.clone();
+        backend.preview_passkey_input();
+        assert_eq!(backend.passkey_preview.as_ref(), Some(&tok));
+        assert!(backend.passkey_error.is_none());
+
+        let doc = tok.encode_file_document().unwrap();
+        let parsed = parse_passkey_input(&doc).unwrap();
+        assert_eq!(parsed, tok);
+
+        let oversized = vec![b'a'; MAX_PASSKEY_INPUT_BYTES + 1];
+        backend.import_passkey_bytes(&oversized, 1.0);
+        assert!(backend.passkey_error.is_some());
+
+        let prefs_json = serde_json::to_string(&backend.prefs).unwrap();
+        assert!(!prefs_json.contains(&tok.secret_hex()));
+        assert!(!prefs_json.contains(&encoded));
     }
 }
