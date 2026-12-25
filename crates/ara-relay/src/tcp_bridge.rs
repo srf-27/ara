@@ -41,6 +41,7 @@ pub const DEFAULT_MAX_HANDSHAKES: usize = 256;
 pub const DEFAULT_MAX_CONTROL_CONNS: usize = 20_000;
 pub const DEFAULT_MAX_BRIDGES: usize = 10_000;
 pub const DEFAULT_MAX_TOMBSTONES: usize = 65_536;
+pub const DEFAULT_PAIRED_CONNECTS_PER_SEC_PER_IP: u32 = 64;
 pub const BRIDGE_TICKET_LEN: usize = 1 + 1 + 1 + 8 + 16 + 8 + 16; // 51 B
 const TICKET_VERSION: u8 = 1;
 const TICKET_DOMAIN: &[u8] = b"Ara-Tcp-Bridge-Ticket-v1\0";
@@ -522,6 +523,7 @@ pub struct PairedTcpBridgeConfig {
     pub max_control_conns: usize,
     pub max_bridges: usize,
     pub max_tombstones: usize,
+    pub connects_per_sec_per_ip: NonZeroU32,
     pub ticket_secret: [u8; 32],
     pub boot_id: Option<u64>,
 }
@@ -536,6 +538,7 @@ impl fmt::Debug for PairedTcpBridgeConfig {
             .field("max_control_conns", &self.max_control_conns)
             .field("max_bridges", &self.max_bridges)
             .field("max_tombstones", &self.max_tombstones)
+            .field("connects_per_sec_per_ip", &self.connects_per_sec_per_ip)
             .field("ticket_secret", &"[redacted]")
             .field("boot_id", &self.boot_id)
             .finish()
@@ -552,6 +555,8 @@ impl PairedTcpBridgeConfig {
             max_control_conns: DEFAULT_MAX_CONTROL_CONNS,
             max_bridges: DEFAULT_MAX_BRIDGES,
             max_tombstones: DEFAULT_MAX_TOMBSTONES,
+            connects_per_sec_per_ip: NonZeroU32::new(DEFAULT_PAIRED_CONNECTS_PER_SEC_PER_IP)
+                .expect("non-zero"),
             ticket_secret,
             boot_id: None,
         }
@@ -802,6 +807,7 @@ impl PairedTcpBridgeServer {
         let max_control_conns = config.max_control_conns;
         let max_bridges = config.max_bridges;
         let max_tombstones = config.max_tombstones;
+        let connects_per_sec_per_ip = config.connects_per_sec_per_ip;
         let ticket_secret = Arc::new(Zeroizing::new(config.ticket_secret));
         let mut scrubbed_cfg = config;
         scrubbed_cfg.ticket_secret = [0u8; 32];
@@ -811,7 +817,7 @@ impl PairedTcpBridgeServer {
             ticket_secret,
             boot_id,
             limiter: BoundedIpLimiter::new(
-                NonZeroU32::new(32).expect("non-zero"),
+                connects_per_sec_per_ip,
                 MAX_LIMITER_KEYS,
                 Instant::now(),
             ),

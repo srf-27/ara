@@ -23,7 +23,10 @@ use tokio::{net::UdpSocket, sync::watch};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(about = "Ara UDP relay daemon (static loopback stdin mode or --dynamic mode)")]
+#[command(
+    version,
+    about = "Ara UDP relay daemon (static loopback stdin mode or --dynamic mode)"
+)]
 struct Args {
     #[arg(long, default_value = "127.0.0.1:0")]
     bind: SocketAddr,

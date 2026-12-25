@@ -1178,3 +1178,31 @@ async fn paired_bridge_reserves_tombstone_capacity_for_waiting_pairs() {
     let _ = shutdown_tx.send(true);
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn paired_bridge_respects_configured_connects_per_sec_per_ip() {
+    let secret = [0xa4; 32];
+    let mut cfg = PairedTcpBridgeConfig::new(secret);
+    cfg.write_timeout = MIN_WRITE_TIMEOUT;
+    cfg.handshake_timeout = MIN_WRITE_TIMEOUT;
+    cfg.connects_per_sec_per_ip = NonZeroU32::new(2).unwrap();
+    let server = PairedTcpBridgeServer::bind("127.0.0.1:0".parse().unwrap(), cfg)
+        .await
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let metrics = server.metrics();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(async move { server.serve(shutdown_rx).await });
+
+    let _c1 = TcpStream::connect(addr).await.unwrap();
+    let _c2 = TcpStream::connect(addr).await.unwrap();
+    let _c3 = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        metrics.snapshot().rejected_handshake_cap >= 1,
+        "third immediate connection should exceed connects_per_sec_per_ip=2"
+    );
+
+    let _ = shutdown_tx.send(true);
+    task.await.unwrap().unwrap();
+}

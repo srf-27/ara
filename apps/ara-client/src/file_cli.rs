@@ -157,6 +157,74 @@ fn load_peer_id(path: &Path) -> io::Result<PeerId> {
     Ok(PeerId(id))
 }
 
+fn atomic_write_floor_file(dir: &Path, file_name: &str, data: &[u8]) -> io::Result<()> {
+    let dir_meta = fs::symlink_metadata(dir)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "snapshot floor directory must be a regular directory",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Reject world-writable directories (e.g. /tmp); allow owner-owned 0755/0775 dirs.
+        if (dir_meta.mode() & 0o002) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "snapshot floor directory must not be world-writable",
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: geteuid/getegid have no pointer arguments or side effects.
+            let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+            if dir_meta.uid() != euid || ((dir_meta.mode() & 0o020) != 0 && dir_meta.gid() != egid)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "snapshot floor directory is not owned by the current user",
+                ));
+            }
+        }
+    }
+    let final_path = dir.join(file_name);
+    if let Ok(existing) = fs::symlink_metadata(&final_path)
+        && (existing.file_type().is_symlink() || !existing.is_file())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "snapshot floor target must be a regular file",
+        ));
+    }
+    let mut nonce = [0u8; 8];
+    ara_identity::fill_secure_random(&mut nonce).map_err(map_proto_err)?;
+    let tmp_path = dir.join(format!("{file_name}.tmp-{}", encode_hex(&nonce)));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    let write_res = file.write_all(data).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 fn load_verifier(
     authority_path: &Path,
     network_id: [u8; 16],
@@ -165,7 +233,10 @@ fn load_verifier(
     let authority = load_peer_id(authority_path)?;
     let signed_raw = fs::read(snapshot_path)?;
     let signed = SignedSnapshot::decode_frame(signed_raw.into()).map_err(map_proto_err)?;
-    let floor_dir = snapshot_path.parent().unwrap_or_else(|| Path::new("."));
+    let floor_dir = snapshot_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let floor_name = format!(".{}.floor", hex::encode(network_id));
     let floor_path = floor_dir.join(&floor_name);
     let prev_floor = match fs::symlink_metadata(&floor_path) {
@@ -222,8 +293,7 @@ fn load_verifier(
         let hash = blake3::hash(&ver_bytes);
         floor_buf[..8].copy_from_slice(&ver_bytes);
         floor_buf[8..40].copy_from_slice(hash.as_bytes());
-        ara_client::ipc::atomic_write_verified(floor_dir, &floor_name, &floor_buf)
-            .map_err(map_proto_err)?;
+        atomic_write_floor_file(floor_dir, &floor_name, &floor_buf)?;
     }
     Ok(verifier)
 }
@@ -607,6 +677,25 @@ mod tests {
         tampered[0] ^= 0xFF;
         fs::write(&floor_path, &tampered).unwrap();
         assert!(load_verifier(&auth_path, net, &snap_path).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let public_dir = dir.join("mode-755");
+            fs::create_dir_all(&public_dir).unwrap();
+            fs::set_permissions(&public_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let pub_snap = public_dir.join("snap.bin");
+            fs::write(&pub_snap, ara_proto::Message::encode_to_vec(&signed)).unwrap();
+            load_verifier(&auth_path, net, &pub_snap).unwrap();
+
+            let world_dir = dir.join("mode-777");
+            fs::create_dir_all(&world_dir).unwrap();
+            fs::set_permissions(&world_dir, fs::Permissions::from_mode(0o777)).unwrap();
+            let world_snap = world_dir.join("snap.bin");
+            fs::write(&world_snap, ara_proto::Message::encode_to_vec(&signed)).unwrap();
+            let err = load_verifier(&auth_path, net, &world_snap).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

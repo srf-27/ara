@@ -404,6 +404,8 @@ def stress_tcp_bridge(bridge_bin: Path, root: Path) -> dict:
             "127.0.0.1:0",
             "--ticket-key-file",
             str(ticket_key_path),
+            "--connects-per-sec-per-ip",
+            "128",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
