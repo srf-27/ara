@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Independent S2-2 Raw vs Split matrix evaluator.
 
-Implements docs/architecture/acceptance.md#s2-2-raw-与-split and
-docs/architecture/evidence.md#s2-2 / #最小反例集.
+Follows S2-2 Raw vs Split acceptance, evidence, and minimal counterexample rules.
 
 Exit codes:
   0: REVIEW_REQUIRED (complete matrix, all hard checks satisfied)

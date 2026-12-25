@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Independent S2-1 automatic-detection & unknown-MTU black-hole evaluator.
 
-Follows docs/architecture/acceptance.md#s2-1-漫游与-mtu and
-docs/architecture/evidence.md#s2-1.
+Follows S2-1 roaming/MTU acceptance and evidence rules.
 
 Exit codes:
   0: REVIEW_REQUIRED (all mandatory cells complete and within hard bounds)

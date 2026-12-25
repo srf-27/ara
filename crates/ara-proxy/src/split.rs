@@ -1,5 +1,4 @@
-//! S3-3 production TCP Split ingress, policy engine, sharded smoltcp stack, and remote connector.
-//! Implements docs/contracts/contract-05-proxy.md:30-41 and docs/architecture/design.md:85,99-100.
+//! S3-3 production TCP Split ingress, policy engine, sharded smoltcp stack, and remote connector (Contract 5).
 
 use std::{
     collections::{HashMap, VecDeque, hash_map::DefaultHasher},

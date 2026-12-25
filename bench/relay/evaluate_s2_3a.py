@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Independent S2-3A Relay matrix evaluator.
 
-Implements docs/architecture/acceptance.md#s2-3a-中继 and
-docs/architecture/evidence.md#s2-3a.
+Follows S2-3A Relay acceptance and evidence rules.
 
 Exit codes:
   0: REVIEW_REQUIRED (complete 8C/16GiB/10GbE physical matrix + all 7 security checks)

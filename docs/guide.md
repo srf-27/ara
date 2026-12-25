@@ -181,5 +181,5 @@ ara/
 ├── crates/                 # ara-proto / identity / transport / core / platform / proxy / transfer / relay / update
 ├── deploy/                 # 安装器 (Inno Setup)、打包脚本、Release 检测与验证脚本
 ├── migrations/             # PostgreSQL 迁移脚本
-└── docs/                   # 架构设计、接口契约 C1–C7、基准报告与资源
+└── docs/                   # 使用与部署指南
 ```

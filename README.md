@@ -6,18 +6,7 @@
 [![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-4c8bf5)](#安装与下载)
 [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-006e61)](LICENSE-MIT)
 
-[在线演示页](https://srf-27.github.io/ara/) · [下载发行版](https://github.com/srf-27/ara/releases/latest) · [完整使用指南](docs/guide.md) · [系统架构](docs/architecture/design.md) · [接口契约](docs/contracts/)
-
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/assets/04-file-transfer.png" alt="Ara 桌面深色主题" />
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/assets/preview-light.png" alt="Ara 桌面浅色主题" />
-    </td>
-  </tr>
-</table>
+[在线演示页](https://srf-27.github.io/ara/) · [下载发行版](https://github.com/srf-27/ara/releases/latest) · [完整使用指南](docs/guide.md)
 
 ## 特性
 
@@ -80,9 +69,6 @@ cargo +1.95.0 test --workspace --locked
 ## 文档
 
 - [完整使用与部署指南](docs/guide.md)
-- [系统设计](docs/architecture/design.md) · [接口契约 C1–C7](docs/contracts/) · [验收标准](docs/architecture/acceptance.md)
-- [双泳道进度清单](WORKPLAN-CHECKLIST.md)
-- [公网验证报告](docs/benchmarks/reports/vps-wan-verification.md) · [软件收敛报告](docs/benchmarks/reports/gate-3-4-convergence.md)
 
 ## 致谢
 
