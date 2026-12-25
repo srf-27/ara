@@ -27,7 +27,7 @@ jobs:
       - name: Install CJK font and fontTools for minimal WASM subset
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fonts-noto-cjk python3-fonttools fonttools
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk python3-fonttools fonttools pkg-config
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
@@ -53,6 +53,7 @@ jobs:
         env:
           ARA_REQUIRE_CJK_FONT: "1"
         run: |
+          cargo +1.95.0 test --locked
           trunk build --release --public-url /ara/
           test -s dist/assets/ara-cjk-subset.ttf
           ls -lh dist/*.wasm dist/assets/ara-cjk-subset.ttf
