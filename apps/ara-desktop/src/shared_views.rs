@@ -64,8 +64,7 @@ pub fn room_code_pill_ui(ui: &mut Ui, backend: &mut AppBackend) {
                     backend.notify("已取消收藏房间", now);
                 } else {
                     let code = backend.room_code.clone();
-                    let pwd = backend.room_password_input.clone();
-                    backend.prefs.upsert_favorite_room(&room, &code, &pwd);
+                    backend.prefs.upsert_favorite_room(&room, &code, "");
                     backend.notify("已收藏当前房间", now);
                 }
             }
@@ -101,7 +100,7 @@ pub fn frozen_banner_ui(ui: &mut Ui, backend: &mut AppBackend) {
                     ui.colored_label(color, format!("⚠ {msg}"));
                 }
                 if ui.button("重新连接").clicked() {
-                    backend.start_daemon(now);
+                    backend.reconnect(now);
                 }
                 if ui.button("断开").clicked() {
                     backend.disconnect(now);
@@ -210,7 +209,7 @@ pub fn peer_table_ui(ui: &mut Ui, backend: &mut AppBackend, id_salt: &str) -> bo
                 body.rows(24.0, indices.len(), |mut row| {
                     let peer = &backend.peers[indices[row.index()]];
                     let peer_id = peer.peer_id;
-                    let vip = peer.virtual_ip();
+                    let vip = backend.peer_virtual_ip(peer);
                     let allow = backend.peer_allows_files(&peer_id);
                     let switch_note = backend.peer_switch_notes.get(&peer_id);
                     row.set_selected(backend.selected_peer_id == Some(peer_id));
@@ -359,7 +358,7 @@ pub fn peer_inspector_ui(ui: &mut Ui, backend: &mut AppBackend) {
         ui.weak("节点已离线");
         return;
     };
-    let vip = peer.virtual_ip();
+    let vip = backend.peer_virtual_ip(&peer);
     let allow = backend.peer_allows_files(&peer_id);
     let switch_note = backend.peer_switch_notes.get(&peer_id).cloned();
 
@@ -683,8 +682,18 @@ pub fn settings_form_ui(ui: &mut Ui, backend: &mut AppBackend) {
                     if backend.effective.redundancy != backend.preferred.redundancy {
                         ui.add_space(6.0);
                         ui.add(
-                            egui::Label::new(RichText::new("当前实际：关闭").color(warn))
-                                .wrap_mode(egui::TextWrapMode::Extend),
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "当前实际：{}",
+                                    if backend.effective.redundancy {
+                                        "开启"
+                                    } else {
+                                        "关闭"
+                                    }
+                                ))
+                                .color(warn),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
                         );
                     }
                 });
@@ -700,8 +709,18 @@ pub fn settings_form_ui(ui: &mut Ui, backend: &mut AppBackend) {
                     if backend.effective.disable_offload != backend.preferred.disable_offload {
                         ui.add_space(6.0);
                         ui.add(
-                            egui::Label::new(RichText::new("当前实际：禁用").color(warn))
-                                .wrap_mode(egui::TextWrapMode::Extend),
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "当前实际：{}",
+                                    if backend.effective.disable_offload {
+                                        "禁用"
+                                    } else {
+                                        "启用"
+                                    }
+                                ))
+                                .color(warn),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
                         );
                     }
                 });
@@ -818,16 +837,6 @@ pub fn shared_modals_ui(
                         {
                             *create_room_open = false;
                         }
-                        ui.end_row();
-
-                        ui.label("房间密码");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut backend.create_room_password)
-                                .desired_width(160.0)
-                                .char_limit(24)
-                                .password(true)
-                                .hint_text("可选"),
-                        );
                         ui.end_row();
                     });
                 if let Some(err) = &backend.create_room_error {

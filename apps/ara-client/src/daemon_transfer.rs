@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use ara_identity::{AuthenticatedPeer, fill_secure_random};
+use ara_identity::AuthenticatedPeer;
 use ara_proto::{
     ErrorCode, PeerId,
     file::{File, FileMessage, Offer},
@@ -29,7 +29,8 @@ use ara_transfer::{
     MultistreamTarget, ReceiveOutcome,
     budget::{BudgetConfig, DeviceTransferBudget},
     multistream::{ControlSignal, MultistreamTransport},
-    storage::{LocalPrincipalBinding, TransferTaskKey, file_identity, sha256_opened_file_and_len},
+    prehash_file_and_chunks,
+    storage::{LocalPrincipalBinding, TransferTaskKey, file_identity},
 };
 use ara_transport::{BoundQuinnSession, ReliableStream};
 use bytes::Bytes;
@@ -62,11 +63,23 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn fresh_wire_transfer_id() -> Result<u64, ErrorCode> {
-    let mut raw = [0u8; 8];
-    fill_secure_random(&mut raw)?;
-    // Keep non-zero 63-bit ID to avoid collisions across daemon restarts.
-    Ok((u64::from_be_bytes(raw) & 0x7fff_ffff_ffff_ffff).max(1))
+fn deterministic_wire_transfer_id(
+    sender: PeerId,
+    receiver: PeerId,
+    path: &std::path::Path,
+    size: u64,
+    sha256: &[u8; 32],
+) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ara-c6-v2-wire-tid:");
+    hasher.update(&sender.0);
+    hasher.update(&receiver.0);
+    hasher.update(path.to_string_lossy().as_bytes());
+    hasher.update(&size.to_le_bytes());
+    hasher.update(sha256);
+    let digest = hasher.finalize();
+    let raw = u64::from_be_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"));
+    (raw & 0x7fff_ffff_ffff_ffff).max(1)
 }
 
 async fn write_coord_cancel<W: tokio::io::AsyncWrite + Unpin>(
@@ -336,6 +349,8 @@ pub struct DaemonTransferCoordinator {
     peek_sem: Arc<Semaphore>,
     pending_offers: Arc<StdMutex<HashMap<u64, oneshot::Sender<IncomingOfferDecision>>>>,
     routers: RouterMap,
+    attempts: Arc<StdMutex<HashMap<u64, u64>>>,
+    rate_limit_bytes_per_sec: Arc<AtomicU64>,
 }
 
 impl DaemonTransferCoordinator {
@@ -355,7 +370,13 @@ impl DaemonTransferCoordinator {
             peek_sem: Arc::new(Semaphore::new(MAX_STREAM_PEEK_TASKS)),
             pending_offers: Arc::new(StdMutex::new(HashMap::new())),
             routers: Arc::new(StdMutex::new(HashMap::new())),
+            attempts: Arc::new(StdMutex::new(HashMap::new())),
+            rate_limit_bytes_per_sec: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    pub fn set_rate_limit_handle(&mut self, handle: Arc<AtomicU64>) {
+        self.rate_limit_bytes_per_sec = handle;
     }
 
     pub fn budget(&self) -> Arc<DeviceTransferBudget> {
@@ -686,6 +707,18 @@ impl DaemonTransferCoordinator {
                     queue: data_queue.clone(),
                 };
 
+                let xfer_state_dir = self.transfers_state_dir.join(format!(
+                    "{}-{:016x}",
+                    hex::encode(peer_id.0),
+                    hdr.transfer_id
+                ));
+                if let Err(err) = crate::ipc::service::ensure_private_dir(&xfer_state_dir) {
+                    write_coord_cancel(&mut tx, hdr.transfer_id, err).await;
+                    let mut svc = self.service.lock().await;
+                    svc.backend_mut()
+                        .finish_transfer(local_id, 0, TransferState::Failed);
+                    return;
+                }
                 let mut prefixed = Vec::with_capacity(18 + 4 + body.len());
                 prefixed.extend_from_slice(&hdr_bytes);
                 prefixed.extend_from_slice(&len_buf);
@@ -725,6 +758,18 @@ impl DaemonTransferCoordinator {
                     offer.size,
                     progress.clone(),
                 );
+                let remote_cancel = Arc::new(AtomicBool::new(false));
+                let pause_svc = self.service.clone();
+                let pause_rt = tokio::runtime::Handle::current();
+                let pause_hook: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |paused| {
+                    let s = pause_svc.clone();
+                    pause_rt.spawn(async move {
+                        s.lock()
+                            .await
+                            .backend_mut()
+                            .set_transfer_paused(local_id, paused);
+                    });
+                });
                 let receiver = MultistreamReceiver::new(
                     self.budget.clone(),
                     MultistreamConfig {
@@ -736,7 +781,9 @@ impl DaemonTransferCoordinator {
                         ..Default::default()
                     },
                 )
-                .with_progress_counter(progress.clone());
+                .with_progress_counter(progress.clone())
+                .with_remote_cancel_flag(remote_cancel.clone())
+                .with_remote_pause_hook(pause_hook);
                 let verifier = ctx.verifier.clone();
                 let sess_auth = session.clone();
                 let res = receiver
@@ -747,7 +794,7 @@ impl DaemonTransferCoordinator {
                             size: offer.size,
                             sha256: expected_sha256,
                             principal,
-                            state_dir: self.transfers_state_dir.clone(),
+                            state_dir: xfer_state_dir,
                             dest_path: grant.path,
                             lane_pref: LanePreference {
                                 requested: DEFAULT_DAEMON_LANES,
@@ -777,8 +824,12 @@ impl DaemonTransferCoordinator {
                     Err(err) => {
                         tracing::debug!(local_id, code = ?err, "daemon receive failed");
                         let cur = progress.load(Ordering::Relaxed).min(offer.size);
-                        svc.backend_mut()
-                            .finish_transfer(local_id, cur, TransferState::Failed);
+                        let state = if remote_cancel.load(Ordering::Acquire) {
+                            TransferState::Cancelled
+                        } else {
+                            TransferState::Failed
+                        };
+                        svc.backend_mut().finish_transfer(local_id, cur, state);
                     }
                 }
             }
@@ -876,13 +927,6 @@ impl DaemonTransferCoordinator {
                 .finish_transfer(local_id, 0, TransferState::Failed);
             return;
         }
-        let Ok(wire_transfer_id) = fresh_wire_transfer_id() else {
-            let mut svc = self.service.lock().await;
-            svc.backend_mut()
-                .finish_transfer(local_id, 0, TransferState::Failed);
-            return;
-        };
-
         let Some(expected_id) = grant.file_identity else {
             let mut svc = self.service.lock().await;
             svc.backend_mut()
@@ -890,30 +934,44 @@ impl DaemonTransferCoordinator {
             return;
         };
         let src_path = grant.path.clone();
-        let hash_res = tokio::task::spawn_blocking(move || -> Result<[u8; 32], ErrorCode> {
-            let link_meta =
-                std::fs::symlink_metadata(&src_path).map_err(|_| ErrorCode::NotFound)?;
-            if !link_meta.file_type().is_file() {
-                return Err(ErrorCode::Forbidden);
-            }
-            let mut file = std::fs::File::open(&src_path).map_err(|_| ErrorCode::NotFound)?;
-            let live_id = file_identity(&file).map_err(|_| ErrorCode::Unspecified)?;
-            if live_id != expected_id {
-                return Err(ErrorCode::Forbidden);
-            }
-            let (actual_len, digest) =
-                sha256_opened_file_and_len(&mut file).map_err(|_| ErrorCode::Unspecified)?;
-            if actual_len != size {
-                return Err(ErrorCode::InvalidLength);
-            }
-            Ok(digest)
-        })
-        .await;
-        let Ok(Ok(sha256)) = hash_res else {
+        let hash_res =
+            tokio::task::spawn_blocking(move || -> Result<([u8; 32], Vec<[u8; 32]>), ErrorCode> {
+                let link_meta =
+                    std::fs::symlink_metadata(&src_path).map_err(|_| ErrorCode::NotFound)?;
+                if !link_meta.file_type().is_file() {
+                    return Err(ErrorCode::Forbidden);
+                }
+                let mut file = std::fs::File::open(&src_path).map_err(|_| ErrorCode::NotFound)?;
+                let live_id = file_identity(&file).map_err(|_| ErrorCode::Unspecified)?;
+                if live_id != expected_id {
+                    return Err(ErrorCode::Forbidden);
+                }
+                let (actual_len, digest, chunk_hashes) = prehash_file_and_chunks(&mut file)?;
+                if actual_len != size {
+                    return Err(ErrorCode::InvalidLength);
+                }
+                Ok((digest, chunk_hashes))
+            })
+            .await;
+        let Ok(Ok((sha256, chunk_hashes))) = hash_res else {
             let mut svc = self.service.lock().await;
             svc.backend_mut()
                 .finish_transfer(local_id, 0, TransferState::Failed);
             return;
+        };
+
+        let wire_transfer_id = deterministic_wire_transfer_id(
+            self.control.self_peer_id(),
+            peer_id,
+            &grant.path,
+            size,
+            &sha256,
+        );
+        let attempt = {
+            let mut map = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+            let next = map.entry(wire_transfer_id).or_insert(0);
+            *next = next.saturating_add(1);
+            *next
         };
 
         let activated = {
@@ -932,6 +990,18 @@ impl DaemonTransferCoordinator {
         };
         let progress = Arc::new(AtomicU64::new(0));
         let pump = spawn_progress_pump(self.service.clone(), local_id, size, progress.clone());
+        let remote_cancel = Arc::new(AtomicBool::new(false));
+        let pause_svc = self.service.clone();
+        let pause_rt = tokio::runtime::Handle::current();
+        let pause_hook: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |paused| {
+            let s = pause_svc.clone();
+            pause_rt.spawn(async move {
+                s.lock()
+                    .await
+                    .backend_mut()
+                    .set_transfer_paused(local_id, paused);
+            });
+        });
         let sender = MultistreamSender::new(
             self.budget.clone(),
             MultistreamConfig {
@@ -944,7 +1014,11 @@ impl DaemonTransferCoordinator {
             },
         )
         .with_progress_counter(progress.clone())
-        .with_expected_source_identity(expected_id);
+        .with_expected_source_identity(expected_id)
+        .with_precomputed_chunk_hashes(chunk_hashes)
+        .with_rate_limit(self.rate_limit_bytes_per_sec.clone())
+        .with_remote_cancel_flag(remote_cancel.clone())
+        .with_remote_pause_hook(pause_hook);
         let verifier = ctx.verifier.clone();
         let bound_auth = bound.clone();
         let res = sender
@@ -952,14 +1026,14 @@ impl DaemonTransferCoordinator {
                 &bound,
                 MultistreamSource {
                     task_key,
-                    attempt: 1,
+                    attempt,
                     offer: Offer {
                         display_name,
                         size,
                         sha256: Bytes::copy_from_slice(&sha256),
                     },
                     source_path: grant.path,
-                    allow_receipt_shortcut: false,
+                    allow_receipt_shortcut: attempt > 1,
                     lane_pref: LanePreference {
                         requested: DEFAULT_DAEMON_LANES,
                         require_exact: false,
@@ -984,8 +1058,12 @@ impl DaemonTransferCoordinator {
             Err(err) => {
                 tracing::debug!(local_id, code = ?err, "daemon send failed");
                 let cur = progress.load(Ordering::Relaxed).min(size);
-                svc.backend_mut()
-                    .finish_transfer(local_id, cur, TransferState::Failed);
+                let state = if remote_cancel.load(Ordering::Acquire) {
+                    TransferState::Cancelled
+                } else {
+                    TransferState::Failed
+                };
+                svc.backend_mut().finish_transfer(local_id, cur, state);
             }
         }
     }

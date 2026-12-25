@@ -11,21 +11,23 @@ use ipnet::IpNet;
 
 use crate::{
     idempotency::{
-        IdempotencyKey, IdempotentContext, IdempotentOutcome, MAX_IDEMPOTENCY_ENTRIES,
-        StoredIdempotency, encode_json_bounded, opt_str_bytes, opt_u64_bytes,
+        IDEMPOTENCY_TTL_SECS, IdempotencyKey, IdempotentContext, IdempotentOutcome,
+        MAX_IDEMPOTENCY_ENTRIES, StoredIdempotency, encode_json_bounded, opt_str_bytes,
+        opt_u64_bytes,
     },
     model::{
         AclRuleDto, BootstrapDirectoryConfig, CandidateEndpoint, CandidateLeaseDto, ControlError,
         CreateRoomRequest, CreateRoomResponse, DEFAULT_OFFLINE_GRACE_SECS,
-        DEFAULT_ROOM_CODE_TTL_SECS, DEFAULT_SNAPSHOT_TTL_SECS, DirectoryResponse, FileGrantRequest,
-        IngressEndpoint, JoinRoomResponse, MAX_CANDIDATE_LEASE_SECS, MAX_CANDIDATES_PER_PEER,
-        MAX_ROOM_CODE_ATTEMPTS, MIN_CANDIDATE_LEASE_SECS, PublishSnapshotRequest,
-        PublishedSnapshot, RedactedRoomCode, RegisterDeviceResponse, RelayDirectoryEntry,
-        RelayInterconnectPolicy, SnapshotEnvelopeDto, SnapshotMemberInput, UpsertCandidatesRequest,
-        allocate_virtual_ip, compute_device_token, compute_room_code_mac, default_room_subnet,
-        format_virtual_ip, i64_from_u64, mint_and_verify_snapshot, parse_network_id, parse_peer_id,
-        random_bytes, validate_peer_public_key, validate_snapshot_windows, validate_subnet,
-        verify_device_token,
+        DEFAULT_ROOM_CODE_TTL_SECS, DEFAULT_SNAPSHOT_TTL_SECS, DeleteAclRuleRequest,
+        DirectoryResponse, FileGrantEntryDto, FileGrantRequest, IngressEndpoint, JoinRoomResponse,
+        MAX_CANDIDATE_LEASE_SECS, MAX_CANDIDATES_PER_PEER, MAX_ROOM_CODE_ATTEMPTS,
+        MIN_CANDIDATE_LEASE_SECS, PublishSnapshotRequest, PublishedSnapshot, RedactedRoomCode,
+        RegisterDeviceResponse, RelayDirectoryEntry, RelayHeartbeatRequest,
+        RelayInterconnectPolicy, RoomSummaryDto, RotateRoomCodeResponse, SnapshotEnvelopeDto,
+        SnapshotMemberInput, UpsertCandidatesRequest, allocate_virtual_ip, compute_device_token,
+        compute_room_code_mac, default_room_subnet, format_virtual_ip, i64_from_u64,
+        mint_and_verify_snapshot, parse_network_id, parse_peer_id, random_bytes,
+        validate_peer_public_key, validate_snapshot_windows, validate_subnet, verify_device_token,
     },
     pg::PgStore,
 };
@@ -473,6 +475,95 @@ impl Store {
             Self::Postgres(pg) => pg.get_directory(local_region, authority_id, now).await,
         }
     }
+
+    pub async fn revoke_device(&self, target: PeerId, now: u64) -> Result<(), ControlError> {
+        match self {
+            Self::Memory(mem) => mem.revoke_device(target, now),
+            Self::Postgres(pg) => pg.revoke_device(target, now).await,
+        }
+    }
+
+    pub async fn list_rooms(&self, caller: PeerId) -> Result<Vec<RoomSummaryDto>, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.list_rooms(caller),
+            Self::Postgres(pg) => pg.list_rooms(caller).await,
+        }
+    }
+
+    pub async fn leave_room(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<Option<SnapshotEnvelopeDto>, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.leave_room(caller, network_id, authority_key, now),
+            Self::Postgres(pg) => pg.leave_room(caller, network_id, authority_key, now).await,
+        }
+    }
+
+    pub async fn delete_room(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+    ) -> Result<(), ControlError> {
+        match self {
+            Self::Memory(mem) => mem.delete_room(caller, network_id),
+            Self::Postgres(pg) => pg.delete_room(caller, network_id).await,
+        }
+    }
+
+    pub async fn rotate_room_code(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<RotateRoomCodeResponse, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.rotate_room_code(caller, network_id, hmac_secret, now),
+            Self::Postgres(pg) => {
+                pg.rotate_room_code(caller, network_id, hmac_secret, now)
+                    .await
+            }
+        }
+    }
+
+    pub async fn delete_acl_rule(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: DeleteAclRuleRequest,
+    ) -> Result<(), ControlError> {
+        match self {
+            Self::Memory(mem) => mem.delete_acl_rule(caller, network_id, req),
+            Self::Postgres(pg) => pg.delete_acl_rule(caller, network_id, req).await,
+        }
+    }
+
+    pub async fn list_file_grants(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+    ) -> Result<Vec<FileGrantEntryDto>, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.list_file_grants(caller, network_id),
+            Self::Postgres(pg) => pg.list_file_grants(caller, network_id).await,
+        }
+    }
+
+    pub async fn heartbeat_relay(
+        &self,
+        relay_id: &str,
+        req: RelayHeartbeatRequest,
+        now: u64,
+    ) -> Result<RelayDirectoryEntry, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.heartbeat_relay(relay_id, req, now),
+            Self::Postgres(pg) => pg.heartbeat_relay(relay_id, req, now).await,
+        }
+    }
 }
 
 pub(crate) fn validate_display_name(name: &str) -> Result<&str, ControlError> {
@@ -549,12 +640,6 @@ fn check_mem_idem(
         existing.verify_match(ctx)?;
         return Ok(Some(existing.clone()));
     }
-    if map.len() >= MAX_IDEMPOTENCY_ENTRIES {
-        return Err(ControlError::busy(
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "idempotency table full",
-        ));
-    }
     Ok(None)
 }
 
@@ -564,13 +649,20 @@ fn save_mem_idem(
     ctx: &IdempotentContext<'_>,
     status: u16,
     body: Vec<u8>,
+    now: u64,
 ) -> Result<(), ControlError> {
     let key = (operator, ctx.key.as_str().to_owned());
     if map.len() >= MAX_IDEMPOTENCY_ENTRIES && !map.contains_key(&key) {
-        return Err(ControlError::busy(
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "idempotency table full",
-        ));
+        let cutoff = now.saturating_sub(IDEMPOTENCY_TTL_SECS);
+        map.retain(|_, v| v.created_at_unix_secs >= cutoff);
+        if map.len() >= MAX_IDEMPOTENCY_ENTRIES
+            && let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, v)| v.created_at_unix_secs)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
     }
     map.insert(
         key,
@@ -580,6 +672,7 @@ fn save_mem_idem(
             request_digest: ctx.digest,
             response_status: status,
             response_body: body,
+            created_at_unix_secs: now,
         },
     );
     Ok(())
@@ -823,7 +916,10 @@ impl MemStore {
             {
                 let mut resp: RegisterDeviceResponse = stored.decode_json()?;
                 resp.auth_token = hex::encode(compute_device_token(hmac_secret, peer_id, &nonce));
-                return Ok(IdempotentOutcome::replayed(resp));
+                return Ok(IdempotentOutcome::replayed_status(
+                    resp,
+                    stored.response_status,
+                ));
             }
             let token = compute_device_token(hmac_secret, peer_id, &nonce);
             let resp = RegisterDeviceResponse {
@@ -836,7 +932,7 @@ impl MemStore {
                 let mut stored_resp = resp.clone();
                 stored_resp.auth_token.clear();
                 let body = encode_json_bounded(&stored_resp)?;
-                save_mem_idem(&mut guard.idempotency, peer_id, c, 201, body)?;
+                save_mem_idem(&mut guard.idempotency, peer_id, c, 201, body, now)?;
             }
             guard
                 .devices
@@ -867,7 +963,7 @@ impl MemStore {
             let mut stored_resp = resp.clone();
             stored_resp.auth_token.clear();
             let body = encode_json_bounded(&stored_resp)?;
-            save_mem_idem(&mut guard.idempotency, peer_id, c, 201, body)?;
+            save_mem_idem(&mut guard.idempotency, peer_id, c, 201, body, now)?;
         }
         guard.devices.insert(
             peer_id,
@@ -972,7 +1068,10 @@ impl MemStore {
         if let Some(ref c) = ctx
             && let Some(stored) = check_mem_idem(&guard.idempotency, owner, c)?
         {
-            return Ok(IdempotentOutcome::replayed(stored.decode_json()?));
+            return Ok(IdempotentOutcome::replayed_status(
+                stored.decode_json()?,
+                stored.response_status,
+            ));
         }
 
         let network_id = random_bytes::<16>()?;
@@ -1039,7 +1138,7 @@ impl MemStore {
             let mut stored_resp = resp.clone();
             stored_resp.room_code.clear();
             let body = encode_json_bounded(&stored_resp)?;
-            save_mem_idem(&mut guard.idempotency, owner, c, 201, body)?;
+            save_mem_idem(&mut guard.idempotency, owner, c, 201, body, now)?;
         }
 
         let mut members = HashMap::new();
@@ -1119,7 +1218,10 @@ impl MemStore {
                 .get(&nid)
                 .ok_or_else(|| ControlError::not_found("room no longer exists"))?;
             room.ensure_active_member(&guard.devices, peer)?;
-            return Ok(IdempotentOutcome::replayed(replay));
+            return Ok(IdempotentOutcome::replayed_status(
+                replay,
+                stored.response_status,
+            ));
         }
 
         let network_id = *guard
@@ -1156,7 +1258,7 @@ impl MemStore {
                 ),
             };
             if let Some(ref c) = ctx {
-                save_mem_idem(idempotency, peer, c, 200, encode_json_bounded(&resp)?)?;
+                save_mem_idem(idempotency, peer, c, 200, encode_json_bounded(&resp)?, now)?;
             }
             return Ok(IdempotentOutcome::fresh(resp));
         }
@@ -1198,7 +1300,7 @@ impl MemStore {
             snapshot: SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id()),
         };
         if let Some(ref c) = ctx {
-            save_mem_idem(idempotency, peer, c, 200, encode_json_bounded(&resp)?)?;
+            save_mem_idem(idempotency, peer, c, 200, encode_json_bounded(&resp)?, now)?;
         }
 
         room.next_host_offset = next_offset;
@@ -1267,7 +1369,10 @@ impl MemStore {
         if let Some(ref c) = ctx
             && let Some(stored) = check_mem_idem(idempotency, caller, c)?
         {
-            return Ok((None, IdempotentOutcome::replayed(stored.decode_json()?)));
+            return Ok((
+                None,
+                IdempotentOutcome::replayed_status(stored.decode_json()?, stored.response_status),
+            ));
         }
 
         // Explicit version jumps or TTL/grace overrides require room owner; regular members may only refresh (+1).
@@ -1306,7 +1411,7 @@ impl MemStore {
         )?;
         let dto = SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id());
         if let Some(ref c) = ctx {
-            save_mem_idem(idempotency, caller, c, 200, encode_json_bounded(&dto)?)?;
+            save_mem_idem(idempotency, caller, c, 200, encode_json_bounded(&dto)?, now)?;
         }
 
         room.snapshot_ttl_secs = ttl;
@@ -1401,15 +1506,18 @@ impl MemStore {
             .ok_or_else(|| ControlError::not_found("room not found"))?;
         room.ensure_owner(devices, caller)?;
         if let Some(ref c) = ctx
-            && check_mem_idem(idempotency, caller, c)?.is_some()
+            && let Some(stored) = check_mem_idem(idempotency, caller, c)?
         {
-            return Ok(IdempotentOutcome::replayed(()));
+            return Ok(IdempotentOutcome::replayed_status(
+                (),
+                stored.response_status,
+            ));
         }
         room.ensure_active_member(devices, src)?;
         room.ensure_active_member(devices, dst)?;
         i64_from_u64(now)?;
         if let Some(ref c) = ctx {
-            save_mem_idem(idempotency, caller, c, 204, Vec::new())?;
+            save_mem_idem(idempotency, caller, c, 204, Vec::new(), now)?;
         }
         room.acl_rules.insert((src.0, dst.0), rule.allow_network);
         Ok(IdempotentOutcome::fresh(()))
@@ -1498,7 +1606,10 @@ impl MemStore {
         if let Some(ref c) = ctx
             && let Some(stored) = check_mem_idem(idempotency, caller, c)?
         {
-            return Ok((None, IdempotentOutcome::replayed(stored.decode_json()?)));
+            return Ok((
+                None,
+                IdempotentOutcome::replayed_status(stored.decode_json()?, stored.response_status),
+            ));
         }
 
         room.ensure_active_member(devices, target)?;
@@ -1524,7 +1635,7 @@ impl MemStore {
         )?;
         let dto = SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id());
         if let Some(ref c) = ctx {
-            save_mem_idem(idempotency, caller, c, 200, encode_json_bounded(&dto)?)?;
+            save_mem_idem(idempotency, caller, c, 200, encode_json_bounded(&dto)?, now)?;
         }
         let member = room
             .members
@@ -1597,7 +1708,10 @@ impl MemStore {
         if let Some(ref c) = ctx
             && let Some(stored) = check_mem_idem(idempotency, caller, c)?
         {
-            return Ok((None, IdempotentOutcome::replayed(stored.decode_json()?)));
+            return Ok((
+                None,
+                IdempotentOutcome::replayed_status(stored.decode_json()?, stored.response_status),
+            ));
         }
         if target == room.owner_peer_id {
             return Err(ControlError::forbidden("room owner cannot be revoked"));
@@ -1627,7 +1741,7 @@ impl MemStore {
         )?;
         let dto = SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id());
         if let Some(ref c) = ctx {
-            save_mem_idem(idempotency, caller, c, 200, encode_json_bounded(&dto)?)?;
+            save_mem_idem(idempotency, caller, c, 200, encode_json_bounded(&dto)?, now)?;
         }
         let member = room
             .members
@@ -1637,6 +1751,8 @@ impl MemStore {
         member.allow_files = false;
         member.file_grant_expires_at_unix_secs = None;
         room.candidates.remove(&target);
+        room.acl_rules
+            .retain(|(src, dst), _| *src != target.0 && *dst != target.0);
         room.snapshot_version = next_ver;
         room.latest_snapshot = published.clone();
         Ok((Some(published), IdempotentOutcome::fresh(dto)))
@@ -1706,7 +1822,10 @@ impl MemStore {
         if let Some(ref c) = ctx
             && let Some(stored) = check_mem_idem(idempotency, caller, c)?
         {
-            return Ok(IdempotentOutcome::replayed(stored.decode_json()?));
+            return Ok(IdempotentOutcome::replayed_status(
+                stored.decode_json()?,
+                stored.response_status,
+            ));
         }
 
         if let Some(existing) = room.candidates.get(&caller)
@@ -1729,7 +1848,7 @@ impl MemStore {
             candidates: req.candidates.clone(),
         };
         if let Some(ref c) = ctx {
-            save_mem_idem(idempotency, caller, c, 200, encode_json_bounded(&dto)?)?;
+            save_mem_idem(idempotency, caller, c, 200, encode_json_bounded(&dto)?, now)?;
         }
         let row = CandidateLeaseRow {
             generation: req.generation,
@@ -1863,6 +1982,242 @@ impl MemStore {
             relays,
             interconnect_policies,
         }
+    }
+
+    pub fn revoke_device(&self, target: PeerId, now: u64) -> Result<(), ControlError> {
+        let mut guard = self.lock();
+        let dev = guard
+            .devices
+            .get_mut(&target)
+            .ok_or_else(|| ControlError::not_found("device not found"))?;
+        if dev.revoked_at_unix_secs.is_none() {
+            dev.revoked_at_unix_secs = Some(now);
+        }
+        for room in guard.rooms.values_mut() {
+            room.candidates.remove(&target);
+        }
+        Ok(())
+    }
+
+    pub fn list_rooms(&self, caller: PeerId) -> Result<Vec<RoomSummaryDto>, ControlError> {
+        let guard = self.lock();
+        if guard
+            .devices
+            .get(&caller)
+            .is_none_or(|d| d.revoked_at_unix_secs.is_some())
+        {
+            return Err(ControlError::forbidden("device is not active"));
+        }
+        let mut out = Vec::new();
+        for (nid, room) in &guard.rooms {
+            if let Some(m) = room.members.get(&caller)
+                && m.revoked_at_unix_secs.is_none()
+            {
+                out.push(RoomSummaryDto {
+                    network_id: hex::encode(nid),
+                    room_name: room.room_name.clone(),
+                    role: m.role.to_owned(),
+                    virtual_ip: format_virtual_ip(&m.virtual_ip)?.to_string(),
+                    snapshot_version: room.snapshot_version,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.network_id.cmp(&b.network_id));
+        Ok(out)
+    }
+
+    pub fn leave_room(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<Option<SnapshotEnvelopeDto>, ControlError> {
+        let mut guard = self.lock();
+        let MemInner { devices, rooms, .. } = &mut *guard;
+        let room = rooms
+            .get_mut(&network_id)
+            .ok_or_else(|| ControlError::not_found("room not found"))?;
+        room.ensure_active_member(devices, caller)?;
+        if caller == room.owner_peer_id {
+            let others = room
+                .members
+                .iter()
+                .filter(|(p, m)| **p != caller && m.revoked_at_unix_secs.is_none())
+                .count();
+            if others > 0 {
+                return Err(ControlError::new(
+                    ErrorCode::Busy,
+                    axum::http::StatusCode::CONFLICT,
+                    "room owner cannot leave while other active members remain",
+                ));
+            }
+            let code_mac = room.room_code_mac;
+            guard.room_code_index.remove(&code_mac);
+            guard.rooms.remove(&network_id);
+            return Ok(None);
+        }
+        let mut inputs = room.active_member_inputs(devices);
+        inputs.retain(|row| row.peer_id != caller);
+        let next_ver = room
+            .snapshot_version
+            .checked_add(1)
+            .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+        let published = mint_and_verify_snapshot(
+            authority_key,
+            network_id,
+            (room.snapshot_version, next_ver),
+            now,
+            (room.snapshot_ttl_secs, room.offline_grace_secs),
+            inputs,
+        )?;
+        let member = room.members.get_mut(&caller).expect("active member");
+        member.revoked_at_unix_secs = Some(now);
+        member.allow_files = false;
+        member.file_grant_expires_at_unix_secs = None;
+        room.candidates.remove(&caller);
+        room.acl_rules
+            .retain(|(src, dst), _| *src != caller.0 && *dst != caller.0);
+        room.snapshot_version = next_ver;
+        room.latest_snapshot = published.clone();
+        Ok(Some(SnapshotEnvelopeDto::from_published(
+            &published,
+            authority_key.peer_id(),
+        )))
+    }
+
+    pub fn delete_room(&self, caller: PeerId, network_id: [u8; 16]) -> Result<(), ControlError> {
+        let mut guard = self.lock();
+        let code_mac = {
+            let room = guard
+                .rooms
+                .get(&network_id)
+                .ok_or_else(|| ControlError::not_found("room not found"))?;
+            room.ensure_owner(&guard.devices, caller)?;
+            room.room_code_mac
+        };
+        guard.room_code_index.remove(&code_mac);
+        guard.rooms.remove(&network_id);
+        Ok(())
+    }
+
+    pub fn rotate_room_code(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<RotateRoomCodeResponse, ControlError> {
+        let mut guard = self.lock();
+        let old_mac = {
+            let room = guard
+                .rooms
+                .get(&network_id)
+                .ok_or_else(|| ControlError::not_found("room not found"))?;
+            room.ensure_owner(&guard.devices, caller)?;
+            room.room_code_mac
+        };
+        let mut found = None;
+        for _ in 0..MAX_ROOM_CODE_ATTEMPTS {
+            let candidate = RedactedRoomCode::generate()?;
+            let mac = compute_room_code_mac(hmac_secret, &candidate);
+            let expired_holder = guard
+                .room_code_index
+                .get(&mac)
+                .and_then(|nid| guard.rooms.get(nid))
+                .is_some_and(|r| r.room_code_expires_at_unix_secs <= now);
+            if mac != old_mac && (expired_holder || !guard.room_code_index.contains_key(&mac)) {
+                found = Some((candidate, mac));
+                break;
+            }
+        }
+        let (code, mac) = found.ok_or_else(|| {
+            ControlError::busy(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "room code allocation saturated",
+            )
+        })?;
+        let expires = now.checked_add(DEFAULT_ROOM_CODE_TTL_SECS).ok_or_else(|| {
+            ControlError::bad_request(ErrorCode::InvalidFrame, "timestamp overflow")
+        })?;
+        guard.room_code_index.remove(&old_mac);
+        guard.room_code_index.insert(mac, network_id);
+        let room = guard.rooms.get_mut(&network_id).expect("checked above");
+        room.room_code_mac = mac;
+        room.room_code_expires_at_unix_secs = expires;
+        Ok(RotateRoomCodeResponse {
+            room_code: code.expose_once().to_owned(),
+            room_code_expires_at_unix_secs: expires,
+        })
+    }
+
+    pub fn delete_acl_rule(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: DeleteAclRuleRequest,
+    ) -> Result<(), ControlError> {
+        let src = parse_peer_id(&req.src_peer_id)?;
+        let dst = parse_peer_id(&req.dst_peer_id)?;
+        let mut guard = self.lock();
+        let MemInner { devices, rooms, .. } = &mut *guard;
+        let room = rooms
+            .get_mut(&network_id)
+            .ok_or_else(|| ControlError::not_found("room not found"))?;
+        room.ensure_owner(devices, caller)?;
+        room.acl_rules.remove(&(src.0, dst.0));
+        Ok(())
+    }
+
+    pub fn list_file_grants(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+    ) -> Result<Vec<FileGrantEntryDto>, ControlError> {
+        let guard = self.lock();
+        let room = guard
+            .rooms
+            .get(&network_id)
+            .ok_or_else(|| ControlError::not_found("room not found"))?;
+        room.ensure_active_member(&guard.devices, caller)?;
+        let mut out: Vec<FileGrantEntryDto> = room
+            .members
+            .iter()
+            .filter(|(_, m)| m.revoked_at_unix_secs.is_none())
+            .map(|(p, m)| FileGrantEntryDto {
+                target_peer_id: hex::encode(p.0),
+                allow_files: m.allow_files,
+                expires_at_unix_secs: m.file_grant_expires_at_unix_secs,
+            })
+            .collect();
+        out.sort_by(|a, b| a.target_peer_id.cmp(&b.target_peer_id));
+        Ok(out)
+    }
+
+    pub fn heartbeat_relay(
+        &self,
+        relay_id: &str,
+        req: RelayHeartbeatRequest,
+        now: u64,
+    ) -> Result<RelayDirectoryEntry, ControlError> {
+        if req.lease_ttl_secs == 0 || req.lease_ttl_secs > 86_400 {
+            return Err(ControlError::bad_request(
+                ErrorCode::InvalidFrame,
+                "lease_ttl_secs must be in 1..=86400",
+            ));
+        }
+        let expires = now.checked_add(req.lease_ttl_secs).ok_or_else(|| {
+            ControlError::bad_request(ErrorCode::InvalidFrame, "timestamp overflow")
+        })?;
+        i64_from_u64(expires)?;
+        let mut guard = self.lock();
+        let relay = guard
+            .relays
+            .get_mut(relay_id)
+            .ok_or_else(|| ControlError::not_found("relay not found"))?;
+        relay.entry.healthy = req.healthy;
+        relay.entry.lease_expires_at_unix_secs = expires;
+        Ok(relay.entry.clone())
     }
 }
 

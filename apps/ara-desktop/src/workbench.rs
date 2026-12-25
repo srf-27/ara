@@ -72,6 +72,7 @@ pub struct AraWorkbenchApp {
     initial_centered: bool,
     start_hidden_applied: bool,
     last_maximized: bool,
+    allow_close: bool,
 }
 
 impl AraWorkbenchApp {
@@ -102,19 +103,26 @@ impl AraWorkbenchApp {
             initial_centered: false,
             start_hidden_applied: false,
             last_maximized: false,
+            allow_close: false,
         }
     }
 
-    fn draw_ui(&mut self, ui: &mut Ui) {
+    pub(crate) fn draw_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let now = ui.input(|i| i.time);
         let screen_rect = ui.max_rect();
         let is_maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
         let monitor_size = ui.input(|i| i.viewport().monitor_size);
 
+        if ui.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.trigger_close_action(&ctx, now);
+        }
+
         // Apply start-hidden-to-tray preference once on startup
         if !self.start_hidden_applied {
             self.start_hidden_applied = true;
+            #[cfg(windows)]
             if self.backend.prefs.start_hidden_to_tray {
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 self.backend.set_window_hidden(true);
@@ -133,6 +141,7 @@ impl AraWorkbenchApp {
         // Exit cleanly after a verified self-update spawns the new binary.
         if self.backend.take_relaunch_ready() {
             self.backend.disconnect(now);
+            self.allow_close = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
@@ -514,11 +523,13 @@ impl AraWorkbenchApp {
                 restore_window(ctx, &self.backend);
             }
             TrayAction::Quit => {
+                self.allow_close = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
     }
 
+    #[cfg(windows)]
     fn hide_to_tray(&mut self, ctx: &egui::Context, now: f64) {
         self.close_prompt_open = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -537,9 +548,20 @@ impl AraWorkbenchApp {
                 self.close_remember = false;
                 self.close_prompt_open = true;
             }
-            CloseBehavior::HideToTray => self.hide_to_tray(ctx, now),
+            CloseBehavior::HideToTray => {
+                #[cfg(windows)]
+                self.hide_to_tray(ctx, now);
+                #[cfg(not(windows))]
+                {
+                    let _ = (ctx, now);
+                    self.mini_mode = true;
+                }
+            }
             CloseBehavior::MiniBar => self.mini_mode = true,
-            CloseBehavior::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+            CloseBehavior::Quit => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
         }
     }
 
@@ -742,13 +764,9 @@ impl AraWorkbenchApp {
                                             );
                                             if resp.clicked() {
                                                 self.backend.join_code_input = fav.code.clone();
-                                                self.backend.room_password_input =
-                                                    fav.saved_password.clone();
                                             }
                                             if resp.double_clicked() {
                                                 self.backend.join_code_input = fav.code.clone();
-                                                self.backend.room_password_input =
-                                                    fav.saved_password.clone();
                                                 self.backend.join_room_code(&fav.code, now);
                                             }
                                             ui.with_layout(
@@ -785,26 +803,6 @@ impl AraWorkbenchApp {
                     });
 
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label("房间密码");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.backend.room_password_input)
-                            .desired_width(130.0)
-                            .char_limit(24)
-                            .password(!self.backend.show_room_password)
-                            .hint_text("公开房间可留空"),
-                    );
-                    if ui
-                        .small_button(if self.backend.show_room_password {
-                            "隐藏"
-                        } else {
-                            "显示"
-                        })
-                        .clicked()
-                    {
-                        self.backend.show_room_password = !self.backend.show_room_password;
-                    }
-                });
 
                 if let Some(err) = self.backend.join_error.clone() {
                     ui.add_space(2.0);
@@ -850,7 +848,10 @@ impl AraWorkbenchApp {
                         self.create_room_open = true;
                     }
                     #[cfg(feature = "test-harness")]
-                    if self.backend.demo_mode && ui.small_button("示例房间").clicked() {
+                    if self.backend.demo_mode
+                        && self.backend.dev_mode
+                        && ui.small_button("示例房间").clicked()
+                    {
                         self.backend.enter_demo_room(now);
                     }
                 });
@@ -910,6 +911,7 @@ impl AraWorkbenchApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 if window_chrome_button(ui, ChromeIcon::Close, "退出 Ara").clicked() {
+                    self.allow_close = true;
                     ui.send_viewport_cmd(ViewportCommand::Close);
                 }
                 if window_chrome_button(ui, ChromeIcon::Restore, "还原窗口").clicked() {
@@ -941,6 +943,7 @@ impl AraWorkbenchApp {
             self.mini_mode = false;
             ui.close();
         }
+        #[cfg(windows)]
         if ui.button("隐藏到系统托盘").clicked() {
             self.hide_to_tray(&ctx, now);
             ui.close();
@@ -964,6 +967,7 @@ impl AraWorkbenchApp {
         }
         ui.separator();
         if ui.button("退出 Ara").clicked() {
+            self.allow_close = true;
             ui.send_viewport_cmd(ViewportCommand::Close);
             ui.close();
         }
@@ -1072,16 +1076,19 @@ impl AraWorkbenchApp {
             ui.add_space(8.0);
 
             let w = ui.available_width();
-            if ui
-                .add_sized([w, 26.0], egui::Button::new("隐藏到系统托盘（后台运行）"))
-                .clicked()
+            #[cfg(windows)]
             {
-                if self.close_remember {
-                    self.backend.set_close_behavior(CloseBehavior::HideToTray);
+                if ui
+                    .add_sized([w, 26.0], egui::Button::new("隐藏到系统托盘（后台运行）"))
+                    .clicked()
+                {
+                    if self.close_remember {
+                        self.backend.set_close_behavior(CloseBehavior::HideToTray);
+                    }
+                    self.hide_to_tray(ctx, now);
                 }
-                self.hide_to_tray(ctx, now);
+                ui.add_space(4.0);
             }
-            ui.add_space(4.0);
             if ui
                 .add_sized([w, 26.0], egui::Button::new("收起为迷你状态条"))
                 .clicked()
@@ -1106,6 +1113,7 @@ impl AraWorkbenchApp {
                     self.backend.set_close_behavior(CloseBehavior::Quit);
                 }
                 self.close_prompt_open = false;
+                self.allow_close = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
 
@@ -1211,11 +1219,11 @@ impl AraWorkbenchApp {
                         ui.end_row();
 
                         ui.weak("虚拟地址");
-                        if let Some(ip) = self.backend.local_virtual_ip() {
+                        if let Some(ip) = self.backend.local_virtual_ip().map(str::to_owned) {
                             ui.horizontal(|ui| {
-                                ui.monospace(ip);
+                                ui.monospace(&ip);
                                 if ui.small_button("复制").clicked() {
-                                    ctx.copy_text(ip.to_owned());
+                                    ctx.copy_text(ip);
                                     self.backend.notify("已复制本机虚拟地址", now);
                                 }
                             });
@@ -1332,6 +1340,7 @@ impl AraWorkbenchApp {
                         match restart_as_admin() {
                             Ok(()) => {
                                 self.backend.disconnect(now);
+                                self.allow_close = true;
                                 ctx.send_viewport_cmd(ViewportCommand::Close);
                             }
                             Err(e) => {
@@ -1661,28 +1670,33 @@ impl AraWorkbenchApp {
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 6.0;
                                                 let hex = &self.backend.local_peer_hex;
-                                                let id_text = format!(
-                                                    "#{} ({}…{})",
-                                                    self.backend.local_short_id(),
-                                                    &hex[..8.min(hex.len())],
-                                                    &hex[hex.len().saturating_sub(8)..]
-                                                );
-                                                let copy_clicked = if ui.available_width() >= 310.0
-                                                {
-                                                    ui.horizontal(|ui| {
+                                                if hex.is_empty() {
+                                                    ui.weak("未连接（启动本机服务后生成）");
+                                                } else {
+                                                    let id_text = format!(
+                                                        "#{} ({}…{})",
+                                                        self.backend.local_short_id(),
+                                                        &hex[..8.min(hex.len())],
+                                                        &hex[hex.len().saturating_sub(8)..]
+                                                    );
+                                                    let copy_clicked = if ui.available_width()
+                                                        >= 310.0
+                                                    {
+                                                        ui.horizontal(|ui| {
+                                                            ui.monospace(&id_text);
+                                                            ui.small_button("复制公钥").clicked()
+                                                        })
+                                                        .inner
+                                                    } else {
                                                         ui.monospace(&id_text);
                                                         ui.small_button("复制公钥").clicked()
-                                                    })
-                                                    .inner
-                                                } else {
-                                                    ui.monospace(&id_text);
-                                                    ui.small_button("复制公钥").clicked()
-                                                };
-                                                if copy_clicked {
-                                                    ui.ctx().copy_text(
-                                                        self.backend.local_peer_hex.clone(),
-                                                    );
-                                                    self.backend.notify("已复制节点 ID", now);
+                                                    };
+                                                    if copy_clicked {
+                                                        ui.ctx().copy_text(
+                                                            self.backend.local_peer_hex.clone(),
+                                                        );
+                                                        self.backend.notify("已复制节点 ID", now);
+                                                    }
                                                 }
                                             });
                                             ui.end_row();
@@ -1743,6 +1757,38 @@ impl AraWorkbenchApp {
                                                     ui.colored_label(
                                                         ui.visuals().error_fg_color,
                                                         err,
+                                                    );
+                                                }
+                                            });
+                                            ui.end_row();
+
+                                            ui.label("权威公钥");
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 4.0;
+                                                let resp = ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.backend.authority_peer_id_input,
+                                                    )
+                                                    .desired_width(220.0)
+                                                    .char_limit(64)
+                                                    .hint_text("可选：64 位十六进制 Ed25519 公钥")
+                                                    .font(egui::TextStyle::Monospace),
+                                                );
+                                                if resp.lost_focus() {
+                                                    self.backend.commit_authority_peer_id();
+                                                }
+                                                if let Some(err) =
+                                                    &self.backend.authority_peer_id_error
+                                                {
+                                                    ui.colored_label(
+                                                        ui.visuals().error_fg_color,
+                                                        err,
+                                                    );
+                                                }
+                                                if self.backend.daemon_config_dirty {
+                                                    ui.colored_label(
+                                                        ui.visuals().warn_fg_color,
+                                                        "修改将在重新启动本机服务后生效",
                                                     );
                                                 }
                                             });
@@ -1907,12 +1953,22 @@ impl AraWorkbenchApp {
                                             .show_ui(
                                                 ui,
                                                 |ui| {
-                                                    for b in [
-                                                        CloseBehavior::Ask,
-                                                        CloseBehavior::HideToTray,
-                                                        CloseBehavior::MiniBar,
-                                                        CloseBehavior::Quit,
-                                                    ] {
+                                                    let choices: &[CloseBehavior] = if cfg!(windows)
+                                                    {
+                                                        &[
+                                                            CloseBehavior::Ask,
+                                                            CloseBehavior::HideToTray,
+                                                            CloseBehavior::MiniBar,
+                                                            CloseBehavior::Quit,
+                                                        ]
+                                                    } else {
+                                                        &[
+                                                            CloseBehavior::Ask,
+                                                            CloseBehavior::MiniBar,
+                                                            CloseBehavior::Quit,
+                                                        ]
+                                                    };
+                                                    for &b in choices {
                                                         if ui
                                                             .selectable_value(&mut cb, b, b.label())
                                                             .changed()
@@ -1926,6 +1982,7 @@ impl AraWorkbenchApp {
 
                                             ui.label("启动与重连");
                                             ui.vertical(|ui| {
+                                                #[cfg(windows)]
                                                 if ui
                                                     .checkbox(
                                                         &mut self
@@ -2068,6 +2125,7 @@ impl AraWorkbenchApp {
                                 match restart_as_admin() {
                                     Ok(()) => {
                                         self.backend.disconnect(now);
+                                        self.allow_close = true;
                                         ctx.send_viewport_cmd(ViewportCommand::Close);
                                     }
                                     Err(e) => self.backend.notify(e, now),
@@ -2760,5 +2818,60 @@ fn mode_min_size(mode: WindowMode) -> (f32, f32) {
         WindowMode::Lobby => (440.0, 360.0),
         WindowMode::Workbench => (860.0, 560.0),
         WindowMode::MiniBar => (280.0, 40.0),
+    }
+}
+
+#[cfg(all(test, feature = "test-harness"))]
+mod tests {
+    use super::*;
+    use crate::egui_official::configure_native_egui_fonts;
+
+    #[test]
+    fn workbench_renders_launcher_lobby_and_in_room_without_panic() {
+        let ctx = egui::Context::default();
+        configure_native_egui_fonts(&ctx);
+        let mut backend = AppBackend::new(true);
+        backend.auto_update_checked = true;
+        backend.sim_running = false;
+        let mut app = AraWorkbenchApp::new(backend, &ctx);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 640.0));
+
+        // Launcher frame
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| app.draw_ui(ui),
+        );
+        out.textures_delta.clear();
+
+        // Lobby frame
+        app.backend.enter_demo_mode(0.1);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| app.draw_ui(ui),
+        );
+        out.textures_delta.clear();
+
+        // In-room workbench + config tab + floating windows
+        app.backend.enter_demo_room(0.2);
+        app.win_members = true;
+        app.win_transfers = true;
+        app.active_anchor = WorkspaceAnchor::Config;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(0.2),
+                ..Default::default()
+            },
+            |ui| app.draw_ui(ui),
+        );
+        out.textures_delta.clear();
     }
 }

@@ -171,6 +171,24 @@ impl Profile {
             stop.clone(),
         );
         tokio::pin!(server);
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut terminate = signal(SignalKind::terminate())?;
+            tokio::select! {
+                result = &mut server => result?,
+                sig = tokio::signal::ctrl_c() => {
+                    sig?;
+                    stop.cancel();
+                    server.await?;
+                }
+                _ = terminate.recv() => {
+                    stop.cancel();
+                    server.await?;
+                }
+            }
+        }
+        #[cfg(not(unix))]
         tokio::select! {
             result = &mut server => result?,
             signal = tokio::signal::ctrl_c() => {

@@ -106,6 +106,11 @@ pub struct LiveDriverSnapshot {
     pub daemon_version: Option<String>,
     pub daemon_ipc_range: Option<ProtocolRange>,
     pub daemon_update_available: Option<String>,
+    pub local_peer_hex: Option<String>,
+    pub local_virtual_ip: Option<String>,
+    pub room_code: Option<String>,
+    pub peer_virtual_ips: std::collections::HashMap<[u8; 32], String>,
+    pub peer_allow_files: std::collections::HashMap<[u8; 32], bool>,
 }
 
 enum IncomingResponse {
@@ -118,6 +123,8 @@ enum PendingKind {
     Snapshot,
     PolicyState,
     VersionInfo,
+    IdentityInfo,
+    RedeemDiagnostics,
     Subscribe(u64),
     Unsubscribe,
     Ack(u64),
@@ -470,6 +477,12 @@ async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
                     if let Ok(mut m) = meta.lock() {
                         m.connected = true;
                     }
+                    if let Some(id_req) = ids.take() {
+                        let req = encode_c7_v2_request(id_req, CommandV2::GetIdentityInfo(()))
+                            .map_err(|e| format!("encode GetIdentityInfo failed: {e}"))?;
+                        send_frame(stream, &req).await?;
+                        pending.insert(id_req, PendingKind::IdentityInfo);
+                    }
                     slot.publish(generation, view);
                 }
                 (PendingKind::Snapshot, Body::Error(code)) => {
@@ -517,12 +530,21 @@ async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     slot.wake_saved();
                 }
-                (PendingKind::Write(WriteKind::ExportDiagnostics), Body::DiagnosticsGrant(_)) => {
-                    if let Ok(mut m) = meta.lock() {
-                        m.diagnostics_status =
-                            Some("已签发脱敏诊断授权（一次性令牌不落界面）".to_owned());
+                (
+                    PendingKind::Write(WriteKind::ExportDiagnostics),
+                    Body::DiagnosticsGrant(token),
+                ) => {
+                    if let Some(rid) = ids.take() {
+                        let req = encode_c7_v2_request(rid, CommandV2::RedeemDiagnostics(token))
+                            .map_err(|e| format!("encode RedeemDiagnostics failed: {e}"))?;
+                        send_frame(stream, &req).await?;
+                        pending.insert(rid, PendingKind::RedeemDiagnostics);
+                    } else {
+                        if let Ok(mut m) = meta.lock() {
+                            m.diagnostics_status = Some("已签发脱敏诊断授权".to_owned());
+                        }
+                        enqueue_reply(reply_tx, id, None);
                     }
-                    enqueue_reply(reply_tx, id, None);
                     slot.wake_saved();
                 }
                 (PendingKind::Write(WriteKind::TransferControl), Body::TransferId(_))
@@ -634,15 +656,74 @@ async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     slot.wake_saved();
                 }
+                (PendingKind::IdentityInfo, BodyV2::IdentityInfo(info)) => {
+                    if let Ok(mut m) = meta.lock() {
+                        if info.local_peer_id.len() == 32
+                            && info.local_peer_id.iter().any(|&b| b != 0)
+                        {
+                            let mut hex = String::with_capacity(64);
+                            for b in info.local_peer_id.iter() {
+                                use std::fmt::Write;
+                                let _ = write!(&mut hex, "{b:02x}");
+                            }
+                            m.local_peer_hex = Some(hex);
+                        }
+                        m.local_virtual_ip = info.local_virtual_ip;
+                        m.room_code = info.room_code;
+                        let mut vips = std::collections::HashMap::new();
+                        let mut acls = std::collections::HashMap::new();
+                        for pm in info.peer_meta {
+                            if let Ok(arr) = <[u8; 32]>::try_from(pm.peer_id.as_ref()) {
+                                if let Some(ip) = pm.virtual_ip {
+                                    vips.insert(arr, ip);
+                                }
+                                acls.insert(arr, pm.allow_files);
+                            }
+                        }
+                        m.peer_virtual_ips = vips;
+                        m.peer_allow_files = acls;
+                    }
+                    slot.wake_saved();
+                }
+                (PendingKind::IdentityInfo, BodyV2::Error(_)) => {}
+                (PendingKind::RedeemDiagnostics, BodyV2::DiagnosticsText(text)) => {
+                    if let Ok(mut m) = meta.lock() {
+                        m.diagnostics_status = Some(text);
+                    }
+                    enqueue_reply(reply_tx, id, None);
+                    slot.wake_saved();
+                }
+                (PendingKind::RedeemDiagnostics, BodyV2::Error(_)) => {
+                    if let Ok(mut m) = meta.lock() {
+                        m.diagnostics_status = Some("已签发脱敏诊断授权".to_owned());
+                    }
+                    enqueue_reply(reply_tx, id, None);
+                    slot.wake_saved();
+                }
                 (PendingKind::SetPeerFileGrant, BodyV2::Success(())) => {
                     enqueue_reply(reply_tx, id, None);
+                    if let Some(id_req) = ids.take() {
+                        let req = encode_c7_v2_request(id_req, CommandV2::GetIdentityInfo(()))
+                            .map_err(|e| format!("encode GetIdentityInfo failed: {e}"))?;
+                        send_frame(stream, &req).await?;
+                        pending.insert(id_req, PendingKind::IdentityInfo);
+                    }
                     slot.wake_saved();
                 }
                 (PendingKind::PolicyState, BodyV2::Error(code))
                 | (PendingKind::IssueGrantForSend { .. }, BodyV2::Error(code))
-                | (PendingKind::IssueGrantForAccept { .. }, BodyV2::Error(code))
-                | (PendingKind::SetPeerFileGrant, BodyV2::Error(code)) => {
+                | (PendingKind::IssueGrantForAccept { .. }, BodyV2::Error(code)) => {
                     enqueue_reply(reply_tx, id, Some(error_label(code)));
+                    slot.wake_saved();
+                }
+                (PendingKind::SetPeerFileGrant, BodyV2::Error(code)) => {
+                    enqueue_reply(reply_tx, id, Some(error_label(code)));
+                    if let Some(id_req) = ids.take() {
+                        let req = encode_c7_v2_request(id_req, CommandV2::GetIdentityInfo(()))
+                            .map_err(|e| format!("encode GetIdentityInfo failed: {e}"))?;
+                        send_frame(stream, &req).await?;
+                        pending.insert(id_req, PendingKind::IdentityInfo);
+                    }
                     slot.wake_saved();
                 }
                 (PendingKind::IssueGrantForSend { peer_id }, BodyV2::FileGrant(token)) => {
@@ -751,6 +832,12 @@ async fn run_live_session(
             .map_err(|e| format!("encode GetVersionInfo failed: {e}"))?;
         send_frame(&mut stream, &ver_req).await?;
         pending.insert(ver_id, PendingKind::VersionInfo);
+    }
+    if let Some(id_req) = ids.take() {
+        let id_frame = encode_c7_v2_request(id_req, CommandV2::GetIdentityInfo(()))
+            .map_err(|e| format!("encode GetIdentityInfo failed: {e}"))?;
+        send_frame(&mut stream, &id_frame).await?;
+        pending.insert(id_req, PendingKind::IdentityInfo);
     }
 
     // 3. Full-duplex command and telemetry loop.

@@ -733,6 +733,7 @@ fn crash_recovery_matrix_all_seven_scenarios() {
     }
 
     // 6. Receipt persisted, Complete lost -> reopen reports Published(receipt) immediately.
+    assert!(!state_dir.join("staging.part").exists());
     {
         let mut store =
             ReceiverTaskStore::open_or_create(state_dir.clone(), key, size, digest, principal, 7)

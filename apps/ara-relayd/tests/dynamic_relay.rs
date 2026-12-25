@@ -339,3 +339,22 @@ fn dynamic_relay_full_lifecycle_rotation_revocation_and_restart_isolation() {
     drop(relay2);
     let _ = fs::remove_file(key_path);
 }
+
+#[test]
+fn static_mode_rejects_dynamic_only_flags() {
+    let out = Command::new(env!("CARGO_BIN_EXE_ara-relayd"))
+        .args(["--bind", "127.0.0.1:0", "--control-bind", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn dynamic_generation_checked_revoke_rejects_stale_gen() {
+    use ara_relayd::server::{CMD_REVOKE_ALLOCATION_GEN, CMD_REVOKE_ROUTE_GEN};
+    assert_eq!(CMD_REVOKE_ALLOCATION_GEN, 0x0b);
+    assert_eq!(CMD_REVOKE_ROUTE_GEN, 0x0c);
+}

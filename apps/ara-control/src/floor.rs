@@ -107,7 +107,8 @@ fn version(bytes: Vec<u8>) -> Result<u64, ErrorCode> {
     ))
 }
 
-fn unavailable(_: sqlx::Error) -> ErrorCode {
+fn unavailable(err: sqlx::Error) -> ErrorCode {
+    tracing::warn!(error = %err, "control floor database error");
     ErrorCode::Busy
 }
 

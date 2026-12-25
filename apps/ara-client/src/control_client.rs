@@ -608,7 +608,10 @@ struct ActiveRoom {
     epoch: u64,
     network_id: [u8; 16],
     room_name: String,
+    room_code: Option<String>,
+    local_virtual_ip: Option<String>,
     current_peers: Vec<PeerId>,
+    peer_meta: Vec<ara_proto::ipc::v2::PeerMeta>,
     verifier: Arc<RwLock<SnapshotVerifier>>,
     last_signed_bytes: Vec<u8>,
 }
@@ -800,6 +803,24 @@ impl ControlBridge {
             .map(|r| r.epoch)
     }
 
+    pub fn identity_snapshot(
+        &self,
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Vec<ara_proto::ipc::v2::PeerMeta>,
+    ) {
+        let guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(r) => (
+                r.local_virtual_ip.clone(),
+                r.room_code.clone(),
+                r.peer_meta.clone(),
+            ),
+            None => (None, None, Vec::new()),
+        }
+    }
+
     fn verify_envelope(
         &self,
         epoch: u64,
@@ -898,16 +919,21 @@ impl ControlBridge {
         }
         let mut verifier = SnapshotVerifier::new(self.authority_peer_id, joined.network_id, 0)?;
         let signed = SignedSnapshot::decode_frame(Bytes::from(joined.signed_bytes.clone()))?;
-        verifier.apply(&signed, unix_now_secs()?)?;
+        let snap = verifier.apply(&signed, unix_now_secs()?)?;
         let mut guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
         if self.room_op_epoch.load(Ordering::Acquire) != joined.epoch {
             return Err(ErrorCode::Busy);
         }
+        let (local_virtual_ip, peer_meta) =
+            extract_peer_meta(snap, self.self_peer_id).unwrap_or((None, Vec::new()));
         *guard = Some(ActiveRoom {
             epoch: joined.epoch,
             network_id: joined.network_id,
             room_name: joined.room_name.clone(),
+            room_code: joined.room_code.clone(),
+            local_virtual_ip,
             current_peers: joined.peers.clone(),
+            peer_meta,
             verifier: Arc::new(RwLock::new(verifier)),
             last_signed_bytes: joined.signed_bytes.clone(),
         });
@@ -916,8 +942,27 @@ impl ControlBridge {
         Ok(())
     }
 
-    /// Clear local active room state (control plane `revoke_member` is owner-only; no self-leave RPC).
-    pub fn leave_room(&self, epoch: u64) -> Result<(), ErrorCode> {
+    /// Notify `ara-control` (`POST /v1/rooms/{network_id}/leave`) when possible, then clear local room state.
+    pub async fn leave_room(&self, epoch: u64) -> Result<(), ErrorCode> {
+        let nid_hex = {
+            let guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
+            if self.room_op_epoch.load(Ordering::Acquire) != epoch {
+                return Err(ErrorCode::Busy);
+            }
+            guard.as_ref().map(|r| hex::encode(r.network_id))
+        };
+        if let Some(nid_hex) = nid_hex {
+            let path = format!("/v1/rooms/{nid_hex}/leave");
+            // Tolerate legacy/minimal control stubs (404/405/network errors) so local leave always completes.
+            let _ = http_request(
+                &self.endpoint,
+                "POST",
+                &path,
+                Some((&self.self_peer_hex, &self.auth_token_hex)),
+                None,
+            )
+            .await;
+        }
         let mut guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
         if self.room_op_epoch.load(Ordering::Acquire) != epoch {
             return Err(ErrorCode::Busy);
@@ -1001,9 +1046,27 @@ impl ControlBridge {
         {
             let mut vguard = verifier.write().unwrap_or_else(|e| e.into_inner());
             match vguard.apply(&signed, now) {
-                Ok(_) => {
-                    room.last_signed_bytes = signed_bytes;
-                }
+                Ok(snap) => match extract_remote_peers(snap, self.self_peer_id) {
+                    Ok(peers) => {
+                        let (local_vip, peer_meta) = extract_peer_meta(snap, self.self_peer_id)
+                            .unwrap_or((None, Vec::new()));
+                        room.last_signed_bytes = signed_bytes;
+                        room.current_peers = peers;
+                        room.local_virtual_ip = local_vip;
+                        room.peer_meta = peer_meta;
+                        drop(vguard);
+                        drop(guard);
+                        self.room_notify.notify_waiters();
+                    }
+                    Err(ErrorCode::Forbidden) => {
+                        drop(vguard);
+                        *guard = None;
+                        drop(guard);
+                        self.room_notify.notify_waiters();
+                        return Err(ErrorCode::Forbidden);
+                    }
+                    Err(e) => return Err(e),
+                },
                 Err(ErrorCode::Rollback) => {
                     // `apply` already verified the authority signature and network_id before
                     // rejecting the version. Tolerate only a strictly newer snapshot superseded
@@ -1199,12 +1262,14 @@ impl ControlBridge {
         let signed = SignedSnapshot::decode_frame(Bytes::from(resp.body.clone()))?;
         let apply_res = {
             let mut vguard = room.verifier.write().unwrap_or_else(|e| e.into_inner());
-            vguard
-                .apply(&signed, now)
-                .map(|snap| extract_remote_peers(snap, self.self_peer_id))
+            vguard.apply(&signed, now).map(|snap| {
+                let peers_res = extract_remote_peers(snap, self.self_peer_id);
+                let meta = extract_peer_meta(snap, self.self_peer_id).unwrap_or((None, Vec::new()));
+                (peers_res, meta)
+            })
         };
-        let peers_res = match apply_res {
-            Ok(peers_res) => peers_res,
+        let (peers_res, (local_vip, peer_meta)) = match apply_res {
+            Ok(pair) => pair,
             Err(ErrorCode::Expired) => {
                 *guard = None;
                 drop(guard);
@@ -1229,6 +1294,8 @@ impl ControlBridge {
         };
         room.last_signed_bytes = resp.body;
         room.current_peers = peers.clone();
+        room.local_virtual_ip = local_vip;
+        room.peer_meta = peer_meta;
         let room_name = room.room_name.clone();
         drop(guard);
         self.room_notify.notify_waiters();
@@ -1238,6 +1305,45 @@ impl ControlBridge {
             peers,
         })
     }
+}
+
+fn format_member_ip(raw: &[u8]) -> Option<String> {
+    if raw.len() == 4 {
+        Some(std::net::Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]).to_string())
+    } else if raw.len() == 16 {
+        let arr: [u8; 16] = raw.try_into().ok()?;
+        Some(std::net::Ipv6Addr::from(arr).to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_peer_meta(
+    snapshot: &NetworkSnapshot,
+    self_peer_id: PeerId,
+) -> Result<(Option<String>, Vec<ara_proto::ipc::v2::PeerMeta>), ErrorCode> {
+    let mut local_vip = None;
+    let mut peer_meta = Vec::with_capacity(snapshot.members.len());
+    for member in &snapshot.members {
+        let id = PeerId(
+            member
+                .peer_id
+                .as_ref()
+                .try_into()
+                .map_err(|_| ErrorCode::InvalidLength)?,
+        );
+        let vip = format_member_ip(member.virtual_ip.as_ref());
+        if id == self_peer_id {
+            local_vip = vip;
+        } else {
+            peer_meta.push(ara_proto::ipc::v2::PeerMeta {
+                peer_id: Bytes::copy_from_slice(&id.0),
+                virtual_ip: vip,
+                allow_files: member.allow_files,
+            });
+        }
+    }
+    Ok((local_vip, peer_meta))
 }
 
 fn extract_remote_peers(

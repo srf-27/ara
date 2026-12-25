@@ -44,6 +44,7 @@ pub const BRIDGE_TICKET_LEN: usize = 1 + 1 + 1 + 8 + 16 + 8 + 16; // 51 B
 const TICKET_VERSION: u8 = 1;
 const TICKET_DOMAIN: &[u8] = b"Ara-Tcp-Bridge-Ticket-v1\0";
 const STATUS_OK: u8 = 0x00;
+pub const STATUS_EXPIRED: u8 = 0x01;
 const STATUS_CAPACITY: u8 = 0x02;
 const STATUS_CONFLICT: u8 = 0x03;
 
@@ -189,7 +190,8 @@ impl TcpBridgeServer {
             let (client, peer_addr) = match accepted {
                 Ok(conn) => conn,
                 Err(err) => {
-                    tracing::debug!(error = %err, "tcp bridge accept error");
+                    tracing::warn!(error = %err, "tcp bridge accept error; backing off");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
             };
@@ -843,7 +845,11 @@ impl PairedTcpBridgeServer {
             };
             let (mut stream, _) = match accepted {
                 Ok(pair) => pair,
-                Err(_) => continue,
+                Err(err) => {
+                    tracing::warn!(error = %err, "paired tcp bridge accept error; backing off");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
             };
             let Ok(hs_permit) = Arc::clone(&self.handshake_permits).try_acquire_owned() else {
                 self.stats
@@ -872,13 +878,30 @@ impl PairedTcpBridgeServer {
                     return;
                 };
                 let now_unix = unix_secs_now();
-                let Ok(ticket) =
-                    BridgeTicket::verify(&config.ticket_secret, boot_id, now_unix, &ticket_buf)
-                else {
-                    stats.rejected_ticket.fetch_add(1, Ordering::Relaxed);
-                    drop(hs_guard.take());
-                    drop(hs_permit);
-                    return;
+                let ticket = match BridgeTicket::verify(
+                    &config.ticket_secret,
+                    boot_id,
+                    now_unix,
+                    &ticket_buf,
+                ) {
+                    Ok(t) => t,
+                    Err(ErrorCode::Expired) => {
+                        stats.rejected_ticket.fetch_add(1, Ordering::Relaxed);
+                        let _ = timeout(
+                            Duration::from_millis(250),
+                            stream.write_all(&[STATUS_EXPIRED]),
+                        )
+                        .await;
+                        drop(hs_guard.take());
+                        drop(hs_permit);
+                        return;
+                    }
+                    Err(_) => {
+                        stats.rejected_ticket.fetch_add(1, Ordering::Relaxed);
+                        drop(hs_guard.take());
+                        drop(hs_permit);
+                        return;
+                    }
                 };
                 match ticket.kind.purpose() {
                     None => {

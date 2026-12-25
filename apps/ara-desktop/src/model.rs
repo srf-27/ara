@@ -471,7 +471,7 @@ pub fn validate_server_name(s: &str) -> Result<(), &'static str> {
 pub fn validate_control_url(s: &str) -> Result<(), &'static str> {
     let t = s.trim();
     if t.is_empty() {
-        return Err("不能为空");
+        return Ok(());
     }
     if !(t.starts_with("http://") || t.starts_with("https://")) {
         return Err("须以 http:// 或 https:// 开头");
@@ -491,4 +491,37 @@ pub fn peer_hex_from_index(index: usize) -> ([u8; 32], String, String) {
     }
     let label = format!("{id_val:04}");
     (bytes, hex, label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_url_allows_empty_for_standalone_mode() {
+        assert_eq!(validate_control_url(""), Ok(()));
+        assert_eq!(validate_control_url("   "), Ok(()));
+        assert_eq!(validate_control_url("http://127.0.0.1:8080"), Ok(()));
+        assert_eq!(validate_control_url("https://ctrl.example.com"), Ok(()));
+        assert!(validate_control_url("ftp://example.com").is_err());
+    }
+
+    #[test]
+    fn room_code_and_progress_helpers() {
+        assert_eq!(normalize_room_code("０１２-3459"), "012345");
+        assert!(valid_room_code("001234"));
+        assert!(!valid_room_code("12345"));
+        assert_eq!(parse_canonical_u64("0"), Some(0));
+        assert_eq!(parse_canonical_u64("01"), None);
+        assert_eq!(parse_canonical_u64("42"), Some(42));
+        assert_eq!(format_iec_bytes(1536), "1.5 KiB");
+        assert_eq!(
+            transfer_progress(2 * MIB, MIB, TransferState::Active),
+            Progress {
+                percent: 50,
+                chunks: 1,
+                total: 2,
+            }
+        );
+    }
 }

@@ -33,8 +33,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libssl-dev
+            pkg-config
 
       - name: Setup Rust 1.95.0
         uses: dtolnay/rust-toolchain@master
@@ -49,20 +48,28 @@ jobs:
       - name: Check formatting
         run: cargo +1.95.0 fmt --all -- --check
 
+      - name: Lint workspace and desktop test-harness
+        run: |
+          cargo +1.95.0 clippy --workspace --all-targets --target x86_64-unknown-linux-gnu --locked -- -D warnings
+          cargo +1.95.0 clippy -p ara-desktop --features test-harness --all-targets --target x86_64-unknown-linux-gnu --locked -- -D warnings
+
       - name: Build clean production workspace (x86_64-unknown-linux-gnu)
         run: cargo +1.95.0 build --workspace --target x86_64-unknown-linux-gnu --locked
 
-      - name: Build desktop test-harness binary (x86_64-unknown-linux-gnu)
-        run: cargo +1.95.0 build -p ara-desktop --features test-harness --target x86_64-unknown-linux-gnu --locked
+      - name: Build desktop test-harness binary (isolated target-dir)
+        run: cargo +1.95.0 build -p ara-desktop --features test-harness --target x86_64-unknown-linux-gnu --target-dir target-harness --locked
 
       - name: Inspect native dependencies and start command-line binaries
         run: python3 -B bench/harness/check_workspace.py target/x86_64-unknown-linux-gnu/debug
 
       - name: Test workspace (x86_64-unknown-linux-gnu)
-        run: cargo +1.95.0 test --workspace --features ara-desktop/test-harness --target x86_64-unknown-linux-gnu --locked
+        run: cargo +1.95.0 test --workspace --features ara-desktop/test-harness --target x86_64-unknown-linux-gnu --target-dir target-harness --locked
 
       - name: Smoke-test native egui desktop offscreen rendering
-        run: target/x86_64-unknown-linux-gnu/debug/ara-desktop --offscreen-smoke
+        run: target-harness/x86_64-unknown-linux-gnu/debug/ara-desktop --offscreen-smoke
+
+      - name: Verify isolated install/rollback lifecycle
+        run: python3 -B deploy/desktop/verify_install_rollback.py --desktop-bin target-harness/x86_64-unknown-linux-gnu/debug/ara-desktop --client-bin target/x86_64-unknown-linux-gnu/debug/ara-client
 
       - name: Exercise Linux C7 CLI and service in private namespaces
         run: |
@@ -101,7 +108,11 @@ jobs:
       - name: Check build_deb.sh syntax and verify isolated .deb packaging
         run: |
           bash -n deploy/desktop/build_deb.sh
-          bash deploy/desktop/build_deb.sh --verify-harness target/x86_64-unknown-linux-gnu/debug "${RUNNER_TEMP}/ara-ci.deb"
+          bash deploy/desktop/build_deb.sh target/x86_64-unknown-linux-gnu/debug "${RUNNER_TEMP}/ara-ci.deb"
+          mkdir -p "${RUNNER_TEMP}/harness-linux"
+          cp target/x86_64-unknown-linux-gnu/debug/{ara-client,ara-control,ara-relayd,ara-tcp-bridge} "${RUNNER_TEMP}/harness-linux/"
+          cp target-harness/x86_64-unknown-linux-gnu/debug/ara-desktop "${RUNNER_TEMP}/harness-linux/"
+          bash deploy/desktop/build_deb.sh --verify-harness "${RUNNER_TEMP}/harness-linux" "${RUNNER_TEMP}/ara-ci-harness.deb"
 
       - name: Run S8 software loopback concurrency stress verifier
         run: python3 deploy/verify_s8_software_stress.py --release-dir target/x86_64-unknown-linux-gnu/debug
@@ -122,8 +133,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libssl-dev
+            pkg-config
 
       - name: Setup Rust 1.100.0
         uses: dtolnay/rust-toolchain@master
@@ -160,21 +170,29 @@ jobs:
         shell: pwsh
         run: cargo +1.95.0 build --workspace --locked
 
-      - name: Build Windows desktop test-harness binary
+      - name: Build Windows desktop test-harness binary (isolated target-dir)
         shell: pwsh
-        run: cargo +1.95.0 build -p ara-desktop --features test-harness --locked
+        run: cargo +1.95.0 build -p ara-desktop --features test-harness --target-dir target-harness --locked
 
       - name: Inspect native dependencies and start command-line binaries
         shell: pwsh
         run: python -B bench/harness/check_workspace.py target/debug
 
-      - name: Test ara-client, ara-desktop & ara-platform
+      - name: Test workspace crates on Windows
         shell: pwsh
-        run: cargo +1.95.0 test -p ara-client -p ara-desktop -p ara-platform --features ara-desktop/test-harness --locked
+        run: cargo +1.95.0 test -p ara-proto -p ara-update -p ara-proxy -p ara-transfer -p ara-control -p ara-client -p ara-desktop -p ara-platform --features ara-desktop/test-harness --target-dir target-harness --locked
 
       - name: Smoke-test native egui desktop offscreen rendering (Windows)
         shell: pwsh
-        run: target/debug/ara-desktop.exe --offscreen-smoke
+        run: python -B -c "import subprocess; subprocess.run(['target-harness/debug/ara-desktop.exe', '--offscreen-smoke'], check=True)"
+
+      - name: Verify isolated install/rollback lifecycle (Windows)
+        shell: pwsh
+        run: python -B deploy/desktop/verify_install_rollback.py --desktop-bin target-harness/debug/ara-desktop.exe --client-bin target/debug/ara-client.exe
+
+      - name: Check control-plane continuity and failover safeguards offline (Windows)
+        shell: pwsh
+        run: python -m unittest discover -s deploy/control -p "test_*.py" -v
 
       - name: Run weak-network harness regression tests (Windows)
         shell: pwsh
@@ -206,7 +224,15 @@ jobs:
 
       - name: Verify isolated Windows portable bundle packaging
         shell: pwsh
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File deploy/desktop/build_windows_bundle.ps1 -ReleaseDir target/debug -OutZip "$env:RUNNER_TEMP/ara-ci.zip" -VerifyHarness
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File deploy/desktop/build_windows_bundle.ps1 -ReleaseDir target/debug -OutZip "$env:RUNNER_TEMP/ara-ci.zip"
+          $harnessDir = Join-Path $env:RUNNER_TEMP "harness-win"
+          New-Item -ItemType Directory -Path $harnessDir -Force | Out-Null
+          foreach ($b in @("ara-client.exe", "ara-control.exe", "ara-relayd.exe", "ara-tcp-bridge.exe")) {
+            Copy-Item -LiteralPath "target/debug/$b" -Destination (Join-Path $harnessDir $b) -Force
+          }
+          Copy-Item -LiteralPath "target-harness/debug/ara-desktop.exe" -Destination (Join-Path $harnessDir "ara-desktop.exe") -Force
+          powershell -NoProfile -ExecutionPolicy Bypass -File deploy/desktop/build_windows_bundle.ps1 -ReleaseDir $harnessDir -OutZip "$env:RUNNER_TEMP/ara-ci-harness.zip" -VerifyHarness
 
       - name: Run S8 software loopback concurrency stress verifier (Windows)
         shell: pwsh

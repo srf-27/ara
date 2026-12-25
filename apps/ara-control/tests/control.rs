@@ -2044,3 +2044,264 @@ async fn version_endpoint_and_cross_version_compatibility() {
         .unwrap();
     assert_eq!(conflict_resp.status(), StatusCode::UPGRADE_REQUIRED);
 }
+
+#[tokio::test]
+async fn new_control_endpoints_and_acl_cleanup_on_revoke() {
+    use ara_control::model::{BootstrapDirectoryConfig, DeleteAclRuleRequest, RelayDirectoryEntry};
+
+    let store = MemStore::new();
+    let harness = TestHarness::with_store_and_rate_limit(
+        Store::Memory(store.clone()),
+        RateLimitConfig {
+            api_per_second: NonZeroU32::new(1_000).unwrap(),
+            api_burst: NonZeroU32::new(2_000).unwrap(),
+            join_per_minute: NonZeroU32::new(1_000).unwrap(),
+            join_burst: NonZeroU32::new(1_000).unwrap(),
+        },
+    );
+    let (_, owner) = harness.register_seed(1, "owner").await;
+    let (_, member) = harness.register_seed(2, "member").await;
+    let (_, other) = harness.register_seed(3, "other").await;
+    let owner_auth = (owner.peer_id.as_str(), owner.auth_token.as_str());
+    let member_auth = (member.peer_id.as_str(), member.auth_token.as_str());
+    let other_auth = (other.peer_id.as_str(), other.auth_token.as_str());
+    let auth_id = harness.authority_key.peer_id();
+    let now = harness.now.load(Ordering::SeqCst);
+
+    // Seed one relay so heartbeat endpoint has a target.
+    store
+        .seed_directory(
+            &BootstrapDirectoryConfig {
+                relays: vec![RelayDirectoryEntry {
+                    relay_id: "r1".to_owned(),
+                    region: "us-east".to_owned(),
+                    peer_id: hex::encode(DeviceKey::from_seed(&[0x77; 32]).peer_id().0),
+                    udp_endpoint: "127.0.0.1:4000".to_owned(),
+                    tcp_endpoint: None,
+                    capacity_mbps: 100,
+                    healthy: true,
+                    lease_expires_at_unix_secs: now + 60,
+                }],
+                ..Default::default()
+            },
+            auth_id,
+            now,
+        )
+        .unwrap();
+
+    // Create room, rotate code, join member via rotated code.
+    let (st, _, raw) = harness
+        .call_json(
+            Method::POST,
+            "/v1/rooms",
+            Some(owner_auth),
+            Some(&serde_json::json!({ "room_name": "ops" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let created: serde_json::Value = decode_json(&raw);
+    let nid = created["network_id"].as_str().unwrap().to_owned();
+    let old_code = created["room_code"].as_str().unwrap().to_owned();
+
+    let (st, _, raw) = harness
+        .call_json::<serde_json::Value>(
+            Method::POST,
+            &format!("/v1/rooms/{nid}/room-code/rotate"),
+            Some(owner_auth),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let rotated: serde_json::Value = decode_json(&raw);
+    let new_code = rotated["room_code"].as_str().unwrap().to_owned();
+    assert_ne!(old_code, new_code);
+
+    let (st, _, _) = harness
+        .call_json(
+            Method::POST,
+            "/v1/rooms/join",
+            Some(member_auth),
+            Some(&serde_json::json!({ "room_code": old_code })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, _, _) = harness
+        .call_json(
+            Method::POST,
+            "/v1/rooms/join",
+            Some(member_auth),
+            Some(&serde_json::json!({ "room_code": new_code })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // List rooms for member.
+    let (st, _, raw) = harness
+        .call_json::<serde_json::Value>(Method::GET, "/v1/rooms", Some(member_auth), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let rooms: serde_json::Value = decode_json(&raw);
+    assert_eq!(rooms.as_array().unwrap().len(), 1);
+
+    // Set ACL rule, list file grants, revoke member and verify ACL cleanup.
+    let (st, _, _) = harness
+        .call_json(
+            Method::PUT,
+            &format!("/v1/rooms/{nid}/acl"),
+            Some(owner_auth),
+            Some(&serde_json::json!({
+                "src_peer_id": owner.peer_id,
+                "dst_peer_id": member.peer_id,
+                "allow_network": false
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let (st, _, raw) = harness
+        .call_json::<serde_json::Value>(
+            Method::GET,
+            &format!("/v1/rooms/{nid}/file-grants"),
+            Some(owner_auth),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let grants: serde_json::Value = decode_json(&raw);
+    assert_eq!(grants.as_array().unwrap().len(), 2);
+
+    let (st, _, _) = harness
+        .call_json::<serde_json::Value>(
+            Method::DELETE,
+            &format!("/v1/rooms/{nid}/members/{}", member.peer_id),
+            Some(owner_auth),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, raw) = harness
+        .call_json::<serde_json::Value>(
+            Method::GET,
+            &format!("/v1/rooms/{nid}/acl"),
+            Some(owner_auth),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let acl_after: serde_json::Value = decode_json(&raw);
+    assert!(acl_after.as_array().unwrap().is_empty());
+
+    // Other joins, owner sets and deletes an explicit ACL rule, other voluntarily leaves, then owner deletes room.
+    let (st, _, _) = harness
+        .call_json(
+            Method::POST,
+            "/v1/rooms/join",
+            Some(other_auth),
+            Some(&serde_json::json!({ "room_code": new_code })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = harness
+        .call_json(
+            Method::PUT,
+            &format!("/v1/rooms/{nid}/acl"),
+            Some(owner_auth),
+            Some(&serde_json::json!({
+                "src_peer_id": owner.peer_id,
+                "dst_peer_id": other.peer_id,
+                "allow_network": true
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let del_acl = DeleteAclRuleRequest {
+        src_peer_id: owner.peer_id.clone(),
+        dst_peer_id: other.peer_id.clone(),
+    };
+    let (st, _, _) = harness
+        .call_json(
+            Method::DELETE,
+            &format!("/v1/rooms/{nid}/acl"),
+            Some(owner_auth),
+            Some(&del_acl),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _, _) = harness
+        .call_json::<serde_json::Value>(
+            Method::POST,
+            &format!("/v1/rooms/{nid}/leave"),
+            Some(other_auth),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = harness
+        .call_json::<serde_json::Value>(
+            Method::DELETE,
+            &format!("/v1/rooms/{nid}"),
+            Some(owner_auth),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // Relay heartbeat extends lease.
+    let (st, _, raw) = harness
+        .call_json(
+            Method::POST,
+            "/v1/directory/relays/r1/heartbeat",
+            None,
+            Some(&serde_json::json!({ "healthy": true, "lease_ttl_secs": 300 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let hb: serde_json::Value = decode_json(&raw);
+    assert_eq!(
+        hb["lease_expires_at_unix_secs"].as_u64().unwrap(),
+        now + 300
+    );
+
+    // Device global revoke blocks subsequent auth calls.
+    let (st, _, _) = harness
+        .call_json::<serde_json::Value>(
+            Method::DELETE,
+            &format!("/v1/devices/{}", other.peer_id),
+            Some(other_auth),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _, _) = harness
+        .call_json::<serde_json::Value>(Method::GET, "/v1/rooms", Some(other_auth), None)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn memstore_idempotency_evicts_instead_of_wedging() {
+    use ara_control::idempotency::{IdempotencyKey, MAX_IDEMPOTENCY_ENTRIES};
+    let store = ara_control::MemStore::new();
+    let auth = DeviceKey::from_seed(&[0x91; 32]);
+    let secret = [0x93; 32];
+    for i in 0..=MAX_IDEMPOTENCY_ENTRIES {
+        let key = IdempotencyKey::parse(&format!("ev-{i}")).unwrap();
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        seed[31] = 0xaa;
+        let p = DeviceKey::from_seed(&seed).peer_id();
+        store
+            .register_device_idempotent(
+                p,
+                "ev",
+                None,
+                auth.peer_id(),
+                &secret,
+                100 + i as u64,
+                Some(&key),
+            )
+            .unwrap();
+    }
+}

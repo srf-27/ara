@@ -341,6 +341,20 @@ fn syn_retransmit_tombstones_scope_pause_and_ip_fragments() {
     ingress.revoke_scope(scope_b, ErrorCode::Unspecified, t1);
     ingress.revoke_scope(scope_c, ErrorCode::Unspecified, t1);
     assert_eq!(ingress.budget_used_bytes(), 0);
+    // Advancing past TOMBSTONE_TTL clears expired tombstones and lifts scope_a's pause.
+    let t2 = t1 + TOMBSTONE_TTL + Duration::from_secs(1);
+    ingress.set_active_scope(scope_a);
+    assert_eq!(
+        ingress.ingest(
+            &tcp_pkt([10, 0, 0, 1], 40_003, [10, 0, 0, 2], 443, true, false),
+            t2
+        ),
+        TcpDisposition::Consumed
+    );
+    assert!(!ingress.is_scope_paused(scope_a));
+    let _ = ingress.pop_pending_open();
+    while ingress.poll(t2).is_some() {}
+    ingress.revoke_scope(scope_a, ErrorCode::Unspecified, t2);
     // Also verify IPv4-mapped IPv6 loopback is rejected by is_valid_remote_target.
     assert!(!is_valid_remote_target(
         "[::ffff:127.0.0.1]:443".parse().unwrap()

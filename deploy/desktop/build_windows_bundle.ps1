@@ -8,7 +8,7 @@ param(
     [string]$ReleaseDir,
     [Parameter(Mandatory = $true)]
     [string]$OutZip,
-    [string]$Version = "0.1.0-rc1",
+    [string]$Version = "0.1.1",
     [switch]$VerifyHarness
 )
 
@@ -122,8 +122,8 @@ This bundle contains no pre-seeded keys, credentials, or active daemon state.
         }
         Write-Output "WIN_BUNDLE_SMOKE=$smokeOut"
         $smokeObj = $smokeOut | ConvertFrom-Json
-        if ($smokeObj.status -ne "OK") {
-            throw "offscreen smoke status != OK: $smokeOut"
+        if ($smokeObj.status -ne "OK" -or $smokeObj.frames_rendered -le 0 -or $smokeObj.idle_zero_damage_checks -le 0) {
+            throw "offscreen smoke check invalid: $smokeOut"
         }
 
         $launchOut = (& $extDesktop --verify-daemon-launch --state-dir $desktopState | Select-Object -Last 1)

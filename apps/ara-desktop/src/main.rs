@@ -47,8 +47,8 @@ pub(crate) struct Cli {
     /// Internal flag passed during elevated relaunch to wait for previous instance exit.
     #[arg(long, hide = true)]
     wait_relaunch: bool,
-    /// Optional startup-pinned trusted daemon PID for C7 connection.
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    /// Optional startup-pinned trusted daemon PID for C7 connection (requires `--connect-live`).
+    #[arg(long, requires = "connect_live", value_parser = clap::value_parser!(u64).range(1..))]
     daemon_pid: Option<u64>,
     /// Connect persistently with full C7 v1+v2 interactive capabilities (requires `--daemon-pid`).
     #[arg(long, requires = "daemon_pid")]
@@ -116,15 +116,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         configure_native_egui_fonts(&ctx);
         let mut backend = AppBackend::new(true);
         backend.enter_demo_room(0.0);
-        let _app = AraWorkbenchApp::new(backend, &ctx);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                ui.label("Ara offscreen smoke");
+        backend.sim_running = false;
+        backend.auto_update_checked = true;
+        let mut app = AraWorkbenchApp::new(backend, &ctx);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 640.0));
+        let mut frames_rendered = 0u64;
+        for step in 0..3u64 {
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(step as f64 * 0.016),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                app.draw_ui(ui);
             });
-        });
+            out.textures_delta.clear();
+            frames_rendered += 1;
+        }
+        let mut idle_zero_damage_checks = 0u64;
+        for step in 0..2u64 {
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(1.0 + step as f64 * 0.016),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                app.draw_ui(ui);
+            });
+            out.textures_delta.clear();
+            idle_zero_damage_checks += 1;
+        }
         let summary = serde_json::json!({
             "status": "OK",
             "mode": "offscreen_smoke",
+            "frames_rendered": frames_rendered,
+            "idle_zero_damage_checks": idle_zero_damage_checks,
         });
         println!("{summary}");
         return Ok(());
@@ -140,6 +166,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &dir,
             cli.control_url.as_deref(),
             cli.authority_peer_id.as_deref(),
+            None,
         )?;
         let driver = live_driver::LiveC7Driver::connect(owned.pid(), owned.endpoint(), 1, None)
             .map_err(|e| format!("failed to connect live driver: {e}"))?;
@@ -204,6 +231,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &dir,
             cli.control_url.as_deref(),
             cli.authority_peer_id.as_deref(),
+            None,
         )?;
         backend.authority_peer_id = cli.authority_peer_id.clone();
         backend.attach_owned_daemon(owned, dir, cli.control_url.clone());

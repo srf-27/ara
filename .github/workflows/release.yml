@@ -52,15 +52,15 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
 
   build:
-    name: Build ${{ matrix.rel.component }} v${{ matrix.rel.version }} (${{ matrix.target }})
+    name: Build ${{ matrix.rel.component }} v${{ matrix.rel.version }} (${{ matrix.platform.target }})
     needs: detect
     if: needs.detect.outputs.should_release == 'true'
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.platform.os }}
     strategy:
       fail-fast: true
       matrix:
         rel: ${{ fromJson(needs.detect.outputs.matrix) }}
-        include:
+        platform:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             ext: ''
@@ -84,7 +84,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.platform.target }}
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -98,27 +98,27 @@ jobs:
           cargo +1.95.0 build --release --locked -p ara-update --bin ara-release-tool
           TOOL="target/release/ara-release-tool"
           if [ -f "${TOOL}.exe" ]; then TOOL="${TOOL}.exe"; fi
-          PUBKEY="$("$TOOL" pubkey --signing-key-env ARA_RELEASE_SIGNING_KEY_HEX)"
+          PUBKEY="$("$TOOL" pubkey --signing-key-env ARA_RELEASE_SIGNING_KEY_HEX | tr -d '\r')"
           echo "key=$PUBKEY" >> "$GITHUB_OUTPUT"
 
-      - name: Build ara-${{ matrix.rel.component }} (${{ matrix.target }})
+      - name: Build ara-${{ matrix.rel.component }} (${{ matrix.platform.target }})
         shell: bash
         env:
           ARA_UPDATE_PUBLIC_KEY_HEX: ${{ steps.pubkey.outputs.key }}
         run: |
-          cargo +1.95.0 build --release --locked --target "${{ matrix.target }}" -p "ara-${{ matrix.rel.component }}"
-          SRC="target/${{ matrix.target }}/release/ara-${{ matrix.rel.component }}${{ matrix.ext }}"
-          OUT_NAME="ara-${{ matrix.rel.component }}-${{ matrix.target }}${{ matrix.ext }}"
+          cargo +1.95.0 build --release --locked --target "${{ matrix.platform.target }}" -p "ara-${{ matrix.rel.component }}"
+          SRC="target/${{ matrix.platform.target }}/release/ara-${{ matrix.rel.component }}${{ matrix.platform.ext }}"
+          OUT_NAME="ara-${{ matrix.rel.component }}-${{ matrix.platform.target }}${{ matrix.platform.ext }}"
           mkdir -p dist
           cp "$SRC" "dist/$OUT_NAME"
           chmod +x "dist/$OUT_NAME" || true
-          VER_OUT="$("dist/$OUT_NAME" --version)"
+          VER_OUT="$("dist/$OUT_NAME" --version | tr -d '\r')"
           echo "BUILT_VERSION=$VER_OUT"
           echo "$VER_OUT" | grep -F "${{ matrix.rel.version }}"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.rel.component }}-${{ matrix.target }}
+          name: release-${{ matrix.rel.component }}-${{ matrix.platform.target }}
           path: dist/*
           if-no-files-found: error
 
