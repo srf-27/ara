@@ -90,6 +90,7 @@ pub enum LiveCommand {
     },
     RepairNetwork,
     ExportDiagnostics,
+    #[cfg_attr(not(windows), allow(dead_code))]
     SetHidden(bool),
     Shutdown,
 }

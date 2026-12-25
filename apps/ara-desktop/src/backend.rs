@@ -1663,6 +1663,7 @@ impl AppBackend {
         )
     }
 
+    #[cfg(windows)]
     pub fn set_window_hidden(&self, hidden: bool) {
         #[cfg(any(target_os = "linux", windows))]
         if !self.is_demo_mode()
