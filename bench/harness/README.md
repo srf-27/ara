@@ -1,6 +1,6 @@
 # Ara Weak-Network Benchmark Harness
 
-This harness configures selected network conditions. Its output is evidence for the [acceptance matrix](../../docs/architecture/acceptance.md). It cannot certify an entire stage or the physical topology.
+This harness configures selected network conditions. Its output is evidence for the acceptance matrix. It cannot certify an entire stage or the physical topology.
 
 ## Files
 - `profiles.json` lists individual network profiles. The symmetric RTT calculation applies to the dual-veth layout below. The native 25% profile specifies 10 ms forward jitter. The legacy burst profile has 20% bad-state occupancy and 14.08% expected loss. Additional formal combinations require separate evidence.
@@ -64,7 +64,7 @@ Before recording Gate 2 throughput/latency numbers, calibrate actual unloaded RT
 # Verify mean RTT matches target_rtt_ms within +/- 3ms (e.g., ~80ms for loss-15-80ms-100m)
 sudo ip netns exec ara-ns-client ping -c 40 -i 0.05 10.200.0.2
 ```
-Archive unloaded RTT min/mean/max/deviation and loss. For this veth calibration the mean must be within 3 ms of target, or 5% for high jitter. Also apply the [S2-2 timing and traffic requirements](../../docs/architecture/acceptance.md). A successful ping alone cannot qualify a transport run.
+Archive unloaded RTT min/mean/max/deviation and loss. For this veth calibration the mean must be within 3 ms of target, or 5% for high jitter. Also apply the S2-2 timing and traffic requirements. A successful ping alone cannot qualify a transport run.
 
 For the S0 zero-loss UDP check, run the following with Python 3.12+ and a kernel and `tc` supporting netem seeds. Save the complete output, including errors.
 
@@ -110,7 +110,7 @@ Save each probe's complete stdout as a separate UTF-8 file. Run `python -B bench
 
 For decimal KB/s the nominal conversion is `rate_mbit * 125` (100 Mbps gives 12500 KB/s). Confirm the tool's actual unit, including whether it uses 1024 bytes per KB, before configuring Bandwidth.
 
-For workloads follow the [per-arm requirements](../../docs/architecture/acceptance.md). With the bidirectional loopback filter, outbound Drop affects **both** legs. At independent 15% loss per leg, an echo can fail with probability `1 - 0.85² = 27.75%`. Do not infer one-way loss from echo failures or change the prescribed per-leg loss. A single bandwidth setting cannot by itself prove separate per-direction budgets. Verify actual rates and accounting units. Keep high-jitter calibration within ±5% of its target and use the specified netem environment for jitter and Gilbert–Elliott profiles.
+For workloads follow the per-arm requirements. With the bidirectional loopback filter, outbound Drop affects **both** legs. At independent 15% loss per leg, an echo can fail with probability `1 - 0.85² = 27.75%`. Do not infer one-way loss from echo failures or change the prescribed per-leg loss. A single bandwidth setting cannot by itself prove separate per-direction budgets. Verify actual rates and accounting units. Keep high-jitter calibration within ±5% of its target and use the specified netem environment for jitter and Gilbert–Elliott profiles.
 
 ## Archive Layout
 Each run creates a separate, gitignored directory under `bench/harness/results/<run_id>/` with `exist_ok=False`.

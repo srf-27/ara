@@ -1,6 +1,5 @@
 //! S3-4B P1 redundancy budget gate, pre-dedup arrival log, non-additive rescue attribution,
 //! feedback circuit breaker, and UDP/TCP-443 fallback coordinator.
-//! Implements docs/architecture/design.md:101-106 and docs/architecture/path-scheduling.md:79-85.
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},

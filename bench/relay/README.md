@@ -1,6 +1,6 @@
 # S2-3A · 单跳转发与混跑夹具
 
-常规回环用例覆盖 UDP 转发、篡改及重放拒绝。Linux `relay::hop::paired` 和 `mixed::live::paired` 由 `bench/mixed/netns.py` 在固定私有拓扑启动，核对 namespace、veth、地址与路由。switch 必须使用认证中继，其余场景需另查是否传入中继和双向转发计数。[WAN 夹具](wan.rs)单独测跨机回声，不能证明两条独立路径。见[事件口径](../../docs/benchmarks/reports/s2-3b.md)。
+常规回环用例覆盖 UDP 转发、篡改及重放拒绝。Linux `relay::hop::paired` 和 `mixed::live::paired` 由 `bench/mixed/netns.py` 在固定私有拓扑启动，核对 namespace、veth、地址与路由。switch 必须使用认证中继，其余场景需另查是否传入中继和双向转发计数。[WAN 夹具](wan.rs)单独测跨机回声，不能证明两条独立路径。
 
 单独复跑切换诊断：`sudo unshare --net --mount -- python3 -B bench/mixed/netns.py <s2_3a_mixed测试二进制> switch <s2_3a测试二进制>`。固定 1 Mbps 设备预算，要求实际认证中继；JSON 记录两路唯一收发、旧路关闭与新路首包，以及双端独立 QUIC 连接校验。不计入 S2-3B 正式门禁。
 
@@ -29,7 +29,7 @@ cargo +1.95.0 test --locked --release -p ara-core --test s2_3a_mixed compare_lay
 
 ## 混跑夹具的证明范围
 
-以下回环负载用于检查接口与记账。`mixed::live` 的 single 和 dual 还使用不同发送窗口与退避。须另做相同参数的隔离对照并报告并发文件吞吐。两类夹具均不能代替[完整混跑与自动熔断验收](../../docs/architecture/acceptance.md)。
+以下回环负载用于检查接口与记账。`mixed::live` 的 single 和 dual 还使用不同发送窗口与退避。须另做相同参数的隔离对照并报告并发文件吞吐。两类夹具均不能代替完整混跑与自动熔断验收。
 
 在 `crates/ara-core/tests` 下按 `s2_3a_mixed.rs` 的路径引用 `mixed.rs`，由 Tokio 调用 `mixed::run(Config { layout: Layout::Dual, ..Config::default() }).await -> Report`。只用于可信的有界测试；参数越界或整个试次超过 30 秒断言失败。不要把本模块编入生产代码。
 

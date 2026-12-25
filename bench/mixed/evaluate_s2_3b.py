@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Independent S2-3B mixed game/file/redundancy evaluator.
 
-Implements docs/architecture/acceptance.md#s2-3b-游戏文件与冗余,
-docs/architecture/evidence.md#s2-3b / #配对与反事实 / #最小反例集.
+Follows S2-3B game/file/redundancy acceptance, evidence, pairing, and counterexample rules.
 
 Exit codes:
   0: REVIEW_REQUIRED (complete dual-physical authenticated-relay matrix, all hard checks satisfied)

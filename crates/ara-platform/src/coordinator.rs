@@ -1,6 +1,5 @@
 //! S5-1 single-writer platform resource coordinator, persisted intent journal,
-//! ownership-checked rollback, generation-gated readiness, and monotonic recovery SLA.
-//! Implements docs/architecture/services.md:50-63 and docs/contracts/contract-04-platform.md.
+//! ownership-checked rollback, generation-gated readiness, and monotonic recovery SLA (Contract 4).
 
 use std::{
     collections::{BTreeSet, hash_map::RandomState},

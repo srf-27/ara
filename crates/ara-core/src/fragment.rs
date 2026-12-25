@@ -1,5 +1,5 @@
 //! Production overlay fragmentation, scoped reassembly, and 256-bit sliding replay window.
-//! Bounds match docs/architecture/design.md (64 entries / 256 KiB per peer, 16 MiB global, 500 ms TTL).
+//! Bounds: 64 entries / 256 KiB per peer, 16 MiB global, 500 ms TTL.
 
 use ara_proto::{ErrorCode, FlowId, FragmentHeader, IpPacket, OverlayHeader, PeerId, TrafficClass};
 use bytes::Bytes;

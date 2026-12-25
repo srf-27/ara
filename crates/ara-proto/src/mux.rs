@@ -1,4 +1,4 @@
-//! Contract 1 v2 production multiplexing framing (docs/contracts/contract-01-wire.md).
+//! Contract 1 v2 production multiplexing framing.
 //!
 //! Strictly additive to v1: never feed these bytes into v1 `ControlMessage::decode_frame`.
 

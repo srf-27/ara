@@ -1,6 +1,5 @@
 //! S3-2 shared egress byte budgets, Peer DRR / P0-P3 scheduler, 100 ms congestion regulation,
 //! bulk BDP window estimation, and Daemon 256 MiB parent memory budget.
-//! Bounds follow docs/architecture/design.md:71-94 and docs/architecture/path-scheduling.md:48-78.
 
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
@@ -680,7 +679,7 @@ pub struct RegulationDecision {
     pub limit_bps: Option<u64>,
 }
 
-/// Exact 100 ms bulk-credit regulator matching docs/architecture/path-scheduling.md:58-77.
+/// Exact 100 ms bulk-credit regulator.
 #[derive(Debug, Default)]
 pub struct CongestionRegulator {
     q_prev: Option<Duration>,

@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Independent S2-4 TUN throughput, CPU parity, and lifecycle evaluator.
 
-Implements docs/architecture/acceptance.md#s2-4-tun-与平台,
-docs/architecture/evidence.md#s2-4, and #最小反例集 (L125).
+Follows S2-4 TUN & platform acceptance, evidence, and minimal counterexample rules.
 
 Exit codes:
   0: REVIEW_REQUIRED (dual physical 1 GbE complete, all hard checks satisfied)
