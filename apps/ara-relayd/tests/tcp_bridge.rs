@@ -107,6 +107,11 @@ fn standalone_paired_tcp_bridge_process_relays_and_isolates_restart() {
     ));
     let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
     std::fs::write(&key_path, hex).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let spawn = || {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ara-tcp-bridge"))
