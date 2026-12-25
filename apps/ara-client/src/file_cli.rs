@@ -693,7 +693,9 @@ mod tests {
             fs::set_permissions(&world_dir, fs::Permissions::from_mode(0o777)).unwrap();
             let world_snap = world_dir.join("snap.bin");
             fs::write(&world_snap, ara_proto::Message::encode_to_vec(&signed)).unwrap();
-            let err = load_verifier(&auth_path, net, &world_snap).unwrap_err();
+            let err = load_verifier(&auth_path, net, &world_snap)
+                .err()
+                .expect("mode 0777 directory must be rejected");
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         }
 
