@@ -218,29 +218,62 @@ fn wait_ready_byte(child: &mut Child, timeout: Duration) -> io::Result<()> {
     }
 }
 
+pub fn write_pending_passkey_file(state_dir: &Path, raw_passkey: &str) -> io::Result<PathBuf> {
+    ensure_private_state_dir(state_dir)?;
+    ara_client::ipc::service::atomic_write_verified(
+        state_dir,
+        "pending-passkey.tmp",
+        raw_passkey.as_bytes(),
+    )
+    .map_err(|e| io::Error::other(format!("failed to stage passkey file: {e}")))?;
+    Ok(state_dir.join("pending-passkey.tmp"))
+}
+
 pub fn start_owned_daemon(
     state_dir: &Path,
     control_url: Option<&str>,
     authority_peer_id: Option<&str>,
     display_name: Option<&str>,
 ) -> io::Result<OwnedDaemon> {
+    start_owned_daemon_with_opts(
+        state_dir,
+        control_url,
+        authority_peer_id,
+        display_name,
+        None,
+        false,
+    )
+}
+
+pub fn start_owned_daemon_with_opts(
+    state_dir: &Path,
+    control_url: Option<&str>,
+    authority_peer_id: Option<&str>,
+    display_name: Option<&str>,
+    auth_key_file: Option<&Path>,
+    enable_tun: bool,
+) -> io::Result<OwnedDaemon> {
     let exe = std::env::current_exe()?;
     let client_bin = resolve_sibling_client(&exe)?;
-    start_owned_daemon_with_bin(
+    start_owned_daemon_with_bin_opts(
         &client_bin,
         state_dir,
         control_url,
         authority_peer_id,
         display_name,
+        auth_key_file,
+        enable_tun,
     )
 }
 
-pub fn start_owned_daemon_with_bin(
+pub fn start_owned_daemon_with_bin_opts(
     client_bin: &Path,
     state_dir: &Path,
     control_url: Option<&str>,
     authority_peer_id: Option<&str>,
     display_name: Option<&str>,
+    auth_key_file: Option<&Path>,
+    enable_tun: bool,
 ) -> io::Result<OwnedDaemon> {
     validate_client_binary(client_bin)?;
     ensure_private_state_dir(state_dir)?;
@@ -278,6 +311,14 @@ pub fn start_owned_daemon_with_bin(
     }
     if let Some(name) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.arg("--display-name").arg(name);
+    }
+    if let Some(key_file) = auth_key_file {
+        cmd.arg("--auth-key-file")
+            .arg(key_file)
+            .arg("--delete-auth-key-file");
+    }
+    if enable_tun {
+        cmd.arg("--enable-tun");
     }
 
     #[cfg(target_os = "linux")]

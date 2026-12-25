@@ -205,6 +205,9 @@ pub fn quinn_mesh_configs(
     transport.max_concurrent_bidi_streams(32u32.into());
     transport.max_concurrent_uni_streams(0u32.into());
     transport.datagram_receive_buffer_size(Some(64 * 1024));
+    // Keep UDP payloads <= 1200 B so they fit inside ara-relay::MAX_FRAME (RelayHeader + 1400 B).
+    transport.initial_mtu(1200);
+    transport.mtu_discovery_config(None);
     let transport = Arc::new(transport);
 
     let quic_server = QuicServerConfig::try_from(server_tls).map_err(|_| ErrorCode::Crypto)?;
@@ -789,6 +792,10 @@ impl BoundQuinnSession {
 
     pub fn remote_address(&self) -> SocketAddr {
         self.connection.remote_address()
+    }
+
+    pub fn side(&self) -> quinn::Side {
+        self.connection.side()
     }
 
     pub fn local_ip(&self) -> Option<std::net::IpAddr> {

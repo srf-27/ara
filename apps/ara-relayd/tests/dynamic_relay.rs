@@ -14,8 +14,9 @@ use ara_proto::{ErrorCode, RelayHeader};
 use ara_relayd::server::{
     CMD_INSTALL_ROUTE, CMD_RENEW_ROUTE, CMD_REVOKE_ALLOCATION, CMD_ROTATE_ROUTE_KEYS, CMD_STATS,
     CTRL_BOOT_ID_LEN, UDP_CHALLENGE_REQ_LEN, UDP_CHALLENGE_RESP_LEN, UDP_CONFIRM_REQ_LEN,
-    UDP_CONFIRM_RESP_LEN, UDP_CTRL_MAGIC, UDP_REQ_CHALLENGE, UDP_REQ_CONFIRM, UDP_RESP_CHALLENGE,
-    UDP_RESP_CONFIRM_OK, decode_control_response, encode_control_request,
+    UDP_CONFIRM_RESP_LEN, UDP_CTRL_MAGIC, UDP_REFLEXIVE_REQ_LEN, UDP_REFLEXIVE_RESP_LEN,
+    UDP_REQ_CHALLENGE, UDP_REQ_CONFIRM, UDP_REQ_REFLEXIVE, UDP_RESP_CHALLENGE, UDP_RESP_CONFIRM_OK,
+    UDP_RESP_REFLEXIVE, decode_control_response, encode_control_request,
 };
 
 struct RelayProc {
@@ -357,4 +358,45 @@ fn dynamic_generation_checked_revoke_rejects_stale_gen() {
     use ara_relayd::server::{CMD_REVOKE_ALLOCATION_GEN, CMD_REVOKE_ROUTE_GEN};
     assert_eq!(CMD_REVOKE_ALLOCATION_GEN, 0x0b);
     assert_eq!(CMD_REVOKE_ROUTE_GEN, 0x0c);
+}
+
+#[test]
+fn dynamic_relay_reflexive_query_returns_observed_endpoint_without_amplification() {
+    let admin_key = [0x55; 32];
+    let key_path = temp_key_file("reflexive", &admin_key);
+    let relay = spawn_dynamic(&key_path);
+
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(600)))
+        .unwrap();
+    let local = sock.local_addr().unwrap();
+    let mut req = [0u8; UDP_REFLEXIVE_REQ_LEN];
+    req[..8].copy_from_slice(UDP_CTRL_MAGIC);
+    req[8] = UDP_REQ_REFLEXIVE;
+    req[9..17].copy_from_slice(&0x0102_0304_0506_0708u64.to_be_bytes());
+    sock.send_to(&req, relay.udp_addr).unwrap();
+
+    let mut buf = [0u8; 128];
+    let (n, from) = sock.recv_from(&mut buf).unwrap();
+    assert_eq!(from, relay.udp_addr);
+    assert!(n <= req.len(), "reflexive reply must never amplify request");
+    assert_eq!(n, UDP_REFLEXIVE_RESP_LEN);
+    assert_eq!(&buf[..8], UDP_CTRL_MAGIC);
+    assert_eq!(buf[8], UDP_RESP_REFLEXIVE);
+    assert_eq!(&buf[9..17], &req[9..17]);
+    assert_eq!(buf[17], 4);
+    assert_eq!(
+        std::net::Ipv4Addr::from(<[u8; 4]>::try_from(&buf[18..22]).unwrap()),
+        match local.ip() {
+            std::net::IpAddr::V4(ip) => ip,
+            std::net::IpAddr::V6(_) => unreachable!(),
+        }
+    );
+    assert_eq!(
+        u16::from_be_bytes(buf[34..36].try_into().unwrap()),
+        local.port()
+    );
+
+    drop(relay);
+    let _ = fs::remove_file(key_path);
 }

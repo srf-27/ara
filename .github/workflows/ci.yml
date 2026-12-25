@@ -118,7 +118,7 @@ jobs:
         run: python3 deploy/verify_s8_software_stress.py --release-dir target/x86_64-unknown-linux-gnu/debug
 
       - name: Run S7-2 fault injection and S8-1 security/interop verifier
-        run: python3 deploy/verify_s7_2_s8_1_fault_security.py --release-dir target/x86_64-unknown-linux-gnu/debug
+        run: python3 deploy/verify_s7_2_s8_1_fault_security.py --release-dir target/x86_64-unknown-linux-gnu/debug --desktop-bin target-harness/x86_64-unknown-linux-gnu/debug/ara-desktop
 
       - name: Verify weak-network harness dry-run
         run: python3 bench/harness/run_matrix.py --dry-run --out-dir "${RUNNER_TEMP}/ara-bench-dryrun"
@@ -240,7 +240,7 @@ jobs:
 
       - name: Run S7-2 fault injection and S8-1 security/interop verifier (Windows)
         shell: pwsh
-        run: python deploy/verify_s7_2_s8_1_fault_security.py --release-dir target/debug
+        run: python deploy/verify_s7_2_s8_1_fault_security.py --release-dir target/debug --desktop-bin target-harness/debug/ara-desktop.exe
 
       - name: Verify weak-network harness dry-run (Windows)
         shell: pwsh

@@ -28,7 +28,7 @@ fi
 
 RELEASE_DIR="$(cd -- "$1" && pwd)"
 OUT_DEB="$2"
-VERSION="${3:-0.1.1}"
+VERSION="${3:-0.2.0}"
 
 if [[ "$OUT_DEB" == -* ]]; then
   echo "error: out-deb must not start with '-': $OUT_DEB" >&2

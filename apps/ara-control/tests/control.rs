@@ -125,6 +125,7 @@ impl TestHarness {
                 Some(&RegisterDeviceRequest {
                     peer_id: peer_hex,
                     display_name: name.to_owned(),
+                    passkey_secret_hex: None,
                 }),
             )
             .await;
@@ -682,6 +683,7 @@ async fn unauthorized_access_and_privilege_escalation_rejected() {
             Some(&RegisterDeviceRequest {
                 peer_id: "00".repeat(32),
                 display_name: "weak".to_owned(),
+                passkey_secret_hex: None,
             }),
         )
         .await;
@@ -700,6 +702,7 @@ async fn unauthorized_access_and_privilege_escalation_rejected() {
             Some(&RegisterDeviceRequest {
                 peer_id: hex::encode(harness.authority_key.peer_id().0),
                 display_name: "authority-impersonator".to_owned(),
+                passkey_secret_hex: None,
             }),
         )
         .await;
@@ -718,6 +721,7 @@ async fn unauthorized_access_and_privilege_escalation_rejected() {
             Some(&RegisterDeviceRequest {
                 peer_id: owner.peer_id.clone(),
                 display_name: "hijacker".to_owned(),
+                passkey_secret_hex: None,
             }),
         )
         .await;
@@ -1218,6 +1222,7 @@ async fn multi_region_single_instance_failover_nat_lease_rebuild_and_directory()
             serde_json::to_string(&RegisterDeviceRequest {
                 peer_id: hex::encode(key_a.peer_id().0),
                 display_name: "peer-a".to_owned(),
+                passkey_secret_hex: None,
             })
             .unwrap(),
         ),
@@ -1235,6 +1240,7 @@ async fn multi_region_single_instance_failover_nat_lease_rebuild_and_directory()
             serde_json::to_string(&RegisterDeviceRequest {
                 peer_id: hex::encode(key_b.peer_id().0),
                 display_name: "peer-b".to_owned(),
+                passkey_secret_hex: None,
             })
             .unwrap(),
         ),
@@ -2304,4 +2310,463 @@ async fn memstore_idempotency_evicts_instead_of_wedging() {
             )
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn passkey_lifecycle_enrollment_room_limits_expiry_revoke_and_hijack_guard() {
+    use ara_control::model::{
+        CreatePasskeyRequest, CreatePasskeyResponse, PasskeySummaryDto, RedeemPasskeyResponse,
+    };
+    use ara_proto::passkey::{encode_hex, parse_passkey_input};
+
+    let authority_key = DeviceKey::from_seed(&[0xB1; 32]);
+    let authority_id = authority_key.peer_id();
+    let hmac_secret = [0xC2; 32];
+    let now = Arc::new(AtomicU64::new(1_700_000_000));
+    let clock_now = Arc::clone(&now);
+    let mut cfg = ControlConfig::new("region-pk", authority_key, hmac_secret);
+    cfg.isolated_development = false;
+    cfg.public_https = true;
+    cfg.require_passkey = true;
+    cfg.public_url = Some("https://ctrl.example.com:8443".to_owned());
+    cfg.clock = Arc::new(move || clock_now.load(Ordering::SeqCst));
+    cfg.rate_limit = RateLimitConfig {
+        api_per_second: NonZeroU32::new(1_000).unwrap(),
+        api_burst: NonZeroU32::new(2_000).unwrap(),
+        join_per_minute: NonZeroU32::new(1_000).unwrap(),
+        join_burst: NonZeroU32::new(1_000).unwrap(),
+    };
+    let state = ControlState::new(Store::Memory(MemStore::new()), cfg);
+    let app = build_router(state.clone());
+
+    let call =
+        |method: Method, uri: String, auth: Option<(String, String)>, body: Option<Vec<u8>>| {
+            let app = app.clone();
+            async move {
+                let mut b = Request::builder().method(method).uri(&uri);
+                if let Some((pid, tok)) = auth {
+                    b = b
+                        .header("x-ara-peer-id", pid)
+                        .header(header::AUTHORIZATION, format!("Bearer {tok}"));
+                }
+                let req_body = match body {
+                    Some(bytes) => {
+                        b = b.header(header::CONTENT_TYPE, "application/json");
+                        Body::from(bytes)
+                    }
+                    None => Body::empty(),
+                };
+                let resp = app.oneshot(b.body(req_body).unwrap()).await.unwrap();
+                let status = resp.status();
+                let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+                (status, bytes)
+            }
+        };
+
+    let seed_key = |seed_byte: u8| {
+        let mut seed = [0u8; 32];
+        seed[0] = seed_byte;
+        seed[31] = seed_byte ^ 0x55;
+        DeviceKey::from_seed(&seed)
+    };
+    let peer_a = seed_key(1);
+    let peer_b = seed_key(2);
+    let peer_c = seed_key(3);
+    let peer_d = seed_key(4);
+    let peer_e = seed_key(5);
+    let peer_a_hex = encode_hex(&peer_a.peer_id().0);
+    let peer_b_hex = encode_hex(&peer_b.peer_id().0);
+    let peer_c_hex = encode_hex(&peer_c.peer_id().0);
+    let peer_d_hex = encode_hex(&peer_d.peer_id().0);
+    let peer_e_hex = encode_hex(&peer_e.peer_id().0);
+
+    // 1. Open registration is blocked when require_passkey = true.
+    let (st, _) = call(
+        Method::POST,
+        "/v1/devices".to_owned(),
+        None,
+        Some(
+            serde_json::to_vec(&RegisterDeviceRequest {
+                peer_id: peer_a_hex.clone(),
+                display_name: "a".to_owned(),
+                passkey_secret_hex: None,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 2. Single-use enrollment passkey + redacted Debug + token/file roundtrip.
+    let enroll1 = state
+        .store()
+        .create_passkey(
+            None,
+            None,
+            CreatePasskeyRequest {
+                label: "enroll-once".to_owned(),
+                ttl_secs: Some(300),
+                max_uses: Some(1),
+            },
+            "https://ctrl.example.com:8443",
+            authority_id,
+            &hmac_secret,
+            now.load(Ordering::SeqCst),
+        )
+        .await
+        .unwrap();
+    let dbg = format!("{enroll1:?}");
+    assert!(!dbg.contains(&enroll1.passkey_token));
+    let parsed_tok = parse_passkey_input(&enroll1.passkey_token).unwrap();
+    let parsed_doc = parse_passkey_input(&enroll1.arakey_document).unwrap();
+    assert_eq!(parsed_tok, parsed_doc);
+
+    let (st, bytes) = call(
+        Method::POST,
+        "/v1/passkeys/redeem".to_owned(),
+        None,
+        Some(
+            serde_json::to_vec(&serde_json::json!({
+                "peer_id": peer_a_hex,
+                "display_name": "alpha",
+                "passkey_secret_hex": parsed_tok.secret_hex(),
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let redeemed_a: RedeemPasskeyResponse = decode_json(&bytes);
+    let tok_a = redeemed_a.auth_token.clone().expect("auth_token");
+    assert!(redeemed_a.room.is_none());
+
+    // Exhausted single-use enrollment passkey cannot register peer B.
+    let (st, _) = call(
+        Method::POST,
+        "/v1/passkeys/redeem".to_owned(),
+        None,
+        Some(
+            serde_json::to_vec(&serde_json::json!({
+                "peer_id": peer_b_hex,
+                "display_name": "beta",
+                "passkey_secret_hex": parsed_tok.secret_hex(),
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. Device hijack guard: redeeming a valid passkey for existing peer A without Bearer token fails.
+    let enroll2 = state
+        .store()
+        .create_passkey(
+            None,
+            None,
+            CreatePasskeyRequest {
+                label: "enroll-second".to_owned(),
+                ttl_secs: Some(300),
+                max_uses: Some(2),
+            },
+            "https://ctrl.example.com:8443",
+            authority_id,
+            &hmac_secret,
+            now.load(Ordering::SeqCst),
+        )
+        .await
+        .unwrap();
+    let tok2 = parse_passkey_input(&enroll2.passkey_token).unwrap();
+    let (st, _) = call(
+        Method::POST,
+        "/v1/passkeys/redeem".to_owned(),
+        None,
+        Some(
+            serde_json::to_vec(&serde_json::json!({
+                "peer_id": peer_a_hex,
+                "display_name": "hijack",
+                "passkey_secret_hex": tok2.secret_hex(),
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 4. Peer A creates room and mints multi-use (max_uses=2) room passkey.
+    let (st, room_bytes) = call(
+        Method::POST,
+        "/v1/rooms".to_owned(),
+        Some((peer_a_hex.clone(), tok_a.clone())),
+        Some(serde_json::to_vec(&serde_json::json!({ "room_name": "wan-room" })).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room: CreateRoomResponse = decode_json(&room_bytes);
+    let nid = room.network_id.clone();
+
+    let (st, pk_bytes) = call(
+        Method::POST,
+        format!("/v1/rooms/{nid}/passkeys"),
+        Some((peer_a_hex.clone(), tok_a.clone())),
+        Some(
+            serde_json::to_vec(&CreatePasskeyRequest {
+                label: "friends".to_owned(),
+                ttl_secs: Some(300),
+                max_uses: Some(2),
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_pk: CreatePasskeyResponse = decode_json(&pk_bytes);
+    let room_tok = parse_passkey_input(&room_pk.passkey_token).unwrap();
+
+    // Peer B and Peer C enroll + auto-join with the 2-use room passkey.
+    let (st, b_bytes) = call(
+        Method::POST,
+        "/v1/passkeys/redeem".to_owned(),
+        None,
+        Some(
+            serde_json::to_vec(&serde_json::json!({
+                "peer_id": peer_b_hex,
+                "display_name": "beta",
+                "passkey_secret_hex": room_tok.secret_hex(),
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let redeemed_b: RedeemPasskeyResponse = decode_json(&b_bytes);
+    let tok_b = redeemed_b.auth_token.expect("b token");
+    assert!(redeemed_b.room.is_some());
+
+    let (st, c_bytes) = call(
+        Method::POST,
+        "/v1/passkeys/redeem".to_owned(),
+        None,
+        Some(
+            serde_json::to_vec(&serde_json::json!({
+                "peer_id": peer_c_hex,
+                "display_name": "gamma",
+                "passkey_secret_hex": room_tok.secret_hex(),
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let redeemed_c: RedeemPasskeyResponse = decode_json(&c_bytes);
+    assert!(redeemed_c.room.is_some());
+
+    // Third use by Peer D fails (usage limit reached).
+    let (st, _) = call(
+        Method::POST,
+        "/v1/passkeys/redeem".to_owned(),
+        None,
+        Some(
+            serde_json::to_vec(&serde_json::json!({
+                "peer_id": peer_d_hex,
+                "display_name": "delta",
+                "passkey_secret_hex": room_tok.secret_hex(),
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, list_bytes) = call(
+        Method::GET,
+        format!("/v1/rooms/{nid}/passkeys"),
+        Some((peer_a_hex.clone(), tok_a.clone())),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let listed: Vec<PasskeySummaryDto> = decode_json(&list_bytes);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].use_count, 2);
+
+    // Non-owner Peer B cannot mint room passkeys.
+    let (st, _) = call(
+        Method::POST,
+        format!("/v1/rooms/{nid}/passkeys"),
+        Some((peer_b_hex.clone(), tok_b)),
+        Some(
+            serde_json::to_vec(&CreatePasskeyRequest {
+                label: "unauth".to_owned(),
+                ttl_secs: Some(60),
+                max_uses: Some(1),
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 5. Expiring passkey rejects after TTL elapses.
+    let (st, exp_bytes) = call(
+        Method::POST,
+        format!("/v1/rooms/{nid}/passkeys"),
+        Some((peer_a_hex.clone(), tok_a.clone())),
+        Some(
+            serde_json::to_vec(&CreatePasskeyRequest {
+                label: "short".to_owned(),
+                ttl_secs: Some(60),
+                max_uses: None,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let exp_pk: CreatePasskeyResponse = decode_json(&exp_bytes);
+    let exp_tok = parse_passkey_input(&exp_pk.passkey_token).unwrap();
+
+    // 6. Permanent unlimited passkey survives long clock jump until explicitly revoked.
+    let (st, perm_bytes) = call(
+        Method::POST,
+        format!("/v1/rooms/{nid}/passkeys"),
+        Some((peer_a_hex.clone(), tok_a.clone())),
+        Some(
+            serde_json::to_vec(&CreatePasskeyRequest {
+                label: "perm".to_owned(),
+                ttl_secs: None,
+                max_uses: None,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let perm_pk: CreatePasskeyResponse = decode_json(&perm_bytes);
+    let perm_tok = parse_passkey_input(&perm_pk.passkey_token).unwrap();
+
+    now.fetch_add(61, Ordering::SeqCst);
+    let (st, err_bytes) = call(
+        Method::POST,
+        "/v1/passkeys/redeem".to_owned(),
+        None,
+        Some(
+            serde_json::to_vec(&serde_json::json!({
+                "peer_id": peer_d_hex,
+                "display_name": "delta",
+                "passkey_secret_hex": exp_tok.secret_hex(),
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::GONE);
+    assert_eq!(
+        decode_json::<ErrorBody>(&err_bytes).error_code,
+        ErrorCode::Expired as i32
+    );
+
+    now.fetch_add(100_000, Ordering::SeqCst);
+    let (st, d_bytes) = call(
+        Method::POST,
+        "/v1/passkeys/redeem".to_owned(),
+        None,
+        Some(
+            serde_json::to_vec(&serde_json::json!({
+                "peer_id": peer_d_hex,
+                "display_name": "delta",
+                "passkey_secret_hex": perm_tok.secret_hex(),
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        decode_json::<RedeemPasskeyResponse>(&d_bytes)
+            .room
+            .is_some()
+    );
+
+    // Revoke permanent passkey and ensure subsequent redeem fails.
+    let (st, _) = call(
+        Method::DELETE,
+        format!("/v1/rooms/{nid}/passkeys/{}", perm_pk.key_id),
+        Some((peer_a_hex, tok_a)),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let (st, _) = call(
+        Method::POST,
+        "/v1/passkeys/redeem".to_owned(),
+        None,
+        Some(
+            serde_json::to_vec(&serde_json::json!({
+                "peer_id": peer_e_hex,
+                "display_name": "echo",
+                "passkey_secret_hex": perm_tok.secret_hex(),
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn public_https_readiness_gate() {
+    use ara_control::model::NetcheckResponse;
+
+    let mut cfg_tls =
+        ControlConfig::new("region-tls", DeviceKey::from_seed(&[0xD1; 32]), [0xD2; 32]);
+    cfg_tls.isolated_development = false;
+    cfg_tls.public_https = true;
+    let app_tls = build_router(ControlState::new(Store::Memory(MemStore::new()), cfg_tls));
+
+    let resp = app_tls
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp_nc = app_tls
+        .oneshot(
+            Request::builder()
+                .uri("/v1/netcheck")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_nc.status(), StatusCode::OK);
+    let nc: NetcheckResponse =
+        decode_json(&to_bytes(resp_nc.into_body(), 1024 * 64).await.unwrap());
+    assert!(nc.public_https);
+
+    let mut cfg_plain = ControlConfig::new(
+        "region-plain",
+        DeviceKey::from_seed(&[0xD3; 32]),
+        [0xD4; 32],
+    );
+    cfg_plain.isolated_development = false;
+    cfg_plain.public_https = false;
+    let app_plain = build_router(ControlState::new(Store::Memory(MemStore::new()), cfg_plain));
+
+    let resp_plain = app_plain
+        .oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_plain.status(), StatusCode::SERVICE_UNAVAILABLE);
 }

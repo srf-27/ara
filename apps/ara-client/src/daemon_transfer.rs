@@ -22,7 +22,7 @@ use ara_proto::{
     file::{File, FileMessage, Offer},
     file_v2::{CoordFrame, CoordStreamHeader, DataStreamHeader, MAX_LANES},
     ipc::{TransferState, TransferStatus},
-    mux::{ALPN_PEER_V2, StreamHeader},
+    mux::{ALPN_PEER_V2, ControlRecord, StreamHeader, decode_record_len},
 };
 use ara_transfer::{
     LanePreference, MultistreamConfig, MultistreamReceiver, MultistreamSender, MultistreamSource,
@@ -465,6 +465,7 @@ impl DaemonTransferCoordinator {
         global_peek_permit: OwnedSemaphorePermit,
     ) {
         enum ParsedIncoming {
+            ControlProbe(u64),
             FileData([u8; 18]),
             FileCoord {
                 hdr_bytes: [u8; 18],
@@ -486,6 +487,23 @@ impl DaemonTransferCoordinator {
                 return ParsedIncoming::Ignore;
             }
             match StreamHeader::decode(lead[0]) {
+                Ok(StreamHeader::Control) => {
+                    let mut len_buf = [0u8; 4];
+                    if rx.read_exact(&mut len_buf).await.is_err() {
+                        return ParsedIncoming::Ignore;
+                    }
+                    let Ok(len) = decode_record_len(len_buf) else {
+                        return ParsedIncoming::Ignore;
+                    };
+                    let mut body = vec![0u8; len];
+                    if rx.read_exact(&mut body).await.is_err() {
+                        return ParsedIncoming::Ignore;
+                    }
+                    match ControlRecord::decode_record_body(&body, false) {
+                        Ok(ControlRecord::Probe(nonce)) => ParsedIncoming::ControlProbe(nonce),
+                        _ => ParsedIncoming::Ignore,
+                    }
+                }
                 Ok(StreamHeader::FileData) => {
                     let mut rest = [0u8; 17];
                     if rx.read_exact(&mut rest).await.is_err() {
@@ -541,6 +559,17 @@ impl DaemonTransferCoordinator {
             return;
         };
         match parsed {
+            ParsedIncoming::ControlProbe(nonce) => {
+                if let Ok(rec) = ControlRecord::ProbeAck(nonce).encode_record() {
+                    let _ = tokio::time::timeout(STREAM_HEADER_READ_TIMEOUT, async {
+                        let _ = tx.write_all(&[StreamHeader::Control.encode()]).await;
+                        let _ = tx.write_all(&rec).await;
+                        let _ = tx.flush().await;
+                        let _ = tx.shutdown().await;
+                    })
+                    .await;
+                }
+            }
             ParsedIncoming::FileData(dhdr_bytes) => {
                 let Ok(dhdr) = DataStreamHeader::decode(&dhdr_bytes) else {
                     return;
@@ -1067,4 +1096,57 @@ impl DaemonTransferCoordinator {
             }
         }
     }
+}
+
+static NEXT_PING_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Measure real end-to-end RTT (ms) over an authenticated `BoundQuinnSession` using `StreamHeader::Control`.
+pub async fn ping_bound_session(
+    session: &BoundQuinnSession,
+    timeout_dur: Duration,
+) -> Result<u32, ErrorCode> {
+    let nonce = NEXT_PING_NONCE.fetch_add(1, Ordering::Relaxed).max(1);
+    let req_rec = ControlRecord::Probe(nonce).encode_record()?;
+    let start = Instant::now();
+    tokio::time::timeout(timeout_dur, async {
+        let stream = session
+            .open_stream()
+            .await
+            .map_err(|_| ErrorCode::NotFound)?;
+        let (mut rx, mut tx) = stream.into_inner();
+        tx.write_all(&[StreamHeader::Control.encode()])
+            .await
+            .map_err(|_| ErrorCode::NotFound)?;
+        tx.write_all(&req_rec)
+            .await
+            .map_err(|_| ErrorCode::NotFound)?;
+        tx.flush().await.map_err(|_| ErrorCode::NotFound)?;
+        let _ = tx.shutdown().await;
+
+        let mut lead = [0u8; 1];
+        rx.read_exact(&mut lead)
+            .await
+            .map_err(|_| ErrorCode::NotFound)?;
+        if StreamHeader::decode(lead[0])? != StreamHeader::Control {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let mut len_buf = [0u8; 4];
+        rx.read_exact(&mut len_buf)
+            .await
+            .map_err(|_| ErrorCode::NotFound)?;
+        let len = decode_record_len(len_buf)?;
+        let mut body = vec![0u8; len];
+        rx.read_exact(&mut body)
+            .await
+            .map_err(|_| ErrorCode::NotFound)?;
+        match ControlRecord::decode_record_body(&body, false)? {
+            ControlRecord::ProbeAck(ack) if ack == nonce => {
+                let ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
+                Ok(ms.max(1))
+            }
+            _ => Err(ErrorCode::InvalidFrame),
+        }
+    })
+    .await
+    .map_err(|_| ErrorCode::Expired)?
 }

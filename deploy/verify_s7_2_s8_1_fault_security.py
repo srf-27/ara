@@ -835,13 +835,18 @@ def _check_s8_1_relay_and_bridge_security(relay_bin: Path, bridge_bin: Path, roo
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run S7-2 fault injection and S8-1 security/interop checks")
     parser.add_argument("--release-dir", required=True, type=Path)
+    parser.add_argument("--desktop-bin", type=Path)
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args()
 
     release_dir = args.release_dir.resolve()
     control_bin = s7.bin_path(release_dir, "ara-control")
     client_bin = s7.bin_path(release_dir, "ara-client")
-    desktop_bin = s7.bin_path(release_dir, "ara-desktop")
+    desktop_bin = (
+        args.desktop_bin.resolve()
+        if args.desktop_bin is not None
+        else s7.bin_path(release_dir, "ara-desktop")
+    )
     relay_bin = s7.bin_path(release_dir, "ara-relayd")
     bridge_bin = s7.bin_path(release_dir, "ara-tcp-bridge")
 

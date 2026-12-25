@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 const DEVICE_TOKEN_DOMAIN: &[u8] = b"Ara-Control-Device-Token-v1\0";
 const ROOM_CODE_DOMAIN: &[u8] = b"Ara-Control-Room-Code-v1\0";
+const PASSKEY_DOMAIN: &[u8] = b"Ara-Control-Passkey-v1\0";
 
 pub const DEFAULT_SNAPSHOT_TTL_SECS: u64 = 300;
 pub const DEFAULT_OFFLINE_GRACE_SECS: u64 = 900;
@@ -261,6 +262,10 @@ pub fn verify_device_token(
 
 pub fn compute_room_code_mac(hmac_secret: &[u8; 32], code: &RedactedRoomCode) -> [u8; 16] {
     hmac_sha256_128(hmac_secret, &[ROOM_CODE_DOMAIN, code.as_bytes()])
+}
+
+pub fn compute_passkey_mac(hmac_secret: &[u8; 32], secret: &[u8]) -> [u8; 16] {
+    hmac_sha256_128(hmac_secret, &[PASSKEY_DOMAIN, secret])
 }
 
 pub fn is_allowed_overlay_v4(addr: Ipv4Addr) -> bool {
@@ -597,6 +602,8 @@ pub struct RegisterDeviceRequest {
     pub peer_id: String,
     #[serde(default)]
     pub display_name: String,
+    #[serde(default)]
+    pub passkey_secret_hex: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -900,4 +907,153 @@ impl BootstrapDirectoryConfig {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreatePasskeyRequest {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub max_uses: Option<u32>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CreatePasskeyResponse {
+    pub key_id: String,
+    pub kind: String,
+    pub network_id: Option<String>,
+    pub label: String,
+    pub passkey_token: String,
+    pub arakey_document: String,
+    pub expires_at_unix_secs: Option<u64>,
+    pub max_uses: Option<u32>,
+    pub created_at_unix_secs: u64,
+}
+
+impl fmt::Debug for CreatePasskeyResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatePasskeyResponse")
+            .field("key_id", &self.key_id)
+            .field("kind", &self.kind)
+            .field("network_id", &self.network_id)
+            .field("label", &self.label)
+            .field("passkey_token", &"[REDACTED_PASSKEY]")
+            .field("expires_at_unix_secs", &self.expires_at_unix_secs)
+            .field("max_uses", &self.max_uses)
+            .field("created_at_unix_secs", &self.created_at_unix_secs)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeySummaryDto {
+    pub key_id: String,
+    pub kind: String,
+    pub network_id: Option<String>,
+    pub label: String,
+    pub expires_at_unix_secs: Option<u64>,
+    pub max_uses: Option<u32>,
+    pub use_count: u32,
+    pub created_at_unix_secs: u64,
+    pub revoked_at_unix_secs: Option<u64>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct RedeemPasskeyRequest {
+    pub peer_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    pub passkey_secret_hex: String,
+}
+
+impl fmt::Debug for RedeemPasskeyRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedeemPasskeyRequest")
+            .field("peer_id", &self.peer_id)
+            .field("display_name", &self.display_name)
+            .field("passkey_secret_hex", &"[REDACTED_PASSKEY]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RedeemPasskeyResponse {
+    pub kind: String,
+    pub peer_id: String,
+    pub auth_token: Option<String>,
+    pub authority_peer_id: String,
+    pub registered_at_unix_secs: u64,
+    pub room: Option<JoinRoomResponse>,
+}
+
+impl fmt::Debug for RedeemPasskeyResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedeemPasskeyResponse")
+            .field("kind", &self.kind)
+            .field("peer_id", &self.peer_id)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("authority_peer_id", &self.authority_peer_id)
+            .field("registered_at_unix_secs", &self.registered_at_unix_secs)
+            .field("room", &self.room)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertRelayAllocationRequest {
+    pub allocation_id: u64,
+    #[serde(default = "default_relay_alloc_ttl")]
+    pub ttl_secs: u64,
+}
+
+const fn default_relay_alloc_ttl() -> u64 {
+    120
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestRelayRouteRequest {
+    pub target_peer_id: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RelayRouteLeaseDto {
+    pub route_id: String,
+    pub relay_id: String,
+    pub relay_udp_endpoint: SocketAddr,
+    pub peer_id: String,
+    pub tx_handle: u64,
+    pub tx_key_hex: String,
+    pub rx_handle: u64,
+    pub rx_key_hex: String,
+    pub expires_at_unix_secs: u64,
+}
+
+impl fmt::Debug for RelayRouteLeaseDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayRouteLeaseDto")
+            .field("route_id", &self.route_id)
+            .field("relay_id", &self.relay_id)
+            .field("relay_udp_endpoint", &self.relay_udp_endpoint)
+            .field("peer_id", &self.peer_id)
+            .field("tx_handle", &self.tx_handle)
+            .field("rx_handle", &self.rx_handle)
+            .field("keys", &"[REDACTED]")
+            .field("expires_at_unix_secs", &self.expires_at_unix_secs)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetcheckResponse {
+    pub region: String,
+    pub authority_peer_id: String,
+    pub observed_ip: String,
+    pub public_https: bool,
+    pub relay_udp_endpoint: Option<String>,
+    pub server_time_unix_secs: u64,
 }

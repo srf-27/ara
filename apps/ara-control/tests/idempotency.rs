@@ -98,6 +98,7 @@ impl IdemHarness {
         let req = RegisterDeviceRequest {
             peer_id: hex::encode(key.peer_id().0),
             display_name: name.to_owned(),
+            passkey_secret_hex: None,
         };
         self.call(Method::POST, "/v1/devices", None, idem, Some(&req))
             .await
@@ -128,6 +129,7 @@ async fn exercise_idempotency_suite(h: &IdemHarness) -> (String, String, String,
     let req_reg = RegisterDeviceRequest {
         peer_id: hex::encode(owner_key.peer_id().0),
         display_name: "owner".to_owned(),
+        passkey_secret_hex: None,
     };
     let (st, hdr, b) = h
         .call(
@@ -147,6 +149,7 @@ async fn exercise_idempotency_suite(h: &IdemHarness) -> (String, String, String,
     let req_conflict = RegisterDeviceRequest {
         peer_id: hex::encode(owner_key.peer_id().0),
         display_name: "other-name".to_owned(),
+        passkey_secret_hex: None,
     };
     let (st, _, _) = h
         .call(
@@ -284,6 +287,7 @@ async fn exercise_idempotency_suite(h: &IdemHarness) -> (String, String, String,
             serde_json::to_vec(&RegisterDeviceRequest {
                 peer_id: hex::encode(DeviceKey::from_seed(&[3; 32]).peer_id().0),
                 display_name: "dup".to_owned(),
+                passkey_secret_hex: None,
             })
             .unwrap(),
         ))

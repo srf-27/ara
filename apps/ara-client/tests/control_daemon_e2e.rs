@@ -310,9 +310,11 @@ async fn spawn_stub(state: Arc<Mutex<StubState>>) -> (SocketAddr, tokio::task::J
 fn endpoint_and_device_key_reject_unsafe_inputs() {
     assert!(ControlEndpoint::parse("http://127.0.0.1:8080").is_ok());
     assert!(ControlEndpoint::parse("http://[::1]:8080/").is_ok());
+    assert!(ControlEndpoint::parse("https://127.0.0.1:8080").is_ok());
+    assert!(ControlEndpoint::parse("https://ctrl.example.com").is_ok());
     for bad in [
         "",
-        "https://127.0.0.1:8080",
+        "ftp://127.0.0.1:8080",
         "http://1.1.1.1:8080",
         "http://example.com:8080",
         "http://127.0.0.1:0",
@@ -392,6 +394,7 @@ async fn control_bridge_verifies_signatures_rejects_attacks_and_syncs_daemon() {
     // Drive real serve_daemon_connection over duplex stream with zero mocks.
     let (service, principal) = open_daemon_service(&dir).unwrap();
     let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let mesh = ara_client::daemon::PeerMesh::bind_for_control(&bridge).unwrap();
     let srv_task = tokio::spawn(serve_daemon_connection(
         server,
         service.clone(),
@@ -399,6 +402,7 @@ async fn control_bridge_verifies_signatures_rejects_attacks_and_syncs_daemon() {
         SessionId([0x77; 16]),
         1,
         bridge.clone(),
+        mesh,
     ));
 
     // CreateRoom succeeds and returns 6-digit code; room code not persisted in journal.
@@ -1337,8 +1341,8 @@ async fn two_daemons_transfer_decline_and_enforce_acl_over_live_quic_mesh() {
     let (mut ipc_a, srv_a) = tokio::io::duplex(64 * 1024);
     let (mut ipc_b, srv_b) = tokio::io::duplex(64 * 1024);
 
-    let (svc_a_ipc, bridge_a_ipc) = (svc_a.clone(), bridge_a.clone());
-    let (svc_b_ipc, bridge_b_ipc) = (svc_b.clone(), bridge_b.clone());
+    let (svc_a_ipc, bridge_a_ipc, mesh_a_ipc) = (svc_a.clone(), bridge_a.clone(), mesh_a.clone());
+    let (svc_b_ipc, bridge_b_ipc, mesh_b_ipc) = (svc_b.clone(), bridge_b.clone(), mesh_b.clone());
     let tasks = vec![
         tokio::spawn(run_mesh_accept_loop(mesh_a.clone(), bridge_a.clone())),
         tokio::spawn(run_mesh_accept_loop(mesh_b.clone(), bridge_b.clone())),
@@ -1355,12 +1359,28 @@ async fn two_daemons_transfer_decline_and_enforce_acl_over_live_quic_mesh() {
         tokio::spawn(coord_a.clone().run_event_loop(rx_a)),
         tokio::spawn(coord_b.clone().run_event_loop(rx_b)),
         tokio::spawn(async move {
-            let _ = serve_daemon_connection(srv_a, svc_a_ipc, principal_a, sess_a, 1, bridge_a_ipc)
-                .await;
+            let _ = serve_daemon_connection(
+                srv_a,
+                svc_a_ipc,
+                principal_a,
+                sess_a,
+                1,
+                bridge_a_ipc,
+                mesh_a_ipc,
+            )
+            .await;
         }),
         tokio::spawn(async move {
-            let _ = serve_daemon_connection(srv_b, svc_b_ipc, principal_b, sess_b, 1, bridge_b_ipc)
-                .await;
+            let _ = serve_daemon_connection(
+                srv_b,
+                svc_b_ipc,
+                principal_b,
+                sess_b,
+                1,
+                bridge_b_ipc,
+                mesh_b_ipc,
+            )
+            .await;
         }),
     ];
 
@@ -2110,8 +2130,8 @@ async fn two_daemons_survive_control_outage_and_transfer_within_valid_lease() {
     let sess_b = SessionId([0xd2; 16]);
     let (mut ipc_a, srv_a) = tokio::io::duplex(64 * 1024);
     let (mut ipc_b, srv_b) = tokio::io::duplex(64 * 1024);
-    let (svc_a_ipc, bridge_a_ipc) = (svc_a.clone(), bridge_a.clone());
-    let (svc_b_ipc, bridge_b_ipc) = (svc_b.clone(), bridge_b.clone());
+    let (svc_a_ipc, bridge_a_ipc, mesh_a_ipc) = (svc_a.clone(), bridge_a.clone(), mesh_a.clone());
+    let (svc_b_ipc, bridge_b_ipc, mesh_b_ipc) = (svc_b.clone(), bridge_b.clone(), mesh_b.clone());
     let tasks = vec![
         tokio::spawn(run_mesh_accept_loop(mesh_a.clone(), bridge_a.clone())),
         tokio::spawn(run_mesh_accept_loop(mesh_b.clone(), bridge_b.clone())),
@@ -2128,12 +2148,28 @@ async fn two_daemons_survive_control_outage_and_transfer_within_valid_lease() {
         tokio::spawn(coord_a.run_event_loop(rx_a)),
         tokio::spawn(coord_b.run_event_loop(rx_b)),
         tokio::spawn(async move {
-            let _ = serve_daemon_connection(srv_a, svc_a_ipc, principal_a, sess_a, 1, bridge_a_ipc)
-                .await;
+            let _ = serve_daemon_connection(
+                srv_a,
+                svc_a_ipc,
+                principal_a,
+                sess_a,
+                1,
+                bridge_a_ipc,
+                mesh_a_ipc,
+            )
+            .await;
         }),
         tokio::spawn(async move {
-            let _ = serve_daemon_connection(srv_b, svc_b_ipc, principal_b, sess_b, 1, bridge_b_ipc)
-                .await;
+            let _ = serve_daemon_connection(
+                srv_b,
+                svc_b_ipc,
+                principal_b,
+                sess_b,
+                1,
+                bridge_b_ipc,
+                mesh_b_ipc,
+            )
+            .await;
         }),
     ];
 
@@ -2391,8 +2427,8 @@ async fn incoming_transfers_concurrent_and_sequential_do_not_collide_in_state_di
     let sess_b = SessionId([0xe2; 16]);
     let (mut ipc_a, srv_a) = tokio::io::duplex(64 * 1024);
     let (mut ipc_b, srv_b) = tokio::io::duplex(64 * 1024);
-    let (svc_a_ipc, bridge_a_ipc) = (svc_a.clone(), bridge_a.clone());
-    let (svc_b_ipc, bridge_b_ipc) = (svc_b.clone(), bridge_b.clone());
+    let (svc_a_ipc, bridge_a_ipc, mesh_a_ipc) = (svc_a.clone(), bridge_a.clone(), mesh_a.clone());
+    let (svc_b_ipc, bridge_b_ipc, mesh_b_ipc) = (svc_b.clone(), bridge_b.clone(), mesh_b.clone());
     let tasks = vec![
         tokio::spawn(run_mesh_accept_loop(mesh_a.clone(), bridge_a.clone())),
         tokio::spawn(run_mesh_accept_loop(mesh_b.clone(), bridge_b.clone())),
@@ -2409,12 +2445,28 @@ async fn incoming_transfers_concurrent_and_sequential_do_not_collide_in_state_di
         tokio::spawn(coord_a.run_event_loop(rx_a)),
         tokio::spawn(coord_b.run_event_loop(rx_b)),
         tokio::spawn(async move {
-            let _ = serve_daemon_connection(srv_a, svc_a_ipc, principal_a, sess_a, 1, bridge_a_ipc)
-                .await;
+            let _ = serve_daemon_connection(
+                srv_a,
+                svc_a_ipc,
+                principal_a,
+                sess_a,
+                1,
+                bridge_a_ipc,
+                mesh_a_ipc,
+            )
+            .await;
         }),
         tokio::spawn(async move {
-            let _ = serve_daemon_connection(srv_b, svc_b_ipc, principal_b, sess_b, 1, bridge_b_ipc)
-                .await;
+            let _ = serve_daemon_connection(
+                srv_b,
+                svc_b_ipc,
+                principal_b,
+                sess_b,
+                1,
+                bridge_b_ipc,
+                mesh_b_ipc,
+            )
+            .await;
         }),
     ];
 
@@ -2662,4 +2714,1434 @@ async fn incoming_transfers_concurrent_and_sequential_do_not_collide_in_state_di
     let _ = fs::remove_dir_all(dir_b);
     let _ = fs::remove_dir_all(files_a);
     let _ = fs::remove_dir_all(files_b);
+}
+
+struct StubPasskeyEntry {
+    key_id: String,
+    kind: ara_proto::passkey::PasskeyKind,
+    label: String,
+    secret_hex: String,
+    max_uses: Option<u32>,
+    use_count: u32,
+    expires_at: Option<u64>,
+    revoked: bool,
+}
+
+struct StubRelayRoute {
+    low: PeerId,
+    high: PeerId,
+    low_half: serde_json::Value,
+    high_half: serde_json::Value,
+}
+
+struct HttpsTestStubState {
+    authority: DeviceKey,
+    network_id: [u8; 16],
+    room_name: String,
+    room_code: String,
+    room_version: u64,
+    members: Vec<PeerId>,
+    tokens: std::collections::HashMap<PeerId, [u8; 16]>,
+    candidates: std::collections::HashMap<PeerId, serde_json::Value>,
+    passkeys: Vec<StubPasskeyEntry>,
+    relay_udp_endpoint: Option<SocketAddr>,
+    relay_allocs: std::collections::HashMap<PeerId, u64>,
+    relay_routes: Vec<StubRelayRoute>,
+    relay_installer: Option<Arc<InProcessUdpRelay>>,
+    force_unreachable_candidate: bool,
+    next_pk_seq: u8,
+    next_handle: u64,
+}
+
+struct InProcessRelayFwd {
+    dst_alloc: u64,
+    window: ara_identity::ReplayWindow,
+    out_signer: ara_identity::RelaySigner,
+    tx_ctr: u32,
+}
+
+#[derive(Default)]
+struct InProcessRelayTables {
+    alloc_addrs: std::collections::HashMap<u64, SocketAddr>,
+    next_alloc: u64,
+    routes: std::collections::HashMap<u64, InProcessRelayFwd>,
+}
+
+struct InProcessUdpRelay {
+    addr: SocketAddr,
+    tables: Arc<Mutex<InProcessRelayTables>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl InProcessUdpRelay {
+    async fn spawn() -> Arc<Self> {
+        let udp = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = udp.local_addr().unwrap();
+        let tables = Arc::new(Mutex::new(InProcessRelayTables {
+            next_alloc: 100,
+            ..Default::default()
+        }));
+        let tables_c = tables.clone();
+        let udp_c = udp.clone();
+        let task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            while let Ok((n, from)) = udp_c.recv_from(&mut buf).await {
+                let pkt = &buf[..n];
+                if pkt.len() >= 9 && &pkt[..8] == b"ARACTRL1" {
+                    match pkt[8] {
+                        0x01 if pkt.len() == 41 => {
+                            let mut resp = [0u8; 41];
+                            resp[..8].copy_from_slice(b"ARACTRL1");
+                            resp[8] = 0x81;
+                            resp[9..17].copy_from_slice(&1u64.to_be_bytes());
+                            resp[17..25].copy_from_slice(&60_000u64.to_be_bytes());
+                            resp[25..41].copy_from_slice(&[0x42; 16]);
+                            let _ = udp_c.send_to(&resp, from).await;
+                        }
+                        0x02 if pkt.len() == 73 => {
+                            let alloc_id = {
+                                let mut t = tables_c.lock().unwrap();
+                                t.next_alloc += 1;
+                                let id = t.next_alloc;
+                                t.alloc_addrs.insert(id, from);
+                                id
+                            };
+                            let mut resp = [0u8; 25];
+                            resp[..8].copy_from_slice(b"ARACTRL1");
+                            resp[8] = 0x82;
+                            resp[9..17].copy_from_slice(&alloc_id.to_be_bytes());
+                            resp[17..25].copy_from_slice(&120_000u64.to_be_bytes());
+                            let _ = udp_c.send_to(&resp, from).await;
+                        }
+                        0x03 if pkt.len() == 40 => {
+                            let mut resp = [0u8; 36];
+                            resp[..8].copy_from_slice(b"ARACTRL1");
+                            resp[8] = 0x83;
+                            resp[9..17].copy_from_slice(&pkt[9..17]);
+                            match from.ip() {
+                                std::net::IpAddr::V4(v4) => {
+                                    resp[17] = 4;
+                                    resp[18..22].copy_from_slice(&v4.octets());
+                                }
+                                std::net::IpAddr::V6(v6) => {
+                                    resp[17] = 6;
+                                    resp[18..34].copy_from_slice(&v6.octets());
+                                }
+                            }
+                            resp[34..36].copy_from_slice(&from.port().to_be_bytes());
+                            let _ = udp_c.send_to(&resp, from).await;
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                if pkt.len() > ara_proto::RelayHeader::LEN
+                    && let Ok(hdr) =
+                        ara_proto::RelayHeader::decode(&pkt[..ara_proto::RelayHeader::LEN])
+                {
+                    let payload = &pkt[ara_proto::RelayHeader::LEN..];
+                    let fwd = {
+                        let mut t = tables_c.lock().unwrap();
+                        if let Some(route) = t.routes.get_mut(&hdr.route_handle)
+                            && route.window.verify(&hdr, payload).is_ok()
+                        {
+                            let dst_alloc = route.dst_alloc;
+                            let ctr = route.tx_ctr;
+                            route.tx_ctr = ctr.wrapping_add(1);
+                            let out_hdr = route.out_signer.sign(ctr, payload);
+                            t.alloc_addrs
+                                .get(&dst_alloc)
+                                .copied()
+                                .map(|dst| (dst, out_hdr))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((dst, out_hdr)) = fwd {
+                        let mut out =
+                            Vec::with_capacity(ara_proto::RelayHeader::LEN + payload.len());
+                        out.extend_from_slice(&out_hdr.encode());
+                        out.extend_from_slice(payload);
+                        let _ = udp_c.send_to(&out, dst).await;
+                    }
+                }
+            }
+        });
+        Arc::new(Self { addr, tables, task })
+    }
+
+    fn install_one_way(
+        &self,
+        dst_alloc: u64,
+        in_handle: u64,
+        in_key: [u8; 32],
+        out_handle: u64,
+        out_key: [u8; 32],
+    ) {
+        self.tables.lock().unwrap().routes.insert(
+            in_handle,
+            InProcessRelayFwd {
+                dst_alloc,
+                window: ara_identity::ReplayWindow::new(in_handle, in_key),
+                out_signer: ara_identity::RelaySigner::new(out_handle, out_key),
+                tx_ctr: 0,
+            },
+        );
+    }
+}
+
+impl Drop for InProcessUdpRelay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn spawn_https_control_stub(
+    state: Arc<Mutex<HttpsTestStubState>>,
+) -> (SocketAddr, String, tokio::task::JoinHandle<()>) {
+    #[expect(deprecated, reason = "workspace pins rustls to ring")]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (cert_der, key_der) = {
+        let g = state.lock().unwrap();
+        g.authority
+            .tls_identity_for_sans(&["127.0.0.1".to_owned(), "localhost".to_owned()])
+            .unwrap()
+    };
+    #[expect(deprecated, reason = "workspace pins rustls to ring")]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("https://{addr}");
+    let url_c = url.clone();
+    let task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let st = state.clone();
+            let base_url = url_c.clone();
+            tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 32 * 1024];
+                let mut total = 0usize;
+                loop {
+                    let Ok(n) = stream.read(&mut buf[total..]).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    total += n;
+                    if let Some(hdr_end) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+                        let cl = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if total >= hdr_end + 4 + cl {
+                            let req_line = hdr.lines().next().unwrap_or("");
+                            let mut parts = req_line.split_whitespace();
+                            let method = parts.next().unwrap_or("");
+                            let path = parts.next().unwrap_or("");
+                            let caller_peer = hdr.lines().find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("x-ara-peer-id")
+                                    .then(|| hex::decode(v.trim()).ok())
+                                    .flatten()
+                                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                                    .map(PeerId)
+                            });
+                            let body = &buf[hdr_end + 4..hdr_end + 4 + cl];
+                            let (status, content_type, resp_body) = {
+                                let mut g = st.lock().unwrap();
+                                let auth_id = g.authority.peer_id();
+                                let auth_hex = hex::encode(auth_id.0);
+                                let net_hex = hex::encode(g.network_id);
+                                match (method, path) {
+                                    ("GET", "/v1/version") => (
+                                        200u16,
+                                        "application/json",
+                                        serde_json::to_vec(&serde_json::json!({
+                                            "component": "control",
+                                            "version": "0.2.0",
+                                            "api_min": 1,
+                                            "api_max": 1,
+                                        }))
+                                        .unwrap(),
+                                    ),
+                                    ("GET", "/v1/netcheck") => (
+                                        200u16,
+                                        "application/json",
+                                        serde_json::to_vec(&serde_json::json!({
+                                            "region": "test-https",
+                                            "authority_peer_id": auth_hex,
+                                            "observed_ip": "127.0.0.1",
+                                            "public_https": true,
+                                            "relay_udp_endpoint": g.relay_udp_endpoint.map(|a| a.to_string()),
+                                            "server_time_unix_secs": unix_now(),
+                                        }))
+                                        .unwrap(),
+                                    ),
+                                    ("POST", "/v1/passkeys/redeem") => {
+                                        let v: serde_json::Value =
+                                            serde_json::from_slice(body).unwrap();
+                                        let peer_hex = v["peer_id"].as_str().unwrap().to_owned();
+                                        let secret =
+                                            v["passkey_secret_hex"].as_str().unwrap().to_owned();
+                                        let pid = PeerId(
+                                            hex::decode(&peer_hex).unwrap().try_into().unwrap(),
+                                        );
+                                        let found = g.passkeys.iter_mut().find(|p| {
+                                            p.secret_hex.eq_ignore_ascii_case(&secret)
+                                        });
+                                        match found {
+                                            None => (
+                                                401u16,
+                                                "application/json",
+                                                serde_json::to_vec(&serde_json::json!({
+                                                    "error_code": ErrorCode::Unauthenticated as i32
+                                                }))
+                                                .unwrap(),
+                                            ),
+                                            Some(pk)
+                                                if pk.revoked
+                                                    || pk.max_uses.is_some_and(|m| pk.use_count >= m)
+                                                    || pk.expires_at.is_some_and(|e| e <= unix_now()) =>
+                                            {
+                                                (
+                                                    403u16,
+                                                    "application/json",
+                                                    serde_json::to_vec(&serde_json::json!({
+                                                        "error_code": ErrorCode::Forbidden as i32
+                                                    }))
+                                                    .unwrap(),
+                                                )
+                                            }
+                                            Some(pk) => {
+                                                pk.use_count += 1;
+                                                let kind = pk.kind;
+                                                let tok = *g
+                                                    .tokens
+                                                    .entry(pid)
+                                                    .or_insert_with(|| [pid.0[0] ^ 0x3c; 16]);
+                                                let room_json = if kind == ara_proto::passkey::PasskeyKind::Room {
+                                                    if !g.members.contains(&pid) {
+                                                        g.members.push(pid);
+                                                    }
+                                                    g.room_version += 1;
+                                                    let members: Vec<(PeerId, [u8; 4])> = g
+                                                        .members
+                                                        .iter()
+                                                        .enumerate()
+                                                        .map(|(i, p)| (*p, [100, 64, 0, i as u8 + 1]))
+                                                        .collect();
+                                                    let frame = sign_frame_acl(
+                                                        &g.authority,
+                                                        g.network_id,
+                                                        g.room_version,
+                                                        unix_now() + 300,
+                                                        members,
+                                                        true,
+                                                    );
+                                                    serde_json::json!({
+                                                        "network_id": net_hex,
+                                                        "room_name": g.room_name,
+                                                        "virtual_ip": "100.64.0.2",
+                                                        "snapshot": {
+                                                            "network_id": net_hex,
+                                                            "authority_peer_id": auth_hex,
+                                                            "version": g.room_version,
+                                                            "issued_at_unix_secs": unix_now(),
+                                                            "refresh_after_unix_secs": unix_now() + 120,
+                                                            "expires_at_unix_secs": unix_now() + 300,
+                                                            "signed_snapshot_hex": hex::encode(frame),
+                                                        }
+                                                    })
+                                                } else {
+                                                    serde_json::Value::Null
+                                                };
+                                                (
+                                                    200u16,
+                                                    "application/json",
+                                                    serde_json::to_vec(&serde_json::json!({
+                                                        "kind": if kind == ara_proto::passkey::PasskeyKind::Room { "room" } else { "enrollment" },
+                                                        "peer_id": peer_hex,
+                                                        "auth_token": hex::encode(tok),
+                                                        "authority_peer_id": auth_hex,
+                                                        "registered_at_unix_secs": unix_now(),
+                                                        "room": room_json,
+                                                    }))
+                                                    .unwrap(),
+                                                )
+                                            }
+                                        }
+                                    }
+                                    ("POST", "/v1/rooms") => {
+                                        let caller = caller_peer.unwrap();
+                                        let v: serde_json::Value =
+                                            serde_json::from_slice(body).unwrap();
+                                        g.room_name = v["room_name"].as_str().unwrap().to_owned();
+                                        g.room_version += 1;
+                                        g.members = vec![caller];
+                                        let frame = sign_frame_acl(
+                                            &g.authority,
+                                            g.network_id,
+                                            g.room_version,
+                                            unix_now() + 300,
+                                            vec![(caller, [100, 64, 0, 1])],
+                                            true,
+                                        );
+                                        (
+                                            201u16,
+                                            "application/json",
+                                            serde_json::to_vec(&serde_json::json!({
+                                                "network_id": net_hex,
+                                                "room_name": g.room_name,
+                                                "room_code": g.room_code,
+                                                "snapshot": {
+                                                    "network_id": net_hex,
+                                                    "authority_peer_id": auth_hex,
+                                                    "version": g.room_version,
+                                                    "issued_at_unix_secs": unix_now(),
+                                                    "refresh_after_unix_secs": unix_now() + 120,
+                                                    "expires_at_unix_secs": unix_now() + 300,
+                                                    "signed_snapshot_hex": hex::encode(frame),
+                                                }
+                                            }))
+                                            .unwrap(),
+                                        )
+                                    }
+                                    ("POST", "/v1/rooms/join") => {
+                                        let caller = caller_peer.unwrap();
+                                        let v: serde_json::Value =
+                                            serde_json::from_slice(body).unwrap();
+                                        if v["room_code"].as_str() != Some(g.room_code.as_str()) {
+                                            (404u16, "application/json", b"{}".to_vec())
+                                        } else {
+                                            if !g.members.contains(&caller) {
+                                                g.members.push(caller);
+                                            }
+                                            g.room_version += 1;
+                                            let members: Vec<(PeerId, [u8; 4])> = g
+                                                .members
+                                                .iter()
+                                                .enumerate()
+                                                .map(|(i, p)| (*p, [100, 64, 0, i as u8 + 1]))
+                                                .collect();
+                                            let frame = sign_frame_acl(
+                                                &g.authority,
+                                                g.network_id,
+                                                g.room_version,
+                                                unix_now() + 300,
+                                                members,
+                                                true,
+                                            );
+                                            (
+                                                200u16,
+                                                "application/json",
+                                                serde_json::to_vec(&serde_json::json!({
+                                                    "network_id": net_hex,
+                                                    "room_name": g.room_name,
+                                                    "virtual_ip": "100.64.0.2",
+                                                    "snapshot": {
+                                                        "network_id": net_hex,
+                                                        "authority_peer_id": auth_hex,
+                                                        "version": g.room_version,
+                                                        "issued_at_unix_secs": unix_now(),
+                                                        "refresh_after_unix_secs": unix_now() + 120,
+                                                        "expires_at_unix_secs": unix_now() + 300,
+                                                        "signed_snapshot_hex": hex::encode(frame),
+                                                    }
+                                                }))
+                                                .unwrap(),
+                                            )
+                                        }
+                                    }
+                                    ("POST", p) if p.ends_with("/passkeys") => {
+                                        let v: serde_json::Value =
+                                            serde_json::from_slice(body).unwrap();
+                                        let seq = g.next_pk_seq;
+                                        g.next_pk_seq = seq.wrapping_add(1);
+                                        let key_id = [seq; 8];
+                                        let secret = [seq ^ 0xab; 24];
+                                        let label =
+                                            v["label"].as_str().unwrap_or("").to_owned();
+                                        let ttl_secs = v["ttl_secs"].as_u64();
+                                        let expires_at = ttl_secs.map(|t| unix_now() + t);
+                                        let max_uses =
+                                            v["max_uses"].as_u64().map(|m| m as u32);
+                                        let tok = ara_proto::passkey::PasskeyToken {
+                                            version: 1,
+                                            kind: ara_proto::passkey::PasskeyKind::Room,
+                                            control_url: base_url.clone(),
+                                            authority_peer_id: auth_id,
+                                            secret,
+                                            key_id,
+                                            label: label.clone(),
+                                            expires_at_unix_secs: expires_at,
+                                            max_uses,
+                                        };
+                                        let key_id_hex = hex::encode(key_id);
+                                        let token_str = tok.encode_token().unwrap();
+                                        let doc_str = tok.encode_file_document().unwrap();
+                                        g.passkeys.push(StubPasskeyEntry {
+                                            key_id: key_id_hex.clone(),
+                                            kind: ara_proto::passkey::PasskeyKind::Room,
+                                            label: label.clone(),
+                                            secret_hex: hex::encode(secret),
+                                            max_uses,
+                                            use_count: 0,
+                                            expires_at,
+                                            revoked: false,
+                                        });
+                                        (
+                                            201u16,
+                                            "application/json",
+                                            serde_json::to_vec(&serde_json::json!({
+                                                "key_id": key_id_hex,
+                                                "kind": "room",
+                                                "network_id": net_hex,
+                                                "label": label,
+                                                "passkey_token": token_str,
+                                                "arakey_document": doc_str,
+                                                "expires_at_unix_secs": expires_at,
+                                                "max_uses": max_uses,
+                                                "created_at_unix_secs": unix_now(),
+                                            }))
+                                            .unwrap(),
+                                        )
+                                    }
+                                    ("GET", p) if p.ends_with("/passkeys") => {
+                                        let list: Vec<serde_json::Value> = g
+                                            .passkeys
+                                            .iter()
+                                            .filter(|pk| {
+                                                pk.kind == ara_proto::passkey::PasskeyKind::Room
+                                            })
+                                            .map(|pk| {
+                                                serde_json::json!({
+                                                    "key_id": pk.key_id,
+                                                    "kind": "room",
+                                                    "label": pk.label,
+                                                    "use_count": pk.use_count,
+                                                    "max_uses": pk.max_uses,
+                                                    "expires_at_unix_secs": pk.expires_at,
+                                                    "revoked_at_unix_secs": pk.revoked.then_some(unix_now()),
+                                                })
+                                            })
+                                            .collect();
+                                        (
+                                            200u16,
+                                            "application/json",
+                                            serde_json::to_vec(&list).unwrap(),
+                                        )
+                                    }
+                                    ("GET", p) if p.ends_with("/snapshots/latest.pb") => {
+                                        let members: Vec<(PeerId, [u8; 4])> = g
+                                            .members
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, p)| (*p, [100, 64, 0, i as u8 + 1]))
+                                            .collect();
+                                        let frame = sign_frame_acl(
+                                            &g.authority,
+                                            g.network_id,
+                                            g.room_version,
+                                            unix_now() + 300,
+                                            members,
+                                            true,
+                                        );
+                                        (200u16, "application/octet-stream", frame)
+                                    }
+                                    ("PUT", p) if p.ends_with("/candidates") => {
+                                        let caller = caller_peer.unwrap();
+                                        let v: serde_json::Value =
+                                            serde_json::from_slice(body).unwrap();
+                                        let cands = if g.force_unreachable_candidate {
+                                            serde_json::json!([{
+                                                "addr": "127.0.0.1:1",
+                                                "transport": "quic",
+                                                "priority": 100
+                                            }])
+                                        } else {
+                                            v["candidates"].clone()
+                                        };
+                                        let lease = serde_json::json!({
+                                            "peer_id": hex::encode(caller.0),
+                                            "generation": v["generation"],
+                                            "lease_expires_at_unix_secs": unix_now() + 60,
+                                            "candidates": cands,
+                                        });
+                                        g.candidates.insert(caller, lease.clone());
+                                        (
+                                            200u16,
+                                            "application/json",
+                                            serde_json::to_vec(&lease).unwrap(),
+                                        )
+                                    }
+                                    ("GET", p) if p.ends_with("/candidates") => {
+                                        let list: Vec<serde_json::Value> = g
+                                            .members
+                                            .iter()
+                                            .filter_map(|m| g.candidates.get(m).cloned())
+                                            .collect();
+                                        (
+                                            200u16,
+                                            "application/json",
+                                            serde_json::to_vec(&list).unwrap(),
+                                        )
+                                    }
+                                    ("PUT", p) if p.ends_with("/relay-allocation") => {
+                                        let caller = caller_peer.unwrap();
+                                        let v: serde_json::Value =
+                                            serde_json::from_slice(body).unwrap();
+                                        let alloc_id = v["allocation_id"].as_u64().unwrap();
+                                        g.relay_allocs.insert(caller, alloc_id);
+                                        (
+                                            200u16,
+                                            "application/json",
+                                            serde_json::to_vec(&serde_json::json!({
+                                                "relay_id": "relay-test",
+                                                "relay_udp_endpoint": g.relay_udp_endpoint.unwrap().to_string(),
+                                                "expires_at_unix_secs": unix_now() + 120,
+                                            }))
+                                            .unwrap(),
+                                        )
+                                    }
+                                    ("POST", p) if p.ends_with("/relay-routes") => {
+                                        let caller = caller_peer.unwrap();
+                                        let v: serde_json::Value =
+                                            serde_json::from_slice(body).unwrap();
+                                        let target = PeerId(
+                                            hex::decode(v["target_peer_id"].as_str().unwrap())
+                                                .unwrap()
+                                                .try_into()
+                                                .unwrap(),
+                                        );
+                                        let (low, high) = if caller.0 <= target.0 {
+                                            (caller, target)
+                                        } else {
+                                            (target, caller)
+                                        };
+                                        let (Some(&low_alloc), Some(&high_alloc)) =
+                                            (g.relay_allocs.get(&low), g.relay_allocs.get(&high))
+                                        else {
+                                            return;
+                                        };
+                                        let existing = g
+                                            .relay_routes
+                                            .iter()
+                                            .find(|r| r.low == low && r.high == high);
+                                        let half = if let Some(r) = existing {
+                                            if caller == low {
+                                                r.low_half.clone()
+                                            } else {
+                                                r.high_half.clone()
+                                            }
+                                        } else {
+                                            let base = g.next_handle;
+                                            g.next_handle += 4;
+                                            let (ltx, hrx, htx, lrx) =
+                                                (base, base + 1, base + 2, base + 3);
+                                            let (ltx_k, hrx_k, htx_k, lrx_k) =
+                                                ([0x11; 32], [0x22; 32], [0x33; 32], [0x44; 32]);
+                                            let relay_ep = g.relay_udp_endpoint.unwrap();
+                                            if let Some(relay) = g.relay_installer.as_ref() {
+                                                relay.install_one_way(
+                                                    high_alloc, ltx, ltx_k, hrx, hrx_k,
+                                                );
+                                                relay.install_one_way(
+                                                    low_alloc, htx, htx_k, lrx, lrx_k,
+                                                );
+                                            }
+                                            let low_half = serde_json::json!({
+                                                "route_id": "0102030405060708",
+                                                "relay_id": "relay-test",
+                                                "relay_udp_endpoint": relay_ep.to_string(),
+                                                "peer_id": hex::encode(high.0),
+                                                "tx_handle": ltx,
+                                                "tx_key_hex": hex::encode(ltx_k),
+                                                "rx_handle": lrx,
+                                                "rx_key_hex": hex::encode(lrx_k),
+                                                "expires_at_unix_secs": unix_now() + 55,
+                                            });
+                                            let high_half = serde_json::json!({
+                                                "route_id": "0102030405060708",
+                                                "relay_id": "relay-test",
+                                                "relay_udp_endpoint": relay_ep.to_string(),
+                                                "peer_id": hex::encode(low.0),
+                                                "tx_handle": htx,
+                                                "tx_key_hex": hex::encode(htx_k),
+                                                "rx_handle": hrx,
+                                                "rx_key_hex": hex::encode(hrx_k),
+                                                "expires_at_unix_secs": unix_now() + 55,
+                                            });
+                                            g.relay_routes.push(StubRelayRoute {
+                                                low,
+                                                high,
+                                                low_half: low_half.clone(),
+                                                high_half: high_half.clone(),
+                                            });
+                                            if caller == low { low_half } else { high_half }
+                                        };
+                                        (
+                                            200u16,
+                                            "application/json",
+                                            serde_json::to_vec(&half).unwrap(),
+                                        )
+                                    }
+                                    ("GET", p) if p.ends_with("/relay-routes") => {
+                                        let caller = caller_peer.unwrap();
+                                        let list: Vec<serde_json::Value> = g
+                                            .relay_routes
+                                            .iter()
+                                            .filter_map(|r| {
+                                                if caller == r.low {
+                                                    Some(r.low_half.clone())
+                                                } else if caller == r.high {
+                                                    Some(r.high_half.clone())
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                            .collect();
+                                        (
+                                            200u16,
+                                            "application/json",
+                                            serde_json::to_vec(&list).unwrap(),
+                                        )
+                                    }
+                                    _ => (404u16, "application/json", b"{}".to_vec()),
+                                }
+                            };
+                            let head = format!(
+                                "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                resp_body.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes()).await;
+                            let _ = stream.write_all(&resp_body).await;
+                            let _ = stream.flush().await;
+                            return;
+                        }
+                    }
+                    if total == buf.len() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (addr, url, task)
+}
+
+#[tokio::test]
+async fn https_self_signed_control_passkeys_ping_and_file_transfer() {
+    use ara_client::{
+        daemon::{PeerMesh, run_control_sync_loop, run_mesh_accept_loop},
+        daemon_transfer::{DaemonTransferCoordinator, TRANSFER_EVENT_QUEUE_CAP},
+        ipc::{
+            grants::FileGrantPurpose,
+            service::{encode_c7_v2_request, read_c7_v2_response},
+        },
+    };
+    use ara_proto::{
+        ipc::{
+            AcceptFile, SendFile, TransferState,
+            v2::{BodyV2, CommandV2, CreatePasskeyReq},
+        },
+        passkey::{PasskeyKind, PasskeyToken, parse_passkey_input},
+    };
+    use std::time::{Duration, Instant};
+
+    let dir_a = temp_state_dir("https-pk-a");
+    let dir_b = temp_state_dir("https-pk-b");
+    let dir_c = temp_state_dir("https-pk-c");
+    let files_a = temp_state_dir("https-pk-files-a");
+    let files_b = temp_state_dir("https-pk-files-b");
+
+    let authority = DeviceKey::from_seed(&[0x61; 32]);
+    let authority_id = authority.peer_id();
+    let enroll_secret = [0x62; 24];
+    let stub = Arc::new(Mutex::new(HttpsTestStubState {
+        authority,
+        network_id: [0x63; 16],
+        room_name: String::new(),
+        room_code: "112233".to_owned(),
+        room_version: 0,
+        members: Vec::new(),
+        tokens: std::collections::HashMap::new(),
+        candidates: std::collections::HashMap::new(),
+        passkeys: vec![StubPasskeyEntry {
+            key_id: hex::encode([0x01; 8]),
+            kind: PasskeyKind::Enrollment,
+            label: "bootstrap".to_owned(),
+            secret_hex: hex::encode(enroll_secret),
+            max_uses: Some(1),
+            use_count: 0,
+            expires_at: None,
+            revoked: false,
+        }],
+        relay_udp_endpoint: None,
+        relay_allocs: std::collections::HashMap::new(),
+        relay_routes: Vec::new(),
+        relay_installer: None,
+        force_unreachable_candidate: false,
+        next_pk_seq: 10,
+        next_handle: 1000,
+    }));
+    let (_addr, url, stub_task) = spawn_https_control_stub(stub).await;
+    let endpoint = ControlEndpoint::parse(&url).unwrap();
+
+    let nc = ControlBridge::netcheck_control(&endpoint, Some(authority_id))
+        .await
+        .unwrap();
+    assert!(nc.public_https);
+
+    let enroll_tok = PasskeyToken {
+        version: 1,
+        kind: PasskeyKind::Enrollment,
+        control_url: url.clone(),
+        authority_peer_id: authority_id,
+        secret: enroll_secret,
+        key_id: [0x01; 8],
+        label: "bootstrap".to_owned(),
+        expires_at_unix_secs: None,
+        max_uses: Some(1),
+    };
+    let (bridge_a, room_a_init) = ControlBridge::connect_with_passkey(
+        &dir_a,
+        endpoint.clone(),
+        "node-a",
+        Some(authority_id),
+        Some(&enroll_tok),
+    )
+    .await
+    .unwrap();
+    assert!(room_a_init.is_none());
+    let bridge_a = Arc::new(bridge_a);
+    let peer_a = bridge_a.self_peer_id();
+
+    let (svc_a, principal_a) = open_daemon_service(&dir_a).unwrap();
+    let mesh_a = PeerMesh::bind_for_control(&bridge_a).unwrap();
+    let (tx_a, rx_a) = tokio::sync::mpsc::channel(TRANSFER_EVENT_QUEUE_CAP);
+    svc_a
+        .lock()
+        .await
+        .backend_mut()
+        .attach_transfer_events(tx_a);
+    let coord_a = DaemonTransferCoordinator::new(
+        svc_a.clone(),
+        bridge_a.clone(),
+        mesh_a.clone(),
+        dir_a.join("transfers"),
+    );
+    coord_a.attach_to_mesh();
+    let sess_a = SessionId([0xc1; 16]);
+    let (mut ipc_a, srv_a) = tokio::io::duplex(64 * 1024);
+    let mut tasks = vec![
+        tokio::spawn(run_mesh_accept_loop(mesh_a.clone(), bridge_a.clone())),
+        tokio::spawn(run_control_sync_loop(
+            svc_a.clone(),
+            bridge_a.clone(),
+            mesh_a.clone(),
+        )),
+        tokio::spawn(coord_a.run_event_loop(rx_a)),
+        tokio::spawn({
+            let (s, b, m) = (svc_a.clone(), bridge_a.clone(), mesh_a.clone());
+            async move {
+                let _ = serve_daemon_connection(srv_a, s, principal_a, sess_a, 1, b, m).await;
+            }
+        }),
+    ];
+
+    let req_ca = encode_c7_request(1, Command::CreateRoom("HTTPS Room".to_owned())).unwrap();
+    write_c7_frame(&mut ipc_a, &req_ca, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_response(&mut ipc_a).await.unwrap(),
+        (1, Body::RoomCode("112233".to_owned()))
+    );
+
+    // Mint single-use room passkey via C7 v2 and verify list.
+    let req_pk = encode_c7_v2_request(
+        2,
+        CommandV2::CreateRoomPasskey(CreatePasskeyReq {
+            label: "invite-b".to_owned(),
+            ttl_secs: 300,
+            max_uses: 1,
+        }),
+    )
+    .unwrap();
+    write_c7_frame(&mut ipc_a, &req_pk, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (_, BodyV2::CreatedPasskey(created_pk)) = read_c7_v2_response(&mut ipc_a).await.unwrap()
+    else {
+        panic!("expected CreatedPasskey");
+    };
+    let room_tok = parse_passkey_input(&created_pk.token).unwrap();
+    assert_eq!(
+        parse_passkey_input(&created_pk.file_document).unwrap(),
+        room_tok
+    );
+
+    let req_list = encode_c7_v2_request(3, CommandV2::ListRoomPasskeys(())).unwrap();
+    write_c7_frame(&mut ipc_a, &req_list, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (_, BodyV2::PasskeyList(pk_list)) = read_c7_v2_response(&mut ipc_a).await.unwrap() else {
+        panic!("expected PasskeyList");
+    };
+    assert_eq!(pk_list.items.len(), 1);
+    assert_eq!(pk_list.items[0].key_id_hex, created_pk.key_id_hex);
+
+    // Daemon B enrolls & auto-joins using the single-use room passkey.
+    let (bridge_b, joined_b) = ControlBridge::connect_with_passkey(
+        &dir_b,
+        endpoint.clone(),
+        "node-b",
+        Some(authority_id),
+        Some(&room_tok),
+    )
+    .await
+    .unwrap();
+    let joined_b = joined_b.expect("room passkey must auto-join");
+    bridge_b.install_room(&joined_b).unwrap();
+    let bridge_b = Arc::new(bridge_b);
+    let peer_b = bridge_b.self_peer_id();
+
+    // Third peer trying to reuse the single-use room passkey fails.
+    assert!(
+        ControlBridge::connect_with_passkey(
+            &dir_c,
+            endpoint,
+            "node-c",
+            Some(authority_id),
+            Some(&room_tok),
+        )
+        .await
+        .is_err()
+    );
+
+    let (svc_b, principal_b) = open_daemon_service(&dir_b).unwrap();
+    svc_b
+        .lock()
+        .await
+        .backend_mut()
+        .set_verified_room(joined_b.room_name, None, joined_b.peers)
+        .unwrap();
+    let mesh_b = PeerMesh::bind_for_control(&bridge_b).unwrap();
+    let (tx_b, rx_b) = tokio::sync::mpsc::channel(TRANSFER_EVENT_QUEUE_CAP);
+    svc_b
+        .lock()
+        .await
+        .backend_mut()
+        .attach_transfer_events(tx_b);
+    let coord_b = DaemonTransferCoordinator::new(
+        svc_b.clone(),
+        bridge_b.clone(),
+        mesh_b.clone(),
+        dir_b.join("transfers"),
+    );
+    coord_b.attach_to_mesh();
+    let sess_b = SessionId([0xc2; 16]);
+    let (mut ipc_b, srv_b) = tokio::io::duplex(64 * 1024);
+    tasks.push(tokio::spawn(run_mesh_accept_loop(
+        mesh_b.clone(),
+        bridge_b.clone(),
+    )));
+    tasks.push(tokio::spawn(run_control_sync_loop(
+        svc_b.clone(),
+        bridge_b.clone(),
+        mesh_b.clone(),
+    )));
+    tasks.push(tokio::spawn(coord_b.run_event_loop(rx_b)));
+    tasks.push(tokio::spawn({
+        let (s, b, m) = (svc_b.clone(), bridge_b.clone(), mesh_b.clone());
+        async move {
+            let _ = serve_daemon_connection(srv_b, s, principal_b, sess_b, 1, b, m).await;
+        }
+    }));
+
+    let mesh_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let sa = svc_a.lock().await.backend_mut().snapshot();
+        let sb = svc_b.lock().await.backend_mut().snapshot();
+        if sa.peers.len() == 1
+            && sb.peers.len() == 1
+            && sa.peers[0].path == PathKind::Direct as i32
+            && sb.peers[0].path == PathKind::Direct as i32
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < mesh_deadline,
+            "HTTPS direct mesh did not converge: A={sa:?} B={sb:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Live PingPeer and GetNetStatus over C7 v2.
+    let req_ping =
+        encode_c7_v2_request(4, CommandV2::PingPeer(Bytes::copy_from_slice(&peer_b.0))).unwrap();
+    write_c7_frame(&mut ipc_a, &req_ping, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (_, BodyV2::PingResult(ping)) = read_c7_v2_response(&mut ipc_a).await.unwrap() else {
+        panic!("expected PingResult");
+    };
+    assert_eq!(ping.path, PathKind::Direct as i32);
+
+    let req_ns = encode_c7_v2_request(5, CommandV2::GetNetStatus(())).unwrap();
+    write_c7_frame(&mut ipc_a, &req_ns, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (_, BodyV2::NetStatus(ns)) = read_c7_v2_response(&mut ipc_a).await.unwrap() else {
+        panic!("expected NetStatus");
+    };
+    assert!(!ns.local_addrs.is_empty());
+
+    // 128 KiB C6 v2 file transfer over the HTTPS-coordinated direct link.
+    let payload: Vec<u8> = (0..(128 * 1024))
+        .map(|i| ((i * 31) ^ (i >> 3)) as u8)
+        .collect();
+    let src = files_a.join("https-128k.bin");
+    let dst = files_b.join("https-recv-128k.bin");
+    fs::write(&src, &payload).unwrap();
+    let gs = svc_a
+        .lock()
+        .await
+        .grants_mut()
+        .issue(
+            principal_a,
+            sess_a,
+            FileGrantPurpose::SendSource,
+            src,
+            Duration::from_secs(30),
+            Instant::now(),
+        )
+        .unwrap();
+    let req_send = encode_c7_request(
+        6,
+        Command::SendFile(SendFile {
+            peer_id: Bytes::copy_from_slice(&peer_b.0),
+            source_grant: Bytes::copy_from_slice(&gs.token),
+        }),
+    )
+    .unwrap();
+    write_c7_frame(&mut ipc_a, &req_send, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (_, Body::TransferId(sender_tid)) = read_c7_response(&mut ipc_a).await.unwrap() else {
+        panic!("expected TransferId");
+    };
+    let offer_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let recv_tid = loop {
+        let sb = svc_b.lock().await.backend_mut().snapshot();
+        if let Some(t) = sb.transfers.iter().find(|t| {
+            t.incoming
+                && t.display_name == "https-128k.bin"
+                && t.state == TransferState::Offered as i32
+        }) {
+            break t.transfer_id;
+        }
+        assert!(tokio::time::Instant::now() < offer_deadline);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+    let gr = svc_b
+        .lock()
+        .await
+        .grants_mut()
+        .issue(
+            principal_b,
+            sess_b,
+            FileGrantPurpose::ReceiveDestination,
+            dst.clone(),
+            Duration::from_secs(30),
+            Instant::now(),
+        )
+        .unwrap();
+    let req_acc = encode_c7_request(
+        2,
+        Command::AcceptFile(AcceptFile {
+            transfer_id: recv_tid,
+            destination_grant: Bytes::copy_from_slice(&gr.token),
+        }),
+    )
+    .unwrap();
+    write_c7_frame(&mut ipc_b, &req_acc, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_response(&mut ipc_b).await.unwrap(),
+        (2, Body::Success(()))
+    );
+    let done_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let sa = svc_a.lock().await.backend_mut().snapshot();
+        let sb = svc_b.lock().await.backend_mut().snapshot();
+        let ta = sa
+            .transfers
+            .iter()
+            .find(|t| t.transfer_id == sender_tid)
+            .unwrap();
+        let tb = sb
+            .transfers
+            .iter()
+            .find(|t| t.transfer_id == recv_tid)
+            .unwrap();
+        if ta.state == TransferState::Complete as i32 && tb.state == TransferState::Complete as i32
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < done_deadline);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert_eq!(fs::read(&dst).unwrap(), payload);
+
+    let _ = peer_a;
+    drop(ipc_a);
+    drop(ipc_b);
+    for t in tasks {
+        t.abort();
+    }
+    mesh_a.shutdown();
+    mesh_b.shutdown();
+    stub_task.abort();
+    for d in [dir_a, dir_b, dir_c, files_a, files_b] {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+#[tokio::test]
+async fn two_daemons_fallback_to_udp_relay_and_transfer_file() {
+    use ara_client::{
+        daemon::{PeerMesh, run_control_sync_loop, run_mesh_accept_loop},
+        daemon_transfer::{DaemonTransferCoordinator, TRANSFER_EVENT_QUEUE_CAP},
+        ipc::{
+            grants::FileGrantPurpose,
+            service::{encode_c7_v2_request, read_c7_v2_response},
+        },
+    };
+    use ara_proto::{
+        ipc::{
+            AcceptFile, SendFile, TransferState,
+            v2::{BodyV2, CommandV2},
+        },
+        passkey::{PasskeyKind, PasskeyToken},
+    };
+    use std::time::{Duration, Instant};
+
+    let dir_a = temp_state_dir("relay-fb-a");
+    let dir_b = temp_state_dir("relay-fb-b");
+    let files_a = temp_state_dir("relay-fb-files-a");
+    let files_b = temp_state_dir("relay-fb-files-b");
+
+    let relay = InProcessUdpRelay::spawn().await;
+    let authority = DeviceKey::from_seed(&[0x71; 32]);
+    let authority_id = authority.peer_id();
+    let enroll_secret = [0x72; 24];
+    let stub = Arc::new(Mutex::new(HttpsTestStubState {
+        authority,
+        network_id: [0x73; 16],
+        room_name: String::new(),
+        room_code: "445566".to_owned(),
+        room_version: 0,
+        members: Vec::new(),
+        tokens: std::collections::HashMap::new(),
+        candidates: std::collections::HashMap::new(),
+        passkeys: vec![StubPasskeyEntry {
+            key_id: hex::encode([0x02; 8]),
+            kind: PasskeyKind::Enrollment,
+            label: "relay-enroll".to_owned(),
+            secret_hex: hex::encode(enroll_secret),
+            max_uses: Some(2),
+            use_count: 0,
+            expires_at: None,
+            revoked: false,
+        }],
+        relay_udp_endpoint: Some(relay.addr),
+        relay_allocs: std::collections::HashMap::new(),
+        relay_routes: Vec::new(),
+        relay_installer: Some(relay.clone()),
+        force_unreachable_candidate: true,
+        next_pk_seq: 20,
+        next_handle: 5000,
+    }));
+    let (_addr, url, stub_task) = spawn_https_control_stub(stub).await;
+    let endpoint = ControlEndpoint::parse(&url).unwrap();
+    let enroll_tok = PasskeyToken {
+        version: 1,
+        kind: PasskeyKind::Enrollment,
+        control_url: url,
+        authority_peer_id: authority_id,
+        secret: enroll_secret,
+        key_id: [0x02; 8],
+        label: "relay-enroll".to_owned(),
+        expires_at_unix_secs: None,
+        max_uses: Some(2),
+    };
+
+    let (bridge_a, _) = ControlBridge::connect_with_passkey(
+        &dir_a,
+        endpoint.clone(),
+        "relay-a",
+        Some(authority_id),
+        Some(&enroll_tok),
+    )
+    .await
+    .unwrap();
+    let (bridge_b, _) = ControlBridge::connect_with_passkey(
+        &dir_b,
+        endpoint,
+        "relay-b",
+        Some(authority_id),
+        Some(&enroll_tok),
+    )
+    .await
+    .unwrap();
+    let bridge_a = Arc::new(bridge_a);
+    let bridge_b = Arc::new(bridge_b);
+    let peer_b = bridge_b.self_peer_id();
+
+    let (svc_a, principal_a) = open_daemon_service(&dir_a).unwrap();
+    let (svc_b, principal_b) = open_daemon_service(&dir_b).unwrap();
+    let mesh_a =
+        PeerMesh::bind_for_control_with_opts(&bridge_a, 0, Some(relay.addr), None, false).unwrap();
+    let mesh_b =
+        PeerMesh::bind_for_control_with_opts(&bridge_b, 0, Some(relay.addr), None, false).unwrap();
+
+    let (tx_a, rx_a) = tokio::sync::mpsc::channel(TRANSFER_EVENT_QUEUE_CAP);
+    let (tx_b, rx_b) = tokio::sync::mpsc::channel(TRANSFER_EVENT_QUEUE_CAP);
+    svc_a
+        .lock()
+        .await
+        .backend_mut()
+        .attach_transfer_events(tx_a);
+    svc_b
+        .lock()
+        .await
+        .backend_mut()
+        .attach_transfer_events(tx_b);
+    let coord_a = DaemonTransferCoordinator::new(
+        svc_a.clone(),
+        bridge_a.clone(),
+        mesh_a.clone(),
+        dir_a.join("transfers"),
+    );
+    let coord_b = DaemonTransferCoordinator::new(
+        svc_b.clone(),
+        bridge_b.clone(),
+        mesh_b.clone(),
+        dir_b.join("transfers"),
+    );
+    coord_a.attach_to_mesh();
+    coord_b.attach_to_mesh();
+
+    let sess_a = SessionId([0xd1; 16]);
+    let sess_b = SessionId([0xd2; 16]);
+    let (mut ipc_a, srv_a) = tokio::io::duplex(64 * 1024);
+    let (mut ipc_b, srv_b) = tokio::io::duplex(64 * 1024);
+    let tasks = vec![
+        tokio::spawn(run_mesh_accept_loop(mesh_a.clone(), bridge_a.clone())),
+        tokio::spawn(run_mesh_accept_loop(mesh_b.clone(), bridge_b.clone())),
+        tokio::spawn(run_control_sync_loop(
+            svc_a.clone(),
+            bridge_a.clone(),
+            mesh_a.clone(),
+        )),
+        tokio::spawn(run_control_sync_loop(
+            svc_b.clone(),
+            bridge_b.clone(),
+            mesh_b.clone(),
+        )),
+        tokio::spawn(coord_a.run_event_loop(rx_a)),
+        tokio::spawn(coord_b.run_event_loop(rx_b)),
+        tokio::spawn({
+            let (s, b, m) = (svc_a.clone(), bridge_a.clone(), mesh_a.clone());
+            async move {
+                let _ = serve_daemon_connection(srv_a, s, principal_a, sess_a, 1, b, m).await;
+            }
+        }),
+        tokio::spawn({
+            let (s, b, m) = (svc_b.clone(), bridge_b.clone(), mesh_b.clone());
+            async move {
+                let _ = serve_daemon_connection(srv_b, s, principal_b, sess_b, 1, b, m).await;
+            }
+        }),
+    ];
+
+    let req_ca = encode_c7_request(1, Command::CreateRoom("Relay Room".to_owned())).unwrap();
+    write_c7_frame(&mut ipc_a, &req_ca, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_response(&mut ipc_a).await.unwrap(),
+        (1, Body::RoomCode("445566".to_owned()))
+    );
+    let req_jb = encode_c7_request(1, Command::JoinRoom("445566".to_owned())).unwrap();
+    write_c7_frame(&mut ipc_b, &req_jb, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_response(&mut ipc_b).await.unwrap(),
+        (1, Body::Success(()))
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let sa = svc_a.lock().await.backend_mut().snapshot();
+        let sb = svc_b.lock().await.backend_mut().snapshot();
+        if sa.peers.len() == 1
+            && sb.peers.len() == 1
+            && sa.peers[0].path == PathKind::UdpRelay as i32
+            && sb.peers[0].path == PathKind::UdpRelay as i32
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "daemons did not fall back to UdpRelay: A={sa:?} B={sb:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    // PingPeer must report UdpRelay path.
+    let req_ping =
+        encode_c7_v2_request(2, CommandV2::PingPeer(Bytes::copy_from_slice(&peer_b.0))).unwrap();
+    write_c7_frame(&mut ipc_a, &req_ping, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (_, BodyV2::PingResult(ping)) = read_c7_v2_response(&mut ipc_a).await.unwrap() else {
+        panic!("expected PingResult");
+    };
+    assert_eq!(ping.path, PathKind::UdpRelay as i32);
+
+    // Transfer 256 KiB over relayed QUIC link (exercises MTU=1200 + RelayHeader sign/verify).
+    let payload: Vec<u8> = (0..(256 * 1024))
+        .map(|i| ((i * 73) ^ (i >> 4)) as u8)
+        .collect();
+    let src = files_a.join("relay-256k.bin");
+    let dst = files_b.join("relay-recv-256k.bin");
+    fs::write(&src, &payload).unwrap();
+    let gs = svc_a
+        .lock()
+        .await
+        .grants_mut()
+        .issue(
+            principal_a,
+            sess_a,
+            FileGrantPurpose::SendSource,
+            src,
+            Duration::from_secs(30),
+            Instant::now(),
+        )
+        .unwrap();
+    let req_send = encode_c7_request(
+        3,
+        Command::SendFile(SendFile {
+            peer_id: Bytes::copy_from_slice(&peer_b.0),
+            source_grant: Bytes::copy_from_slice(&gs.token),
+        }),
+    )
+    .unwrap();
+    write_c7_frame(&mut ipc_a, &req_send, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    let (_, Body::TransferId(sender_tid)) = read_c7_response(&mut ipc_a).await.unwrap() else {
+        panic!("expected TransferId");
+    };
+    let offer_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let recv_tid = loop {
+        let sb = svc_b.lock().await.backend_mut().snapshot();
+        if let Some(t) = sb.transfers.iter().find(|t| {
+            t.incoming
+                && t.display_name == "relay-256k.bin"
+                && t.state == TransferState::Offered as i32
+        }) {
+            break t.transfer_id;
+        }
+        assert!(tokio::time::Instant::now() < offer_deadline);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+    let gr = svc_b
+        .lock()
+        .await
+        .grants_mut()
+        .issue(
+            principal_b,
+            sess_b,
+            FileGrantPurpose::ReceiveDestination,
+            dst.clone(),
+            Duration::from_secs(30),
+            Instant::now(),
+        )
+        .unwrap();
+    let req_acc = encode_c7_request(
+        2,
+        Command::AcceptFile(AcceptFile {
+            transfer_id: recv_tid,
+            destination_grant: Bytes::copy_from_slice(&gr.token),
+        }),
+    )
+    .unwrap();
+    write_c7_frame(&mut ipc_b, &req_acc, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_c7_response(&mut ipc_b).await.unwrap(),
+        (2, Body::Success(()))
+    );
+    let done_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let sa = svc_a.lock().await.backend_mut().snapshot();
+        let sb = svc_b.lock().await.backend_mut().snapshot();
+        let ta = sa
+            .transfers
+            .iter()
+            .find(|t| t.transfer_id == sender_tid)
+            .unwrap();
+        let tb = sb
+            .transfers
+            .iter()
+            .find(|t| t.transfer_id == recv_tid)
+            .unwrap();
+        if ta.state == TransferState::Complete as i32 && tb.state == TransferState::Complete as i32
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < done_deadline);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(fs::read(&dst).unwrap(), payload);
+
+    drop(ipc_a);
+    drop(ipc_b);
+    for t in tasks {
+        t.abort();
+    }
+    mesh_a.shutdown();
+    mesh_b.shutdown();
+    stub_task.abort();
+    drop(relay);
+    for d in [dir_a, dir_b, files_a, files_b] {
+        let _ = fs::remove_dir_all(d);
+    }
 }

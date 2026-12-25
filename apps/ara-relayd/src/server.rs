@@ -38,12 +38,16 @@ pub const UDP_CTRL_MAGIC: &[u8; 8] = b"ARACTRL1";
 pub const UDP_CTRL_MAGIC_HANDLE: u64 = u64::from_be_bytes(*UDP_CTRL_MAGIC);
 pub const UDP_REQ_CHALLENGE: u8 = 0x01;
 pub const UDP_REQ_CONFIRM: u8 = 0x02;
+pub const UDP_REQ_REFLEXIVE: u8 = 0x03;
 pub const UDP_RESP_CHALLENGE: u8 = 0x81;
 pub const UDP_RESP_CONFIRM_OK: u8 = 0x82;
+pub const UDP_RESP_REFLEXIVE: u8 = 0x83;
 pub const UDP_CHALLENGE_REQ_LEN: usize = 8 + 1 + 32; // 41 B
 pub const UDP_CHALLENGE_RESP_LEN: usize = 8 + 1 + 8 + 8 + 16; // 41 B (<= req!)
 pub const UDP_CONFIRM_REQ_LEN: usize = 8 + 1 + 32 + 8 + 8 + 16; // 73 B
 pub const UDP_CONFIRM_RESP_LEN: usize = 8 + 1 + 8 + 8; // 25 B (<= req!)
+pub const UDP_REFLEXIVE_REQ_LEN: usize = 8 + 1 + 8 + 23; // 40 B
+pub const UDP_REFLEXIVE_RESP_LEN: usize = 8 + 1 + 8 + 1 + 16 + 2; // 36 B (<= req!)
 
 pub const MAX_CONTROL_CONNS: usize = 16;
 pub const MAX_CONTROL_FRAME_LEN: usize = 4096;
@@ -578,6 +582,28 @@ fn handle_udp_control(
                 debug_assert!(resp.len() <= datagram.len());
                 let _ = udp.try_send_to(&resp, from);
             }
+        }
+        Some(UDP_REQ_REFLEXIVE)
+            if datagram.len() == UDP_REFLEXIVE_REQ_LEN
+                && engine.check_control_rate(from.ip()).is_ok() =>
+        {
+            let mut resp = [0u8; UDP_REFLEXIVE_RESP_LEN];
+            resp[..8].copy_from_slice(UDP_CTRL_MAGIC);
+            resp[8] = UDP_RESP_REFLEXIVE;
+            resp[9..17].copy_from_slice(&datagram[9..17]);
+            match from {
+                SocketAddr::V4(v4) => {
+                    resp[17] = 4;
+                    resp[18..22].copy_from_slice(&v4.ip().octets());
+                }
+                SocketAddr::V6(v6) => {
+                    resp[17] = 6;
+                    resp[18..34].copy_from_slice(&v6.ip().octets());
+                }
+            }
+            resp[34..36].copy_from_slice(&from.port().to_be_bytes());
+            debug_assert!(resp.len() <= datagram.len());
+            let _ = udp.try_send_to(&resp, from);
         }
         _ => {}
     }
