@@ -71,7 +71,10 @@ pub fn paint_ara_wordmark(ui: &mut Ui, width: f32) -> Response {
         pt(115.8, 22.0),
         10,
     );
-    p.add(Shape::line(r_shoulder, Stroke::new((4.8 * s).max(1.9), ink)));
+    p.add(Shape::line(
+        r_shoulder,
+        Stroke::new((4.8 * s).max(1.9), ink),
+    ));
 
     let a_sw = (4.6 * s).max(1.8);
     let mut a_top = sample_cubic(
@@ -194,14 +197,15 @@ pub fn build_window_icon() -> egui::IconData {
                 b = b * (1.0 - t) + 248.0 * t;
             }
 
-            let blend = |r: &mut f32, g: &mut f32, b: &mut f32, d: f32, cr: f32, cg: f32, cb: f32| {
-                let a = (0.7 - d).clamp(0.0, 1.0);
-                if a > 0.0 {
-                    *r = *r * (1.0 - a) + cr * a;
-                    *g = *g * (1.0 - a) + cg * a;
-                    *b = *b * (1.0 - a) + cb * a;
-                }
-            };
+            let blend =
+                |r: &mut f32, g: &mut f32, b: &mut f32, d: f32, cr: f32, cg: f32, cb: f32| {
+                    let a = (0.7 - d).clamp(0.0, 1.0);
+                    if a > 0.0 {
+                        *r = *r * (1.0 - a) + cr * a;
+                        *g = *g * (1.0 - a) + cg * a;
+                        *b = *b * (1.0 - a) + cb * a;
+                    }
+                };
 
             let d_left = dist_seg(fx, fy, 18.0, 46.0, 32.0, 16.0) - 2.1;
             let d_right = dist_seg(fx, fy, 32.0, 16.0, 46.0, 46.0) - 2.1;

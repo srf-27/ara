@@ -9,6 +9,7 @@ members = [
     "crates/ara-proxy",
     "crates/ara-transfer",
     "crates/ara-relay",
+    "crates/ara-update",
     "apps/ara-client",
     "apps/ara-control",
     "apps/ara-relayd",
@@ -31,6 +32,7 @@ ara-platform = { path = "crates/ara-platform" }
 ara-proxy = { path = "crates/ara-proxy" }
 ara-transfer = { path = "crates/ara-transfer" }
 ara-relay = { path = "crates/ara-relay" }
+ara-update = { path = "crates/ara-update" }
 
 axum = "=0.8.9"
 blake3 = "=1.8.2"
@@ -68,4 +70,5 @@ tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 tray-icon = "0.28"
 tun-rs = { version = "=2.8.21", features = ["address-management", "interruptible"] }
+webpki-roots = "=1.0.12"
 yamux = "=0.14.1"

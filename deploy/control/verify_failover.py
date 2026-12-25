@@ -37,7 +37,8 @@ def build_input(name):
         r"|migrations/[0-9]+_[A-Za-z0-9_-]+\.sql"
         r"|crates/ara-[a-z-]+/(Cargo\.toml|src/lib\.rs)"
         r"|apps/ara-(client|control|relayd|desktop)/(Cargo\.toml|src/main\.rs)"
-        r"|(apps/ara-control|crates/ara-(identity|proto))/src/(\w+/)*\w+\.rs", name
+        r"|apps/ara-client/src/lib\.rs"
+        r"|(apps/ara-control|crates/ara-(identity|proto|update))/src/(\w+/)*\w+\.rs", name
     ) is not None
 
 

@@ -67,8 +67,8 @@ fn build_tray_icon(online: bool) -> Option<Icon> {
     let mut icon_data = build_window_icon();
     if !online {
         for px in icon_data.rgba.chunks_exact_mut(4) {
-            let luma = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32)
-                .round() as u8;
+            let luma =
+                (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32).round() as u8;
             let muted = ((luma as u16 * 3 + 110) / 4) as u8;
             px[0] = muted;
             px[1] = muted;
@@ -119,7 +119,8 @@ impl AraTray {
         let item_mini = MenuItem::new("收起为迷你状态条", true, None);
         let item_prefs = MenuItem::new("偏好设置…", true, None);
 
-        let item_version = MenuItem::new(format!("Ara v{}", env!("CARGO_PKG_VERSION")), false, None);
+        let item_version =
+            MenuItem::new(format!("Ara v{}", env!("CARGO_PKG_VERSION")), false, None);
         let item_quit = MenuItem::new("退出", true, None);
 
         let menu = Menu::new();
@@ -321,7 +322,11 @@ impl AraTray {
             self.last_status = status;
         }
 
-        let toggle_label = if online { "断开服务" } else { "启动服务" };
+        let toggle_label = if online {
+            "断开服务"
+        } else {
+            "启动服务"
+        };
         if toggle_label != self.last_toggle_label {
             self.item_toggle_conn.set_text(toggle_label);
             self.last_toggle_label = toggle_label.to_owned();
@@ -356,7 +361,8 @@ impl AraTray {
         }
 
         if in_room != self.last_in_room {
-            self.item_room_copy.set_enabled(in_room && !backend.room_code.is_empty());
+            self.item_room_copy
+                .set_enabled(in_room && !backend.room_code.is_empty());
             self.item_open_members.set_enabled(in_room);
             self.item_open_transfers.set_enabled(in_room);
             self.item_open_quality.set_enabled(in_room);
@@ -378,7 +384,8 @@ impl AraTray {
             self.last_tcp_accel = Some(backend.preferred.tcp_split);
         }
         if self.last_dual_path != Some(backend.preferred.redundancy) {
-            self.item_dual_path.set_checked(backend.preferred.redundancy);
+            self.item_dual_path
+                .set_checked(backend.preferred.redundancy);
             self.last_dual_path = Some(backend.preferred.redundancy);
         }
 

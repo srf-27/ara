@@ -19,7 +19,7 @@ use egui::{
 };
 
 use crate::ara_logo::{paint_ara_logo, paint_ara_wordmark};
-use crate::backend::{AppBackend, AppScene, ControlProbeState};
+use crate::backend::{AppBackend, AppScene, ControlProbeState, UpdateUiState};
 use crate::model::{
     CloseBehavior, FileConflictPolicy, LogLevel, PathKind, ReceiveMode, format_rate,
     normalize_room_code, validate_control_url, validate_server_name, validate_username,
@@ -67,8 +67,6 @@ pub struct AraWorkbenchApp {
     close_remember: bool,
     close_modal_flash_until: f64,
     organize_windows_pending: bool,
-    update_check_started_at: Option<f64>,
-    update_check_logged: bool,
     mini_mode: bool,
     window_mode: WindowMode,
     initial_centered: bool,
@@ -99,8 +97,6 @@ impl AraWorkbenchApp {
             close_remember: false,
             close_modal_flash_until: 0.0,
             organize_windows_pending: false,
-            update_check_started_at: None,
-            update_check_logged: false,
             mini_mode: false,
             window_mode: WindowMode::Launcher,
             initial_centered: false,
@@ -127,6 +123,19 @@ impl AraWorkbenchApp {
 
         // Poll backend (live C7 IPC or demo tick)
         self.backend.poll(&ctx, now);
+
+        // Trigger one silent background update check after startup.
+        if !self.backend.auto_update_checked {
+            self.backend.auto_update_checked = true;
+            self.backend.check_for_updates(&ctx, now, true);
+        }
+
+        // Exit cleanly after a verified self-update spawns the new binary.
+        if self.backend.take_relaunch_ready() {
+            self.backend.disconnect(now);
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
 
         // Drain & sync Windows system tray
         #[cfg(windows)]
@@ -661,6 +670,15 @@ impl AraWorkbenchApp {
                                 {
                                     self.backend.enter_demo_mode(now);
                                 }
+                                if let UpdateUiState::Available { version, .. } =
+                                    self.backend.update_snapshot()
+                                    && ui
+                                        .small_button(format!("更新 v{version}"))
+                                        .on_hover_text("点击下载校验并自动重启")
+                                        .clicked()
+                                {
+                                    self.backend.apply_available_update(ui.ctx(), now);
+                                }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     egui::widgets::global_theme_preference_buttons(ui);
                                 });
@@ -794,19 +812,18 @@ impl AraWorkbenchApp {
                     let sel_code = self.backend.join_code_input.trim().to_owned();
                     if self.backend.expired_favorite_codes.contains(&sel_code) {
                         ui.horizontal(|ui| {
-                            if ui.small_button("以同名重建房间").clicked() {
-                                if let Some(fav) = self
+                            if ui.small_button("以同名重建房间").clicked()
+                                && let Some(fav) = self
                                     .backend
                                     .prefs
                                     .favorite_rooms
                                     .iter()
                                     .find(|r| r.code == sel_code)
                                     .cloned()
-                                {
-                                    self.backend.create_room_name = fav.name;
-                                    self.backend.replace_favorite_code = Some(sel_code.clone());
-                                    self.create_room_open = true;
-                                }
+                            {
+                                self.backend.create_room_name = fav.name;
+                                self.backend.replace_favorite_code = Some(sel_code.clone());
+                                self.create_room_open = true;
                             }
                             if ui.small_button("移除该收藏").clicked() {
                                 self.backend.expired_favorite_codes.remove(&sel_code);
@@ -1135,6 +1152,18 @@ impl AraWorkbenchApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 room_code_pill_ui(ui, &mut self.backend);
+                if let UpdateUiState::Available { version, .. } = self.backend.update_snapshot() {
+                    ui.separator();
+                    if ui
+                        .small_button(
+                            RichText::new(format!("⬆ 新版本 v{version}"))
+                                .color(ui.visuals().selection.stroke.color),
+                        )
+                        .clicked()
+                    {
+                        self.backend.apply_available_update(ui.ctx(), now);
+                    }
+                }
                 if let Some(toast) = self.backend.current_toast(now) {
                     ui.separator();
                     ui.label(RichText::new(toast).italics());
@@ -1242,6 +1271,22 @@ impl AraWorkbenchApp {
                         }
                         ui.end_row();
 
+                        ui.weak("服务版本");
+                        if let Some(ver) = &self.backend.daemon_version {
+                            ui.horizontal(|ui| {
+                                ui.monospace(format!("v{ver}"));
+                                if let Some(next) = &self.backend.daemon_update_available {
+                                    ui.colored_label(
+                                        ui.visuals().warn_fg_color,
+                                        format!("→ v{next}"),
+                                    );
+                                }
+                            });
+                        } else {
+                            ui.weak("—");
+                        }
+                        ui.end_row();
+
                         ui.weak("P99");
                         ui.monospace(format!("{} ms", self.backend.game_p99_ms));
                         ui.end_row();
@@ -1278,8 +1323,7 @@ impl AraWorkbenchApp {
                         .add_sized(
                             [full_w, 24.0],
                             egui::Button::new(
-                                RichText::new("以管理员权限重启")
-                                    .color(ui.visuals().warn_fg_color),
+                                RichText::new("以管理员权限重启").color(ui.visuals().warn_fg_color),
                             ),
                         )
                         .on_hover_text("Windows 创建虚拟网卡 (TUN) 需要管理员权限")
@@ -1536,18 +1580,17 @@ impl AraWorkbenchApp {
                 self.backend.logs.len()
             ));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("💾 导出日志…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
+                if ui.button("💾 导出日志…").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
                         .set_title("导出 Ara 运行日志")
                         .set_file_name("ara-runtime.log")
                         .add_filter("日志文件", &["log", "txt"])
                         .save_file()
-                    {
-                        let text = self.backend.export_logs_text();
-                        match std::fs::write(&path, text) {
-                            Ok(()) => self.backend.notify("已导出日志", now),
-                            Err(e) => self.backend.notify(format!("导出失败：{e}"), now),
-                        }
+                {
+                    let text = self.backend.export_logs_text();
+                    match std::fs::write(&path, text) {
+                        Ok(()) => self.backend.notify("已导出日志", now),
+                        Err(e) => self.backend.notify(format!("导出失败：{e}"), now),
                     }
                 }
                 if ui.button("复制日志").clicked() {
@@ -1749,9 +1792,8 @@ impl AraWorkbenchApp {
                                                             .desired_width(220.0)
                                                             .interactive(false),
                                                         );
-                                                        pick_clicked = ui
-                                                            .small_button("选择目录…")
-                                                            .clicked();
+                                                        pick_clicked =
+                                                            ui.small_button("选择目录…").clicked();
                                                         open_clicked =
                                                             ui.small_button("打开").clicked();
                                                     });
@@ -1767,9 +1809,8 @@ impl AraWorkbenchApp {
                                                         .interactive(false),
                                                     );
                                                     ui.horizontal(|ui| {
-                                                        pick_clicked = ui
-                                                            .small_button("选择目录…")
-                                                            .clicked();
+                                                        pick_clicked =
+                                                            ui.small_button("选择目录…").clicked();
                                                         open_clicked =
                                                             ui.small_button("打开").clicked();
                                                     });
@@ -1858,10 +1899,14 @@ impl AraWorkbenchApp {
                                         .show(ui, |ui| {
                                             ui.label("关闭主窗口时");
                                             let mut cb = self.backend.prefs.close_behavior;
-                                            egui::ComboBox::from_id_salt("ara_close_behavior_combo")
-                                                .selected_text(cb.label())
-                                                .width(156.0)
-                                                .show_ui(ui, |ui| {
+                                            egui::ComboBox::from_id_salt(
+                                                "ara_close_behavior_combo",
+                                            )
+                                            .selected_text(cb.label())
+                                            .width(156.0)
+                                            .show_ui(
+                                                ui,
+                                                |ui| {
                                                     for b in [
                                                         CloseBehavior::Ask,
                                                         CloseBehavior::HideToTray,
@@ -1875,14 +1920,18 @@ impl AraWorkbenchApp {
                                                             self.backend.set_close_behavior(b);
                                                         }
                                                     }
-                                                });
+                                                },
+                                            );
                                             ui.end_row();
 
                                             ui.label("启动与重连");
                                             ui.vertical(|ui| {
                                                 if ui
                                                     .checkbox(
-                                                        &mut self.backend.prefs.start_hidden_to_tray,
+                                                        &mut self
+                                                            .backend
+                                                            .prefs
+                                                            .start_hidden_to_tray,
                                                         "启动时直接隐藏到系统托盘",
                                                     )
                                                     .changed()
@@ -2106,38 +2155,51 @@ impl AraWorkbenchApp {
                             ui.weak("版本");
                             ui.horizontal_wrapped(|ui| {
                                 ui.monospace(format!("v{}", env!("CARGO_PKG_VERSION")));
-                                let checking = self
-                                    .update_check_started_at
-                                    .is_some_and(|t| now - t < 0.8);
+                                let update_state = self.backend.update_snapshot();
+                                let busy = matches!(
+                                    update_state,
+                                    UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+                                );
                                 if ui
-                                    .add_enabled(!checking, egui::Button::new("检查更新").small())
+                                    .add_enabled(!busy, egui::Button::new("检查更新").small())
                                     .clicked()
                                 {
-                                    self.update_check_started_at = Some(now);
-                                    self.update_check_logged = false;
+                                    self.backend.check_for_updates(ctx, now, false);
                                 }
-                                if let Some(started) = self.update_check_started_at {
-                                    if now - started < 0.8 {
+                                match update_state {
+                                    UpdateUiState::Idle => {}
+                                    UpdateUiState::Checking => {
                                         ui.spinner();
                                         ui.weak("正在检查…");
-                                        ctx.request_repaint();
-                                    } else {
-                                        if !self.update_check_logged {
-                                            self.update_check_logged = true;
-                                            self.backend.push_log(
-                                                LogLevel::Info,
-                                                "ui::updater",
-                                                format!(
-                                                    "检查更新完成：当前已是最新版本 v{}",
-                                                    env!("CARGO_PKG_VERSION")
-                                                ),
-                                                now,
-                                            );
-                                        }
+                                    }
+                                    UpdateUiState::UpToDate => {
                                         ui.colored_label(
                                             PathKind::Direct.color(ui.visuals().dark_mode),
                                             "已是最新版本",
                                         );
+                                    }
+                                    UpdateUiState::Available { version, notes, .. } => {
+                                        if ui
+                                            .small_button(format!("立即更新至 v{version}"))
+                                            .on_hover_text(notes)
+                                            .clicked()
+                                        {
+                                            self.backend.apply_available_update(ctx, now);
+                                        }
+                                    }
+                                    UpdateUiState::Incompatible { version, reason } => {
+                                        ui.colored_label(
+                                            ui.visuals().warn_fg_color,
+                                            format!("v{version} 协议不兼容"),
+                                        )
+                                        .on_hover_text(reason);
+                                    }
+                                    UpdateUiState::Downloading { version } => {
+                                        ui.spinner();
+                                        ui.weak(format!("正在更新至 v{version}…"));
+                                    }
+                                    UpdateUiState::Error(err) => {
+                                        ui.colored_label(ui.visuals().error_fg_color, err);
                                     }
                                 }
                             });
@@ -2489,19 +2551,31 @@ fn paint_repo_icon(ui: &mut Ui, kind: &str, size: f32) {
             let violet = Color32::from_rgb(168, 120, 255);
             let sky = Color32::from_rgb(96, 196, 255);
             p.line_segment(
-                [pos2(c.x - r * 0.55, c.y - r * 0.25), pos2(c.x, c.y - r * 0.55)],
+                [
+                    pos2(c.x - r * 0.55, c.y - r * 0.25),
+                    pos2(c.x, c.y - r * 0.55),
+                ],
                 Stroke::new(2.0, violet),
             );
             p.line_segment(
-                [pos2(c.x, c.y - r * 0.55), pos2(c.x + r * 0.55, c.y - r * 0.25)],
+                [
+                    pos2(c.x, c.y - r * 0.55),
+                    pos2(c.x + r * 0.55, c.y - r * 0.25),
+                ],
                 Stroke::new(2.0, violet),
             );
             p.line_segment(
-                [pos2(c.x - r * 0.55, c.y + r * 0.25), pos2(c.x, c.y + r * 0.55)],
+                [
+                    pos2(c.x - r * 0.55, c.y + r * 0.25),
+                    pos2(c.x, c.y + r * 0.55),
+                ],
                 Stroke::new(2.0, sky),
             );
             p.line_segment(
-                [pos2(c.x, c.y + r * 0.55), pos2(c.x + r * 0.55, c.y + r * 0.25)],
+                [
+                    pos2(c.x, c.y + r * 0.55),
+                    pos2(c.x + r * 0.55, c.y + r * 0.25),
+                ],
                 Stroke::new(2.0, sky),
             );
         }
@@ -2604,14 +2678,8 @@ fn window_chrome_button(ui: &mut Ui, icon: ChromeIcon, tip: &str) -> egui::Respo
                     st,
                     egui::StrokeKind::Inside,
                 );
-                p.line_segment(
-                    [pos2(c.x - 1.5, c.y - 4.0), pos2(c.x + 5.0, c.y - 4.0)],
-                    st,
-                );
-                p.line_segment(
-                    [pos2(c.x + 5.0, c.y - 4.0), pos2(c.x + 5.0, c.y + 2.5)],
-                    st,
-                );
+                p.line_segment([pos2(c.x - 1.5, c.y - 4.0), pos2(c.x + 5.0, c.y - 4.0)], st);
+                p.line_segment([pos2(c.x + 5.0, c.y - 4.0), pos2(c.x + 5.0, c.y + 2.5)], st);
             }
             ChromeIcon::Close => {
                 p.line_segment([pos2(c.x - 4.5, c.y - 4.5), pos2(c.x + 4.5, c.y + 4.5)], st);
@@ -2632,14 +2700,38 @@ fn handle_border_resize(ctx: &egui::Context, rect: Rect, margin: f32) {
     let bottom = pos.y > rect.bottom() - margin;
 
     let (dir, cursor) = match (left, right, top, bottom) {
-        (true, _, true, _) => (Some(ResizeDirection::NorthWest), Some(CursorIcon::ResizeNwSe)),
-        (_, true, true, _) => (Some(ResizeDirection::NorthEast), Some(CursorIcon::ResizeNeSw)),
-        (true, _, _, true) => (Some(ResizeDirection::SouthWest), Some(CursorIcon::ResizeNeSw)),
-        (_, true, _, true) => (Some(ResizeDirection::SouthEast), Some(CursorIcon::ResizeNwSe)),
-        (true, _, _, _) => (Some(ResizeDirection::West), Some(CursorIcon::ResizeHorizontal)),
-        (_, true, _, _) => (Some(ResizeDirection::East), Some(CursorIcon::ResizeHorizontal)),
-        (_, _, true, _) => (Some(ResizeDirection::North), Some(CursorIcon::ResizeVertical)),
-        (_, _, _, true) => (Some(ResizeDirection::South), Some(CursorIcon::ResizeVertical)),
+        (true, _, true, _) => (
+            Some(ResizeDirection::NorthWest),
+            Some(CursorIcon::ResizeNwSe),
+        ),
+        (_, true, true, _) => (
+            Some(ResizeDirection::NorthEast),
+            Some(CursorIcon::ResizeNeSw),
+        ),
+        (true, _, _, true) => (
+            Some(ResizeDirection::SouthWest),
+            Some(CursorIcon::ResizeNeSw),
+        ),
+        (_, true, _, true) => (
+            Some(ResizeDirection::SouthEast),
+            Some(CursorIcon::ResizeNwSe),
+        ),
+        (true, _, _, _) => (
+            Some(ResizeDirection::West),
+            Some(CursorIcon::ResizeHorizontal),
+        ),
+        (_, true, _, _) => (
+            Some(ResizeDirection::East),
+            Some(CursorIcon::ResizeHorizontal),
+        ),
+        (_, _, true, _) => (
+            Some(ResizeDirection::North),
+            Some(CursorIcon::ResizeVertical),
+        ),
+        (_, _, _, true) => (
+            Some(ResizeDirection::South),
+            Some(CursorIcon::ResizeVertical),
+        ),
         _ => (None, None),
     };
 

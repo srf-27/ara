@@ -22,6 +22,7 @@ use ara_identity::{DeviceKey, SnapshotVerifier, fill_secure_random};
 use ara_proto::{
     ErrorCode, Message, PeerId,
     control::{NetworkSnapshot, SignedSnapshot},
+    version::{CONTROL_API_RANGE, ProtocolRange},
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -299,8 +300,10 @@ async fn http_request(
         return Err(ErrorCode::InvalidFrame);
     }
     let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: */*\r\n",
-        endpoint.host_header
+        "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: */*\r\nX-Ara-Client-Version: {}\r\nX-Ara-Api-Range: {}\r\n",
+        endpoint.host_header,
+        env!("CARGO_PKG_VERSION"),
+        CONTROL_API_RANGE.format_header(),
     );
     if let Some((peer_hex, token_hex)) = auth {
         req.push_str("x-ara-peer-id: ");
@@ -470,6 +473,7 @@ fn map_http_error(resp: &HttpResponse) -> ErrorCode {
         404 => ErrorCode::NotFound,
         409 => ErrorCode::Rollback,
         410 => ErrorCode::Expired,
+        426 => ErrorCode::UnsupportedVersion,
         429 | 503 | 504 => ErrorCode::Busy,
         _ => ErrorCode::Unspecified,
     }
@@ -479,6 +483,13 @@ fn map_http_error(resp: &HttpResponse) -> ErrorCode {
 struct RegisterDeviceReq<'a> {
     peer_id: &'a str,
     display_name: &'a str,
+}
+
+#[derive(Deserialize)]
+struct ControlVersionResp {
+    version: String,
+    api_min: u32,
+    api_max: u32,
 }
 
 #[derive(Deserialize)]
@@ -620,6 +631,8 @@ pub struct ControlBridge {
     candidate_gen: AtomicU64,
     room_notify: Arc<Notify>,
     active_room: Mutex<Option<ActiveRoom>>,
+    control_api_range: Option<ProtocolRange>,
+    control_version: Option<String>,
 }
 
 impl ControlBridge {
@@ -688,6 +701,22 @@ impl ControlBridge {
             },
         )?;
 
+        let (control_version, control_api_range) =
+            match http_request(&endpoint, "GET", "/v1/version", None, None).await {
+                Ok(vresp) if vresp.status == 200 => {
+                    let info: ControlVersionResp =
+                        serde_json::from_slice(&vresp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+                    let remote_range = ProtocolRange::new(info.api_min, info.api_max);
+                    CONTROL_API_RANGE
+                        .negotiate_named("control_api", remote_range)
+                        .map_err(|_| ErrorCode::UnsupportedVersion)?;
+                    (Some(info.version), Some(remote_range))
+                }
+                Ok(vresp) if vresp.status == 404 => (None, Some(CONTROL_API_RANGE)),
+                Ok(vresp) => return Err(map_http_error(&vresp)),
+                Err(err) => return Err(err),
+            };
+
         let candidate_gen = AtomicU64::new(unix_now_secs()?);
         Ok(Self {
             endpoint,
@@ -700,7 +729,17 @@ impl ControlBridge {
             candidate_gen,
             room_notify: Arc::new(Notify::new()),
             active_room: Mutex::new(None),
+            control_api_range,
+            control_version,
         })
+    }
+
+    pub fn control_api_range(&self) -> Option<ProtocolRange> {
+        self.control_api_range
+    }
+
+    pub fn control_version(&self) -> Option<&str> {
+        self.control_version.as_deref()
     }
 
     pub fn device_key(&self) -> Arc<DeviceKey> {

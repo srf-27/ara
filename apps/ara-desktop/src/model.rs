@@ -259,19 +259,6 @@ pub struct Progress {
     pub total: u64,
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReadOnlySummary {
-    pub sequence: u64,
-    pub room_name: Option<String>,
-    pub peer_count: u64,
-    pub game_p99_ms: u32,
-    pub tx_bytes_per_sec: u64,
-    pub first_peer_id: Option<String>,
-    pub first_path_id: Option<u64>,
-    pub first_transfer_id: Option<u64>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortColumn {
     Member,

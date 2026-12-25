@@ -18,7 +18,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_production_dependencies_and_tls_features(self):
         packages = ("client control desktop relayd core identity platform proto proxy "
-                    "relay transfer transport").split()
+                    "relay transfer transport update").split()
         tree = [f"ara-{name} v0.1.0 (workspace path)|" for name in packages]
         tree += ["", "quinn v0.11.12|runtime-tokio,rustls-ring", "quinn-udp v0.5.16|",
                  "ring v0.17.14|std", "rustls v0.23.49|ring,std (*)"]

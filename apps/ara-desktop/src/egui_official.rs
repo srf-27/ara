@@ -38,9 +38,10 @@ pub fn configure_native_egui_fonts(ctx: &egui::Context) {
 
     if let Some(bytes) = cjk.as_deref() {
         let mut fonts = FontDefinitions::default();
-        fonts
-            .font_data
-            .insert("cjk_fallback".to_owned(), FontData::from_static(bytes).into());
+        fonts.font_data.insert(
+            "cjk_fallback".to_owned(),
+            FontData::from_static(bytes).into(),
+        );
         if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
             prop.push("cjk_fallback".to_owned());
         }
@@ -59,9 +60,8 @@ pub fn toggle_ui(ui: &mut Ui, on: &mut bool) -> Response {
         *on = !*on;
         response.mark_changed();
     }
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, "")
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, ""));
 
     if ui.is_rect_visible(rect) {
         let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
@@ -206,7 +206,8 @@ pub fn path_bar(ui: &mut Ui, label: &str, count: usize, total: usize, color: Col
         let (rect, _) = ui.allocate_exact_size(vec2(bar_w, 12.0), Sense::hover());
         if ui.is_rect_visible(rect) {
             let visuals = ui.visuals();
-            ui.painter().rect_filled(rect, 3.0, visuals.extreme_bg_color);
+            ui.painter()
+                .rect_filled(rect, 3.0, visuals.extreme_bg_color);
             if frac > 0.0 {
                 let fill_rect =
                     Rect::from_min_size(rect.min, vec2(rect.width() * frac, rect.height()));

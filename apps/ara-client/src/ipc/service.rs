@@ -21,9 +21,10 @@ use ara_proto::{
         Snapshot,
         v2::{
             BodyV2, CommandV2, EnvelopeV2, GrantPurpose, OpState, OperationStatus, PolicyState,
-            RequestRange, RequestV2, VERSION_V2, peek_version,
+            RequestRange, RequestV2, VERSION_V2, VersionInfo, peek_version,
         },
     },
+    version::{CLIENT_IPC_RANGE, CONTROL_API_RANGE, Component},
 };
 use bytes::{Buf, Bytes, BytesMut};
 use prost::Message;
@@ -1408,6 +1409,7 @@ pub struct C7Service<B: C7Backend> {
     effective_policy: Policy,
     writes: WriteDedupeTable,
     grants: FileGrantStore,
+    available_update: Option<String>,
     backend: B,
 }
 
@@ -1469,8 +1471,17 @@ impl<B: C7Backend> C7Service<B> {
             effective_policy,
             writes,
             grants,
+            available_update: None,
             backend,
         }
+    }
+
+    pub fn set_available_update(&mut self, version: Option<String>) {
+        self.available_update = version;
+    }
+
+    pub fn available_update(&self) -> Option<&str> {
+        self.available_update.as_deref()
     }
 
     pub fn capabilities(&self) -> ServiceCapabilities {
@@ -1772,6 +1783,15 @@ impl<B: C7Backend> C7Service<B> {
                             })
                         }
                     }
+                    CommandV2::GetVersionInfo(()) => BodyV2::VersionInfo(VersionInfo {
+                        component: Component::Client.as_str().to_owned(),
+                        component_version: env!("CARGO_PKG_VERSION").to_owned(),
+                        ipc_min: CLIENT_IPC_RANGE.min,
+                        ipc_max: CLIENT_IPC_RANGE.max,
+                        control_api_min: CONTROL_API_RANGE.min,
+                        control_api_max: CONTROL_API_RANGE.max,
+                        update_available: self.available_update.clone(),
+                    }),
                     CommandV2::QueryOperation(target_id) => {
                         match self.query_operation(principal, target_id) {
                             Ok(OperationQueryResult::NotFound) => {

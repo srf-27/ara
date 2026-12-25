@@ -30,7 +30,11 @@ use win_platform::SingleInstanceGuard;
 use workbench::AraWorkbenchApp;
 
 #[derive(Debug, Parser)]
-#[command(name = "ara-desktop", about = "Ara Desktop native egui client")]
+#[command(
+    name = "ara-desktop",
+    version,
+    about = "Ara Desktop native egui client"
+)]
 pub(crate) struct Cli {
     /// Enable developer / demo shortcuts (available only with `--features test-harness`).
     #[cfg(feature = "test-harness")]
@@ -114,7 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         backend.enter_demo_room(0.0);
         let _app = AraWorkbenchApp::new(backend, &ctx);
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            egui::CentralPanel::default().show_inside(ui, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 ui.label("Ara offscreen smoke");
             });
         });
@@ -172,6 +176,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         println!("{summary}");
         return Ok(());
+    }
+
+    // Clean up backup created by a previous self-update before launching GUI.
+    if let Ok(exe) = std::env::current_exe() {
+        ara_update::cleanup_stale_backup(&exe);
     }
 
     // Enforce single GUI instance on Windows (wakes existing Ara window and exits if already open)

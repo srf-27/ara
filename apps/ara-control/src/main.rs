@@ -12,7 +12,14 @@ use ara_control::{
     model::{BootstrapDirectoryConfig, parse_hex_fixed, parse_peer_id, random_bytes},
 };
 use ara_identity::{DeviceKey, SnapshotVerifier};
-use ara_proto::ErrorCode;
+use ara_proto::{
+    ErrorCode,
+    version::{Component, SemVer},
+};
+use ara_update::{
+    ApplyOutcome, UpdateCheckResult, UpdateConfig, check_and_apply, check_update,
+    cleanup_stale_backup, resolve_pinned_public_key,
+};
 use clap::{Parser, Subcommand};
 use metrics_exporter_prometheus::PrometheusBuilder;
 use tokio::net::TcpListener;
@@ -22,6 +29,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser)]
 #[command(
     name = "ara-control",
+    version,
     about = "Ara S4-1 multi-region active-active control plane",
     args_conflicts_with_subcommands = true
 )]
@@ -48,6 +56,14 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["migrate_only", "bootstrap_json"])]
     prearranged_profile: bool,
 
+    /// Automatically download, verify, install, and restart on compatible GitHub Release updates.
+    #[arg(long)]
+    auto_update: bool,
+
+    /// Background update check interval in seconds (0 disables automatic checking).
+    #[arg(long, default_value_t = 3600)]
+    update_check_interval_secs: u64,
+
     #[command(subcommand)]
     operator: Option<Operator>,
 }
@@ -67,6 +83,128 @@ enum Operator {
         #[arg(long)]
         authority_public_key: String,
     },
+    /// Check or apply signed GitHub Releases self-updates for `ara-control`.
+    Update {
+        #[command(subcommand)]
+        action: UpdateAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum UpdateAction {
+    /// Check GitHub Releases for a newer compatible `ara-control` version.
+    Check {
+        #[arg(long)]
+        public_key_hex: Option<String>,
+    },
+    /// Download, verify, smoke-check, and atomically install a newer `ara-control` binary.
+    Apply {
+        #[arg(long)]
+        public_key_hex: Option<String>,
+    },
+}
+
+async fn run_update_cli(action: UpdateAction) -> Result<(), Box<dyn std::error::Error>> {
+    let current_version = SemVer::parse(env!("CARGO_PKG_VERSION"))?;
+    match action {
+        UpdateAction::Check { public_key_hex } => {
+            let public_key = resolve_pinned_public_key(public_key_hex.as_deref())?;
+            let cfg =
+                UpdateConfig::for_production(Component::Control, current_version, public_key, None);
+            match check_update(&cfg).await? {
+                UpdateCheckResult::UpToDate { current, latest } => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "up_to_date",
+                            "component": "control",
+                            "current": current.to_string(),
+                            "latest": latest.to_string(),
+                        })
+                    );
+                }
+                UpdateCheckResult::UpdateAvailable {
+                    current,
+                    latest,
+                    manifest,
+                    ..
+                } => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "update_available",
+                            "component": "control",
+                            "current": current.to_string(),
+                            "latest": latest.to_string(),
+                            "notes": manifest.notes,
+                        })
+                    );
+                }
+                UpdateCheckResult::Incompatible {
+                    current,
+                    latest,
+                    reason,
+                } => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "incompatible",
+                            "component": "control",
+                            "current": current.to_string(),
+                            "latest": latest.to_string(),
+                            "reason": reason,
+                        })
+                    );
+                }
+            }
+        }
+        UpdateAction::Apply { public_key_hex } => {
+            let public_key = resolve_pinned_public_key(public_key_hex.as_deref())?;
+            let cfg =
+                UpdateConfig::for_production(Component::Control, current_version, public_key, None);
+            let exe = std::env::current_exe()?;
+            match check_and_apply(&cfg, &exe).await? {
+                ApplyOutcome::UpToDate { current, latest } => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "up_to_date",
+                            "component": "control",
+                            "current": current.to_string(),
+                            "latest": latest.to_string(),
+                        })
+                    );
+                }
+                ApplyOutcome::Incompatible {
+                    current,
+                    latest,
+                    reason,
+                } => {
+                    return Err(format!(
+                        "update {current} -> {latest} blocked by compatibility check: {reason}"
+                    )
+                    .into());
+                }
+                ApplyOutcome::Updated {
+                    from,
+                    to,
+                    backup_path,
+                } => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "updated",
+                            "component": "control",
+                            "from": from.to_string(),
+                            "to": to.to_string(),
+                            "backup_path": backup_path.display().to_string(),
+                        })
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn provision_fresh_floor(
@@ -155,6 +293,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return ara_control::session_probe::run(port)
                 .await
                 .map_err(|error| error.to_string().into());
+        }
+        Some(Operator::Update { action }) => {
+            return run_update_cli(action).await;
         }
         None => {}
     }
@@ -290,21 +431,81 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = build_router(state.clone());
     let listener = TcpListener::bind(bind).await?;
+    if let Ok(exe) = std::env::current_exe() {
+        cleanup_stale_backup(&exe);
+    }
+    let shutdown_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    let update_task = if cli.update_check_interval_secs > 0
+        && let Ok(public_key) = resolve_pinned_public_key(None)
+        && let Ok(current_version) = SemVer::parse(env!("CARGO_PKG_VERSION"))
+    {
+        let st = state.clone();
+        let notify = shutdown_notify.clone();
+        let auto_update = cli.auto_update;
+        let interval = std::time::Duration::from_secs(cli.update_check_interval_secs);
+        Some(tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            let cfg =
+                UpdateConfig::for_production(Component::Control, current_version, public_key, None);
+            loop {
+                match check_update(&cfg).await {
+                    Ok(UpdateCheckResult::UpdateAvailable { latest, .. }) => {
+                        let latest_str = latest.to_string();
+                        info!(version = %latest_str, "newer ara-control release available");
+                        st.set_available_update(Some(latest_str));
+                        if auto_update && let Ok(exe) = std::env::current_exe() {
+                            match check_and_apply(&cfg, &exe).await {
+                                Ok(ApplyOutcome::Updated { from, to, .. }) => {
+                                    info!(from = %from, to = %to, "ara-control self-updated; shutting down for restart");
+                                    notify.notify_waiters();
+                                    break;
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "ara-control auto-update failed");
+                                }
+                            }
+                        }
+                    }
+                    Ok(UpdateCheckResult::Incompatible { latest, reason, .. }) => {
+                        tracing::warn!(version = %latest, %reason, "incompatible ara-control update skipped");
+                    }
+                    Ok(UpdateCheckResult::UpToDate { .. }) => {
+                        st.set_available_update(None);
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "ara-control update check failed");
+                    }
+                }
+                tokio::time::sleep(interval).await;
+            }
+        }))
+    } else {
+        None
+    };
     info!(
         bind = %bind,
         region = %region,
         authority_peer_id = %hex::encode(state.authority_peer_id().0),
+        version = env!("CARGO_PKG_VERSION"),
         "ara-control listening"
     );
 
+    let shutdown_wait = async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = shutdown_notify.notified() => {}
+        }
+    };
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
+    .with_graceful_shutdown(shutdown_wait)
     .await?;
+    if let Some(task) = update_task {
+        task.abort();
+    }
 
     Ok(())
 }

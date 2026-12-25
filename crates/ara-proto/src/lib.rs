@@ -5,6 +5,7 @@ pub mod file;
 pub mod file_v2;
 pub mod ipc;
 pub mod mux;
+pub mod version;
 mod wire;
 
 pub use prost::Message;

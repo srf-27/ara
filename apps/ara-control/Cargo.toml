@@ -1,6 +1,6 @@
 [package]
 name = "ara-control"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 ara-identity = { workspace = true }
 ara-proto = { workspace = true }
+ara-update = { workspace = true }
 axum = { workspace = true }
 blake3 = { workspace = true }
 bytes = { workspace = true }

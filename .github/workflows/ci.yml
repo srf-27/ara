@@ -26,6 +26,9 @@ jobs:
       - name: Check control-plane continuity and failover safeguards offline
         run: python3 -m unittest discover -s deploy/control -p "test_*.py" -v
 
+      - name: Check independent release version detector
+        run: python3 -m unittest discover -s deploy/release -p "test_*.py" -v
+
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
@@ -196,6 +199,10 @@ jobs:
       - name: Run desktop install/rollback guard unit tests (Windows)
         shell: pwsh
         run: python -m unittest discover -s deploy/desktop -p "test_*.py" -v
+
+      - name: Check independent release version detector (Windows)
+        shell: pwsh
+        run: python -m unittest discover -s deploy/release -p "test_*.py" -v
 
       - name: Verify isolated Windows portable bundle packaging
         shell: pwsh

@@ -39,7 +39,7 @@ pub struct EnvelopeV2 {
     pub version: u32,
     #[prost(uint64, tag = "2")]
     pub request_id: u64,
-    #[prost(oneof = "BodyV2", tags = "3, 4, 5, 6, 7, 8, 9")]
+    #[prost(oneof = "BodyV2", tags = "3, 4, 5, 6, 7, 8, 9, 10")]
     pub body: Option<BodyV2>,
 }
 
@@ -59,11 +59,13 @@ pub enum BodyV2 {
     FileGrant(Bytes),
     #[prost(message, tag = "9")]
     Success(()),
+    #[prost(message, tag = "10")]
+    VersionInfo(VersionInfo),
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct RequestV2 {
-    #[prost(oneof = "CommandV2", tags = "10, 11, 12, 13, 14, 15")]
+    #[prost(oneof = "CommandV2", tags = "10, 11, 12, 13, 14, 15, 16")]
     pub command: Option<CommandV2>,
 }
 
@@ -110,6 +112,26 @@ pub enum CommandV2 {
     IssueFileGrant(IssueFileGrant),
     #[prost(message, tag = "15")]
     SetPeerFileGrant(SetPeerFileGrant),
+    #[prost(message, tag = "16")]
+    GetVersionInfo(()),
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct VersionInfo {
+    #[prost(string, tag = "1")]
+    pub component: String,
+    #[prost(string, tag = "2")]
+    pub component_version: String,
+    #[prost(uint32, tag = "3")]
+    pub ipc_min: u32,
+    #[prost(uint32, tag = "4")]
+    pub ipc_max: u32,
+    #[prost(uint32, tag = "5")]
+    pub control_api_min: u32,
+    #[prost(uint32, tag = "6")]
+    pub control_api_max: u32,
+    #[prost(string, optional, tag = "7")]
+    pub update_available: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -172,7 +194,7 @@ fn valid_stable_id(id: &str) -> bool {
 impl CommandV2 {
     fn valid(&self) -> bool {
         match self {
-            Self::GetPolicyState(()) => true,
+            Self::GetPolicyState(()) | Self::GetVersionInfo(()) => true,
             Self::SetPolicyCas(cas) => cas.policy.as_ref().is_some_and(valid_policy),
             Self::QueryOperation(id) => *id != 0,
             Self::AllocateRequestRange(count) => (1..=MAX_RANGE_ALLOC_COUNT).contains(count),
@@ -251,6 +273,17 @@ impl EnvelopeV2 {
             BodyV2::RequestRange(r) => r.start != 0 && r.end_inclusive >= r.start,
             BodyV2::FileGrant(token) => token.len() == FILE_GRANT_TOKEN_LEN,
             BodyV2::Success(()) => true,
+            BodyV2::VersionInfo(v) => {
+                crate::version::Component::parse(&v.component).is_some()
+                    && crate::version::SemVer::parse(&v.component_version).is_ok()
+                    && crate::version::ProtocolRange::new(v.ipc_min, v.ipc_max).is_valid()
+                    && ((v.control_api_min == 0 && v.control_api_max == 0)
+                        || crate::version::ProtocolRange::new(v.control_api_min, v.control_api_max)
+                            .is_valid())
+                    && v.update_available
+                        .as_deref()
+                        .is_none_or(|s| crate::version::SemVer::parse(s).is_ok())
+            }
         };
         if !valid {
             return Err(ErrorCode::InvalidFrame);

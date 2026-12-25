@@ -6,7 +6,7 @@ use ara_proto::{
             BodyV2, CommandV2, EnvelopeV2, FILE_GRANT_TOKEN_LEN, GrantPurpose, IssueFileGrant,
             MAX_FILE_GRANT_TTL_SECS, MAX_GRANT_PATH_LEN, MAX_RANGE_ALLOC_COUNT, OpState,
             OperationStatus, PolicyState, RequestRange, RequestV2, SetPeerFileGrant, SetPolicyCas,
-            VERSION_V2, peek_version,
+            VERSION_V2, VersionInfo, peek_version,
         },
     },
 };
@@ -364,5 +364,93 @@ fn c7_v2_set_peer_file_grant_roundtrip_and_rejections() {
             ))
             .is_err()
         );
+    }
+}
+
+#[test]
+fn c7_v2_version_info_roundtrip_and_rejections() {
+    let req = req_v2(90, CommandV2::GetVersionInfo(()));
+    assert_eq!(peek_version(&req), Ok(2));
+    assert_eq!(
+        EnvelopeV2::decode_request(&req),
+        Ok((90, CommandV2::GetVersionInfo(())))
+    );
+
+    let ok_resp = resp_v2(
+        90,
+        BodyV2::VersionInfo(VersionInfo {
+            component: "client".to_owned(),
+            component_version: "0.2.1".to_owned(),
+            ipc_min: 1,
+            ipc_max: 2,
+            control_api_min: 1,
+            control_api_max: 1,
+            update_available: Some("0.3.0".to_owned()),
+        }),
+    );
+    assert!(EnvelopeV2::decode_response(&ok_resp).is_ok());
+
+    let desktop_no_ctrl = resp_v2(
+        91,
+        BodyV2::VersionInfo(VersionInfo {
+            component: "desktop".to_owned(),
+            component_version: "1.0.0-rc.1".to_owned(),
+            ipc_min: 2,
+            ipc_max: 2,
+            control_api_min: 0,
+            control_api_max: 0,
+            update_available: None,
+        }),
+    );
+    assert!(EnvelopeV2::decode_response(&desktop_no_ctrl).is_ok());
+
+    for bad in [
+        VersionInfo {
+            component: "unknown".to_owned(),
+            component_version: "0.1.0".to_owned(),
+            ipc_min: 1,
+            ipc_max: 2,
+            control_api_min: 1,
+            control_api_max: 1,
+            update_available: None,
+        },
+        VersionInfo {
+            component: "client".to_owned(),
+            component_version: "v0.1.0".to_owned(),
+            ipc_min: 1,
+            ipc_max: 2,
+            control_api_min: 1,
+            control_api_max: 1,
+            update_available: None,
+        },
+        VersionInfo {
+            component: "client".to_owned(),
+            component_version: "0.1.0".to_owned(),
+            ipc_min: 2,
+            ipc_max: 1,
+            control_api_min: 1,
+            control_api_max: 1,
+            update_available: None,
+        },
+        VersionInfo {
+            component: "client".to_owned(),
+            component_version: "0.1.0".to_owned(),
+            ipc_min: 1,
+            ipc_max: 2,
+            control_api_min: 0,
+            control_api_max: 1,
+            update_available: None,
+        },
+        VersionInfo {
+            component: "client".to_owned(),
+            component_version: "0.1.0".to_owned(),
+            ipc_min: 1,
+            ipc_max: 2,
+            control_api_min: 1,
+            control_api_max: 1,
+            update_available: Some("bad".to_owned()),
+        },
+    ] {
+        assert!(EnvelopeV2::decode_response(&resp_v2(92, BodyV2::VersionInfo(bad))).is_err());
     }
 }
