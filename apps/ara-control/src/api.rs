@@ -7,7 +7,10 @@ use std::{
 };
 
 use ara_identity::DeviceKey;
-use ara_proto::{ErrorCode, PeerId};
+use ara_proto::{
+    ErrorCode, PeerId,
+    version::{CONTROL_API_RANGE, Component, ProtocolRange},
+};
 use axum::{
     Json, Router,
     extract::{
@@ -38,6 +41,10 @@ use crate::{
 };
 
 pub const HEADER_PEER_ID: &str = "x-ara-peer-id";
+pub const HEADER_API_RANGE: &str = "x-ara-api-range";
+pub const HEADER_COMPONENT: &str = "x-ara-component";
+pub const HEADER_VERSION: &str = "x-ara-version";
+const VERSION_PATH: &str = "/v1/version";
 const MAX_CONTROL_BODY_BYTES: usize = 64 * 1024;
 const LIMITER_HOUSEKEEPING_INTERVAL: u64 = 1_024;
 const MAX_RATE_LIMIT_KEYS: usize = 65_536;
@@ -105,6 +112,7 @@ struct ControlInner {
     join_limiter: Mutex<RateBuckets>,
     isolated_development: bool,
     prometheus: Option<PrometheusHandle>,
+    available_update: std::sync::RwLock<Option<String>>,
 }
 
 struct RateBuckets {
@@ -162,8 +170,25 @@ impl ControlState {
                 join_limiter: Mutex::new(RateBuckets::new(join_quota)),
                 prometheus: cfg.prometheus,
                 isolated_development: cfg.isolated_development,
+                available_update: std::sync::RwLock::new(None),
             }),
         }
+    }
+
+    pub fn set_available_update(&self, version: Option<String>) {
+        *self
+            .inner
+            .available_update
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = version;
+    }
+
+    pub fn available_update(&self) -> Option<String> {
+        self.inner
+            .available_update
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub(crate) fn isolated_development(&self) -> bool {
@@ -252,8 +277,10 @@ pub fn build_router(state: ControlState) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(scrape_metrics))
+        .route(VERSION_PATH, get(version_info))
         .merge(v1_routes)
         .layer(DefaultBodyLimit::max(MAX_CONTROL_BODY_BYTES))
+        .layer(middleware::from_fn(version_compat_middleware))
         .layer(middleware::from_fn(timeout_middleware))
         .layer(middleware::from_fn(metrics_middleware))
         .layer(middleware::from_fn(session_no_store))
@@ -514,6 +541,74 @@ async fn authenticate_caller(
         .authenticate_device(peer_id, &token, &state.inner.hmac_secret)
         .await?;
     Ok(peer_id)
+}
+
+#[derive(Serialize)]
+struct VersionBody {
+    component: &'static str,
+    version: &'static str,
+    api_min: u32,
+    api_max: u32,
+    update_available: Option<String>,
+}
+
+async fn version_info(State(state): State<ControlState>) -> impl IntoResponse {
+    Json(VersionBody {
+        component: Component::Control.as_str(),
+        version: env!("CARGO_PKG_VERSION"),
+        api_min: CONTROL_API_RANGE.min,
+        api_max: CONTROL_API_RANGE.max,
+        update_available: state.available_update(),
+    })
+}
+
+async fn version_compat_middleware(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let check_api = path.starts_with("/v1/") && path != VERSION_PATH;
+    if check_api && let Some(raw_hdr) = req.headers().get(HEADER_API_RANGE) {
+        let Some(range) = raw_hdr.to_str().ok().and_then(ProtocolRange::parse_header) else {
+            let mut resp = (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error_code": ErrorCode::InvalidFrame as i32,
+                    "message": "invalid x-ara-api-range header"
+                })),
+            )
+                .into_response();
+            attach_version_headers(&mut resp);
+            return resp;
+        };
+        if let Err(err) = CONTROL_API_RANGE.negotiate_named("control_api", range) {
+            let mut resp = (
+                StatusCode::UPGRADE_REQUIRED,
+                Json(serde_json::json!({
+                    "error_code": ErrorCode::UnsupportedVersion as i32,
+                    "message": err.to_string()
+                })),
+            )
+                .into_response();
+            attach_version_headers(&mut resp);
+            return resp;
+        }
+    }
+    let mut resp = next.run(req).await;
+    attach_version_headers(&mut resp);
+    resp
+}
+
+fn attach_version_headers(resp: &mut Response) {
+    let headers = resp.headers_mut();
+    headers.insert(
+        HEADER_COMPONENT,
+        HeaderValue::from_static(Component::Control.as_str()),
+    );
+    headers.insert(
+        HEADER_VERSION,
+        HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
+    if let Ok(val) = HeaderValue::from_str(&CONTROL_API_RANGE.format_header()) {
+        headers.insert(HEADER_API_RANGE, val);
+    }
 }
 
 #[derive(Serialize)]

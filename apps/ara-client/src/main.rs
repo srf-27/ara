@@ -60,6 +60,27 @@ enum Command {
         #[command(subcommand)]
         command: Box<file_cli::FileCommand>,
     },
+    /// Check or apply signed GitHub Releases self-updates for `ara-client`.
+    #[cfg(any(target_os = "linux", windows))]
+    Update {
+        #[command(subcommand)]
+        command: UpdateCommand,
+    },
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[derive(Subcommand)]
+enum UpdateCommand {
+    /// Check GitHub Releases for a newer compatible `ara-client` version.
+    Check {
+        #[arg(long)]
+        public_key_hex: Option<String>,
+    },
+    /// Download, verify, smoke-check, and atomically install a newer `ara-client` binary.
+    Apply {
+        #[arg(long)]
+        public_key_hex: Option<String>,
+    },
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -94,6 +115,12 @@ struct DaemonArgs {
     /// Display name sent when registering this device with `ara-control`.
     #[arg(long, default_value = "ara-client")]
     display_name: String,
+    /// Automatically download, verify, install, and exit for restart on compatible updates.
+    #[arg(long)]
+    auto_update: bool,
+    /// Background update check interval in seconds (0 disables automatic checking).
+    #[arg(long, default_value_t = 3600)]
+    update_check_interval_secs: u64,
 }
 
 #[derive(Subcommand)]
@@ -198,6 +225,114 @@ fn snapshot_with_pid(
     )
 }
 
+#[cfg(any(target_os = "linux", windows))]
+fn run_update(command: UpdateCommand) -> io::Result<()> {
+    use ara_proto::version::{Component, SemVer};
+    use ara_update::{
+        ApplyOutcome, UpdateCheckResult, UpdateConfig, check_and_apply, check_update,
+        resolve_pinned_public_key,
+    };
+    let current_version = SemVer::parse(env!("CARGO_PKG_VERSION"))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
+    match command {
+        UpdateCommand::Check { public_key_hex } => {
+            let public_key = resolve_pinned_public_key(public_key_hex.as_deref())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let cfg =
+                UpdateConfig::for_production(Component::Client, current_version, public_key, None);
+            let res = runtime
+                .block_on(check_update(&cfg))
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let payload = match res {
+                UpdateCheckResult::UpToDate { current, latest } => serde_json::json!({
+                    "status": "up_to_date",
+                    "component": "client",
+                    "current": current.to_string(),
+                    "latest": latest.to_string(),
+                }),
+                UpdateCheckResult::UpdateAvailable {
+                    current,
+                    latest,
+                    manifest,
+                    ..
+                } => serde_json::json!({
+                    "status": "update_available",
+                    "component": "client",
+                    "current": current.to_string(),
+                    "latest": latest.to_string(),
+                    "notes": manifest.notes,
+                }),
+                UpdateCheckResult::Incompatible {
+                    current,
+                    latest,
+                    reason,
+                } => serde_json::json!({
+                    "status": "incompatible",
+                    "component": "client",
+                    "current": current.to_string(),
+                    "latest": latest.to_string(),
+                    "reason": reason,
+                }),
+            };
+            println!("{payload}");
+            Ok(())
+        }
+        UpdateCommand::Apply { public_key_hex } => {
+            let public_key = resolve_pinned_public_key(public_key_hex.as_deref())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let cfg =
+                UpdateConfig::for_production(Component::Client, current_version, public_key, None);
+            let exe = std::env::current_exe()?;
+            let res = runtime
+                .block_on(check_and_apply(&cfg, &exe))
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            match res {
+                ApplyOutcome::UpToDate { current, latest } => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "up_to_date",
+                            "component": "client",
+                            "current": current.to_string(),
+                            "latest": latest.to_string(),
+                        })
+                    );
+                    Ok(())
+                }
+                ApplyOutcome::Incompatible {
+                    current,
+                    latest,
+                    reason,
+                } => Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("update {current} -> {latest} incompatible: {reason}"),
+                )),
+                ApplyOutcome::Updated {
+                    from,
+                    to,
+                    backup_path,
+                } => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "updated",
+                            "component": "client",
+                            "from": from.to_string(),
+                            "to": to.to_string(),
+                            "backup_path": backup_path.display().to_string(),
+                        })
+                    );
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
         #[cfg(any(target_os = "linux", windows))]
@@ -243,10 +378,14 @@ fn main() -> ExitCode {
                     control_url: args.control_url,
                     authority_peer_id,
                     display_name: args.display_name,
+                    auto_update: args.auto_update,
+                    update_check_interval_secs: args.update_check_interval_secs,
                 })
             }),
         #[cfg(any(target_os = "linux", windows))]
         Command::File { command } => file_cli::run(*command),
+        #[cfg(any(target_os = "linux", windows))]
+        Command::Update { command } => run_update(command),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

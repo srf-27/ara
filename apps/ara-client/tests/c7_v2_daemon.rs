@@ -868,3 +868,36 @@ async fn issue_file_grant_enforces_boundaries_and_accept_precheck_preserves_gran
     drop(svc);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn c7_v2_get_version_info_reports_component_ranges_and_update() {
+    let dir = temp_state_dir("verinfo");
+    let (svc_arc, principal) = open_daemon_service(&dir).unwrap();
+    let mut svc = svc_arc.try_lock().unwrap();
+    let mut conn = ConnectionState::new(1);
+    let session = SessionId([0xaa; 16]);
+    let now = std::time::Instant::now();
+
+    svc.set_available_update(Some("0.2.0".to_owned()));
+    let BodyV2::VersionInfo(info) = svc.dispatch_v2(
+        &mut conn,
+        principal,
+        session,
+        1,
+        CommandV2::GetVersionInfo(()),
+        now,
+    ) else {
+        panic!("expected BodyV2::VersionInfo");
+    };
+    assert_eq!(info.component, "client");
+    assert_eq!(info.component_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(info.ipc_min, 1);
+    assert_eq!(info.ipc_max, 2);
+    assert_eq!(info.control_api_min, 1);
+    assert_eq!(info.control_api_max, 1);
+    assert_eq!(info.update_available.as_deref(), Some("0.2.0"));
+
+    drop(svc);
+    drop(svc_arc);
+    let _ = fs::remove_dir_all(dir);
+}

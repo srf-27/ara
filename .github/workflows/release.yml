@@ -1,0 +1,222 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'control/v*'
+      - 'client/v*'
+      - 'desktop/v*'
+  workflow_dispatch:
+    inputs:
+      component:
+        description: 'Component to release (control, client, desktop)'
+        required: true
+        type: choice
+        options:
+          - control
+          - client
+          - desktop
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  detect:
+    name: Detect Component Releases
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.detect.outputs.should_release }}
+      matrix: ${{ steps.detect.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - id: detect
+        name: Evaluate release triggers
+        env:
+          EVENT_REF: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          MANUAL_COMPONENT: ${{ inputs.component }}
+        run: |
+          python3 deploy/release/detect_release.py \
+            --event-ref "$EVENT_REF" \
+            --before "$BEFORE_SHA" \
+            --head "${{ github.sha }}" \
+            --component "$MANUAL_COMPONENT" \
+            --github-output "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.rel.component }} v${{ matrix.rel.version }} (${{ matrix.target }})
+    needs: detect
+    if: needs.detect.outputs.should_release == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        rel: ${{ fromJson(needs.detect.outputs.matrix) }}
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ''
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: '.exe'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify release signing secret is configured
+        shell: bash
+        env:
+          ARA_RELEASE_SIGNING_KEY_HEX: ${{ secrets.ARA_RELEASE_SIGNING_KEY_HEX }}
+        run: |
+          if [ -z "$ARA_RELEASE_SIGNING_KEY_HEX" ]; then
+            echo "::error::ARA_RELEASE_SIGNING_KEY_HEX secret is required for signed releases"
+            exit 1
+          fi
+
+      - name: Setup Rust 1.95.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Derive and mask update public key
+        id: pubkey
+        shell: bash
+        env:
+          ARA_RELEASE_SIGNING_KEY_HEX: ${{ secrets.ARA_RELEASE_SIGNING_KEY_HEX }}
+        run: |
+          cargo +1.95.0 build --release --locked -p ara-update --bin ara-release-tool
+          TOOL="target/release/ara-release-tool"
+          if [ -f "${TOOL}.exe" ]; then TOOL="${TOOL}.exe"; fi
+          PUBKEY="$("$TOOL" pubkey --signing-key-env ARA_RELEASE_SIGNING_KEY_HEX)"
+          echo "key=$PUBKEY" >> "$GITHUB_OUTPUT"
+
+      - name: Build ara-${{ matrix.rel.component }} (${{ matrix.target }})
+        shell: bash
+        env:
+          ARA_UPDATE_PUBLIC_KEY_HEX: ${{ steps.pubkey.outputs.key }}
+        run: |
+          cargo +1.95.0 build --release --locked --target "${{ matrix.target }}" -p "ara-${{ matrix.rel.component }}"
+          SRC="target/${{ matrix.target }}/release/ara-${{ matrix.rel.component }}${{ matrix.ext }}"
+          OUT_NAME="ara-${{ matrix.rel.component }}-${{ matrix.target }}${{ matrix.ext }}"
+          mkdir -p dist
+          cp "$SRC" "dist/$OUT_NAME"
+          chmod +x "dist/$OUT_NAME" || true
+          VER_OUT="$("dist/$OUT_NAME" --version)"
+          echo "BUILT_VERSION=$VER_OUT"
+          echo "$VER_OUT" | grep -F "${{ matrix.rel.version }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.rel.component }}-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Sign & Publish ${{ matrix.rel.component }} v${{ matrix.rel.version }}
+    needs: [detect, build]
+    if: needs.detect.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: true
+      matrix:
+        rel: ${{ fromJson(needs.detect.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust 1.95.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-${{ matrix.rel.component }}-*
+          path: dist
+          merge-multiple: true
+
+      - name: Sign and verify release manifest
+        env:
+          ARA_RELEASE_SIGNING_KEY_HEX: ${{ secrets.ARA_RELEASE_SIGNING_KEY_HEX }}
+        run: |
+          COMP="${{ matrix.rel.component }}"
+          VER="${{ matrix.rel.version }}"
+          TAG="${{ matrix.rel.tag }}"
+          cargo +1.95.0 build --release --locked -p ara-update --bin ara-release-tool
+          TOOL="target/release/ara-release-tool"
+          PUBKEY="$("$TOOL" pubkey --signing-key-env ARA_RELEASE_SIGNING_KEY_HEX)"
+          "$TOOL" sign \
+            --component "$COMP" \
+            --version "$VER" \
+            --tag "$TAG" \
+            --asset "x86_64-unknown-linux-gnu=ara-${COMP}-x86_64-unknown-linux-gnu=dist/ara-${COMP}-x86_64-unknown-linux-gnu" \
+            --asset "x86_64-pc-windows-msvc=ara-${COMP}-x86_64-pc-windows-msvc.exe=dist/ara-${COMP}-x86_64-pc-windows-msvc.exe" \
+            --notes "Automated release for ${COMP} v${VER}" \
+            --signing-key-env ARA_RELEASE_SIGNING_KEY_HEX \
+            --out dist/manifest.json
+          "$TOOL" verify --manifest dist/manifest.json --component "$COMP" --public-key-hex "$PUBKEY"
+          (cd dist && sha256sum "ara-${COMP}-x86_64-unknown-linux-gnu" "ara-${COMP}-x86_64-pc-windows-msvc.exe" > SHA256SUMS.txt)
+
+      - name: Create version tag and publish immutable + channel releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          COMP="${{ matrix.rel.component }}"
+          VER="${{ matrix.rel.version }}"
+          TAG="${{ matrix.rel.tag }}"
+          CREATE_TAG="${{ matrix.rel.create_tag }}"
+          CHANNEL="latest-${COMP}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ "$CREATE_TAG" = "true" ]; then
+            git tag -a "$TAG" -m "Release ${COMP} v${VER}" "${{ github.sha }}"
+            git push origin "$TAG"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber \
+              "dist/ara-${COMP}-x86_64-unknown-linux-gnu" \
+              "dist/ara-${COMP}-x86_64-pc-windows-msvc.exe" \
+              "dist/SHA256SUMS.txt" \
+              "dist/manifest.json"
+          else
+            gh release create "$TAG" \
+              --title "${COMP} v${VER}" \
+              --notes "Independent release for \`ara-${COMP}\` v${VER}." \
+              "dist/ara-${COMP}-x86_64-unknown-linux-gnu" \
+              "dist/ara-${COMP}-x86_64-pc-windows-msvc.exe" \
+              "dist/SHA256SUMS.txt" \
+              "dist/manifest.json"
+          fi
+
+          # Update rolling channel pointer release so clients fetch latest manifest without API quota.
+          git tag -f "$CHANNEL" "${{ github.sha }}"
+          git push -f origin "refs/tags/$CHANNEL"
+          if gh release view "$CHANNEL" >/dev/null 2>&1; then
+            gh release upload "$CHANNEL" --clobber "dist/manifest.json"
+          else
+            gh release create "$CHANNEL" \
+              --title "Latest ${COMP} channel" \
+              --notes "Rolling channel manifest pointing to the newest signed \`ara-${COMP}\` release." \
+              "dist/manifest.json"
+          fi

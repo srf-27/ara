@@ -622,6 +622,94 @@ async fn control_bridge_verifies_signatures_rejects_attacks_and_syncs_daemon() {
 }
 
 #[tokio::test]
+async fn control_bridge_cross_version_connect_and_conflict_rejection() {
+    async fn spawn_version_mock(
+        version_json: &'static str,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let authority = DeviceKey::from_seed(&[0x77; 32]);
+        let auth_hex = hex::encode(authority.peer_id().0);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let auth_hex = auth_hex.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = s.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, body) = if first.starts_with("POST /v1/devices ") {
+                        let json_start = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(req.len());
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(&req[json_start..]).unwrap_or_default();
+                        let pid = parsed["peer_id"].as_str().unwrap_or("");
+                        (
+                            "201 Created",
+                            serde_json::json!({
+                                "peer_id": pid,
+                                "auth_token": hex::encode([0x11u8; 16]),
+                                "authority_peer_id": auth_hex,
+                            })
+                            .to_string(),
+                        )
+                    } else if first.starts_with("GET /v1/version ") {
+                        ("200 OK", version_json.to_owned())
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    // Compatible cross-version server (control 0.9.0, API 1..=2 vs client 1..=1).
+    let (ok_addr, ok_task) =
+        spawn_version_mock(r#"{"component":"control","version":"0.9.0","api_min":1,"api_max":2}"#)
+            .await;
+    let ok_dir = temp_state_dir("ver-ok");
+    let ok_ep = ControlEndpoint::parse(&format!("http://{ok_addr}")).unwrap();
+    let bridge = ControlBridge::connect(&ok_dir, ok_ep, "node", None)
+        .await
+        .expect("cross-version connect should succeed");
+    assert_eq!(bridge.control_version(), Some("0.9.0"));
+    assert_eq!(
+        bridge.control_api_range(),
+        Some(ara_proto::version::ProtocolRange::new(1, 2))
+    );
+    ok_task.abort();
+    let _ = fs::remove_dir_all(ok_dir);
+
+    // Incompatible server (API 2..=3 vs client 1..=1).
+    let (bad_addr, bad_task) =
+        spawn_version_mock(r#"{"component":"control","version":"2.0.0","api_min":2,"api_max":3}"#)
+            .await;
+    let bad_dir = temp_state_dir("ver-bad");
+    let bad_ep = ControlEndpoint::parse(&format!("http://{bad_addr}")).unwrap();
+    assert_eq!(
+        ControlBridge::connect(&bad_dir, bad_ep, "node", None)
+            .await
+            .err(),
+        Some(ErrorCode::UnsupportedVersion)
+    );
+    bad_task.abort();
+    let _ = fs::remove_dir_all(bad_dir);
+}
+
+#[tokio::test]
 async fn http_client_rejects_oversize_headers_and_smuggling() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

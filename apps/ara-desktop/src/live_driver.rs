@@ -8,7 +8,6 @@
 //! - Clean `UnsubscribeTelemetry` and exit on drop/hide without stopping the daemon or transfers.
 
 #![cfg(any(target_os = "linux", windows))]
-#![allow(dead_code)]
 
 use std::{
     collections::BTreeMap,
@@ -33,6 +32,7 @@ use ara_proto::{
             SetPolicyCas, peek_version,
         },
     },
+    version::{DESKTOP_IPC_RANGE, ProtocolRange},
 };
 use bytes::{Bytes, BytesMut};
 use tokio::{
@@ -90,25 +90,22 @@ pub enum LiveCommand {
     },
     RepairNetwork,
     ExportDiagnostics,
-    Refresh,
     SetHidden(bool),
     Shutdown,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct LiveDriverSnapshot {
-    pub generation: u64,
     pub connected: bool,
-    pub hidden: bool,
-    pub needs_resync: bool,
-    pub policy_version: u64,
     pub policy_revision: Option<u64>,
     pub preferred: Option<Policy>,
     pub effective: Option<Policy>,
     pub created_room_code: Option<String>,
     pub diagnostics_status: Option<String>,
-    pub in_flight_op: Option<u64>,
     pub disconnected_reason: Option<String>,
+    pub daemon_version: Option<String>,
+    pub daemon_ipc_range: Option<ProtocolRange>,
+    pub daemon_update_available: Option<String>,
 }
 
 enum IncomingResponse {
@@ -120,7 +117,8 @@ enum IncomingResponse {
 enum PendingKind {
     Snapshot,
     PolicyState,
-    Subscribe(u64, u32),
+    VersionInfo,
+    Subscribe(u64),
     Unsubscribe,
     Ack(u64),
     Range(u64),
@@ -139,18 +137,6 @@ enum WriteKind {
     TransferControl,
     RepairNetwork,
     ExportDiagnostics,
-}
-
-impl PendingKind {
-    fn is_user_write(self) -> bool {
-        matches!(
-            self,
-            Self::Write(_)
-                | Self::IssueGrantForSend { .. }
-                | Self::IssueGrantForAccept { .. }
-                | Self::SetPeerFileGrant
-        )
-    }
 }
 
 struct IdRange {
@@ -278,10 +264,7 @@ impl LiveC7Driver {
         }
         let replies = CommandReplyQueue::new(COMMAND_REPLY_QUEUE_CAP);
         let reply_tx = replies.sender();
-        let meta = Arc::new(Mutex::new(LiveDriverSnapshot {
-            generation: generation.max(1),
-            ..LiveDriverSnapshot::default()
-        }));
+        let meta = Arc::new(Mutex::new(LiveDriverSnapshot::default()));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let slot_bg = slot.clone();
@@ -364,6 +347,7 @@ impl LiveC7Driver {
         let _ = self.cmd_tx.try_send(LiveCommand::Shutdown);
     }
 
+    #[cfg(feature = "test-harness")]
     pub fn shutdown_and_join(mut self) {
         self.request_shutdown();
         if let Some(handle) = self.worker.take() {
@@ -383,32 +367,15 @@ impl Drop for LiveC7Driver {
 fn record_disconnect(meta: &Mutex<LiveDriverSnapshot>, slot: &LatestSnapshotSlot, reason: String) {
     if let Ok(mut m) = meta.lock() {
         m.connected = false;
-        m.in_flight_op = None;
         m.created_room_code = None;
         m.disconnected_reason = Some(reason);
     }
     slot.wake_saved();
 }
 
-fn sync_in_flight(meta: &Mutex<LiveDriverSnapshot>, pending: &BTreeMap<u64, PendingKind>) {
-    let active = pending
-        .iter()
-        .find_map(|(&id, kind)| kind.is_user_write().then_some(id));
-    if let Ok(mut m) = meta.lock() {
-        m.in_flight_op = active;
-    }
-}
-
-fn enqueue_reply(
-    tx: &mpsc::Sender<CommandReply>,
-    generation: u64,
-    req_id: u64,
-    err: Option<String>,
-) {
+fn enqueue_reply(tx: &mpsc::Sender<CommandReply>, req_id: u64, err: Option<String>) {
     let _ = tx.try_send(CommandReply {
-        generation,
         request_id: req_id,
-        ok: err.is_none(),
         error: err,
     });
 }
@@ -502,18 +469,17 @@ async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
                     let view = from_proto_snapshot(&proto).map_err(str::to_owned)?;
                     if let Ok(mut m) = meta.lock() {
                         m.connected = true;
-                        m.needs_resync = false;
                     }
                     slot.publish(generation, view);
                 }
                 (PendingKind::Snapshot, Body::Error(code)) => {
-                    enqueue_reply(reply_tx, generation, id, Some(error_label(code)));
+                    enqueue_reply(reply_tx, id, Some(error_label(code)));
                     slot.wake_saved();
                 }
-                (PendingKind::Subscribe(sub_id, hz), Body::Success(())) => {
-                    tracker.start_subscription(sub_id, hz);
+                (PendingKind::Subscribe(sub_id), Body::Success(())) => {
+                    tracker.start_subscription(sub_id);
                 }
-                (PendingKind::Subscribe(_, _), Body::Error(code)) => {
+                (PendingKind::Subscribe(_), Body::Error(code)) => {
                     return Err(format!("SubscribeTelemetry failed: {}", error_label(code)));
                 }
                 (PendingKind::Unsubscribe, _) => {
@@ -529,7 +495,7 @@ async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
                     if let Ok(mut m) = meta.lock() {
                         m.created_room_code = Some(code);
                     }
-                    enqueue_reply(reply_tx, generation, id, None);
+                    enqueue_reply(reply_tx, id, None);
                     if let Some(snap_id) = ids.take() {
                         let req = encode_c7_request(snap_id, Command::GetSnapshot(()))
                             .map_err(|e| format!("encode GetSnapshot failed: {e}"))?;
@@ -542,7 +508,7 @@ async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
                     if let Ok(mut m) = meta.lock() {
                         m.created_room_code = None;
                     }
-                    enqueue_reply(reply_tx, generation, id, None);
+                    enqueue_reply(reply_tx, id, None);
                     if let Some(snap_id) = ids.take() {
                         let req = encode_c7_request(snap_id, Command::GetSnapshot(()))
                             .map_err(|e| format!("encode GetSnapshot failed: {e}"))?;
@@ -556,12 +522,12 @@ async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
                         m.diagnostics_status =
                             Some("已签发脱敏诊断授权（一次性令牌不落界面）".to_owned());
                     }
-                    enqueue_reply(reply_tx, generation, id, None);
+                    enqueue_reply(reply_tx, id, None);
                     slot.wake_saved();
                 }
                 (PendingKind::Write(WriteKind::TransferControl), Body::TransferId(_))
                 | (PendingKind::Write(_), Body::Success(())) => {
-                    enqueue_reply(reply_tx, generation, id, None);
+                    enqueue_reply(reply_tx, id, None);
                     if let Some(snap_id) = ids.take() {
                         let req = encode_c7_request(snap_id, Command::GetSnapshot(()))
                             .map_err(|e| format!("encode GetSnapshot failed: {e}"))?;
@@ -571,7 +537,7 @@ async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
                     slot.wake_saved();
                 }
                 (PendingKind::Write(_), Body::Error(code)) => {
-                    enqueue_reply(reply_tx, generation, id, Some(error_label(code)));
+                    enqueue_reply(reply_tx, id, Some(error_label(code)));
                     slot.wake_saved();
                 }
                 _ => return Err(format!("mismatched C7 v1 response for id={id}")),
@@ -596,7 +562,6 @@ async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
                         .transpose()
                         .map_err(str::to_owned)?;
                     if let Ok(mut m) = meta.lock() {
-                        m.policy_version = m.policy_version.saturating_add(1);
                         m.policy_revision = Some(st.revision);
                         m.preferred = pref;
                         m.effective = eff;
@@ -617,16 +582,15 @@ async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
                         .transpose()
                         .map_err(str::to_owned)?;
                     if let Ok(mut m) = meta.lock() {
-                        m.policy_version = m.policy_version.saturating_add(1);
                         m.policy_revision = Some(st.revision);
                         m.preferred = pref;
                         m.effective = eff;
                     }
-                    enqueue_reply(reply_tx, generation, id, None);
+                    enqueue_reply(reply_tx, id, None);
                     slot.wake_saved();
                 }
                 (PendingKind::Write(WriteKind::PolicyCas), BodyV2::Error(code)) => {
-                    enqueue_reply(reply_tx, generation, id, Some(error_label(code)));
+                    enqueue_reply(reply_tx, id, Some(error_label(code)));
                     if code == ErrorCode::Rollback as i32
                         && let Some(pol_id) = ids.take()
                     {
@@ -640,25 +604,50 @@ async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
                 (PendingKind::Range(used), BodyV2::RequestRange(r)) => {
                     ids.install(used, r.start, r.end_inclusive);
                 }
+                (PendingKind::VersionInfo, BodyV2::VersionInfo(info)) => {
+                    let remote_range = ProtocolRange::new(info.ipc_min, info.ipc_max);
+                    if DESKTOP_IPC_RANGE
+                        .negotiate_named("ipc", remote_range)
+                        .is_err()
+                    {
+                        return Err(format!(
+                            "协议不兼容：桌面端 IPC {} 与守护进程 v{} IPC {} 冲突，请更新客户端或桌面端",
+                            DESKTOP_IPC_RANGE.format_header(),
+                            info.component_version,
+                            remote_range.format_header(),
+                        ));
+                    }
+                    if let Ok(mut m) = meta.lock() {
+                        m.daemon_version = Some(info.component_version);
+                        m.daemon_ipc_range = Some(remote_range);
+                        m.daemon_update_available = info.update_available;
+                    }
+                    slot.wake_saved();
+                }
+                (PendingKind::VersionInfo, BodyV2::Error(code))
+                    if code == ErrorCode::InvalidFrame as i32
+                        || code == ErrorCode::UnsupportedVersion as i32 =>
+                {
+                    // Legacy C7 v2 daemon without GetVersionInfo stays compatible.
+                    if let Ok(mut m) = meta.lock() {
+                        m.daemon_ipc_range = Some(DESKTOP_IPC_RANGE);
+                    }
+                    slot.wake_saved();
+                }
                 (PendingKind::SetPeerFileGrant, BodyV2::Success(())) => {
-                    enqueue_reply(reply_tx, generation, id, None);
+                    enqueue_reply(reply_tx, id, None);
                     slot.wake_saved();
                 }
                 (PendingKind::PolicyState, BodyV2::Error(code))
                 | (PendingKind::IssueGrantForSend { .. }, BodyV2::Error(code))
                 | (PendingKind::IssueGrantForAccept { .. }, BodyV2::Error(code))
                 | (PendingKind::SetPeerFileGrant, BodyV2::Error(code)) => {
-                    enqueue_reply(reply_tx, generation, id, Some(error_label(code)));
+                    enqueue_reply(reply_tx, id, Some(error_label(code)));
                     slot.wake_saved();
                 }
                 (PendingKind::IssueGrantForSend { peer_id }, BodyV2::FileGrant(token)) => {
                     let Some(send_id) = ids.take() else {
-                        enqueue_reply(
-                            reply_tx,
-                            generation,
-                            id,
-                            Some("请求编号耗尽，请重试".to_owned()),
-                        );
+                        enqueue_reply(reply_tx, id, Some("请求编号耗尽，请重试".to_owned()));
                         slot.wake_saved();
                         return Ok(());
                     };
@@ -675,12 +664,7 @@ async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 (PendingKind::IssueGrantForAccept { transfer_id }, BodyV2::FileGrant(token)) => {
                     let Some(acc_id) = ids.take() else {
-                        enqueue_reply(
-                            reply_tx,
-                            generation,
-                            id,
-                            Some("请求编号耗尽，请重试".to_owned()),
-                        );
+                        enqueue_reply(reply_tx, id, Some("请求编号耗尽，请重试".to_owned()));
                         slot.wake_saved();
                         return Ok(());
                     };
@@ -699,7 +683,6 @@ async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     }
-    sync_in_flight(meta, pending);
     Ok(())
 }
 
@@ -762,7 +745,13 @@ async fn run_live_session(
     send_frame(&mut stream, &pol_req).await?;
     pending.insert(pol_id, PendingKind::PolicyState);
     send_frame(&mut stream, &sub_req).await?;
-    pending.insert(sub_id, PendingKind::Subscribe(sub_id, 1));
+    pending.insert(sub_id, PendingKind::Subscribe(sub_id));
+    if let Some(ver_id) = ids.take() {
+        let ver_req = encode_c7_v2_request(ver_id, CommandV2::GetVersionInfo(()))
+            .map_err(|e| format!("encode GetVersionInfo failed: {e}"))?;
+        send_frame(&mut stream, &ver_req).await?;
+        pending.insert(ver_id, PendingKind::VersionInfo);
+    }
 
     // 3. Full-duplex command and telemetry loop.
     loop {
@@ -808,18 +797,12 @@ async fn run_live_session(
                     return Ok(());
                 }
                 if pending.len() >= MAX_PENDING_OPS {
-                    enqueue_reply(&reply_tx, generation, 0, Some("在途请求已达上限 16".to_owned()));
+                    enqueue_reply(&reply_tx, 0, Some("在途请求已达上限 16".to_owned()));
                     slot.wake_saved();
                     continue;
                 }
                 match cmd {
                     LiveCommand::SetHidden(hidden) => {
-                        if let Ok(mut m) = meta.lock() {
-                            if m.hidden && !hidden {
-                                m.needs_resync = true;
-                            }
-                            m.hidden = hidden;
-                        }
                         if hidden {
                             if tracker.active_sub_id.is_some()
                                 && let Some(uid) = ids.take()
@@ -841,24 +824,12 @@ async fn run_live_session(
                             send_frame(&mut stream, &fp).await?;
                             pending.insert(pid, PendingKind::PolicyState);
                             send_frame(&mut stream, &fsub).await?;
-                            pending.insert(sub, PendingKind::Subscribe(sub, 1));
-                        }
-                    }
-                    LiveCommand::Refresh => {
-                        if let (Some(sid), Some(pid)) = (ids.take(), ids.take()) {
-                            let fs = encode_c7_request(sid, Command::GetSnapshot(()))
-                                .map_err(|e| format!("encode GetSnapshot failed: {e}"))?;
-                            let fp = encode_c7_v2_request(pid, CommandV2::GetPolicyState(()))
-                                .map_err(|e| format!("encode GetPolicyState failed: {e}"))?;
-                            send_frame(&mut stream, &fs).await?;
-                            pending.insert(sid, PendingKind::Snapshot);
-                            send_frame(&mut stream, &fp).await?;
-                            pending.insert(pid, PendingKind::PolicyState);
+                            pending.insert(sub, PendingKind::Subscribe(sub));
                         }
                     }
                     LiveCommand::SetPolicyCas { expected_revision, policy } => {
                         let Some(id) = ids.take() else {
-                            enqueue_reply(&reply_tx, generation, 0, Some("请求编号耗尽，请重试".to_owned()));
+                            enqueue_reply(&reply_tx, 0, Some("请求编号耗尽，请重试".to_owned()));
                             slot.wake_saved();
                             continue;
                         };
@@ -878,7 +849,7 @@ async fn run_live_session(
                         source_path,
                     } => {
                         let Some(id) = ids.take() else {
-                            enqueue_reply(&reply_tx, generation, 0, Some("请求编号耗尽，请重试".to_owned()));
+                            enqueue_reply(&reply_tx, 0, Some("请求编号耗尽，请重试".to_owned()));
                             slot.wake_saved();
                             continue;
                         };
@@ -898,7 +869,7 @@ async fn run_live_session(
                         dest_path,
                     } => {
                         let Some(id) = ids.take() else {
-                            enqueue_reply(&reply_tx, generation, 0, Some("请求编号耗尽，请重试".to_owned()));
+                            enqueue_reply(&reply_tx, 0, Some("请求编号耗尽，请重试".to_owned()));
                             slot.wake_saved();
                             continue;
                         };
@@ -918,7 +889,7 @@ async fn run_live_session(
                         allow_files,
                     } => {
                         let Some(id) = ids.take() else {
-                            enqueue_reply(&reply_tx, generation, 0, Some("请求编号耗尽，请重试".to_owned()));
+                            enqueue_reply(&reply_tx, 0, Some("请求编号耗尽，请重试".to_owned()));
                             slot.wake_saved();
                             continue;
                         };
@@ -936,7 +907,7 @@ async fn run_live_session(
                     }
                     other => {
                         let Some(id) = ids.take() else {
-                            enqueue_reply(&reply_tx, generation, 0, Some("请求编号耗尽，请重试".to_owned()));
+                            enqueue_reply(&reply_tx, 0, Some("请求编号耗尽，请重试".to_owned()));
                             slot.wake_saved();
                             continue;
                         };
@@ -952,7 +923,6 @@ async fn run_live_session(
                             LiveCommand::ExportDiagnostics => (Command::ExportDiagnostics(()), WriteKind::ExportDiagnostics),
                             LiveCommand::Shutdown
                             | LiveCommand::SetHidden(_)
-                            | LiveCommand::Refresh
                             | LiveCommand::SetPolicyCas { .. }
                             | LiveCommand::SendFile { .. }
                             | LiveCommand::AcceptFile { .. }
@@ -964,7 +934,6 @@ async fn run_live_session(
                         pending.insert(id, PendingKind::Write(wk));
                     }
                 }
-                sync_in_flight(&meta, &pending);
             }
             incoming = read_c7_response_buffered(&mut stream, &mut rx_buf) => {
                 let Some(resp) = incoming.map_err(|e| format!("C7 read failed: {e}"))? else {

@@ -1963,3 +1963,84 @@ async fn failed_snapshot_does_not_commit_grant_or_revocation() {
         .await;
     assert_eq!(status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn version_endpoint_and_cross_version_compatibility() {
+    let harness = TestHarness::new();
+    let app = harness.app;
+
+    let ver_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/version")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ver_resp.status(), StatusCode::OK);
+    assert_eq!(
+        ver_resp.headers().get("x-ara-component").unwrap(),
+        "control"
+    );
+    assert_eq!(
+        ver_resp.headers().get("x-ara-version").unwrap(),
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(ver_resp.headers().get("x-ara-api-range").unwrap(), "1-1");
+    let body = axum::body::to_bytes(ver_resp.into_body(), 4096)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["component"], "control");
+    assert_eq!(json["api_min"], 1);
+    assert_eq!(json["api_max"], 1);
+
+    // Cross-version client supporting API 1-2 connects cleanly.
+    let key = DeviceKey::from_seed(&[0x55; 32]);
+    let peer_hex = hex::encode(key.peer_id().0);
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/devices")
+                .header("content-type", "application/json")
+                .header("x-ara-client-version", "0.9.0")
+                .header("x-ara-api-range", "1-2")
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "peer_id": peer_hex,
+                        "display_name": "cross-ver"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::CREATED);
+
+    // Conflicting API range (2-3 vs control 1-1) returns 426 Upgrade Required.
+    let conflict_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/devices")
+                .header("content-type", "application/json")
+                .header("x-ara-api-range", "2-3")
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "peer_id": peer_hex,
+                        "display_name": "conflict"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), StatusCode::UPGRADE_REQUIRED);
+}

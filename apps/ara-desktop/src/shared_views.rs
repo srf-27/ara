@@ -52,7 +52,11 @@ pub fn room_code_pill_ui(ui: &mut Ui, backend: &mut AppBackend) {
             let fav_btn = if is_fav { "★" } else { "☆" };
             if ui
                 .small_button(fav_btn)
-                .on_hover_text(if is_fav { "取消收藏房间" } else { "收藏该房间" })
+                .on_hover_text(if is_fav {
+                    "取消收藏房间"
+                } else {
+                    "收藏该房间"
+                })
                 .clicked()
             {
                 if is_fav {
@@ -220,9 +224,7 @@ pub fn peer_table_ui(ui: &mut Ui, backend: &mut AppBackend, id_salt: &str) -> bo
                     });
                     row.col(|ui| {
                         if ui
-                            .add(
-                                egui::Button::new(RichText::new(&vip).monospace()).frame(false),
-                            )
+                            .add(egui::Button::new(RichText::new(&vip).monospace()).frame(false))
                             .on_hover_text("点击复制虚拟地址")
                             .clicked()
                         {
@@ -325,10 +327,12 @@ pub fn peer_table_ui(ui: &mut Ui, backend: &mut AppBackend, id_salt: &str) -> bo
     if let Some(id) = pending_toggle_acl {
         backend.toggle_peer_acl(id, now);
     }
-    if let Some(id) = pending_send_file {
-        if let Some(path) = rfd::FileDialog::new().set_title("选择要发送的文件").pick_file() {
-            backend.send_file_path(id, path, now);
-        }
+    if let Some(id) = pending_send_file
+        && let Some(path) = rfd::FileDialog::new()
+            .set_title("选择要发送的文件")
+            .pick_file()
+    {
+        backend.send_file_path(id, path, now);
     }
     if let Some(ip) = pending_copy_ip {
         ui.ctx().copy_text(ip);
@@ -433,7 +437,9 @@ pub fn peer_inspector_ui(ui: &mut Ui, backend: &mut AppBackend) {
     ui.add_space(8.0);
     ui.add_enabled_ui(!frozen && peer.path != PathKind::Offline, |ui| {
         if ui.button("发送文件…").clicked()
-            && let Some(path) = rfd::FileDialog::new().set_title("选择要发送的文件").pick_file()
+            && let Some(path) = rfd::FileDialog::new()
+                .set_title("选择要发送的文件")
+                .pick_file()
         {
             backend.send_file_path(peer_id, path, now);
         }
@@ -781,7 +787,11 @@ pub fn settings_form_ui(ui: &mut Ui, backend: &mut AppBackend) {
     }
 }
 
-pub fn shared_modals_ui(ctx: &egui::Context, backend: &mut AppBackend, create_room_open: &mut bool) {
+pub fn shared_modals_ui(
+    ctx: &egui::Context,
+    backend: &mut AppBackend,
+    create_room_open: &mut bool,
+) {
     let now = ctx.input(|i| i.time);
 
     if *create_room_open {
@@ -850,9 +860,7 @@ pub fn shared_modals_ui(ctx: &egui::Context, backend: &mut AppBackend, create_ro
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .button(
-                            RichText::new("确认取消").color(ui.visuals().error_fg_color),
-                        )
+                        .button(RichText::new("确认取消").color(ui.visuals().error_fg_color))
                         .clicked()
                     {
                         backend.apply_transfer_action(tid, TransferAction::Cancel, now);

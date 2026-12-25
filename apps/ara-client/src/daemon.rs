@@ -78,6 +78,8 @@ pub struct DaemonConfig {
     pub control_url: Option<String>,
     pub authority_peer_id: Option<PeerId>,
     pub display_name: String,
+    pub auto_update: bool,
+    pub update_check_interval_secs: u64,
 }
 
 pub struct DaemonTransfer {
@@ -1705,6 +1707,73 @@ async fn init_control_bridge(config: &DaemonConfig) -> io::Result<Option<Arc<Con
     Ok(Some(Arc::new(bridge)))
 }
 
+async fn run_daemon_update_loop(
+    service: SharedDaemonService,
+    control: Option<Arc<ControlBridge>>,
+    auto_update: bool,
+    interval_secs: u64,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+) {
+    use ara_proto::version::{Component, ProtocolSet, SemVer};
+    use ara_update::{
+        ApplyOutcome, UpdateCheckResult, UpdateConfig, check_and_apply, check_update,
+        resolve_pinned_public_key,
+    };
+    let Ok(public_key) = resolve_pinned_public_key(None) else {
+        return;
+    };
+    let Ok(current_version) = SemVer::parse(env!("CARGO_PKG_VERSION")) else {
+        return;
+    };
+    let peer_protocols = control.and_then(|c| {
+        c.control_api_range().map(|r| ProtocolSet {
+            control_api: Some(r),
+            ipc: None,
+            peer: None,
+        })
+    });
+    let cfg = UpdateConfig::for_production(
+        Component::Client,
+        current_version,
+        public_key,
+        peer_protocols,
+    );
+    let interval = Duration::from_secs(interval_secs);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    loop {
+        match check_update(&cfg).await {
+            Ok(UpdateCheckResult::UpdateAvailable { latest, .. }) => {
+                let latest_str = latest.to_string();
+                tracing::info!(version = %latest_str, "newer ara-client release available");
+                service.lock().await.set_available_update(Some(latest_str));
+                if auto_update && let Ok(exe) = std::env::current_exe() {
+                    match check_and_apply(&cfg, &exe).await {
+                        Ok(ApplyOutcome::Updated { from, to, .. }) => {
+                            tracing::info!(from = %from, to = %to, "ara-client self-updated; shutting down for restart");
+                            shutdown_notify.notify_waiters();
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(error = %err, "ara-client auto-update failed");
+                        }
+                    }
+                }
+            }
+            Ok(UpdateCheckResult::Incompatible { latest, reason, .. }) => {
+                tracing::warn!(version = %latest, %reason, "incompatible ara-client update skipped");
+            }
+            Ok(UpdateCheckResult::UpToDate { .. }) => {
+                service.lock().await.set_available_update(None);
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "ara-client update check failed");
+            }
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn run(config: DaemonConfig) -> io::Result<()> {
     use crate::ipc::FullUnixServer;
@@ -1759,6 +1828,19 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
             _ => (None, None, None),
         };
         let server = FullUnixServer::bind(socket_path, allowed_client)?;
+        if let Ok(exe) = std::env::current_exe() {
+            ara_update::cleanup_stale_backup(&exe);
+        }
+        let update_shutdown = Arc::new(tokio::sync::Notify::new());
+        let update_task = (config.update_check_interval_secs > 0).then(|| {
+            tokio::spawn(run_daemon_update_loop(
+                service.clone(),
+                control.clone(),
+                config.auto_update,
+                config.update_check_interval_secs,
+                update_shutdown.clone(),
+            ))
+        });
         if config.signal_ready {
             let mut stdout = io::stdout().lock();
             stdout.write_all(&[0x01])?;
@@ -1804,6 +1886,7 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
                 biased;
                 _ = terminate.recv() => break Ok(()),
                 _ = interrupt.recv() => break Ok(()),
+                _ = update_shutdown.notified() => break Ok(()),
                 _ = &mut parent_exit => break Ok(()),
                 res = server.accept_connection() => {
                     if let Some((permit, stream, session, generation)) = res? {
@@ -1820,6 +1903,9 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
                 }
             }
         };
+        if let Some(task) = update_task {
+            task.abort();
+        }
         if let Some(task) = sync_task {
             task.abort();
         }
@@ -1883,6 +1969,19 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
             _ => (None, None, None),
         };
         let mut server = FullPipeServer::bind(pipe_name, config.allowed_client_pid)?;
+        if let Ok(exe) = std::env::current_exe() {
+            ara_update::cleanup_stale_backup(&exe);
+        }
+        let update_shutdown = Arc::new(tokio::sync::Notify::new());
+        let update_task = (config.update_check_interval_secs > 0).then(|| {
+            tokio::spawn(run_daemon_update_loop(
+                service.clone(),
+                control.clone(),
+                config.auto_update,
+                config.update_check_interval_secs,
+                update_shutdown.clone(),
+            ))
+        });
         if config.signal_ready {
             let mut stdout = io::stdout().lock();
             stdout.write_all(&[0x01])?;
@@ -1901,6 +2000,7 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
             tokio::select! {
                 biased;
                 _ = tokio::signal::ctrl_c() => break Ok(()),
+                _ = update_shutdown.notified() => break Ok(()),
                 _ = &mut parent_done => break Ok(()),
                 res = server.accept_connection() => {
                     if let Some((permit, stream, session, generation)) = res? {
@@ -1917,6 +2017,9 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
                 }
             }
         };
+        if let Some(task) = update_task {
+            task.abort();
+        }
         if let Some(task) = sync_task {
             task.abort();
         }

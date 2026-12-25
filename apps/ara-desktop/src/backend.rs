@@ -4,21 +4,26 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
+
+use ara_proto::version::{Component, ProtocolRange, ProtocolSet, SemVer};
 
 #[cfg(any(target_os = "linux", windows))]
 use crate::launcher::{OwnedDaemon, default_state_dir, start_owned_daemon};
 #[cfg(any(target_os = "linux", windows))]
 use crate::live_driver::{LiveC7Driver, LiveCommand, LiveEndpoint};
-#[cfg(feature = "test-harness")]
-use crate::model::{MIB, format_iec_bytes, peer_hex_from_index};
 use crate::model::{
     CloseBehavior, FileConflictPolicy, LogEntry, LogLevel, MAX_HISTORY_SAMPLES, MAX_PATH_CHANGES,
     PathChange, PathKind, PeerStatus, Policy, RateUnit, ReceiveMode, SortColumn, TransferState,
     TransferStatus, format_rate, normalize_room_code, parse_canonical_u64, valid_room_code,
     validate_control_url, validate_server_name, validate_username,
 };
+#[cfg(feature = "test-harness")]
+use crate::model::{MIB, format_iec_bytes, peer_hex_from_index};
 use crate::prefs::{UiPrefs, resolve_receive_path};
 use crate::win_platform::is_process_elevated;
 
@@ -64,6 +69,26 @@ pub enum ControlProbeState {
     Checking,
     Reachable { rtt_ms: u128, addr: String },
     Unreachable(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available {
+        version: String,
+        notes: String,
+        asset: ara_update::ReleaseAsset,
+    },
+    Incompatible {
+        version: String,
+        reason: String,
+    },
+    Downloading {
+        version: String,
+    },
+    Error(String),
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +141,9 @@ pub struct AppBackend {
     // Identity & runtime state
     pub local_peer_hex: String,
     pub daemon_pid: Option<u64>,
+    pub daemon_version: Option<String>,
+    pub daemon_ipc_range: Option<ProtocolRange>,
+    pub daemon_update_available: Option<String>,
     pub sequence: u64,
     pub policy_revision: Option<u64>,
     pub room_name: Option<String>,
@@ -166,8 +194,6 @@ pub struct AppBackend {
     pub rate_input: String,
     pub rate_unit: RateUnit,
     pub rate_error: Option<String>,
-    #[allow(dead_code)]
-    pub send_file_peer_id: Option<[u8; 32]>,
     pub pending_cancel_transfer: Option<u64>,
     pub last_error: Option<String>,
 
@@ -179,8 +205,11 @@ pub struct AppBackend {
     pub log_wrap: bool,
     pub toast_msg: Option<(String, f64)>,
 
-    // Diagnostics
+    // Diagnostics & Self-update
     pub diagnostics: DiagnosticsState,
+    pub update_state: Arc<Mutex<UpdateUiState>>,
+    pub auto_update_checked: bool,
+    relaunch_ready: Arc<AtomicBool>,
 
     // Demo simulation clock (test-harness only)
     #[cfg(feature = "test-harness")]
@@ -232,6 +261,9 @@ impl AppBackend {
             local_peer_hex: "a4f90c128b3e47d1c502984e71a6f30bc2198de4407fa13b66e8d21990cc4a01"
                 .to_owned(),
             daemon_pid: None,
+            daemon_version: None,
+            daemon_ipc_range: None,
+            daemon_update_available: None,
             sequence: 0,
             policy_revision: None,
             room_name: None,
@@ -274,7 +306,6 @@ impl AppBackend {
             rate_input: "0".to_owned(),
             rate_unit: RateUnit::Mib,
             rate_error: None,
-            send_file_peer_id: None,
             pending_cancel_transfer: None,
             last_error: None,
             logs: VecDeque::with_capacity(256),
@@ -284,6 +315,9 @@ impl AppBackend {
             log_wrap: false,
             toast_msg: None,
             diagnostics: DiagnosticsState::new(),
+            update_state: Arc::new(Mutex::new(UpdateUiState::Idle)),
+            auto_update_checked: false,
+            relaunch_ready: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "test-harness")]
             sim_running: true,
             #[cfg(feature = "test-harness")]
@@ -386,10 +420,7 @@ impl AppBackend {
         if online.is_empty() {
             return ("无在线对端", false);
         }
-        let direct = online
-            .iter()
-            .filter(|p| p.path == PathKind::Direct)
-            .count();
+        let direct = online.iter().filter(|p| p.path == PathKind::Direct).count();
         if direct == online.len() {
             ("直连畅通", true)
         } else if direct > 0 {
@@ -592,7 +623,8 @@ impl AppBackend {
                     if self.scene == AppScene::Lobby
                         && let Some(code) = self.pending_join_code.take()
                     {
-                        self.join_error = Some(format!("房间 [{code}] 无法加入（可能已超时关闭）：{err}"));
+                        self.join_error =
+                            Some(format!("房间 [{code}] 无法加入（可能已超时关闭）：{err}"));
                         if self.prefs.is_favorite_room(&code) {
                             self.expired_favorite_codes.insert(code.clone());
                         }
@@ -613,6 +645,13 @@ impl AppBackend {
 
             if let Some(meta) = meta_opt {
                 self.policy_revision = meta.policy_revision;
+                if meta.daemon_version.is_some() {
+                    self.daemon_version = meta.daemon_version;
+                }
+                if meta.daemon_ipc_range.is_some() {
+                    self.daemon_ipc_range = meta.daemon_ipc_range;
+                }
+                self.daemon_update_available = meta.daemon_update_available;
                 if let Some(pref) = meta.preferred {
                     self.preferred = pref;
                 }
@@ -625,7 +664,8 @@ impl AppBackend {
                     if let Some(old_code) = self.replace_favorite_code.take() {
                         self.expired_favorite_codes.remove(&old_code);
                         let new_name = self.create_room_name.trim().to_owned();
-                        self.prefs.replace_favorite_code(&old_code, &code, &new_name);
+                        self.prefs
+                            .replace_favorite_code(&old_code, &code, &new_name);
                     } else {
                         self.prefs.save();
                     }
@@ -640,11 +680,11 @@ impl AppBackend {
                     );
                     self.notify("已创建房间，邀请码就绪", now);
                 }
-                if let Some(diag) = meta.diagnostics_status {
-                    if self.diagnostics.last_daemon_diag.as_deref() != Some(diag.as_str()) {
-                        self.diagnostics.last_daemon_diag = Some(diag.clone());
-                        self.push_log(LogLevel::Info, "ara::diag", diag, now);
-                    }
+                if let Some(diag) = meta.diagnostics_status
+                    && self.diagnostics.last_daemon_diag.as_deref() != Some(diag.as_str())
+                {
+                    self.diagnostics.last_daemon_diag = Some(diag.clone());
+                    self.push_log(LogLevel::Info, "ara::diag", diag, now);
                 }
                 if let Some(reason) = meta.disconnected_reason {
                     if self.scene != AppScene::Error && self.scene != AppScene::Offline {
@@ -796,7 +836,8 @@ impl AppBackend {
             self.prefs.last_room_code = Some(self.room_code.clone());
             if let Some(old_code) = self.replace_favorite_code.take() {
                 self.expired_favorite_codes.remove(&old_code);
-                self.prefs.replace_favorite_code(&old_code, &self.room_code, &name);
+                self.prefs
+                    .replace_favorite_code(&old_code, &self.room_code, &name);
             } else {
                 self.prefs.save();
             }
@@ -1140,10 +1181,7 @@ impl AppBackend {
         self.push_log(
             LogLevel::Info,
             "ara::acl",
-            format!(
-                "已{}节点的文件接收授权",
-                if next { "开启" } else { "关闭" }
-            ),
+            format!("已{}节点的文件接收授权", if next { "开启" } else { "关闭" }),
             now,
         );
     }
@@ -1216,7 +1254,184 @@ impl AppBackend {
             }
             wake.request_repaint();
         });
-        self.push_log(LogLevel::Info, "ara::diag", "已触发本机与控制面连通性诊断", now);
+        self.push_log(
+            LogLevel::Info,
+            "ara::diag",
+            "已触发本机与控制面连通性诊断",
+            now,
+        );
+    }
+
+    pub fn update_snapshot(&self) -> UpdateUiState {
+        self.update_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(UpdateUiState::Idle)
+    }
+
+    pub fn take_relaunch_ready(&self) -> bool {
+        self.relaunch_ready.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn check_for_updates(&mut self, ctx: &egui::Context, now: f64, silent: bool) {
+        if silent && self.is_demo_mode() {
+            return;
+        }
+        let pubkey = match ara_update::resolve_pinned_public_key(None) {
+            Ok(key) => key,
+            Err(_) if silent => return,
+            Err(_) => {
+                if let Ok(mut g) = self.update_state.lock() {
+                    *g = UpdateUiState::Error(
+                        "当前本地构建未内置发布验签公钥（需通过正式 Release 构建或设置 ARA_UPDATE_PUBLIC_KEY_HEX）".to_owned(),
+                    );
+                }
+                return;
+            }
+        };
+        let Ok(current_version) = SemVer::parse(env!("CARGO_PKG_VERSION")) else {
+            return;
+        };
+        if let Ok(mut g) = self.update_state.lock() {
+            if matches!(
+                *g,
+                UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+            ) {
+                return;
+            }
+            *g = UpdateUiState::Checking;
+        }
+        let peer_protocols = self.daemon_ipc_range.map(|ipc| ProtocolSet {
+            control_api: None,
+            ipc: Some(ipc),
+            peer: None,
+        });
+        let cfg = ara_update::UpdateConfig::for_production(
+            Component::Desktop,
+            current_version,
+            pubkey,
+            peer_protocols,
+        );
+        let state_arc = self.update_state.clone();
+        let wake = ctx.clone();
+        if !silent {
+            self.push_log(LogLevel::Info, "ui::updater", "正在检查新版本…", now);
+        }
+        std::thread::spawn(move || {
+            let next = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+                .map_err(|e| ara_update::UpdateError::Io(e.to_string()))
+                .and_then(|rt| rt.block_on(ara_update::check_update(&cfg)));
+            let ui_state = match next {
+                Ok(ara_update::UpdateCheckResult::UpToDate { .. }) => UpdateUiState::UpToDate,
+                Ok(ara_update::UpdateCheckResult::UpdateAvailable {
+                    latest,
+                    manifest,
+                    asset,
+                    ..
+                }) => UpdateUiState::Available {
+                    version: latest.to_string(),
+                    notes: manifest.notes,
+                    asset,
+                },
+                Ok(ara_update::UpdateCheckResult::Incompatible { latest, reason, .. }) => {
+                    UpdateUiState::Incompatible {
+                        version: latest.to_string(),
+                        reason,
+                    }
+                }
+                Err(e) if silent => {
+                    let _ = e;
+                    UpdateUiState::Idle
+                }
+                Err(e) => UpdateUiState::Error(format!("检查更新失败：{e}")),
+            };
+            if let Ok(mut g) = state_arc.lock() {
+                *g = ui_state;
+            }
+            wake.request_repaint();
+        });
+    }
+
+    pub fn apply_available_update(&mut self, ctx: &egui::Context, now: f64) {
+        let UpdateUiState::Available { version, asset, .. } = self.update_snapshot() else {
+            return;
+        };
+        let Ok(pubkey) = ara_update::resolve_pinned_public_key(None) else {
+            self.notify("缺少发布验签公钥，无法执行更新", now);
+            return;
+        };
+        let Ok(current_version) = SemVer::parse(env!("CARGO_PKG_VERSION")) else {
+            return;
+        };
+        let Ok(target_version) = SemVer::parse(&version) else {
+            return;
+        };
+        let Ok(exe_path) = std::env::current_exe() else {
+            self.notify("无法定位当前程序路径", now);
+            return;
+        };
+        if let Ok(mut g) = self.update_state.lock() {
+            *g = UpdateUiState::Downloading {
+                version: version.clone(),
+            };
+        }
+        self.push_log(
+            LogLevel::Info,
+            "ui::updater",
+            format!("正在下载并校验 Ara Desktop v{version}…"),
+            now,
+        );
+        let peer_protocols = self.daemon_ipc_range.map(|ipc| ProtocolSet {
+            control_api: None,
+            ipc: Some(ipc),
+            peer: None,
+        });
+        let cfg = ara_update::UpdateConfig::for_production(
+            Component::Desktop,
+            current_version,
+            pubkey,
+            peer_protocols,
+        );
+        let state_arc = self.update_state.clone();
+        let relaunch_flag = self.relaunch_ready.clone();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+                .map_err(|e| ara_update::UpdateError::Io(e.to_string()))
+                .and_then(|rt| {
+                    let staging = std::env::temp_dir()
+                        .join(format!("ara-desktop-update-{}", std::process::id()));
+                    let res = rt.block_on(async {
+                        let staged = ara_update::download_and_stage(&cfg, &asset, &staging).await?;
+                        ara_update::smoke_verify_binary(&staged, &target_version)?;
+                        ara_update::install_binary_atomic(&exe_path, &staged)?;
+                        Ok::<(), ara_update::UpdateError>(())
+                    });
+                    let _ = std::fs::remove_dir_all(&staging);
+                    res?;
+                    crate::win_platform::release_single_instance_lock();
+                    ara_update::spawn_relaunch(&exe_path, &["--wait-relaunch"])
+                        .map_err(|e| ara_update::UpdateError::Io(e.to_string()))?;
+                    Ok(())
+                });
+            match outcome {
+                Ok(()) => {
+                    relaunch_flag.store(true, Ordering::Release);
+                }
+                Err(err) => {
+                    if let Ok(mut g) = state_arc.lock() {
+                        *g = UpdateUiState::Error(format!("更新失败：{err}"));
+                    }
+                }
+            }
+            wake.request_repaint();
+        });
     }
 
     pub fn format_diagnostics_report(&self) -> String {
@@ -1245,7 +1460,11 @@ impl AppBackend {
              当前上行速率: {}\n\
              最近检测时间: {}\n",
             env!("CARGO_PKG_VERSION"),
-            if self.is_demo_mode() { "演示模式" } else { "实机 C7 IPC" },
+            if self.is_demo_mode() {
+                "演示模式"
+            } else {
+                "实机 C7 IPC"
+            },
             self.scene.label(),
             self.daemon_pid
                 .map_or_else(|| "未启动".to_owned(), |p| p.to_string()),
@@ -1360,8 +1579,16 @@ impl AppBackend {
                 SortColumn::Member => pa.label.cmp(&pb.label),
                 SortColumn::Path => (pa.path as u8).cmp(&(pb.path as u8)),
                 SortColumn::Latency => {
-                    let ra = if pa.path == PathKind::Offline { u32::MAX } else { pa.rtt_ms };
-                    let rb = if pb.path == PathKind::Offline { u32::MAX } else { pb.rtt_ms };
+                    let ra = if pa.path == PathKind::Offline {
+                        u32::MAX
+                    } else {
+                        pa.rtt_ms
+                    };
+                    let rb = if pb.path == PathKind::Offline {
+                        u32::MAX
+                    } else {
+                        pb.rtt_ms
+                    };
                     ra.cmp(&rb)
                 }
                 SortColumn::Jitter => pa.jitter_ms.cmp(&pb.jitter_ms),
@@ -1389,13 +1616,30 @@ impl AppBackend {
                         label: format!("node-{label}"),
                         path,
                         path_id: 2000 + i as u64,
-                        rtt_ms: if path == PathKind::Offline { 0 } else { 10 + (i as u32 % 85) },
-                        jitter_ms: if path == PathKind::Offline { 0 } else { 1 + (i as u32 % 14) },
-                        loss_ppm: if path == PathKind::Offline { 0 } else { (i as u32 % 12) * 500 },
+                        rtt_ms: if path == PathKind::Offline {
+                            0
+                        } else {
+                            10 + (i as u32 % 85)
+                        },
+                        jitter_ms: if path == PathKind::Offline {
+                            0
+                        } else {
+                            1 + (i as u32 % 14)
+                        },
+                        loss_ppm: if path == PathKind::Offline {
+                            0
+                        } else {
+                            (i as u32 % 12) * 500
+                        },
                     }
                 })
                 .collect();
-            self.push_log(LogLevel::Info, "ara::demo", "已切换至 1,024 节点压测视图", now);
+            self.push_log(
+                LogLevel::Info,
+                "ara::demo",
+                "已切换至 1,024 节点压测视图",
+                now,
+            );
         } else {
             self.populate_demo_room();
         }
@@ -1414,9 +1658,21 @@ impl AppBackend {
                     label: names[i].to_owned(),
                     path,
                     path_id: 1001 + i as u64,
-                    rtt_ms: if path == PathKind::Offline { 0 } else { 14 + i as u32 * 15 },
-                    jitter_ms: if path == PathKind::Offline { 0 } else { 1 + i as u32 * 2 },
-                    loss_ppm: if path == PathKind::Offline { 0 } else { i as u32 * 1200 },
+                    rtt_ms: if path == PathKind::Offline {
+                        0
+                    } else {
+                        14 + i as u32 * 15
+                    },
+                    jitter_ms: if path == PathKind::Offline {
+                        0
+                    } else {
+                        1 + i as u32 * 2
+                    },
+                    loss_ppm: if path == PathKind::Offline {
+                        0
+                    } else {
+                        i as u32 * 1200
+                    },
                 }
             })
             .collect();
@@ -1544,11 +1800,7 @@ fn probe_control_plane_tcp(url: &str) -> ControlProbeState {
         .trim()
         .strip_prefix("https://")
         .map(|rest| (rest, 443u16))
-        .or_else(|| {
-            url.trim()
-                .strip_prefix("http://")
-                .map(|rest| (rest, 80u16))
-        });
+        .or_else(|| url.trim().strip_prefix("http://").map(|rest| (rest, 80u16)));
     let Some((rest, default_port)) = stripped else {
         return ControlProbeState::Unreachable("URL 格式无效".to_owned());
     };
