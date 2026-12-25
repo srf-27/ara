@@ -100,7 +100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().command {
         Command::Keygen => {
             let mut seed = [0u8; 32];
-            getrandom::fill(&mut seed)?;
+            getrandom::fill(&mut seed).map_err(|e| format!("OS RNG failed: {e}"))?;
             let signing_key = SigningKey::from_bytes(&seed);
             let out = serde_json::json!({
                 "private_seed_hex": hex::encode(seed),

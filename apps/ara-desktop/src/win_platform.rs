@@ -173,58 +173,52 @@ pub fn is_process_elevated() -> bool {
 /// Re-launches the current executable with UAC elevation (`runas`) on Windows.
 /// Releases the single-instance lock immediately upon UAC approval and passes `--wait-relaunch`
 /// so the elevated instance cleanly takes over without colliding with the exiting process.
+#[cfg(windows)]
 pub fn restart_as_admin() -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
-        let mut args: Vec<String> = std::env::args()
-            .skip(1)
-            .filter(|a| a != "--wait-relaunch")
-            .map(|a| {
-                if a.contains(' ') {
-                    format!("\"{a}\"")
-                } else {
-                    a
-                }
-            })
-            .collect();
-        args.push("--wait-relaunch".to_owned());
-        let params = args.join(" ");
-        let verb = to_wide("runas");
-        let file = to_wide(&exe.to_string_lossy());
-        let params_w = to_wide(&params);
-        let dir_w = exe.parent().map(|p| to_wide(&p.to_string_lossy()));
+    let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+    let mut args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--wait-relaunch")
+        .map(|a| {
+            if a.contains(' ') {
+                format!("\"{a}\"")
+            } else {
+                a
+            }
+        })
+        .collect();
+    args.push("--wait-relaunch".to_owned());
+    let params = args.join(" ");
+    let verb = to_wide("runas");
+    let file = to_wide(&exe.to_string_lossy());
+    let params_w = to_wide(&params);
+    let dir_w = exe.parent().map(|p| to_wide(&p.to_string_lossy()));
 
-        unsafe extern "system" {
-            fn ShellExecuteW(
-                hwnd: isize,
-                lp_operation: *const u16,
-                lp_file: *const u16,
-                lp_parameters: *const u16,
-                lp_directory: *const u16,
-                n_show_cmd: i32,
-            ) -> isize;
-        }
-        let ret = unsafe {
-            ShellExecuteW(
-                0,
-                verb.as_ptr(),
-                file.as_ptr(),
-                params_w.as_ptr(),
-                dir_w.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
-                1,
-            )
-        };
-        if ret > 32 {
-            release_single_instance_lock();
-            Ok(())
-        } else {
-            Err("未能启动管理员提权（可能已取消 UAC 提示）".to_owned())
-        }
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
     }
-    #[cfg(not(windows))]
-    {
-        Err("当前平台不支持 Windows UAC 提权重启".to_owned())
+    let ret = unsafe {
+        ShellExecuteW(
+            0,
+            verb.as_ptr(),
+            file.as_ptr(),
+            params_w.as_ptr(),
+            dir_w.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
+            1,
+        )
+    };
+    if ret > 32 {
+        release_single_instance_lock();
+        Ok(())
+    } else {
+        Err("未能启动管理员提权（可能已取消 UAC 提示）".to_owned())
     }
 }
 

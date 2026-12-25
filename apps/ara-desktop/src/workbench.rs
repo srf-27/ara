@@ -31,9 +31,9 @@ use crate::shared_views::{
 };
 #[cfg(windows)]
 use crate::tray::{AraTray, TrayAction};
-use crate::win_platform::{
-    open_external_url, open_folder_in_explorer, play_windows_alert_beep, restart_as_admin,
-};
+#[cfg(windows)]
+use crate::win_platform::restart_as_admin;
+use crate::win_platform::{open_external_url, open_folder_in_explorer, play_windows_alert_beep};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceAnchor {
