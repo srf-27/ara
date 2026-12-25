@@ -18,11 +18,11 @@ class VerifyInstallRollbackTests(unittest.TestCase):
     def test_suite_all_five_scenarios_with_stub_bins(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
-            cpui = t / "ara-desktop-cpui"
+            desktop = t / "ara-desktop"
             client = t / "ara-client"
-            cpui.write_bytes(b"cpui-stub")
+            desktop.write_bytes(b"desktop-stub")
             client.write_bytes(b"client-stub")
-            res = vir.run_suite(cpui, client, smoke_fn=lambda _p: (True, "stub-ok"))
+            res = vir.run_suite(desktop, client, smoke_fn=lambda _p: (True, "stub-ok"))
             self.assertEqual(res["status"], "OK")
             self.assertEqual(res["scenarios"]["fresh_install"], "switched")
             self.assertEqual(res["scenarios"]["upgrade"], "switched")
@@ -32,13 +32,13 @@ class VerifyInstallRollbackTests(unittest.TestCase):
     def test_tampered_binary_blocks_cutover(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
-            cpui = t / "ara-desktop-cpui"
+            desktop = t / "ara-desktop"
             client = t / "ara-client"
-            cpui.write_bytes(b"v1")
+            desktop.write_bytes(b"v1")
             client.write_bytes(b"c1")
             install_root = t / "install"
-            vdir = vir.install_version(install_root, "1.0.0", cpui, client)
-            (vdir / cpui.name).write_bytes(b"tampered")
+            vdir = vir.install_version(install_root, "1.0.0", desktop, client)
+            (vdir / desktop.name).write_bytes(b"tampered")
             ok, detail = vir.cutover_with_guard(install_root, "1.0.0", lambda _p: (True, "ok"))
             self.assertFalse(ok)
             self.assertIn("digest mismatch", detail)
@@ -50,21 +50,21 @@ class VerifyInstallRollbackTests(unittest.TestCase):
             outside = t / "outside-bin"
             outside.write_bytes(b"evil")
             outside_sha = vir.sha256_file(outside)
-            cpui = t / "ara-desktop-cpui"
+            desktop = t / "ara-desktop"
             client = t / "ara-client"
-            cpui.write_bytes(b"v1")
+            desktop.write_bytes(b"v1")
             client.write_bytes(b"c1")
             install_root = t / "install"
-            vdir = vir.install_version(install_root, "1.0.0", cpui, client)
+            vdir = vir.install_version(install_root, "1.0.0", desktop, client)
             manifest_path = vdir / vir.MANIFEST_NAME
 
             for bad_path in ["../outside-bin", str(outside), "sub/bin", "..", ""]:
                 manifest = {
-                    "product": "ara-desktop-cpui",
+                    "product": "ara-desktop",
                     "version": "1.0.0",
                     "ipc_version": 1,
                     "binaries": {
-                        "cpui": {"path": bad_path, "sha256": outside_sha},
+                        "desktop": {"path": bad_path, "sha256": outside_sha},
                         "client": {"path": client.name, "sha256": vir.sha256_file(client)},
                     },
                 }
@@ -75,7 +75,7 @@ class VerifyInstallRollbackTests(unittest.TestCase):
 
             # Boolean True must not match integer ipc_version == 1.
             manifest["ipc_version"] = True
-            manifest["binaries"]["cpui"] = {"path": cpui.name, "sha256": vir.sha256_file(cpui)}
+            manifest["binaries"]["desktop"] = {"path": desktop.name, "sha256": vir.sha256_file(desktop)}
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             ok, detail = vir.cutover_with_guard(install_root, "1.0.0", lambda _p: (True, "ok"))
             self.assertFalse(ok)
@@ -83,7 +83,7 @@ class VerifyInstallRollbackTests(unittest.TestCase):
 
             # Malformed binary entry dict must be rejected cleanly with ValueError.
             manifest["ipc_version"] = 1
-            manifest["binaries"]["cpui"] = "not-a-dict"
+            manifest["binaries"]["desktop"] = "not-a-dict"
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             ok, detail = vir.cutover_with_guard(install_root, "1.0.0", lambda _p: (True, "ok"))
             self.assertFalse(ok)
@@ -95,20 +95,20 @@ class VerifyInstallRollbackTests(unittest.TestCase):
                 self.assertFalse(ok, bad_ver)
                 self.assertTrue(detail.startswith("blocked_before_cutover:"), detail)
                 with self.assertRaises(ValueError):
-                    vir.install_version(install_root, bad_ver, cpui, client)
+                    vir.install_version(install_root, bad_ver, desktop, client)
 
     def test_symlink_escape_blocked_when_supported(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             outside = t / "outside-bin"
             outside.write_bytes(b"evil")
-            cpui = t / "ara-desktop-cpui"
+            desktop = t / "ara-desktop"
             client = t / "ara-client"
-            cpui.write_bytes(b"v1")
+            desktop.write_bytes(b"v1")
             client.write_bytes(b"c1")
             install_root = t / "install"
-            vdir = vir.install_version(install_root, "1.0.0", cpui, client)
-            link_path = vdir / cpui.name
+            vdir = vir.install_version(install_root, "1.0.0", desktop, client)
+            link_path = vdir / desktop.name
             link_path.unlink()
             try:
                 os.symlink(outside, link_path)
@@ -116,7 +116,7 @@ class VerifyInstallRollbackTests(unittest.TestCase):
                 self.skipTest("symlinks unavailable without privilege on this host")
             manifest_path = vdir / vir.MANIFEST_NAME
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            manifest["binaries"]["cpui"]["sha256"] = vir.sha256_file(outside)
+            manifest["binaries"]["desktop"]["sha256"] = vir.sha256_file(outside)
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             ok, detail = vir.cutover_with_guard(install_root, "1.0.0", lambda _p: (True, "ok"))
             self.assertFalse(ok)

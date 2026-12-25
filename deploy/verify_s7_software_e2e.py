@@ -2,7 +2,7 @@
 """Cross-process S7 software release verifier for Ara's 5 compiled binaries.
 
 Verifies isolated loopback startup, readiness signals, lifecycle cleanup,
-CPUI offscreen smoke + 1,024x120 stress, isolated install/upgrade/rollback/uninstall,
+Desktop egui offscreen smoke + 1,024x120 stress, isolated install/upgrade/rollback/uninstall,
 and records SHA-256 digests of the exact release executables.
 
 Physical-hardware gates (dual hosts, physical NICs, 10GbE perf, real power-cut,
@@ -40,7 +40,7 @@ TICKET_DOMAIN = b"Ara-Tcp-Bridge-Ticket-v1\0"
 
 BIN_NAMES = [
     "ara-client",
-    "ara-desktop-cpui",
+    "ara-desktop",
     "ara-control",
     "ara-relayd",
     "ara-tcp-bridge",
@@ -1388,15 +1388,15 @@ def main() -> int:
             if sock_path is not None:
                 assert not sock_path.exists(), "daemon failed to unlink Unix control socket"
 
-            # 5. CPUI release offscreen smoke + 1,024x120 stress + owned daemon launch handshake.
-            cpui_state = root / "cpui-launch-state"
-            cpui_state.mkdir(mode=0o700)
+            # 5. Desktop release offscreen smoke + 1,024x120 stress + owned daemon launch handshake.
+            desktop_state = root / "desktop-launch-state"
+            desktop_state.mkdir(mode=0o700)
             launch_proc = subprocess.run(
                 [
-                    str(bins["ara-desktop-cpui"]),
+                    str(bins["ara-desktop"]),
                     "--verify-daemon-launch",
                     "--state-dir",
-                    str(cpui_state),
+                    str(desktop_state),
                     "--control-url",
                     f"http://{ctrl_addr}",
                 ],
@@ -1411,14 +1411,14 @@ def main() -> int:
                 and launch_json["policy_revision"] == 1
                 and launch_json["daemon_pid"] > 0
             ), launch_json
-            control_session_persisted = (cpui_state / "device-key.bin").is_file() and (
-                cpui_state / "control-session.bin"
+            control_session_persisted = (desktop_state / "device-key.bin").is_file() and (
+                desktop_state / "control-session.bin"
             ).is_file()
             assert control_session_persisted, "control session files missing after --control-url launch"
-            socket_cleaned = os.name == "nt" or not any(cpui_state.glob("*.sock"))
+            socket_cleaned = os.name == "nt" or not any(desktop_state.glob("*.sock"))
             assert socket_cleaned, "daemon socket leaked after --verify-daemon-launch"
             orphan_proc = subprocess.run(
-                [str(bins["ara-desktop-cpui"]), "--control-url", f"http://{ctrl_addr}"],
+                [str(bins["ara-desktop"]), "--control-url", f"http://{ctrl_addr}"],
                 capture_output=True,
                 text=True,
                 timeout=15,
@@ -1436,7 +1436,7 @@ def main() -> int:
             )
 
             smoke_proc = subprocess.run(
-                [str(bins["ara-desktop-cpui"]), "--offscreen-smoke"],
+                [str(bins["ara-desktop"]), "--offscreen-smoke"],
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -1446,7 +1446,7 @@ def main() -> int:
             assert smoke_json["status"] == "OK", smoke_json
 
             stress_proc = subprocess.run(
-                [str(bins["ara-desktop-cpui"]), "--stress-1024"],
+                [str(bins["ara-desktop"]), "--stress-1024"],
                 capture_output=True,
                 text=True,
                 timeout=120,
@@ -1462,8 +1462,8 @@ def main() -> int:
                 [
                     sys.executable,
                     str(args.verify_rollback_script),
-                    "--cpui-bin",
-                    str(bins["ara-desktop-cpui"]),
+                    "--desktop-bin",
+                    str(bins["ara-desktop"]),
                     "--client-bin",
                     str(bins["ara-client"]),
                 ],
@@ -1495,10 +1495,10 @@ def main() -> int:
                         "exit_ms": daemon_exit_ms,
                         "socket_cleaned": sock_path is None or not sock_path.exists(),
                     },
-                    "cpui_daemon_launch": launch_json,
+                    "desktop_daemon_launch": launch_json,
                     "daemon_restart_persistence": restart_persistence,
-                    "cpui_offscreen_smoke": smoke_json,
-                    "cpui_stress_1024": stress_json,
+                    "desktop_offscreen_smoke": smoke_json,
+                    "desktop_stress_1024": stress_json,
                     "isolated_install_rollback": pkg_json,
                 },
                 "waived_or_not_evaluated": {

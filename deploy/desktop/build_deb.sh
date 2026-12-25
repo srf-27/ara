@@ -1,11 +1,23 @@
 #!/usr/bin/env bash
 # Build and verify an isolated Linux .deb package for Ara's 5 release binaries using dpkg-deb.
-# Never installs into host /. Verifies package metadata, contents, extracted SHA-256 digests,
-# and runs `ara-desktop-cpui --offscreen-smoke` and `--verify-daemon-launch` on the extracted binaries.
+# Never installs into host /. Verifies package metadata, contents, and extracted SHA-256 digests.
+# Pass --verify-harness (or ARA_VERIFY_HARNESS=1) on test-harness builds to also run
+# `ara-desktop --offscreen-smoke` and `--verify-daemon-launch` on the extracted binaries.
 set -euo pipefail
 
+VERIFY_HARNESS="${ARA_VERIFY_HARNESS:-0}"
+ARGS=()
+for arg in "$@"; do
+  if [[ "$arg" == "--verify-harness" ]]; then
+    VERIFY_HARNESS="1"
+  else
+    ARGS+=("$arg")
+  fi
+done
+set -- "${ARGS[@]}"
+
 if [[ $# -lt 2 || $# -gt 3 ]]; then
-  echo "usage: $0 <release-dir> <out-deb> [version]" >&2
+  echo "usage: $0 [--verify-harness] <release-dir> <out-deb> [version]" >&2
   exit 2
 fi
 
@@ -35,7 +47,7 @@ fi
 
 BINS=(
   ara-client
-  ara-desktop-cpui
+  ara-desktop
   ara-control
   ara-relayd
   ara-tcp-bridge
@@ -81,8 +93,8 @@ Priority: optional
 Architecture: amd64
 Maintainer: Ara Engineering <noreply@localhost>
 Depends: libc6 (>= 2.31)
-Description: Ara overlay networking client, CPUI desktop, control plane, relay, and TCP bridge
- Installs ara-client, ara-desktop-cpui, ara-control, ara-relayd, and ara-tcp-bridge
+Description: Ara overlay networking client, egui desktop, control plane, relay, and TCP bridge
+ Installs ara-client, ara-desktop, ara-control, ara-relayd, and ara-tcp-bridge
  under /opt/ara/bin with SHA256SUMS verification metadata.
 EOF
 chmod 0644 "$STAGE/DEBIAN/control"
@@ -108,18 +120,20 @@ for bin in "${BINS[@]}"; do
   fi
 done
 
-SMOKE_JSON="$("$EXTRACT/opt/ara/bin/ara-desktop-cpui" --offscreen-smoke | tail -n 1)"
-echo "DEB_SMOKE=$SMOKE_JSON"
-echo "$SMOKE_JSON" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"OK"' || { echo "error: offscreen smoke failed" >&2; exit 1; }
-if [[ "$(id -u)" -ne 0 ]]; then
-  mkdir -m 0700 "$WORK/cpui-state"
-  LAUNCH_JSON="$("$EXTRACT/opt/ara/bin/ara-desktop-cpui" --verify-daemon-launch --state-dir "$WORK/cpui-state" | tail -n 1)"
-  echo "DEB_LAUNCH=$LAUNCH_JSON"
-  echo "$LAUNCH_JSON" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"OK"' || { echo "error: daemon launch check failed" >&2; exit 1; }
-  echo "$LAUNCH_JSON" | grep -Eq '"policy_revision"[[:space:]]*:[[:space:]]*1([[:space:]]*[,}])' || { echo "error: daemon launch policy_revision mismatch" >&2; exit 1; }
-  if [[ -n "$(find "$WORK/cpui-state" -maxdepth 1 -name '*.sock' -print -quit)" ]]; then
-    echo "error: daemon launch leaked Unix socket in state dir" >&2
-    exit 1
+if [[ "$VERIFY_HARNESS" == "1" ]]; then
+  SMOKE_JSON="$("$EXTRACT/opt/ara/bin/ara-desktop" --offscreen-smoke | tail -n 1)"
+  echo "DEB_SMOKE=$SMOKE_JSON"
+  echo "$SMOKE_JSON" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"OK"' || { echo "error: offscreen smoke failed" >&2; exit 1; }
+  if [[ "$(id -u)" -ne 0 ]]; then
+    mkdir -m 0700 "$WORK/desktop-state"
+    LAUNCH_JSON="$("$EXTRACT/opt/ara/bin/ara-desktop" --verify-daemon-launch --state-dir "$WORK/desktop-state" | tail -n 1)"
+    echo "DEB_LAUNCH=$LAUNCH_JSON"
+    echo "$LAUNCH_JSON" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"OK"' || { echo "error: daemon launch check failed" >&2; exit 1; }
+    echo "$LAUNCH_JSON" | grep -Eq '"policy_revision"[[:space:]]*:[[:space:]]*1([[:space:]]*[,}])' || { echo "error: daemon launch policy_revision mismatch" >&2; exit 1; }
+    if [[ -n "$(find "$WORK/desktop-state" -maxdepth 1 -name '*.sock' -print -quit)" ]]; then
+      echo "error: daemon launch leaked Unix socket in state dir" >&2
+      exit 1
+    fi
   fi
 fi
 DEB_SHA="$(sha256sum "$OUT_DEB" | awk '{print $1}')"

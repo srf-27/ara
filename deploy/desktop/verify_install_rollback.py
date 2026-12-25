@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Controlled isolated install / upgrade / incompatible-guard / rollback / uninstall verifier
-for Ara Desktop CPUI + ara-client release binaries (S6-3).
+for Ara Desktop + ara-client release binaries (S6-3).
 
 Operates strictly inside a fresh temporary directory and never modifies host install paths.
 """
@@ -43,7 +43,7 @@ def copy_executable(src: Path, dst: Path) -> None:
 def write_manifest(version_dir: Path, version: str, ipc_version: int, binaries: dict[str, Path]) -> dict:
     entries = {name: {"path": path.name, "sha256": sha256_file(path)} for name, path in binaries.items()}
     manifest = {
-        "product": "ara-desktop-cpui",
+        "product": "ara-desktop",
         "version": version,
         "ipc_version": ipc_version,
         "binaries": entries,
@@ -85,7 +85,7 @@ def verify_manifest(version_dir: Path) -> dict:
     if type(ipc_ver) is not int or ipc_ver != EXPECTED_IPC_VERSION:
         raise ValueError(f"incompatible ipc_version: {ipc_ver!r}")
     bins = manifest.get("binaries")
-    if not isinstance(bins, dict) or not {"cpui", "client"}.issubset(bins.keys()):
+    if not isinstance(bins, dict) or not {"desktop", "client"}.issubset(bins.keys()):
         raise ValueError("manifest missing required binaries")
     for key, info in bins.items():
         if not isinstance(info, dict):
@@ -102,7 +102,7 @@ def verify_manifest(version_dir: Path) -> dict:
 def install_version(
     install_root: Path,
     version: str,
-    cpui_bin: Path,
+    desktop_bin: Path,
     client_bin: Path,
     ipc_version: int = EXPECTED_IPC_VERSION,
 ) -> Path:
@@ -115,11 +115,11 @@ def install_version(
         raise ValueError("version directory must not be a symlink")
     if vdir.exists():
         shutil.rmtree(vdir)
-    cpui_dst = vdir / cpui_bin.name
+    desktop_dst = vdir / desktop_bin.name
     client_dst = vdir / client_bin.name
-    copy_executable(cpui_bin, cpui_dst)
+    copy_executable(desktop_bin, desktop_dst)
     copy_executable(client_bin, client_dst)
-    write_manifest(vdir, safe_version, ipc_version, {"cpui": cpui_dst, "client": client_dst})
+    write_manifest(vdir, safe_version, ipc_version, {"desktop": desktop_dst, "client": client_dst})
     return vdir
 
 
@@ -162,13 +162,13 @@ def cutover_with_guard(
             raise ValueError("versions directory must not be a symlink")
         candidate_dir = versions_dir / safe_version
         manifest = verify_manifest(candidate_dir)
-        cpui_path = _resolve_child_file(
-            candidate_dir, manifest["binaries"]["cpui"]["path"], "binary path for cpui"
+        desktop_path = _resolve_child_file(
+            candidate_dir, manifest["binaries"]["desktop"]["path"], "binary path for desktop"
         )
     except ValueError as exc:
         return False, f"blocked_before_cutover: {exc}"
 
-    ok, detail = smoke_check(cpui_path)
+    ok, detail = smoke_check(desktop_path)
     if not ok:
         # Leave active version pointing at previous working installation.
         if previous is not None:
@@ -192,9 +192,9 @@ def uninstall_owned(install_root: Path) -> None:
         active.unlink()
 
 
-def real_smoke_check(cpui_path: Path) -> tuple[bool, str]:
+def real_smoke_check(desktop_path: Path) -> tuple[bool, str]:
     proc = subprocess.run(
-        [str(cpui_path), "--offscreen-smoke"],
+        [str(desktop_path), "--offscreen-smoke"],
         capture_output=True,
         text=True,
         timeout=60,
@@ -220,7 +220,7 @@ def real_smoke_check(cpui_path: Path) -> tuple[bool, str]:
 
 
 def run_suite(
-    cpui_bin: Path,
+    desktop_bin: Path,
     client_bin: Path,
     smoke_fn: Callable[[Path], tuple[bool, str]] = real_smoke_check,
     fail_smoke_fn: Callable[[Path], tuple[bool, str]] | None = None,
@@ -228,8 +228,8 @@ def run_suite(
     if fail_smoke_fn is None:
         fail_smoke_fn = lambda _p: (False, "simulated_candidate_startup_failure")
 
-    if not cpui_bin.is_file() or not client_bin.is_file():
-        raise FileNotFoundError("cpui_bin or client_bin does not exist")
+    if not desktop_bin.is_file() or not client_bin.is_file():
+        raise FileNotFoundError("desktop_bin or client_bin does not exist")
 
     with tempfile.TemporaryDirectory(prefix="ara-s6-3-pkg-") as tmp:
         root = Path(tmp)
@@ -253,26 +253,26 @@ def run_suite(
                 raise AssertionError("monotonic policy floor modified or rolled back")
 
         # 1. Fresh install.
-        v1_dir = install_version(install_root, "0.1.0-base", cpui_bin, client_bin)
+        v1_dir = install_version(install_root, "0.1.0-base", desktop_bin, client_bin)
         ok, detail = cutover_with_guard(install_root, "0.1.0-base", smoke_fn)
         assert ok and active_version(install_root) == "0.1.0-base", (ok, detail)
         assert_user_data_intact()
 
         # 2. Controlled upgrade to compatible candidate.
-        install_version(install_root, "0.1.0-rc1", cpui_bin, client_bin)
+        install_version(install_root, "0.1.0-rc1", desktop_bin, client_bin)
         ok2, detail2 = cutover_with_guard(install_root, "0.1.0-rc1", smoke_fn)
         assert ok2 and active_version(install_root) == "0.1.0-rc1", (ok2, detail2)
         assert_user_data_intact()
 
         # 3. Incompatible service version guard blocks cutover.
-        install_version(install_root, "0.2.0-incompat", cpui_bin, client_bin, ipc_version=99)
+        install_version(install_root, "0.2.0-incompat", desktop_bin, client_bin, ipc_version=99)
         ok3, detail3 = cutover_with_guard(install_root, "0.2.0-incompat", smoke_fn)
         assert not ok3 and detail3.startswith("blocked_before_cutover:"), (ok3, detail3)
         assert active_version(install_root) == "0.1.0-rc1"
         assert_user_data_intact()
 
         # 4. Failed candidate startup rolls back cleanly without touching user data or floor.
-        install_version(install_root, "0.1.0-badstart", cpui_bin, client_bin)
+        install_version(install_root, "0.1.0-badstart", desktop_bin, client_bin)
         ok4, detail4 = cutover_with_guard(install_root, "0.1.0-badstart", fail_smoke_fn)
         assert not ok4 and detail4.startswith("rolled_back:"), (ok4, detail4)
         assert active_version(install_root) == "0.1.0-rc1"
@@ -287,7 +287,7 @@ def run_suite(
 
         return {
             "status": "OK",
-            "cpui_bytes": cpui_bin.stat().st_size,
+            "desktop_bytes": desktop_bin.stat().st_size,
             "client_bytes": client_bin.stat().st_size,
             "scenarios": {
                 "fresh_install": detail,
@@ -302,10 +302,10 @@ def run_suite(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cpui-bin", type=Path, required=True)
+    parser.add_argument("--desktop-bin", type=Path, required=True)
     parser.add_argument("--client-bin", type=Path, required=True)
     args = parser.parse_args()
-    result = run_suite(args.cpui_bin.resolve(), args.client_bin.resolve())
+    result = run_suite(args.desktop_bin.resolve(), args.client_bin.resolve())
     print(json.dumps(result, sort_keys=True))
     return 0
 

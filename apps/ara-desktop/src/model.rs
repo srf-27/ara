@@ -1,0 +1,507 @@
+//! Native u64 models, C7-compatible structures, validation helpers, and overflow-safe formatting.
+
+use serde::{Deserialize, Serialize};
+
+pub const MIB: u64 = 1024 * 1024;
+#[cfg(feature = "test-harness")]
+pub const SAFETY_LIMIT_BYTES_PER_SEC: u64 = 8 * MIB;
+pub const MAX_HISTORY_SAMPLES: usize = 60;
+pub const MAX_PATH_CHANGES: usize = 12;
+pub const MAX_LOG_ENTRIES: usize = 2_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Info => "INFO ",
+            Self::Warn => "WARN ",
+            Self::Error => "ERROR",
+        }
+    }
+
+    pub const fn color(self, dark_mode: bool) -> egui::Color32 {
+        if dark_mode {
+            match self {
+                Self::Info => egui::Color32::from_rgb(135, 195, 255),
+                Self::Warn => egui::Color32::from_rgb(255, 185, 75),
+                Self::Error => egui::Color32::from_rgb(255, 105, 97),
+            }
+        } else {
+            match self {
+                Self::Info => egui::Color32::from_rgb(0, 95, 185),
+                Self::Warn => egui::Color32::from_rgb(175, 90, 0),
+                Self::Error => egui::Color32::from_rgb(195, 25, 25),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LogEntry {
+    pub time_label: String,
+    pub level: LogLevel,
+    pub target: &'static str,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PathKind {
+    Direct,
+    UdpRelay,
+    RelayPair,
+    TcpRelay,
+    Offline,
+}
+
+impl PathKind {
+    pub const ALL: [Self; 5] = [
+        Self::Direct,
+        Self::UdpRelay,
+        Self::RelayPair,
+        Self::TcpRelay,
+        Self::Offline,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "直连",
+            Self::UdpRelay => "UDP 中继",
+            Self::RelayPair => "双中继 R1→R2",
+            Self::TcpRelay => "TCP 443 降级",
+            Self::Offline => "离线",
+        }
+    }
+
+    pub const fn color(self, dark_mode: bool) -> egui::Color32 {
+        if dark_mode {
+            match self {
+                Self::Direct => egui::Color32::from_rgb(80, 220, 120),
+                Self::UdpRelay => egui::Color32::from_rgb(90, 170, 255),
+                Self::RelayPair => egui::Color32::from_rgb(198, 120, 255),
+                Self::TcpRelay => egui::Color32::from_rgb(255, 175, 64),
+                Self::Offline => egui::Color32::from_rgb(130, 130, 130),
+            }
+        } else {
+            match self {
+                Self::Direct => egui::Color32::from_rgb(20, 135, 55),
+                Self::UdpRelay => egui::Color32::from_rgb(0, 102, 204),
+                Self::RelayPair => egui::Color32::from_rgb(130, 55, 175),
+                Self::TcpRelay => egui::Color32::from_rgb(190, 95, 0),
+                Self::Offline => egui::Color32::from_rgb(120, 120, 120),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PolicyMode {
+    Auto,
+    LowLatency,
+    Throughput,
+}
+
+impl PolicyMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::LowLatency => "低延迟",
+            Self::Throughput => "吞吐优先",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Policy {
+    pub mode: PolicyMode,
+    pub tcp_split: bool,
+    pub redundancy: bool,
+    pub file_bytes_per_sec: u64,
+    pub disable_offload: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            mode: PolicyMode::Auto,
+            tcp_split: true,
+            redundancy: true,
+            file_bytes_per_sec: 0,
+            disable_offload: false,
+        }
+    }
+}
+
+#[cfg(feature = "test-harness")]
+impl Policy {
+    /// Simulated effective policy for local demo mode.
+    pub fn simulated_effective(self) -> Self {
+        let cap = if self.file_bytes_per_sec > 0
+            && self.file_bytes_per_sec < SAFETY_LIMIT_BYTES_PER_SEC
+        {
+            self.file_bytes_per_sec
+        } else {
+            SAFETY_LIMIT_BYTES_PER_SEC
+        };
+        Self {
+            mode: self.mode,
+            tcp_split: self.tcp_split && self.mode != PolicyMode::LowLatency,
+            redundancy: false,
+            disable_offload: true,
+            file_bytes_per_sec: cap,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransferState {
+    Offered,
+    Active,
+    Paused,
+    Complete,
+    Cancelled,
+    Failed,
+}
+
+impl TransferState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Offered => "待接受",
+            Self::Active => "传输中",
+            Self::Paused => "已暂停",
+            Self::Complete => "已完成",
+            Self::Cancelled => "已取消",
+            Self::Failed => "失败",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerStatus {
+    pub peer_id: [u8; 32],
+    pub peer_hex: String,
+    pub label: String,
+    pub path: PathKind,
+    pub path_id: u64,
+    pub rtt_ms: u32,
+    pub jitter_ms: u32,
+    pub loss_ppm: u32,
+}
+
+impl PeerStatus {
+    /// Deterministically derive a room-scoped virtual overlay IPv4 (`10.100.x.y`) from `peer_id`.
+    pub fn virtual_ip(&self) -> String {
+        virtual_ip_from_peer_id(&self.peer_id)
+    }
+}
+
+pub fn virtual_ip_from_peer_id(peer_id: &[u8; 32]) -> String {
+    let hi = peer_id[30];
+    let lo = peer_id[31];
+    // Keep host octet in 2..=254 so 10.100.0.1 remains reserved for local node
+    let host = if hi == 0 && lo < 2 {
+        (lo.wrapping_add(2)).min(254)
+    } else if lo == 0 || lo == 255 {
+        2
+    } else {
+        lo
+    };
+    format!("10.100.{hi}.{host}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathChange {
+    pub sequence: u64,
+    pub peer_label: String,
+    pub from: PathKind,
+    pub to: PathKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferStatus {
+    pub transfer_id: u64,
+    pub peer_hex: String,
+    pub display_name: String,
+    pub size: u64,
+    pub persisted: u64,
+    pub incoming: bool,
+    pub state: TransferState,
+    pub bytes_per_sec: u64,
+}
+
+impl TransferStatus {
+    pub fn progress_fraction(&self) -> f32 {
+        if self.size == 0 {
+            return if self.state == TransferState::Complete {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        (self.persisted.min(self.size) as f64 / self.size as f64) as f32
+    }
+
+    pub fn chunks_done_total(&self) -> (u64, u64) {
+        let p = transfer_progress(self.size, self.persisted, self.state);
+        (p.chunks, p.total.max(1))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub percent: u64,
+    pub chunks: u64,
+    pub total: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadOnlySummary {
+    pub sequence: u64,
+    pub room_name: Option<String>,
+    pub peer_count: u64,
+    pub game_p99_ms: u32,
+    pub tx_bytes_per_sec: u64,
+    pub first_peer_id: Option<String>,
+    pub first_path_id: Option<u64>,
+    pub first_transfer_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortColumn {
+    Member,
+    Path,
+    Latency,
+    Jitter,
+    Loss,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateUnit {
+    Kib,
+    Mib,
+}
+
+impl RateUnit {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Kib => "KiB/s",
+            Self::Mib => "MiB/s",
+        }
+    }
+
+    pub const fn multiplier(self) -> u64 {
+        match self {
+            Self::Kib => 1024,
+            Self::Mib => MIB,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CloseBehavior {
+    #[default]
+    Ask,
+    HideToTray,
+    MiniBar,
+    Quit,
+}
+
+impl CloseBehavior {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "每次询问",
+            Self::HideToTray => "隐藏到系统托盘",
+            Self::MiniBar => "收起为迷你状态条",
+            Self::Quit => "直接退出",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ReceiveMode {
+    #[default]
+    Prompt,
+    AutoAccept,
+}
+
+impl ReceiveMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Prompt => "手动确认后接收",
+            Self::AutoAccept => "自动接收（存入默认目录）",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FileConflictPolicy {
+    #[default]
+    AutoRename,
+    Overwrite,
+}
+
+impl FileConflictPolicy {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AutoRename => "自动重命名（保留原文件）",
+            Self::Overwrite => "覆盖同名文件",
+        }
+    }
+}
+
+/// Strictly six ASCII digits, preserving leading zeros.
+pub fn valid_room_code(code: &str) -> bool {
+    code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub fn normalize_room_code(raw: &str) -> String {
+    raw.chars()
+        .filter_map(|c| match c {
+            '0'..='9' => Some(c),
+            '０'..='９' => char::from_u32('0' as u32 + (c as u32 - '０' as u32)),
+            _ => None,
+        })
+        .take(6)
+        .collect()
+}
+
+pub fn format_room_code_grouped(code: &str) -> String {
+    if code.len() == 6 {
+        format!("{} {}", &code[..3], &code[3..])
+    } else {
+        code.to_owned()
+    }
+}
+
+/// Canonical unsigned decimal `u64` (`"0"` or `[1-9][0-9]*`, no whitespace/sign/leading zero).
+pub fn parse_canonical_u64(raw: &str) -> Option<u64> {
+    let syntax_ok = raw == "0"
+        || (!raw.is_empty() && !raw.starts_with('0') && raw.bytes().all(|b| b.is_ascii_digit()));
+    if !syntax_ok {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
+/// Overflow-safe progress and 1 MiB chunk count.
+pub fn transfer_progress(size: u64, persisted: u64, state: TransferState) -> Progress {
+    let capped = persisted.min(size);
+    let percent = if size == 0 {
+        if state == TransferState::Complete {
+            100
+        } else {
+            0
+        }
+    } else {
+        ((u128::from(capped) * 100) / u128::from(size)) as u64
+    };
+    let mib = u128::from(MIB);
+    let total = (u128::from(size)).div_ceil(mib) as u64;
+    let chunks = if capped == size {
+        total
+    } else {
+        (u128::from(capped) / mib) as u64
+    };
+    Progress {
+        percent,
+        chunks,
+        total,
+    }
+}
+
+/// Exact IEC byte formatting (truncates tenths, never rounds up).
+pub fn format_iec_bytes(value: u64) -> String {
+    const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    if value < 1024 {
+        return format!("{value} B");
+    }
+    let mut scale: u128 = 1024;
+    for (idx, unit) in UNITS.iter().enumerate() {
+        let next = scale * 1024;
+        if idx + 1 == UNITS.len() || u128::from(value) < next {
+            let whole = u128::from(value) / scale;
+            let rem = u128::from(value) % scale;
+            let tenths = (rem * 10) / scale;
+            return format!("{whole}.{tenths} {unit}");
+        }
+        scale = next;
+    }
+    unreachable!()
+}
+
+pub fn format_rate(bytes_per_sec: u64) -> String {
+    if bytes_per_sec == 0 {
+        "0 B/s".to_owned()
+    } else {
+        format!("{}/s", format_iec_bytes(bytes_per_sec))
+    }
+}
+
+pub fn format_loss_ppm(loss_ppm: u32) -> String {
+    let pct = loss_ppm as f64 / 10_000.0;
+    format!("{pct:.2}%")
+}
+
+/// Display byte weight: ASCII counts as 1, non-ASCII (e.g. CJK) counts as 2.
+pub fn display_byte_len(s: &str) -> usize {
+    s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+}
+
+pub fn validate_username(s: &str) -> Result<(), &'static str> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Err("不能为空");
+    }
+    if !t
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("仅支持中英文、数字及 _ -");
+    }
+    if display_byte_len(t) > 16 {
+        return Err("超过 16 字节");
+    }
+    Ok(())
+}
+
+pub fn validate_server_name(s: &str) -> Result<(), &'static str> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Err("不能为空");
+    }
+    if display_byte_len(t) > 16 {
+        return Err("超过 16 字节");
+    }
+    Ok(())
+}
+
+pub fn validate_control_url(s: &str) -> Result<(), &'static str> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Err("不能为空");
+    }
+    if !(t.starts_with("http://") || t.starts_with("https://")) {
+        return Err("须以 http:// 或 https:// 开头");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "test-harness")]
+pub fn peer_hex_from_index(index: usize) -> ([u8; 32], String, String) {
+    let id_val = (index as u64) + 1;
+    let mut bytes = [0u8; 32];
+    bytes[24..].copy_from_slice(&id_val.to_be_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    let label = format!("{id_val:04}");
+    (bytes, hex, label)
+}

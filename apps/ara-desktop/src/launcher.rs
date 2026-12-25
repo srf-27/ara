@@ -1,0 +1,325 @@
+//! Owned local `ara-client daemon` launcher for standalone `ara-desktop --start-daemon`.
+//!
+//! Launches a matching sibling `ara-client` (`ara-client.exe` on Windows) pinned to this
+//! desktop process (`--parent-pid` and `--allowed-client-pid`), waits for the `0x01` readiness
+//! byte with a 10 s deadline, and tears down only the child process it started on drop.
+//! Pre-existing external daemons attached via `--daemon-pid` are never stopped.
+
+#![cfg(any(target_os = "linux", windows))]
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use crate::live_driver::LiveEndpoint;
+
+const READY_TIMEOUT: Duration = Duration::from_secs(10);
+static LAUNCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(unix)]
+fn current_strict_uid() -> io::Result<u32> {
+    unsafe extern "C" {
+        fn getuid() -> u32;
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `getuid` and `geteuid` take no arguments and always succeed.
+    let (uid, euid) = unsafe { (getuid(), geteuid()) };
+    if uid != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "mixed real and effective UID denied",
+        ));
+    }
+    Ok(euid)
+}
+
+pub struct OwnedDaemon {
+    child: Child,
+    pid: u64,
+    endpoint: LiveEndpoint,
+    stopped: bool,
+    #[cfg(target_os = "linux")]
+    socket_path: PathBuf,
+    #[cfg(target_os = "linux")]
+    socket_id: Option<(u64, u64)>,
+}
+
+impl OwnedDaemon {
+    pub fn pid(&self) -> u64 {
+        self.pid
+    }
+
+    pub fn endpoint(&self) -> LiveEndpoint {
+        self.endpoint.clone()
+    }
+
+    pub fn shutdown(mut self) {
+        self.stop_child();
+    }
+
+    fn stop_child(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            if let Ok(meta) = fs::symlink_metadata(&self.socket_path) {
+                let matches = match self.socket_id {
+                    Some((dev, ino)) => {
+                        meta.file_type().is_socket() && meta.dev() == dev && meta.ino() == ino
+                    }
+                    None => false,
+                };
+                if matches {
+                    let _ = fs::remove_file(&self.socket_path);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for OwnedDaemon {
+    fn drop(&mut self) {
+        self.stop_child();
+    }
+}
+
+pub fn default_state_dir() -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is unset"))?;
+        Ok(PathBuf::from(base).join("Ara").join("state"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(xdg).join("ara"));
+        }
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is unset"))?;
+        Ok(PathBuf::from(home).join(".local").join("state").join("ara"))
+    }
+}
+
+pub fn ensure_private_state_dir(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(dir)?;
+        }
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "state directory must be a real non-symlink directory",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = current_strict_uid()?;
+        if uid == 0 || meta.uid() != uid || (meta.mode() & 0o7777) != 0o700 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "state directory must be non-root, owner-only (0700)",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_client_binary(candidate: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(candidate)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "sibling ara-client must be a regular non-symlink file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = current_strict_uid()?;
+        if (meta.uid() != uid && meta.uid() != 0) || (meta.mode() & 0o6022) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "sibling ara-client must not be setuid/setgid or group/world writable",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn resolve_sibling_client(current_exe: &Path) -> io::Result<PathBuf> {
+    let dir = current_exe
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "executable missing parent dir"))?;
+    let name = if cfg!(windows) {
+        "ara-client.exe"
+    } else {
+        "ara-client"
+    };
+    let candidate = dir.join(name);
+    validate_client_binary(&candidate)?;
+    Ok(candidate)
+}
+
+fn wait_ready_byte(child: &mut Child, timeout: Duration) -> io::Result<()> {
+    let Some(mut stdout) = child.stdout.take() else {
+        return Err(io::Error::other("daemon stdout missing"));
+    };
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("ara-daemon-ready".to_owned())
+        .spawn(move || {
+            use io::Read;
+            let mut byte = [0u8; 1];
+            let res = stdout.read_exact(&mut byte).map(|()| byte[0]);
+            let _ = tx.send(res);
+        })?;
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(0x01)) => Ok(()),
+        Ok(Ok(other)) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected daemon readiness byte: 0x{other:02x}"),
+        )),
+        Ok(Err(e)) => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("daemon exited before readiness byte: {e}"),
+        )),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out waiting for daemon readiness byte",
+        )),
+    }
+}
+
+pub fn start_owned_daemon(
+    state_dir: &Path,
+    control_url: Option<&str>,
+    authority_peer_id: Option<&str>,
+) -> io::Result<OwnedDaemon> {
+    let exe = std::env::current_exe()?;
+    let client_bin = resolve_sibling_client(&exe)?;
+    start_owned_daemon_with_bin(&client_bin, state_dir, control_url, authority_peer_id)
+}
+
+pub fn start_owned_daemon_with_bin(
+    client_bin: &Path,
+    state_dir: &Path,
+    control_url: Option<&str>,
+    authority_peer_id: Option<&str>,
+) -> io::Result<OwnedDaemon> {
+    validate_client_binary(client_bin)?;
+    ensure_private_state_dir(state_dir)?;
+    let self_pid = std::process::id();
+    let seq = LAUNCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+
+    let mut cmd = Command::new(client_bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.arg("daemon")
+        .arg("--state-dir")
+        .arg(state_dir)
+        .arg("--parent-pid")
+        .arg(self_pid.to_string())
+        .arg("--allowed-client-pid")
+        .arg(self_pid.to_string())
+        .arg("--signal-ready")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    if let Some(url) = control_url {
+        cmd.arg("--control-url").arg(url);
+    }
+    if let Some(auth) = authority_peer_id {
+        cmd.arg("--authority-peer-id").arg(auth);
+    }
+
+    #[cfg(target_os = "linux")]
+    let (endpoint, socket_path) = {
+        let sock = state_dir.join(format!("desktop-{self_pid}-{seq}.sock"));
+        if sock.symlink_metadata().is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "control socket path already exists",
+            ));
+        }
+        cmd.arg("--socket-path").arg(&sock);
+        let _ = nanos;
+        (LiveEndpoint::UnixSocket(sock.clone()), sock)
+    };
+
+    #[cfg(windows)]
+    let endpoint = {
+        let pipe = format!(r"\\.\pipe\ara-desktop-{self_pid}-{seq}-{nanos:x}");
+        cmd.arg("--pipe-name").arg(&pipe);
+        LiveEndpoint::NamedPipe(pipe)
+    };
+
+    let mut child = cmd.spawn()?;
+    if let Err(err) = wait_ready_byte(&mut child, READY_TIMEOUT) {
+        let _ = child.kill();
+        let _ = child.wait();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if fs::symlink_metadata(&socket_path).is_ok_and(|m| m.file_type().is_socket()) {
+                let _ = fs::remove_file(&socket_path);
+            }
+        }
+        return Err(err);
+    }
+    #[cfg(target_os = "linux")]
+    let socket_id = {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        fs::symlink_metadata(&socket_path)
+            .ok()
+            .filter(|m| m.file_type().is_socket())
+            .map(|m| (m.dev(), m.ino()))
+    };
+    let pid = u64::from(child.id());
+    Ok(OwnedDaemon {
+        child,
+        pid,
+        endpoint,
+        stopped: false,
+        #[cfg(target_os = "linux")]
+        socket_path,
+        #[cfg(target_os = "linux")]
+        socket_id,
+    })
+}
