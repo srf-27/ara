@@ -8,7 +8,7 @@ pub use multistream::{
     AttemptPauseState, ControlSignal, DEFAULT_IDLE_TIMEOUT, LanePreference, MissingChunkMap,
     MultistreamConfig, MultistreamHandle, MultistreamReceiver, MultistreamSender,
     MultistreamSource, MultistreamTarget, MultistreamTransport, PROGRESS_REPORT_INTERVAL,
-    ProgressFeedbackValidator, ProgressWatchdog, ReceiveOutcome,
+    ProgressFeedbackValidator, ProgressWatchdog, ReceiveOutcome, prehash_file_and_chunks,
 };
 mod receiver;
 pub use receiver::receive_to_staging;

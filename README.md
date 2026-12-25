@@ -40,7 +40,7 @@
 ## 核心特性
 
 - **纯 Rust 零 WebView 原生桌面（`ara-desktop`）**
-  基于原生 [egui](https://www.egui.rs/) / `eframe`（OpenGL `glow` 后端）与 `egui_extras` 即时模式渲染，搭配 `rfd` 原生系统文件选择器，彻底移除 WebView/Node 运行时依赖；720 × 480 默认紧凑单主视图、600 px 单断点自适应、浅/深双主题，内置 1,024+ 成员虚拟化滚动列表（离线压测 P95 帧耗时 ~0.94 ms；包名与二进制名 `ara-desktop` 为兼容打包与 CI 脚本而沿用）。
+  基于原生 [egui](https://www.egui.rs/) / `eframe`（OpenGL `glow` 后端）与 `egui_extras` 即时模式渲染，搭配 `rfd` 原生系统文件选择器，彻底移除 WebView/Node 运行时依赖；默认 `460×300` 紧凑启动窗口（登录后自适应大厅与 `1180×740` 工作台）、浅/深双主题，内置 1,024+ 成员虚拟化滚动列表（包名与二进制名 `ara-desktop` 为兼容打包与 CI 脚本而沿用）。
 - **低权限窗口与本机后台进程隔离（C7 v1+v2 IPC）**
   桌面窗口以普通用户权限运行，默认离线不常驻后台；网络状态、密钥与文件任务全部由 `ara-client daemon` 独立持有。Windows 通过限定当前用户 SID DACL 与 `NO_WRITE_UP` 完整性标签的本机命名管道通信，Linux 通过 `0600` Unix 域套接字与 `SO_PEERCRED` / `pidfd` 双向鉴权。独立守护进程模式下关闭桌面窗口不会中断传输。
 - **端到端加密与防回滚控制面（C1 / `ara-control`）**
@@ -101,7 +101,7 @@ flowchart LR
 ### 环境要求
 
 - **Rust**：`1.95.0`（见 [`rust-toolchain.toml`](rust-toolchain.toml)，Edition `2024`，Cargo Resolver `3`；CI 同时验证 `1.100.0` 前向兼容）
-- **Linux 构建依赖**：`pkg-config`、`libssl-dev`（Debian/Ubuntu）
+- **Linux 构建依赖**：`pkg-config`（Debian/Ubuntu）
 - **Python**：`3.10+`（仅运行测试、校验脚本与基准台架时需要，零第三方库依赖）
 
 ### 源码构建
@@ -129,7 +129,7 @@ cargo +1.95.0 build -p ara-desktop --features test-harness --locked
 
 ### 两种最快体验方式
 
-1. **本机快速启动（无需先配控制面）**：直接运行 `target/release/ara-desktop`（Windows 下双击不会弹出命令行窗口），点击主按钮 **「启动服务」** 即可自动拉起同目录下的 `ara-client daemon` 进入大厅界面；开发调试如需离线界面演练，可在 Debug 构建中附加 `--dev`（`cargo +1.95.0 run --locked -p ara-desktop -- --dev`），正式 Release 构建严格隐藏「试用演示」与「开发者」子菜单。
+1. **本机快速启动（无需先配控制面）**：直接运行 `target/release/ara-desktop`（Windows 下双击不会弹出命令行窗口），点击主按钮 **「启动服务」** 即可自动拉起同目录下的 `ara-client daemon` 进入大厅界面；开发调试如需离线界面演练，可在启用 `test-harness` 特性后附加 `--dev`（`cargo +1.95.0 run --locked -p ara-desktop --features test-harness -- --dev`），正式 Release 构建严格隐藏「演示」与开发者入口。
 2. **完整多端真实联机（推荐）**：先启动一个 `ara-control` 实例，再将各端桌面连接到该控制面即可真实建房、互连并传输文件，详见下方流程。
 
 ---
@@ -140,9 +140,9 @@ cargo +1.95.0 build -p ara-desktop --features test-harness --locked
 
 ### 准备：启动控制面（多端联机时需要）
 
-- **本机双开 / 局域网联调**：在终端启动控制面（默认内存存储，仅监听回环地址，安全不暴露公网）：
+- **本机双开 / 局域网联调**：在终端启动控制面（默认内存存储，仅监听回环地址；如需本地一次性明文测试接口，可显式设置 `ARA_CONTROL_MODE=isolated-development`）：
   ```bash
-  ./target/release/ara-control --bind 127.0.0.1:8080
+  ARA_CONTROL_MODE=isolated-development ./target/release/ara-control --bind 127.0.0.1:8080
   ```
   启动日志会输出 `authority_peer_id=<64位十六进制公钥>`，可用于在客户端钉扎控制面权威身份。
 - **跨地域公网联机（经 SSH 本地隧道）**：在云服务器仅绑定 `127.0.0.1:8080` 运行 `ara-control`，各客户端先建立 SSH 端口转发，再使用 `http://127.0.0.1:8080` 连接：
@@ -383,7 +383,19 @@ mkdir -m 0700 -p ~/.local/state/ara
   --network-id-hex <32-hex> --session-id-hex <32-hex> --transfer-id 1 --lanes 4
 ```
 
-### 6. Linux 隔离 TUN 观测（`ara-client tun observe`）
+### 6. 独立版本管理与自主更新（`update check|apply`）
+
+`ara-control`、`ara-client`、`ara-desktop` 各自维护独立 SemVer 版本号，并在协议范围不冲突时允许跨版本互连。新版本发布后，各端可自动检查并拉取经 Ed25519 签名校验的更新：
+
+```bash
+# 手动检查与更新（ara-client / ara-control 同样支持 update check | apply）
+./target/release/ara-client update check
+./target/release/ara-client update apply
+./target/release/ara-control update check
+./target/release/ara-control update apply
+```
+
+### 7. Linux 隔离 TUN 观测（`ara-client tun observe`）
 
 仅在显式隔离的 Linux 网络命名空间内运行（需设置 `ARA_TUN_LAB=isolated` 与私有 `/dev/net/tun`），用于验证 TUN 创建与路由删除自愈，不改动宿主机路由：
 
@@ -401,23 +413,23 @@ mkdir -m 0700 -p ~/.local/state/ara
 # 全工作区单元与集成测试
 cargo +1.95.0 test --workspace --locked
 
-# 桌面离屏冒烟测试（7 种界面状态 × 浅/深双主题 × 100%/150%/200% DPI）
-./target/release/ara-desktop --offscreen-smoke
+# 构建桌面测试/演示二进制（与正式构建目录隔离）
+cargo +1.95.0 build -p ara-desktop --features test-harness --target-dir target-harness --locked
 
-# 桌面 1,024 成员 × 120 批（122,880 行次更新）虚拟滚动性能测试
-./target/release/ara-desktop --stress-1024
+# 桌面离屏冒烟测试（需 --features test-harness）
+./target-harness/debug/ara-desktop --offscreen-smoke
 
-# 桌面拉起同目录 Daemon 闭环自检
-./target/release/ara-desktop --verify-daemon-launch
+# 桌面拉起同目录 Daemon 闭环自检（需 --features test-harness）
+./target-harness/debug/ara-desktop --verify-daemon-launch
 ```
 
 ### 发布包构建（隔离校验，不修改宿主系统）
 
-- **Linux `.deb`**：构建、校验 SHA-256、执行 `--offscreen-smoke` 与 `--verify-daemon-launch`
+- **Linux `.deb`**：构建并校验 SHA-256；对启用 `test-harness` 的暂存目录可附加 `--verify-harness` 执行 `--offscreen-smoke` 与 `--verify-daemon-launch`
   ```bash
   bash deploy/desktop/build_deb.sh target/release dist/ara-suite.deb
   ```
-- **Windows 便携 ZIP**：暂存、双端 SHA-256 校验与无头启动校验（MSI/NSIS 未纳入，需外部 WiX/NSIS 工具链）
+- **Windows 便携 ZIP**：暂存、双端 SHA-256 校验；对启用 `test-harness` 的暂存目录可附加 `-VerifyHarness` 执行无头启动校验（MSI/NSIS 未纳入，需外部 WiX/NSIS 工具链）
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File deploy/desktop/build_windows_bundle.ps1 `
     -ReleaseDir target\release -OutZip dist\ara-suite-windows-x86_64.zip

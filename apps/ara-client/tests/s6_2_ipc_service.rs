@@ -762,6 +762,32 @@ fn separate_read_ack_write_tables_and_idempotent_writes_and_policy_cas() {
         OperationQueryResult::Unknown
     );
 
+    // Completed entries are evicted oldest-first so >1,024 lifetime completed writes do not wedge.
+    let evict_dir = temp_dir("evict-completed");
+    let mut table = WriteDedupeTable::open(evict_dir.clone(), 4).unwrap();
+    for rid in 1..=10u64 {
+        let dig = [rid as u8; 32];
+        assert_eq!(
+            table.begin_or_replay(principal, session, rid, dig, 1),
+            Ok(None)
+        );
+        table
+            .finish(
+                principal,
+                rid,
+                ara_client::ipc::service::CachedWriteOutcome::Success,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        table.query(principal, 10),
+        OperationQueryResult::Completed {
+            stable_id: None,
+            error: None
+        }
+    );
+    assert_eq!(table.query(principal, 1), OperationQueryResult::NotFound);
+
     // Duplicate (user, req_id) record inside journal must be rejected.
     let dup_dir = temp_dir("dup-journal");
     let mut dup_buf = Vec::new();

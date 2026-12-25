@@ -145,5 +145,4 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod route_evidence;
+pub mod route_evidence;

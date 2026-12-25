@@ -608,6 +608,9 @@ impl<A: SplitAccessPolicy> ProductionTcpSplitIngress<A> {
                             *cnt = cnt.saturating_sub(1);
                             if *cnt == 0 {
                                 self.tombstones_by_scope.remove(&rec.scope);
+                                if self.next_flow_id != u32::MAX {
+                                    self.paused_scopes.remove(&rec.scope);
+                                }
                             }
                         }
                     }

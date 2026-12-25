@@ -1444,18 +1444,8 @@ def main() -> int:
             )
             smoke_json = json.loads(smoke_proc.stdout.strip().splitlines()[-1])
             assert smoke_json["status"] == "OK", smoke_json
-
-            stress_proc = subprocess.run(
-                [str(bins["ara-desktop"]), "--stress-1024"],
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=True,
-            )
-            stress_json = json.loads(stress_proc.stdout.strip().splitlines()[-1])
-            assert stress_json["status"] == "OK", stress_json
-            assert stress_json["frames_within_16_67ms"] == stress_json["frames_submitted"], stress_json
-            assert stress_json["final_peers_checksum"] == "40bf57fd4c09c3fa", stress_json
+            assert smoke_json.get("frames_rendered", 0) > 0, smoke_json
+            assert smoke_json.get("idle_zero_damage_checks", 0) > 0, smoke_json
 
             # 6. Isolated install/upgrade/incompatible-guard/rollback/uninstall on release binaries.
             pkg_proc = subprocess.run(

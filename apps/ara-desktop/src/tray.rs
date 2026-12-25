@@ -57,6 +57,7 @@ pub struct AraTray {
     last_room_label: String,
     last_tooltip: String,
     last_in_room: bool,
+    last_room_copy_enabled: bool,
     last_online: Option<bool>,
     last_mode: Option<PolicyMode>,
     last_tcp_accel: Option<bool>,
@@ -280,6 +281,7 @@ impl AraTray {
             last_room_label: String::new(),
             last_tooltip: String::new(),
             last_in_room: false,
+            last_room_copy_enabled: false,
             last_online: None,
             last_mode: None,
             last_tcp_accel: None,
@@ -360,9 +362,12 @@ impl AraTray {
             self.last_room_label = room_label;
         }
 
+        let room_copy_enabled = in_room && !backend.room_code.is_empty();
+        if room_copy_enabled != self.last_room_copy_enabled {
+            self.item_room_copy.set_enabled(room_copy_enabled);
+            self.last_room_copy_enabled = room_copy_enabled;
+        }
         if in_room != self.last_in_room {
-            self.item_room_copy
-                .set_enabled(in_room && !backend.room_code.is_empty());
             self.item_open_members.set_enabled(in_room);
             self.item_open_transfers.set_enabled(in_room);
             self.item_open_quality.set_enabled(in_room);

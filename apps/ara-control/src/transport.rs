@@ -858,7 +858,14 @@ pub async fn serve_prearranged_peers(
             tokio::select! {
                 _ = stop.cancelled() => return Ok(()),
                 result = listener.accept(), if handshakes.len() < PENDING => {
-                    let (tcp, _) = result?;
+                    let (tcp, _) = match result {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "control listener accept error; backing off");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    };
                     let Ok(slot) = slots.clone().try_acquire_owned() else { continue; };
                     let (key, trust, peers) = (key.clone(), trust.clone(), peers.clone());
                     handshakes.spawn(async move {

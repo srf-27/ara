@@ -1,10 +1,17 @@
 use ara_relay::{
     MAX_FRAME, Relay, VerifiedRoute,
     allocation::{DEFAULT_MAX_ALLOCATIONS, DEFAULT_MAX_ROUTES},
+    egress::{
+        DEFAULT_DEST_QUEUE_BYTES, DEFAULT_DEST_QUEUE_PACKETS, DEFAULT_GLOBAL_PENDING_BYTES,
+        DEFAULT_MAX_PACKET_AGE,
+    },
     region_pair::{RegionId, RegionPeer},
 };
-use ara_relayd::server::{BoundDynamicRelay, DynamicRelayConfig, read_admin_key_file};
+use ara_relayd::server::{
+    BoundDynamicRelay, DynamicRelayConfig, EgressBudgets, read_admin_key_file,
+};
 use clap::Parser;
+use metrics_exporter_prometheus::PrometheusBuilder;
 use std::{
     io::{self, Read},
     net::SocketAddr,
@@ -13,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{net::UdpSocket, sync::watch};
+use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(about = "Ara UDP relay daemon (static loopback stdin mode or --dynamic mode)")]
@@ -22,21 +30,31 @@ struct Args {
     #[arg(long, default_value = "2000000")]
     bytes_per_second: NonZeroU32,
     #[arg(long)]
+    metrics_bind: Option<SocketAddr>,
+    #[arg(long)]
     dynamic: bool,
-    #[arg(long, default_value = "127.0.0.1:0")]
-    control_bind: SocketAddr,
-    #[arg(long)]
+    #[arg(long, requires = "dynamic")]
+    control_bind: Option<SocketAddr>,
+    #[arg(long, requires = "dynamic")]
     admin_key_file: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, requires = "dynamic")]
     region: Option<String>,
-    #[arg(long = "peer-region")]
+    #[arg(long = "peer-region", requires = "dynamic")]
     peer_regions: Vec<String>,
-    #[arg(long, default_value_t = DEFAULT_MAX_ALLOCATIONS)]
-    max_allocations: usize,
-    #[arg(long, default_value_t = DEFAULT_MAX_ROUTES)]
-    max_routes: usize,
-    #[arg(long, default_value = "16")]
-    control_ops_per_sec: NonZeroU32,
+    #[arg(long, requires = "dynamic")]
+    max_allocations: Option<usize>,
+    #[arg(long, requires = "dynamic")]
+    max_routes: Option<usize>,
+    #[arg(long, requires = "dynamic")]
+    control_ops_per_sec: Option<NonZeroU32>,
+    #[arg(long, requires = "dynamic")]
+    egress_global_bytes: Option<usize>,
+    #[arg(long, requires = "dynamic")]
+    egress_per_dest_bytes: Option<usize>,
+    #[arg(long, requires = "dynamic")]
+    egress_per_dest_packets: Option<usize>,
+    #[arg(long, requires = "dynamic")]
+    egress_max_age_ms: Option<u64>,
 }
 
 fn key(input: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
@@ -114,7 +132,16 @@ fn parse_peer_region(raw: &str) -> Result<RegionPeer, Box<dyn std::error::Error>
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _ = tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_env_filter(EnvFilter::from_default_env())
+        .try_init();
     let args = Args::parse();
+    if let Some(metrics_bind) = args.metrics_bind {
+        PrometheusBuilder::new()
+            .with_http_listener(metrics_bind)
+            .install()?;
+    }
     if args.dynamic {
         let key_path = args
             .admin_key_file
@@ -129,23 +156,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .iter()
             .map(|raw| parse_peer_region(raw))
             .collect::<Result<Vec<_>, _>>()?;
+        let egress_budgets = (args.egress_global_bytes.is_some()
+            || args.egress_per_dest_bytes.is_some()
+            || args.egress_per_dest_packets.is_some()
+            || args.egress_max_age_ms.is_some())
+        .then_some(EgressBudgets {
+            max_global_bytes: args
+                .egress_global_bytes
+                .unwrap_or(DEFAULT_GLOBAL_PENDING_BYTES),
+            max_dest_bytes: args
+                .egress_per_dest_bytes
+                .unwrap_or(DEFAULT_DEST_QUEUE_BYTES),
+            max_dest_packets: args
+                .egress_per_dest_packets
+                .unwrap_or(DEFAULT_DEST_QUEUE_PACKETS),
+            max_packet_age: args
+                .egress_max_age_ms
+                .map(Duration::from_millis)
+                .unwrap_or(DEFAULT_MAX_PACKET_AGE),
+        });
         let server = BoundDynamicRelay::bind(DynamicRelayConfig {
             udp_bind: args.bind,
-            control_bind: args.control_bind,
+            control_bind: args
+                .control_bind
+                .unwrap_or_else(|| "127.0.0.1:0".parse().expect("loopback addr")),
             admin_key,
-            max_allocations: args.max_allocations,
-            max_routes: args.max_routes,
+            max_allocations: args.max_allocations.unwrap_or(DEFAULT_MAX_ALLOCATIONS),
+            max_routes: args.max_routes.unwrap_or(DEFAULT_MAX_ROUTES),
             global_bytes_per_sec: args.bytes_per_second,
-            control_ops_per_sec: args.control_ops_per_sec,
+            control_ops_per_sec: args
+                .control_ops_per_sec
+                .unwrap_or_else(|| NonZeroU32::new(16).expect("non-zero")),
             region,
             peer_regions,
+            egress_budgets,
         })
         .await?;
         println!("udp={}", server.udp_addr());
         println!("control={}", server.control_addr());
         let (tx, rx) = watch::channel(false);
         tokio::spawn(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+            }
             let _ = tx.send(true);
         });
         server.serve(rx).await?;
@@ -162,11 +225,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut frame = [0; MAX_FRAME + 1];
     let deadline = tokio::time::Instant::from_std(start + Duration::from_secs(60));
-    let stop = tokio::signal::ctrl_c();
-    tokio::pin!(stop);
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        let _ = stop_tx.send(true);
+    });
     loop {
         let (len, source) = tokio::select! {
-            result = &mut stop => return result.map_err(Into::into),
+            changed = stop_rx.changed() => {
+                if changed.is_err() || *stop_rx.borrow() {
+                    return Ok(());
+                }
+                continue;
+            }
             packet = tokio::time::timeout_at(deadline, socket.recv_from(&mut frame)) => match packet {
                 Ok(Ok(packet)) => packet,
                 Ok(Err(err)) if cfg!(windows) && matches!(err.raw_os_error(), Some(10040 | 10054)) => continue,
@@ -181,5 +264,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             tracing::debug!(kind = ?err.kind(), "relay send failed");
         }
+        metrics::counter!("ara_relay_packets_forwarded_total").increment(1);
     }
 }

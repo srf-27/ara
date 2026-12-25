@@ -492,6 +492,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let shutdown_wait = async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut terminate = signal(SignalKind::terminate()).expect("SIGTERM handler");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+                _ = shutdown_notify.notified() => {}
+            }
+        }
+        #[cfg(not(unix))]
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = shutdown_notify.notified() => {}

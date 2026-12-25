@@ -520,11 +520,46 @@ fn open_verified_source_file(
     Ok(file)
 }
 
+pub type PrehashedFile = (u64, [u8; 32], Vec<[u8; 32]>);
+
+/// Single-pass synchronous pre-hash computing `(size, full_sha256, chunk_sha256s)`.
+/// Rewinds `file` back to offset 0 before returning.
+pub fn prehash_file_and_chunks(file: &mut std::fs::File) -> Result<PrehashedFile, ErrorCode> {
+    use std::io::{Read as _, Seek as _};
+    let meta = file.metadata().map_err(|_| ErrorCode::Unspecified)?;
+    if !meta.is_file() {
+        return Err(ErrorCode::Forbidden);
+    }
+    let size = meta.len();
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| ErrorCode::Unspecified)?;
+    let chunks = total_chunks(size);
+    let mut hashes = Vec::new();
+    hashes
+        .try_reserve_exact(chunks as usize)
+        .map_err(|_| ErrorCode::Busy)?;
+    let mut full = Sha256::new();
+    let mut buf = vec![0u8; size.min(u64::from(CHUNK_SIZE)) as usize];
+    let mut remaining = size;
+    while remaining > 0 {
+        let n = remaining.min(u64::from(CHUNK_SIZE)) as usize;
+        file.read_exact(&mut buf[..n])
+            .map_err(|_| ErrorCode::Unspecified)?;
+        full.update(&buf[..n]);
+        hashes.push(Sha256::digest(&buf[..n]).into());
+        remaining -= n as u64;
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| ErrorCode::Unspecified)?;
+    Ok((size, full.finalize().into(), hashes))
+}
+
 async fn prehash_source(
     path: &Path,
     expected_size: u64,
     expected_sha256: &[u8],
     expected_source_id: Option<crate::storage::FileIdentity>,
+    precomputed: Option<Vec<[u8; 32]>>,
     budget: &Arc<DeviceTransferBudget>,
     authorize: &(impl Fn() -> Result<(), ErrorCode> + Sync + ?Sized),
 ) -> Result<
@@ -551,6 +586,12 @@ async fn prehash_source(
     let chunks = total_chunks(expected_size);
     let hash_bytes = chunks.checked_mul(32).ok_or(ErrorCode::InvalidLength)?;
     let hash_guard = budget.try_reserve_manifest(hash_bytes)?;
+    if let Some(hashes) = precomputed
+        && hashes.len() as u64 == chunks
+    {
+        authorize()?;
+        return Ok((source_id, hashes, hash_guard));
+    }
     let mut hashes = Vec::new();
     hashes
         .try_reserve_exact(chunks as usize)
@@ -636,6 +677,9 @@ async fn send_lane_worker(
     idle_timeout: Duration,
     hard_deadline: Option<Instant>,
     mut paused_rx: watch::Receiver<bool>,
+    rate_limit_bytes_per_sec: Option<Arc<std::sync::atomic::AtomicU64>>,
+    agreed_lanes: u8,
+    remote_cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<(), ErrorCode> {
     let mut work_rx = work_rx;
     let hdr = DataStreamHeader {
@@ -763,6 +807,9 @@ async fn send_lane_worker(
                                 }
                             }
                             Some(File::Cancel(code)) => {
+                                if let Some(flag) = &remote_cancel_flag {
+                                    flag.store(true, std::sync::atomic::Ordering::Release);
+                                }
                                 return Err(ErrorCode::try_from(code).unwrap_or(ErrorCode::InvalidFrame));
                             }
                             _ => return Err(ErrorCode::InvalidFrame),
@@ -784,6 +831,29 @@ async fn send_lane_worker(
             lane_sent = required_high_water;
             offset += blen;
             watchdog.record_progress(Instant::now());
+            if let Some(limit_ref) = &rate_limit_bytes_per_sec {
+                let total_limit = limit_ref.load(std::sync::atomic::Ordering::Relaxed);
+                if total_limit > 0 {
+                    let per_lane = (total_limit / u64::from(agreed_lanes.max(1))).max(1);
+                    let delay_ns = (blen as u128)
+                        .saturating_mul(1_000_000_000)
+                        .checked_div(u128::from(per_lane))
+                        .unwrap_or(0)
+                        .min(5_000_000_000) as u64;
+                    if delay_ns > 0 {
+                        tokio::select! {
+                            biased;
+                            _ = cancel_rx.changed() => {
+                                if *cancel_rx.borrow_and_update() {
+                                    let _ = tx.shutdown().await;
+                                    return Err(ErrorCode::Unspecified);
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_nanos(delay_ns)) => {}
+                        }
+                    }
+                }
+            }
         }
 
         // Wait for exact single-chunk durable ack on this same lane.
@@ -829,6 +899,9 @@ async fn send_lane_worker(
                             credit.apply_peer_credit(limit)?;
                         }
                         Some(File::Cancel(code)) => {
+                            if let Some(flag) = &remote_cancel_flag {
+                                flag.store(true, std::sync::atomic::Ordering::Release);
+                            }
                             return Err(ErrorCode::try_from(code).unwrap_or(ErrorCode::InvalidFrame));
                         }
                         _ => return Err(ErrorCode::InvalidFrame),
@@ -855,6 +928,10 @@ pub struct MultistreamSender {
     config: MultistreamConfig,
     progress_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
     expected_source_identity: Option<crate::storage::FileIdentity>,
+    precomputed_chunk_hashes: Option<Vec<[u8; 32]>>,
+    rate_limit_bytes_per_sec: Option<Arc<std::sync::atomic::AtomicU64>>,
+    remote_pause_hook: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    remote_cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl MultistreamSender {
@@ -864,6 +941,10 @@ impl MultistreamSender {
             config,
             progress_bytes: None,
             expected_source_identity: None,
+            precomputed_chunk_hashes: None,
+            rate_limit_bytes_per_sec: None,
+            remote_pause_hook: None,
+            remote_cancel_flag: None,
         }
     }
 
@@ -874,6 +955,26 @@ impl MultistreamSender {
 
     pub fn with_expected_source_identity(mut self, identity: crate::storage::FileIdentity) -> Self {
         self.expected_source_identity = Some(identity);
+        self
+    }
+
+    pub fn with_precomputed_chunk_hashes(mut self, hashes: Vec<[u8; 32]>) -> Self {
+        self.precomputed_chunk_hashes = Some(hashes);
+        self
+    }
+
+    pub fn with_rate_limit(mut self, max_bytes_per_sec: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        self.rate_limit_bytes_per_sec = Some(max_bytes_per_sec);
+        self
+    }
+
+    pub fn with_remote_pause_hook(mut self, hook: Arc<dyn Fn(bool) + Send + Sync>) -> Self {
+        self.remote_pause_hook = Some(hook);
+        self
+    }
+
+    pub fn with_remote_cancel_flag(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.remote_cancel_flag = Some(flag);
         self
     }
 
@@ -905,6 +1006,7 @@ impl MultistreamSender {
             source.offer.size,
             &source.offer.sha256,
             self.expected_source_identity,
+            self.precomputed_chunk_hashes.clone(),
             &self.budget,
             &*authorize,
         )
@@ -957,7 +1059,12 @@ impl MultistreamSender {
                     CoordFrame::V1(FileMessage {
                         body: Some(File::Cancel(code)),
                         ..
-                    }) => Err(ErrorCode::try_from(code).unwrap_or(ErrorCode::InvalidFrame)),
+                    }) => {
+                        if let Some(flag) = &self.remote_cancel_flag {
+                            flag.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        Err(ErrorCode::try_from(code).unwrap_or(ErrorCode::InvalidFrame))
+                    }
                     _ => Err(ErrorCode::InvalidFrame),
                 };
             }
@@ -1096,17 +1203,26 @@ impl MultistreamSender {
                                 break h.persisted;
                             }
                             CoordFrame::V1(FileMessage { body: Some(File::Cancel(code)), .. }) => {
+                                if let Some(flag) = &self.remote_cancel_flag {
+                                    flag.store(true, std::sync::atomic::Ordering::Release);
+                                }
                                 return Err(ErrorCode::try_from(code).unwrap_or(ErrorCode::InvalidFrame));
                             }
                             CoordFrame::V2 { record, .. } => match record.validate()? {
                                 CoordV2Action::Pause => {
                                     pause_state.apply_remote_pause();
                                     let _ = paused_tx.send(pause_state.is_paused());
+                                    if let Some(h) = &self.remote_pause_hook {
+                                        h(pause_state.is_paused());
+                                    }
                                     watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
                                 }
                                 CoordV2Action::Resume => {
                                     pause_state.apply_remote_resume();
                                     let _ = paused_tx.send(pause_state.is_paused());
+                                    if let Some(h) = &self.remote_pause_hook {
+                                        h(pause_state.is_paused());
+                                    }
                                     watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
                                 }
                                 action @ CoordV2Action::VerifyExistingProgress => {
@@ -1166,6 +1282,8 @@ impl MultistreamSender {
                     let worker_paused = paused_rx.clone();
                     let idle = self.config.idle_timeout;
                     let hard = self.config.hard_deadline;
+                    let worker_rate = self.rate_limit_bytes_per_sec.clone();
+                    let worker_remote_cancel = self.remote_cancel_flag.clone();
                     workers.spawn(async move {
                         send_lane_worker(
                             rx,
@@ -1185,6 +1303,9 @@ impl MultistreamSender {
                             idle,
                             hard,
                             worker_paused,
+                            worker_rate,
+                            agreed_lanes,
+                            worker_remote_cancel,
                         )
                         .await
                     });
@@ -1274,17 +1395,26 @@ impl MultistreamSender {
                         }
                         match frame {
                             CoordFrame::V1(FileMessage { body: Some(File::Cancel(code)), .. }) => {
+                                if let Some(flag) = &self.remote_cancel_flag {
+                                    flag.store(true, std::sync::atomic::Ordering::Release);
+                                }
                                 return Err(ErrorCode::try_from(code).unwrap_or(ErrorCode::InvalidFrame));
                             }
                             CoordFrame::V2 { record, .. } => match record.validate()? {
                                 CoordV2Action::Pause => {
                                     pause_state.apply_remote_pause();
                                     let _ = paused_tx.send(pause_state.is_paused());
+                                    if let Some(h) = &self.remote_pause_hook {
+                                        h(pause_state.is_paused());
+                                    }
                                     watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
                                 }
                                 CoordV2Action::Resume => {
                                     pause_state.apply_remote_resume();
                                     let _ = paused_tx.send(pause_state.is_paused());
+                                    if let Some(h) = &self.remote_pause_hook {
+                                        h(pause_state.is_paused());
+                                    }
                                     watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
                                 }
                                 _ => return Err(ErrorCode::InvalidFrame),
@@ -1352,16 +1482,25 @@ impl MultistreamSender {
                             CoordV2Action::Resume => {
                                 pause_state.apply_remote_resume();
                                 let _ = paused_tx.send(pause_state.is_paused());
+                                if let Some(h) = &self.remote_pause_hook {
+                                    h(pause_state.is_paused());
+                                }
                                 watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
                             }
                             CoordV2Action::Pause => {
                                 pause_state.apply_remote_pause();
                                 let _ = paused_tx.send(pause_state.is_paused());
+                                if let Some(h) = &self.remote_pause_hook {
+                                    h(pause_state.is_paused());
+                                }
                                 watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
                             }
                             _ => return Err(ErrorCode::InvalidFrame),
                         },
                         CoordFrame::V1(FileMessage { body: Some(File::Cancel(code)), .. }) => {
+                            if let Some(flag) = &self.remote_cancel_flag {
+                                flag.store(true, std::sync::atomic::Ordering::Release);
+                            }
                             return Err(ErrorCode::try_from(code).unwrap_or(ErrorCode::InvalidFrame));
                         }
                         _ => return Err(ErrorCode::InvalidFrame),
@@ -1415,6 +1554,9 @@ impl MultistreamSender {
                             return Ok(stats);
                         }
                         CoordFrame::V1(FileMessage { body: Some(File::Cancel(code)), .. }) => {
+                            if let Some(flag) = &self.remote_cancel_flag {
+                                flag.store(true, std::sync::atomic::Ordering::Release);
+                            }
                             return Err(ErrorCode::try_from(code).unwrap_or(ErrorCode::InvalidFrame));
                         }
                         CoordFrame::V2 { record, .. } => match record.validate()? {
@@ -1424,10 +1566,16 @@ impl MultistreamSender {
                             }
                             CoordV2Action::Pause => {
                                 pause_state.apply_remote_pause();
+                                if let Some(h) = &self.remote_pause_hook {
+                                    h(pause_state.is_paused());
+                                }
                                 watchdog.set_task_paused(true, Instant::now());
                             }
                             CoordV2Action::Resume => {
                                 pause_state.apply_remote_resume();
+                                if let Some(h) = &self.remote_pause_hook {
+                                    h(pause_state.is_paused());
+                                }
                                 watchdog.set_task_paused(false, Instant::now());
                             }
                             CoordV2Action::VerifyExistingProgress => {
@@ -1842,6 +1990,8 @@ pub struct MultistreamReceiver {
     budget: Arc<DeviceTransferBudget>,
     config: MultistreamConfig,
     progress_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
+    remote_pause_hook: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    remote_cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl MultistreamReceiver {
@@ -1850,11 +2000,23 @@ impl MultistreamReceiver {
             budget,
             config,
             progress_bytes: None,
+            remote_pause_hook: None,
+            remote_cancel_flag: None,
         }
     }
 
     pub fn with_progress_counter(mut self, counter: Arc<std::sync::atomic::AtomicU64>) -> Self {
         self.progress_bytes = Some(counter);
+        self
+    }
+
+    pub fn with_remote_pause_hook(mut self, hook: Arc<dyn Fn(bool) + Send + Sync>) -> Self {
+        self.remote_pause_hook = Some(hook);
+        self
+    }
+
+    pub fn with_remote_cancel_flag(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.remote_cancel_flag = Some(flag);
         self
     }
 
@@ -2113,6 +2275,9 @@ impl MultistreamReceiver {
                                 break p;
                             }
                             CoordFrame::V1(FileMessage { body: Some(File::Cancel(code)), .. }) => {
+                                if let Some(flag) = &self.remote_cancel_flag {
+                                    flag.store(true, std::sync::atomic::Ordering::Release);
+                                }
                                 let _ = cancel_tx.send(true);
                                 while workers.join_next().await.is_some() {}
                                 return Err(ErrorCode::try_from(code).unwrap_or(ErrorCode::InvalidFrame));
@@ -2121,11 +2286,17 @@ impl MultistreamReceiver {
                                 CoordV2Action::Pause => {
                                     pause_state.apply_remote_pause();
                                     let _ = paused_tx.send(pause_state.is_paused());
+                                    if let Some(h) = &self.remote_pause_hook {
+                                        h(pause_state.is_paused());
+                                    }
                                     watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
                                 }
                                 CoordV2Action::Resume => {
                                     pause_state.apply_remote_resume();
                                     let _ = paused_tx.send(pause_state.is_paused());
+                                    if let Some(h) = &self.remote_pause_hook {
+                                        h(pause_state.is_paused());
+                                    }
                                     watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
                                 }
                                 _ => return Err(ErrorCode::InvalidFrame),
@@ -2340,17 +2511,26 @@ impl MultistreamReceiver {
                             None => coord_fin = true,
                             Some(f) if f.transfer_id() != hdr.transfer_id => return Err(ErrorCode::InvalidFrame),
                             Some(CoordFrame::V1(FileMessage { body: Some(File::Cancel(code)), .. })) => {
+                                if let Some(flag) = &self.remote_cancel_flag {
+                                    flag.store(true, std::sync::atomic::Ordering::Release);
+                                }
                                 return Err(ErrorCode::try_from(code).unwrap_or(ErrorCode::InvalidFrame));
                             }
                             Some(CoordFrame::V2 { record, .. }) => match record.validate()? {
                                 CoordV2Action::Pause => {
                                     pause_state.apply_remote_pause();
                                     let _ = paused_tx.send(pause_state.is_paused());
+                                    if let Some(h) = &self.remote_pause_hook {
+                                        h(pause_state.is_paused());
+                                    }
                                     watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
                                 }
                                 CoordV2Action::Resume => {
                                     pause_state.apply_remote_resume();
                                     let _ = paused_tx.send(pause_state.is_paused());
+                                    if let Some(h) = &self.remote_pause_hook {
+                                        h(pause_state.is_paused());
+                                    }
                                     watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
                                 }
                                 _ => return Err(ErrorCode::InvalidFrame),
@@ -2408,17 +2588,26 @@ impl MultistreamReceiver {
                             None => coord_fin = true,
                             Some(f) if f.transfer_id() != hdr.transfer_id => return Err(ErrorCode::InvalidFrame),
                             Some(CoordFrame::V1(FileMessage { body: Some(File::Cancel(code)), .. })) => {
+                                if let Some(flag) = &self.remote_cancel_flag {
+                                    flag.store(true, std::sync::atomic::Ordering::Release);
+                                }
                                 return Err(ErrorCode::try_from(code).unwrap_or(ErrorCode::InvalidFrame));
                             }
                             Some(CoordFrame::V2 { record, .. }) => match record.validate()? {
                                 CoordV2Action::Pause => {
                                     pause_state.apply_remote_pause();
                                     let _ = paused_tx.send(pause_state.is_paused());
+                                    if let Some(h) = &self.remote_pause_hook {
+                                        h(pause_state.is_paused());
+                                    }
                                     watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
                                 }
                                 CoordV2Action::Resume => {
                                     pause_state.apply_remote_resume();
                                     let _ = paused_tx.send(pause_state.is_paused());
+                                    if let Some(h) = &self.remote_pause_hook {
+                                        h(pause_state.is_paused());
+                                    }
                                     watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
                                 }
                                 _ => return Err(ErrorCode::InvalidFrame),
@@ -2501,16 +2690,25 @@ impl MultistreamReceiver {
                         CoordV2Action::Pause => {
                             pause_state.apply_remote_pause();
                             let _ = paused_tx.send(pause_state.is_paused());
+                            if let Some(h) = &self.remote_pause_hook {
+                                h(pause_state.is_paused());
+                            }
                             watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
                         }
                         CoordV2Action::Resume => {
                             pause_state.apply_remote_resume();
                             let _ = paused_tx.send(pause_state.is_paused());
+                            if let Some(h) = &self.remote_pause_hook {
+                                h(pause_state.is_paused());
+                            }
                             watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
                         }
                         _ => return Err(ErrorCode::InvalidFrame),
                     },
                     Some(CoordFrame::V1(FileMessage { body: Some(File::Cancel(code)), .. })) => {
+                        if let Some(flag) = &self.remote_cancel_flag {
+                            flag.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         return Err(ErrorCode::try_from(code).unwrap_or(ErrorCode::InvalidFrame));
                     }
                     Some(_) => return Err(ErrorCode::InvalidFrame),
@@ -2687,6 +2885,7 @@ mod tests {
             data.len() as u64,
             &digest,
             Some(id_b),
+            None,
             &budget,
             &|| Ok(()),
         )
@@ -2702,6 +2901,7 @@ mod tests {
             data.len() as u64,
             &digest,
             Some(id_a),
+            None,
             &budget,
             &|| Ok(()),
         )

@@ -714,6 +714,57 @@ pub struct AclRuleDto {
     pub allow_network: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileGrantEntryDto {
+    pub target_peer_id: String,
+    pub allow_files: bool,
+    pub expires_at_unix_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteAclRuleRequest {
+    pub src_peer_id: String,
+    pub dst_peer_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomSummaryDto {
+    pub network_id: String,
+    pub room_name: String,
+    pub role: String,
+    pub virtual_ip: String,
+    pub snapshot_version: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RotateRoomCodeResponse {
+    pub room_code: String,
+    pub room_code_expires_at_unix_secs: u64,
+}
+
+impl fmt::Debug for RotateRoomCodeResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RotateRoomCodeResponse")
+            .field("room_code", &"[REDACTED_ROOM_CODE]")
+            .field(
+                "room_code_expires_at_unix_secs",
+                &self.room_code_expires_at_unix_secs,
+            )
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayHeartbeatRequest {
+    #[serde(default = "default_true")]
+    pub healthy: bool,
+    pub lease_ttl_secs: u64,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileGrantRequest {
     pub target_peer_id: String,

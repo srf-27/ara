@@ -650,7 +650,22 @@ pub struct ReceiverTaskStore {
     _lock: File,
     binding: TaskBindingRecord,
     staging_path: PathBuf,
-    staging: File,
+    staging: Option<File>,
+}
+
+fn is_cross_device_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(18) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(17) {
+        return true;
+    }
+    false
 }
 
 impl ReceiverTaskStore {
@@ -692,19 +707,29 @@ impl ReceiverTaskStore {
             if attempt <= binding.highest_attempt {
                 return Err(ErrorCode::Replay);
             }
-            let staging = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&staging_path)
-                .map_err(io_err)?;
-            let id = file_identity(&staging).map_err(io_err)?;
-            if id != binding.staging_file_id {
-                return Err(ErrorCode::Forbidden);
-            }
-            let meta = staging.metadata().map_err(io_err)?;
-            if !meta.is_file() || meta.len() > size {
-                return Err(ErrorCode::InvalidLength);
-            }
+            let staging = if staging_path.try_exists().map_err(io_err)? {
+                let staging = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&staging_path)
+                    .map_err(io_err)?;
+                let id = file_identity(&staging).map_err(io_err)?;
+                if id != binding.staging_file_id {
+                    return Err(ErrorCode::Forbidden);
+                }
+                let meta = staging.metadata().map_err(io_err)?;
+                if !meta.is_file() || meta.len() > size {
+                    return Err(ErrorCode::InvalidLength);
+                }
+                Some(staging)
+            } else if dir.join("publish.receipt").try_exists().map_err(io_err)?
+                || dir.join("publish.intent").try_exists().map_err(io_err)?
+            {
+                // staging.part is unlinked once published; keep handle absent so receipt-shortcut reopens succeed.
+                None
+            } else {
+                return Err(ErrorCode::NotFound);
+            };
             binding.highest_attempt = attempt;
             binding.commit_seq = binding.commit_seq.checked_add(1).ok_or(ErrorCode::Busy)?;
             atomic_write_record(&dir, "binding.bin", binding.commit_seq, &binding.encode())
@@ -745,7 +770,7 @@ impl ReceiverTaskStore {
                 _lock: lock_file,
                 binding,
                 staging_path,
-                staging,
+                staging: Some(staging),
             })
         }
     }
@@ -912,9 +937,10 @@ impl ReceiverTaskStore {
             return Err(ErrorCode::InvalidLength);
         }
         let page_hashes_sha256: [u8; 32] = Sha256::digest(hashes).into();
-        let existing_len = self.staging.metadata().map_err(io_err)?.len();
+        let staging = self.staging.as_mut().ok_or(ErrorCode::Forbidden)?;
+        let existing_len = staging.metadata().map_err(io_err)?.len();
         if existing_len > 0 {
-            self.staging.sync_data().map_err(io_err)?;
+            staging.sync_data().map_err(io_err)?;
         }
 
         let prior = self.load_page_bitmap(page_index)?;
@@ -935,6 +961,7 @@ impl ReceiverTaskStore {
                 .as_ref()
                 .is_some_and(|p| p.page_hashes_sha256 != page_hashes_sha256);
 
+        let staging = self.staging.as_mut().ok_or(ErrorCode::Forbidden)?;
         for i in 0..usize::from(expected_count) {
             let chunk = base_chunk + i as u64;
             let clen = chunk_len(self.binding.size, chunk).ok_or(ErrorCode::InvalidFrame)?;
@@ -943,8 +970,8 @@ impl ReceiverTaskStore {
             let was_set = prior.as_ref().is_some_and(|p| p.is_set(i));
 
             if end <= existing_len {
-                self.staging.seek(SeekFrom::Start(start)).map_err(io_err)?;
-                self.staging.read_exact(&mut buf[..clen]).map_err(io_err)?;
+                staging.seek(SeekFrom::Start(start)).map_err(io_err)?;
+                staging.read_exact(&mut buf[..clen]).map_err(io_err)?;
                 let digest = Sha256::digest(&buf[..clen]);
                 let expected_hash = &hashes[i * 32..(i + 1) * 32];
                 if digest[..] == expected_hash[..] {
@@ -990,16 +1017,17 @@ impl ReceiverTaskStore {
         let chunk_start = chunk * u64::from(CHUNK_SIZE);
 
         let mut expected_offset = 0u32;
+        let staging = self.staging.as_mut().ok_or(ErrorCode::Forbidden)?;
         for &(offset, data) in blocks {
             let blen =
                 block_len(self.binding.size, chunk, offset).ok_or(ErrorCode::InvalidFrame)?;
             if offset != expected_offset || data.len() != blen {
                 return Err(ErrorCode::InvalidFrame);
             }
-            self.staging
+            staging
                 .seek(SeekFrom::Start(chunk_start + u64::from(offset)))
                 .map_err(io_err)?;
-            self.staging.write_all(data).map_err(io_err)?;
+            staging.write_all(data).map_err(io_err)?;
             expected_offset = expected_offset
                 .checked_add(blen as u32)
                 .ok_or(ErrorCode::InvalidLength)?;
@@ -1007,13 +1035,11 @@ impl ReceiverTaskStore {
         if expected_offset as usize != clen {
             return Err(ErrorCode::InvalidLength);
         }
-        self.staging.sync_all().map_err(io_err)?;
+        staging.sync_all().map_err(io_err)?;
 
         let mut verify_buf = vec![0u8; clen];
-        self.staging
-            .seek(SeekFrom::Start(chunk_start))
-            .map_err(io_err)?;
-        self.staging.read_exact(&mut verify_buf).map_err(io_err)?;
+        staging.seek(SeekFrom::Start(chunk_start)).map_err(io_err)?;
+        staging.read_exact(&mut verify_buf).map_err(io_err)?;
         if Sha256::digest(&verify_buf)[..] != expected_hash[..] {
             return Err(ErrorCode::InvalidFrame);
         }
@@ -1030,10 +1056,11 @@ impl ReceiverTaskStore {
         data: &[u8],
         sync: bool,
     ) -> Result<(), ErrorCode> {
-        self.staging.seek(SeekFrom::Start(offset)).map_err(io_err)?;
-        self.staging.write_all(data).map_err(io_err)?;
+        let staging = self.staging.as_mut().ok_or(ErrorCode::Forbidden)?;
+        staging.seek(SeekFrom::Start(offset)).map_err(io_err)?;
+        staging.write_all(data).map_err(io_err)?;
         if sync {
-            self.staging.sync_all().map_err(io_err)?;
+            staging.sync_all().map_err(io_err)?;
         }
         Ok(())
     }
@@ -1047,6 +1074,9 @@ impl ReceiverTaskStore {
         final_auth_check: impl FnOnce() -> Result<(), ErrorCode>,
         on_progress: impl FnMut(u64),
     ) -> Result<PublishReceipt, ErrorCode> {
+        if self.load_receipt()?.is_some() {
+            return Err(ErrorCode::Forbidden);
+        }
         // Ensure every page bitmap reports zero missing chunks (0-byte file has 0 pages).
         let pages = total_pages(self.binding.size);
         for page_index in 0..pages {
@@ -1057,12 +1087,13 @@ impl ReceiverTaskStore {
                 return Err(ErrorCode::InvalidFrame);
             }
         }
-        let actual_id = file_identity(&self.staging).map_err(io_err)?;
+        let staging = self.staging.as_mut().ok_or(ErrorCode::Forbidden)?;
+        let actual_id = file_identity(staging).map_err(io_err)?;
         if actual_id != self.binding.staging_file_id {
             return Err(ErrorCode::Forbidden);
         }
-        self.staging.sync_all().map_err(io_err)?;
-        let digest = hash_file_with_progress(&mut self.staging, self.binding.size, on_progress)?;
+        staging.sync_all().map_err(io_err)?;
+        let digest = hash_file_with_progress(staging, self.binding.size, on_progress)?;
         if digest != self.binding.sha256 {
             return Err(ErrorCode::InvalidFrame);
         }
@@ -1089,11 +1120,72 @@ impl ReceiverTaskStore {
         )
         .map_err(io_err)?;
 
+        let mut published_id = actual_id;
         match fs::hard_link(&self.staging_path, dest_path) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 // Never overwrite an existing destination file.
                 return Err(ErrorCode::Forbidden);
+            }
+            Err(err) if is_cross_device_error(&err) => {
+                let parent = dest_path.parent().ok_or(ErrorCode::InvalidFrame)?;
+                let tmp_path = parent.join(format!(
+                    ".ara-pub-{}-{attempt}.tmp",
+                    self.binding.task_key.transfer_id
+                ));
+                let mut tmp = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)
+                    .map_err(io_err)?;
+                let staging = self.staging.as_mut().ok_or(ErrorCode::Forbidden)?;
+                let copy_res = (|| -> io::Result<FileIdentity> {
+                    staging.seek(SeekFrom::Start(0))?;
+                    io::copy(staging, &mut tmp)?;
+                    tmp.sync_all()?;
+                    file_identity(&tmp)
+                })();
+                let copy_id = match copy_res {
+                    Ok(id) => id,
+                    Err(e) => {
+                        drop(tmp);
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(io_err(e));
+                    }
+                };
+                drop(tmp);
+                self.binding.staging_file_id = copy_id;
+                self.binding.commit_seq = self
+                    .binding
+                    .commit_seq
+                    .checked_add(1)
+                    .ok_or(ErrorCode::Busy)?;
+                let mut updated_intent = intent;
+                updated_intent.staging_file_id = copy_id;
+                atomic_write_record(
+                    &self.dir,
+                    "binding.bin",
+                    self.binding.commit_seq,
+                    &self.binding.encode(),
+                )
+                .map_err(io_err)?;
+                atomic_write_record(
+                    &self.dir,
+                    "publish.intent",
+                    self.binding.commit_seq,
+                    &updated_intent.encode(),
+                )
+                .map_err(io_err)?;
+                let link_res = fs::hard_link(&tmp_path, dest_path);
+                let _ = fs::remove_file(&tmp_path);
+                match link_res {
+                    Ok(()) => published_id = copy_id,
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        return Err(ErrorCode::Forbidden);
+                    }
+                    Err(e) => return Err(io_err(e)),
+                }
             }
             Err(_) => return Err(ErrorCode::Unspecified),
         }
@@ -1105,10 +1197,13 @@ impl ReceiverTaskStore {
             size: self.binding.size,
             sha256: self.binding.sha256,
             principal: self.binding.principal,
-            published_file_id: actual_id,
+            published_file_id: published_id,
             attempt,
         };
         self.write_receipt(&receipt)?;
+        // Drop handle before unlink (required on Windows) so staging.part does not leak a hardlink.
+        self.staging = None;
+        let _ = fs::remove_file(&self.staging_path);
         Ok(receipt)
     }
 

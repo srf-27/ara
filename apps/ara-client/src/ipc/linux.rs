@@ -103,6 +103,7 @@ pub struct SnapshotClient {
     expected_pid: i32,
     uid: u32,
     daemon: OwnedFd,
+    socket_path: Option<std::path::PathBuf>,
 }
 
 impl SnapshotClient {
@@ -116,6 +117,19 @@ impl SnapshotClient {
             expected_pid,
             uid,
             daemon,
+            socket_path: None,
+        })
+    }
+
+    pub fn pin_on_socket(expected_pid: i32, socket_path: std::path::PathBuf) -> io::Result<Self> {
+        let uid = caller_uid()?;
+        let daemon = open_pidfd(expected_pid)?;
+        require_live(&daemon)?;
+        Ok(Self {
+            expected_pid,
+            uid,
+            daemon,
+            socket_path: Some(socket_path),
         })
     }
 
@@ -154,13 +168,18 @@ async fn query(client: &SnapshotClient) -> io::Result<Snapshot> {
     if uid != client.uid {
         return Err(deny("caller UID changed after pinning the daemon"));
     }
-    let run = Path::new("/run");
-    let ara = run.join("ara");
-    let user = ara.join(uid.to_string());
-    directory(run, 0, false).await?;
-    directory(&ara, 0, false).await?;
-    directory(&user, uid, true).await?;
-    let path = user.join("control.sock");
+    let path = if let Some(custom) = &client.socket_path {
+        validate_socket_parents(custom, uid).await?;
+        custom.clone()
+    } else {
+        let run = Path::new("/run");
+        let ara = run.join("ara");
+        let user = ara.join(uid.to_string());
+        directory(run, 0, false).await?;
+        directory(&ara, 0, false).await?;
+        directory(&user, uid, true).await?;
+        user.join("control.sock")
+    };
     let inode = socket_identity(&path, uid).await?;
     let mut stream = UnixStream::connect(&path).await?;
     let peer = stream.peer_cred()?;

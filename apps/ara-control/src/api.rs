@@ -31,10 +31,11 @@ use tracing::{info, warn};
 use crate::{
     idempotency::{HEADER_IDEMPOTENCY_REPLAYED, extract_idempotency_key},
     model::{
-        AclRuleDto, CandidateLeaseDto, ControlError, CreateRoomRequest, DirectoryResponse,
-        FileGrantRequest, JoinRoomRequest, PublishSnapshotRequest, RegisterDeviceRequest,
-        SnapshotEnvelopeDto, UpsertCandidatesRequest, parse_hex_fixed, parse_network_id,
-        parse_peer_id,
+        AclRuleDto, CandidateLeaseDto, ControlError, CreateRoomRequest, DeleteAclRuleRequest,
+        DirectoryResponse, FileGrantEntryDto, FileGrantRequest, JoinRoomRequest,
+        PublishSnapshotRequest, RegisterDeviceRequest, RelayDirectoryEntry, RelayHeartbeatRequest,
+        RoomSummaryDto, RotateRoomCodeResponse, SnapshotEnvelopeDto, UpsertCandidatesRequest,
+        parse_hex_fixed, parse_network_id, parse_peer_id,
     },
     store::{Clock, Store, system_clock},
     transport::Connection,
@@ -242,7 +243,14 @@ pub fn build_router(state: ControlState) -> Router {
 
     let v1_routes = Router::new()
         .route("/v1/devices", post(register_device))
-        .route("/v1/rooms", post(create_room))
+        .route("/v1/devices/{peer_id}", delete(revoke_device))
+        .route("/v1/rooms", post(create_room).get(list_rooms))
+        .route("/v1/rooms/{network_id}", delete(delete_room))
+        .route("/v1/rooms/{network_id}/leave", post(leave_room))
+        .route(
+            "/v1/rooms/{network_id}/room-code/rotate",
+            post(rotate_room_code),
+        )
         .route(SESSION_READY_PATH, get(session_ready))
         .route("/v1/rooms/{network_id}/snapshots", post(publish_snapshot))
         .route(
@@ -255,9 +263,14 @@ pub fn build_router(state: ControlState) -> Router {
         )
         .route(
             "/v1/rooms/{network_id}/acl",
-            put(set_acl_rule).get(list_acl_rules),
+            put(set_acl_rule)
+                .get(list_acl_rules)
+                .delete(delete_acl_rule),
         )
-        .route("/v1/rooms/{network_id}/file-grants", put(set_file_grant))
+        .route(
+            "/v1/rooms/{network_id}/file-grants",
+            put(set_file_grant).get(list_file_grants),
+        )
         .route(
             "/v1/rooms/{network_id}/members/{peer_id}",
             delete(revoke_member),
@@ -267,17 +280,28 @@ pub fn build_router(state: ControlState) -> Router {
             put(upsert_candidates).get(list_candidates),
         )
         .route("/v1/directory", get(get_directory))
+        .route(
+            "/v1/directory/relays/{relay_id}/heartbeat",
+            post(heartbeat_relay),
+        )
         .merge(join_routes)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             api_rate_limit_middleware,
         ));
 
+    let metrics_route = Router::new()
+        .route("/metrics", get(scrape_metrics))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            metrics_rate_limit_middleware,
+        ));
+
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .route("/metrics", get(scrape_metrics))
         .route(VERSION_PATH, get(version_info))
+        .merge(metrics_route)
         .merge(v1_routes)
         .layer(DefaultBodyLimit::max(MAX_CONTROL_BODY_BYTES))
         .layer(middleware::from_fn(version_compat_middleware))
@@ -372,14 +396,73 @@ async fn join_rate_limit_returns_429_without_tcp_reset_on_split_writes() {
     server.abort();
 }
 
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn admin_token_matches(headers: &HeaderMap, env_key: &str) -> bool {
+    let Ok(expected) = std::env::var(env_key) else {
+        return false;
+    };
+    let expected = expected.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    let Some(val) = headers.get(header::AUTHORIZATION) else {
+        return false;
+    };
+    let Ok(raw) = val.to_str() else {
+        return false;
+    };
+    let Some(token) = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+    else {
+        return false;
+    };
+    ct_eq(token.trim().as_bytes(), expected.as_bytes())
+}
+
 fn rate_limit_socket_key(req: &Request) -> String {
     if let Some(ConnectInfo(connection)) = req.extensions().get::<ConnectInfo<Connection>>() {
         return format!("conn:{}", hex::encode(connection.peer_id().0));
+    }
+    if std::env::var("ARA_CONTROL_TRUST_PROXY").as_deref() == Ok("1")
+        && let Some(xff) = req
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+        && let Some(first) = xff.split(',').next()
+        && let Ok(ip) = first.trim().parse::<std::net::IpAddr>()
+    {
+        return format!("ip:{ip}");
     }
     req.extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| format!("ip:{}", ci.0.ip()))
         .unwrap_or_else(|| "ip:local".to_owned())
+}
+
+async fn metrics_rate_limit_middleware(
+    State(state): State<ControlState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let key = rate_limit_socket_key(&req);
+    if let Err(resp) = state.check_rate_limit(&key, false) {
+        return resp;
+    }
+    if std::env::var("ARA_CONTROL_METRICS_TOKEN")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+        && !admin_token_matches(req.headers(), "ARA_CONTROL_METRICS_TOKEN")
+    {
+        return ControlError::unauthenticated("metrics bearer token required").into_response();
+    }
+    next.run(req).await
 }
 
 async fn timeout_middleware(req: Request, next: Next) -> Response {
@@ -631,7 +714,8 @@ async fn readyz(State(state): State<ControlState>) -> Result<impl IntoResponse, 
             "verified transport required",
         ));
     }
-    state.inner.store.health_check().await.map_err(|_| {
+    state.inner.store.health_check().await.map_err(|err| {
+        warn!(error = %err.message, "control store health check failed");
         ControlError::busy(StatusCode::SERVICE_UNAVAILABLE, "control store unavailable")
     })?;
     Ok(Json(HealthBody {
@@ -693,6 +777,12 @@ async fn scrape_metrics(State(state): State<ControlState>) -> Response {
     }
 }
 
+fn replay_status(default: StatusCode, stored: Option<u16>) -> StatusCode {
+    stored
+        .and_then(|c| StatusCode::from_u16(c).ok())
+        .unwrap_or(default)
+}
+
 fn with_replay_header(mut resp: Response, replayed: bool) -> Response {
     if replayed {
         resp.headers_mut().insert(
@@ -735,7 +825,11 @@ async fn register_device(
         info!(peer_id = %outcome.value.peer_id, region = %state.inner.region, "device registered");
     }
     Ok(with_replay_header(
-        (StatusCode::CREATED, Json(outcome.value)).into_response(),
+        (
+            replay_status(StatusCode::CREATED, outcome.status_code),
+            Json(outcome.value),
+        )
+            .into_response(),
         outcome.replayed,
     ))
 }
@@ -771,7 +865,11 @@ async fn create_room(
         );
     }
     Ok(with_replay_header(
-        (StatusCode::CREATED, Json(outcome.value)).into_response(),
+        (
+            replay_status(StatusCode::CREATED, outcome.status_code),
+            Json(outcome.value),
+        )
+            .into_response(),
         outcome.replayed,
     ))
 }
@@ -830,7 +928,11 @@ async fn join_room(
         );
     }
     Ok(with_replay_header(
-        Json(outcome.value).into_response(),
+        (
+            replay_status(StatusCode::OK, outcome.status_code),
+            Json(outcome.value),
+        )
+            .into_response(),
         outcome.replayed,
     ))
 }
@@ -862,7 +964,11 @@ async fn publish_snapshot(
         counter!("ara_control_snapshots_published_total").increment(1);
     }
     Ok(with_replay_header(
-        Json(outcome.value).into_response(),
+        (
+            replay_status(StatusCode::OK, outcome.status_code),
+            Json(outcome.value),
+        )
+            .into_response(),
         outcome.replayed,
     ))
 }
@@ -923,7 +1029,7 @@ async fn set_acl_rule(
         .set_acl_rule_idempotent(caller, network_id, rule, now, idem_key.as_ref())
         .await?;
     Ok(with_replay_header(
-        StatusCode::NO_CONTENT.into_response(),
+        replay_status(StatusCode::NO_CONTENT, outcome.status_code).into_response(),
         outcome.replayed,
     ))
 }
@@ -965,7 +1071,11 @@ async fn set_file_grant(
         counter!("ara_control_snapshots_published_total").increment(1);
     }
     Ok(with_replay_header(
-        Json(outcome.value).into_response(),
+        (
+            replay_status(StatusCode::OK, outcome.status_code),
+            Json(outcome.value),
+        )
+            .into_response(),
         outcome.replayed,
     ))
 }
@@ -996,7 +1106,11 @@ async fn revoke_member(
         counter!("ara_control_snapshots_published_total").increment(1);
     }
     Ok(with_replay_header(
-        Json(outcome.value).into_response(),
+        (
+            replay_status(StatusCode::OK, outcome.status_code),
+            Json(outcome.value),
+        )
+            .into_response(),
         outcome.replayed,
     ))
 }
@@ -1017,7 +1131,11 @@ async fn upsert_candidates(
         .upsert_candidates_idempotent(caller, network_id, req, now, idem_key.as_ref())
         .await?;
     Ok(with_replay_header(
-        Json(outcome.value).into_response(),
+        (
+            replay_status(StatusCode::OK, outcome.status_code),
+            Json(outcome.value),
+        )
+            .into_response(),
         outcome.replayed,
     ))
 }
@@ -1053,4 +1171,134 @@ async fn get_directory(
         tracing::debug!(error_code = ?ErrorCode::NotFound, "directory queried while empty");
     }
     Ok(Json(dir))
+}
+
+async fn revoke_device(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Path(target_peer_hex): Path<String>,
+) -> Result<StatusCode, ControlError> {
+    let target = parse_peer_id(&target_peer_hex)?;
+    let is_admin = state.inner.isolated_development
+        || admin_token_matches(&credentials.headers, "ARA_CONTROL_ADMIN_TOKEN");
+    if !is_admin {
+        let caller = authenticate_caller(&state, &credentials).await?;
+        if caller != target {
+            return Err(ControlError::forbidden(
+                "admin token or self identity required to revoke device",
+            ));
+        }
+    }
+    let now = state.now();
+    state.inner.store.revoke_device(target, now).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_rooms(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+) -> Result<Json<Vec<RoomSummaryDto>>, ControlError> {
+    let caller = authenticate_caller(&state, &credentials).await?;
+    let rooms = state.inner.store.list_rooms(caller).await?;
+    Ok(Json(rooms))
+}
+
+async fn leave_room(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Path(network_id_hex): Path<String>,
+) -> Result<Response, ControlError> {
+    let caller = authenticate_caller(&state, &credentials).await?;
+    let network_id = parse_network_id(&network_id_hex)?;
+    let now = state.now();
+    match state
+        .inner
+        .store
+        .leave_room(caller, network_id, &state.inner.authority_key, now)
+        .await?
+    {
+        Some(dto) => {
+            counter!("ara_control_snapshots_published_total").increment(1);
+            Ok(Json(dto).into_response())
+        }
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
+}
+
+async fn delete_room(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Path(network_id_hex): Path<String>,
+) -> Result<StatusCode, ControlError> {
+    let caller = authenticate_caller(&state, &credentials).await?;
+    let network_id = parse_network_id(&network_id_hex)?;
+    state.inner.store.delete_room(caller, network_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn rotate_room_code(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Path(network_id_hex): Path<String>,
+) -> Result<Json<RotateRoomCodeResponse>, ControlError> {
+    let caller = authenticate_caller(&state, &credentials).await?;
+    let network_id = parse_network_id(&network_id_hex)?;
+    let now = state.now();
+    let resp = state
+        .inner
+        .store
+        .rotate_room_code(caller, network_id, &state.inner.hmac_secret, now)
+        .await?;
+    Ok(Json(resp))
+}
+
+async fn delete_acl_rule(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Path(network_id_hex): Path<String>,
+    Json(req): Json<DeleteAclRuleRequest>,
+) -> Result<StatusCode, ControlError> {
+    let caller = authenticate_caller(&state, &credentials).await?;
+    let network_id = parse_network_id(&network_id_hex)?;
+    state
+        .inner
+        .store
+        .delete_acl_rule(caller, network_id, req)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_file_grants(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Path(network_id_hex): Path<String>,
+) -> Result<Json<Vec<FileGrantEntryDto>>, ControlError> {
+    let caller = authenticate_caller(&state, &credentials).await?;
+    let network_id = parse_network_id(&network_id_hex)?;
+    let grants = state
+        .inner
+        .store
+        .list_file_grants(caller, network_id)
+        .await?;
+    Ok(Json(grants))
+}
+
+async fn heartbeat_relay(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Path(relay_id): Path<String>,
+    Json(req): Json<RelayHeartbeatRequest>,
+) -> Result<Json<RelayDirectoryEntry>, ControlError> {
+    let is_admin = state.inner.isolated_development
+        || admin_token_matches(&credentials.headers, "ARA_CONTROL_ADMIN_TOKEN");
+    if !is_admin {
+        return Err(ControlError::unauthenticated("admin bearer token required"));
+    }
+    let now = state.now();
+    let entry = state
+        .inner
+        .store
+        .heartbeat_relay(&relay_id, req, now)
+        .await?;
+    Ok(Json(entry))
 }

@@ -130,6 +130,7 @@ pub struct DaemonBackend {
     next_transfer_id: u64,
     tx_bytes_per_sec: u64,
     game_p99_ms: u32,
+    policy_rate_limit: Arc<AtomicU64>,
     repair_hook: Option<RepairHook>,
     transfer_tx: Option<mpsc::Sender<DaemonTransferEvent>>,
 }
@@ -147,6 +148,7 @@ impl DaemonBackend {
     ) -> Self {
         let diagnostics_dir = state_dir.join("diagnostics");
         let journal_path = state_dir.join("platform").join("intent.journal");
+        let initial_rate = preferred_policy.file_bytes_per_sec;
         Self {
             principal,
             state_dir,
@@ -162,9 +164,33 @@ impl DaemonBackend {
             next_transfer_id: 1,
             tx_bytes_per_sec: 0,
             game_p99_ms: 0,
+            policy_rate_limit: Arc::new(AtomicU64::new(initial_rate)),
             repair_hook: None,
             transfer_tx: None,
         }
+    }
+
+    pub fn rate_limit_handle(&self) -> Arc<AtomicU64> {
+        self.policy_rate_limit.clone()
+    }
+
+    pub fn set_transfer_paused(&mut self, transfer_id: u64, paused: bool) {
+        let Some(entry) = self.transfers.get_mut(&transfer_id) else {
+            return;
+        };
+        let cur = TransferState::try_from(entry.status.state).unwrap_or(TransferState::Failed);
+        let next = if paused && cur == TransferState::Active {
+            TransferState::Paused
+        } else if !paused && cur == TransferState::Paused {
+            TransferState::Active
+        } else {
+            return;
+        };
+        entry.status.state = next as i32;
+        if paused {
+            entry.status.bytes_per_sec = 0;
+        }
+        self.bump_seq();
     }
 
     pub fn attach_transfer_events(&mut self, tx: mpsc::Sender<DaemonTransferEvent>) {
@@ -433,9 +459,19 @@ impl DaemonBackend {
     }
 
     pub fn set_metrics(&mut self, tx_bytes_per_sec: u64, game_p99_ms: u32) {
+        if self.tx_bytes_per_sec == tx_bytes_per_sec && self.game_p99_ms == game_p99_ms {
+            return;
+        }
         self.tx_bytes_per_sec = tx_bytes_per_sec;
         self.game_p99_ms = game_p99_ms;
         self.bump_seq();
+    }
+
+    pub fn active_transfer_bytes_per_sec(&self) -> u64 {
+        self.transfers
+            .values()
+            .filter(|t| t.status.state == TransferState::Active as i32)
+            .fold(0u64, |acc, t| acc.saturating_add(t.status.bytes_per_sec))
     }
 
     /// Register a real C6 v2 file transfer backed by a live `MultistreamHandle`.
@@ -737,9 +773,10 @@ impl C7Backend for DaemonBackend {
         ) {
             return Err(ErrorCode::InvalidFrame);
         }
-        if let Some(handle) = entry.handle.take() {
+        if let Some(handle) = entry.handle.as_ref() {
             handle.try_cancel()?;
         }
+        entry.handle = None;
         entry.grant = None;
         if entry.status.incoming
             && state == TransferState::Offered
@@ -755,6 +792,8 @@ impl C7Backend for DaemonBackend {
 
     fn apply_policy(&mut self, next: Policy) -> Result<Policy, ErrorCode> {
         Mode::try_from(next.mode).map_err(|_| ErrorCode::InvalidFrame)?;
+        self.policy_rate_limit
+            .store(next.file_bytes_per_sec, Ordering::Release);
         self.preferred_policy = next.clone();
         self.effective_policy = next.clone();
         self.bump_seq();
@@ -846,7 +885,7 @@ pub fn open_daemon_service(state_dir: &Path) -> Result<(SharedDaemonService, [u8
         preferred.clone(),
         effective,
     );
-    let service = C7Service::with_stores(
+    let mut service = C7Service::with_stores(
         ServiceCapabilities::full(),
         policy_store,
         range_allocator,
@@ -855,7 +894,25 @@ pub fn open_daemon_service(state_dir: &Path) -> Result<(SharedDaemonService, [u8
         preferred,
         backend,
     );
+    if let Ok(dev_key) = crate::control_client::open_or_create_device_key(state_dir) {
+        service.set_identity_info(ara_proto::ipc::v2::IdentityInfo {
+            local_peer_id: Bytes::copy_from_slice(&dev_key.peer_id().0),
+            local_virtual_ip: None,
+            room_code: None,
+            peer_meta: Vec::new(),
+        });
+    }
     Ok((Arc::new(Mutex::new(service)), principal))
+}
+
+fn build_identity_info(control: &ControlBridge) -> ara_proto::ipc::v2::IdentityInfo {
+    let (local_virtual_ip, room_code, peer_meta) = control.identity_snapshot();
+    ara_proto::ipc::v2::IdentityInfo {
+        local_peer_id: Bytes::copy_from_slice(&control.self_peer_id().0),
+        local_virtual_ip,
+        room_code,
+        peer_meta,
+    }
 }
 
 /// Serve one authenticated daemon C7 connection, dispatching room operations asynchronously
@@ -928,9 +985,14 @@ where
                                                         code.clone(),
                                                         joined.peers,
                                                     ) {
-                                                        Ok(()) => CachedWriteOutcome::RoomCode {
-                                                            live_code: code,
-                                                        },
+                                                        Ok(()) => {
+                                                            svc.set_identity_info(
+                                                                build_identity_info(&control),
+                                                            );
+                                                            CachedWriteOutcome::RoomCode {
+                                                                live_code: code,
+                                                            }
+                                                        }
                                                         Err(err) => CachedWriteOutcome::Error(err),
                                                     }
                                                 }
@@ -953,7 +1015,12 @@ where
                                                     None,
                                                     joined.peers,
                                                 ) {
-                                                    Ok(()) => CachedWriteOutcome::Success,
+                                                    Ok(()) => {
+                                                        svc.set_identity_info(build_identity_info(
+                                                            &control,
+                                                        ));
+                                                        CachedWriteOutcome::Success
+                                                    }
                                                     Err(err) => CachedWriteOutcome::Error(err),
                                                 },
                                                 Err(err) => CachedWriteOutcome::Error(err),
@@ -963,10 +1030,14 @@ where
                                         svc.finish_room_write(principal, req_id, outcome)
                                     }
                                     Command::LeaveRoom(()) => {
+                                        let leave_res = control.leave_room(epoch).await;
                                         let mut svc = service.lock().await;
-                                        let outcome = match control.leave_room(epoch) {
+                                        let outcome = match leave_res {
                                             Ok(()) => {
                                                 svc.backend_mut().clear_room();
+                                                svc.set_identity_info(build_identity_info(
+                                                    &control,
+                                                ));
                                                 CachedWriteOutcome::Success
                                             }
                                             Err(err) => CachedWriteOutcome::Error(err),
@@ -991,25 +1062,16 @@ where
                     C7IncomingFrame::V2(req_id, CommandV2::SetPeerFileGrant(req)) => {
                         let cmd = CommandV2::SetPeerFileGrant(req.clone());
                         let pre = {
-                            let svc = service.lock().await;
-                            match svc.begin_v2_ctrl(&conn, principal, req_id, &cmd) {
-                                Ok(Some(cached)) => Ok(Some(cached)),
-                                Err(code) => Ok(Some(BodyV2::Error(code as i32))),
-                                Ok(None) if !svc.capabilities().files => Err(ErrorCode::Forbidden),
-                                Ok(None) => Ok(None),
+                            let mut svc = service.lock().await;
+                            if !svc.capabilities().files {
+                                Err(ErrorCode::Forbidden)
+                            } else {
+                                svc.begin_v2_write(&conn, principal, session, req_id, &cmd)
                             }
                         };
                         let body = match pre {
-                            Ok(Some(resp)) => resp,
-                            Err(code) => {
-                                let svc = service.lock().await;
-                                svc.finish_v2_ctrl(
-                                    &mut conn,
-                                    req_id,
-                                    &cmd,
-                                    BodyV2::Error(code as i32),
-                                )
-                            }
+                            Ok(Some(cached)) => cached,
+                            Err(code) => BodyV2::Error(code as i32),
                             Ok(None) => {
                                 let target_res: Result<[u8; 32], _> =
                                     req.peer_id.as_ref().try_into();
@@ -1025,12 +1087,20 @@ where
                                     }
                                     Err(_) => Err(ErrorCode::InvalidFrame),
                                 };
-                                let resp = match res {
-                                    Ok(()) => BodyV2::Success(()),
-                                    Err(code) => BodyV2::Error(code as i32),
+                                let mut svc = service.lock().await;
+                                let outcome = match res {
+                                    Ok(()) => {
+                                        if let Some(ctx) = control.active_room_mesh_context() {
+                                            let _ = svc
+                                                .backend_mut()
+                                                .apply_verified_peers(&ctx.room_name, ctx.peers);
+                                        }
+                                        svc.set_identity_info(build_identity_info(&control));
+                                        CachedWriteOutcome::Success
+                                    }
+                                    Err(code) => CachedWriteOutcome::Error(code),
                                 };
-                                let svc = service.lock().await;
-                                svc.finish_v2_ctrl(&mut conn, req_id, &cmd, resp)
+                                svc.finish_v2_write(principal, req_id, outcome)
                             }
                         };
                         encode_c7_v2_response(req_id, body)
@@ -1316,6 +1386,28 @@ impl PeerMesh {
             .is_some_and(|e| e.room_epoch == room_epoch && !e.session.is_closed())
     }
 
+    /// Sample cumulative UDP TX bytes across live mesh sessions and p99 RTT in ms.
+    fn sample_mesh_metrics(&self) -> (u64, u32) {
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total_tx = 0u64;
+        let mut rtts: Vec<u32> = Vec::with_capacity(guard.len());
+        for entry in guard.values() {
+            if !entry.session.is_closed() {
+                let snap = entry.session.stats_snapshot();
+                total_tx = total_tx.saturating_add(snap.udp_tx_bytes);
+                rtts.push(u32::try_from(snap.rtt.as_millis()).unwrap_or(u32::MAX));
+            }
+        }
+        rtts.sort_unstable();
+        let p99 = if rtts.is_empty() {
+            0
+        } else {
+            let idx = (rtts.len().saturating_mul(99).saturating_sub(1)) / 100;
+            rtts[idx.min(rtts.len() - 1)]
+        };
+        (total_tx, p99)
+    }
+
     /// Reconcile allowlist & live sessions against the verified room context and sample real stats.
     fn reconcile_and_sample_telemetry(
         &self,
@@ -1562,6 +1654,8 @@ pub async fn run_control_sync_loop(
     let mut published_epoch: Option<u64> = None;
     let mut last_published: Option<Instant> = None;
     let mut last_publish_attempt: Option<Instant> = None;
+    let mut last_udp_tx: u64 = 0;
+    let mut last_metrics_at: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -1580,12 +1674,14 @@ pub async fn run_control_sync_loop(
                     let mut svc = service.lock().await;
                     if control.active_room_epoch() == Some(epoch) {
                         let _ = svc.backend_mut().apply_verified_peers(&room_name, peers);
+                        svc.set_identity_info(build_identity_info(&control));
                     }
                 }
                 Ok(PollOutcome::SelfRevoked { .. } | PollOutcome::Expired { .. }) => {
                     let mut svc = service.lock().await;
                     if control.active_room_epoch().is_none() {
                         svc.backend_mut().clear_room();
+                        svc.set_identity_info(build_identity_info(&control));
                     }
                 }
                 Ok(
@@ -1602,11 +1698,29 @@ pub async fn run_control_sync_loop(
             published_epoch = None;
             last_published = None;
             last_publish_attempt = None;
+            last_udp_tx = 0;
+            last_metrics_at = None;
+            service.lock().await.backend_mut().set_metrics(0, 0);
             continue;
         };
 
         // Reconcile allowlist & revoke stale sessions before publishing our candidate endpoint.
         let telemetry = mesh.reconcile_and_sample_telemetry(&ctx, unix_now_secs());
+        let (total_udp_tx, p99_ms) = mesh.sample_mesh_metrics();
+        let now_m = Instant::now();
+        let udp_bps = match last_metrics_at {
+            Some(prev) => {
+                let elapsed_ms = now_m.duration_since(prev).as_millis() as u64;
+                total_udp_tx
+                    .saturating_sub(last_udp_tx)
+                    .saturating_mul(1000)
+                    .checked_div(elapsed_ms)
+                    .unwrap_or(0)
+            }
+            None => 0,
+        };
+        last_udp_tx = total_udp_tx;
+        last_metrics_at = Some(now_m);
         {
             let mut svc = service.lock().await;
             if control.active_room_epoch() == Some(ctx.epoch) {
@@ -1614,6 +1728,8 @@ pub async fn run_control_sync_loop(
                 for (peer_id, status) in telemetry {
                     let _ = backend.update_existing_peer_telemetry(peer_id, status);
                 }
+                let xfer_bps = backend.active_transfer_bytes_per_sec();
+                backend.set_metrics(udp_bps.max(xfer_bps), p99_ms);
             }
         }
 
@@ -1795,7 +1911,8 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
                 "allowed_client_pid out of range",
             )
         })?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
         .enable_all()
         .build()?;
     runtime.block_on(async move {
@@ -1807,13 +1924,21 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
         let (accept_task, sync_task, transfer_task) = match (control.as_ref(), mesh.as_ref()) {
             (Some(c), Some(m)) => {
                 let (xfer_tx, xfer_rx) = mpsc::channel(TRANSFER_EVENT_QUEUE_CAP);
-                service.lock().await.backend_mut().attach_transfer_events(xfer_tx);
-                let coordinator = DaemonTransferCoordinator::new(
+                let rate_handle = {
+                    let mut svc = service.lock().await;
+                    svc.backend_mut().attach_transfer_events(xfer_tx);
+                    svc.backend_mut().rate_limit_handle()
+                };
+                let mut coord = DaemonTransferCoordinator::new(
                     service.clone(),
                     c.clone(),
                     m.clone(),
                     config.state_dir.join("transfers"),
                 );
+                if let Some(c_mut) = Arc::get_mut(&mut coord) {
+                    c_mut.set_rate_limit_handle(rate_handle);
+                }
+                let coordinator = coord;
                 coordinator.attach_to_mesh();
                 (
                     Some(tokio::spawn(run_mesh_accept_loop(m.clone(), c.clone()))),
@@ -1853,6 +1978,16 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
                 let p = i32::try_from(pid).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidInput, "parent_pid out of range")
                 })?;
+                // Verify same-UID ownership of --parent-pid before opening pidfd (allows sibling supervisor PIDs).
+                let status = std::fs::read_to_string(format!("/proc/{p}/status"))
+                    .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "parent_pid not accessible"))?;
+                let my_uid = unsafe { libc::getuid() };
+                let same_uid = status.lines().find_map(|l| l.strip_prefix("Uid:")).is_some_and(|rest| {
+                    rest.split_whitespace().next().and_then(|u| u.parse::<u32>().ok()) == Some(my_uid)
+                });
+                if !same_uid {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "parent_pid UID mismatch"));
+                }
                 // SAFETY: pidfd_open takes no pointers and returns a fresh owned fd.
                 let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, p, 0u32) };
                 if fd < 0 {
@@ -1936,7 +2071,8 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
         Some(pid) => Some(watch_process_exit(pid)?),
         None => None,
     };
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
         .enable_all()
         .build()?;
     runtime.block_on(async move {
@@ -1948,13 +2084,21 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
         let (accept_task, sync_task, transfer_task) = match (control.as_ref(), mesh.as_ref()) {
             (Some(c), Some(m)) => {
                 let (xfer_tx, xfer_rx) = mpsc::channel(TRANSFER_EVENT_QUEUE_CAP);
-                service.lock().await.backend_mut().attach_transfer_events(xfer_tx);
-                let coordinator = DaemonTransferCoordinator::new(
+                let rate_handle = {
+                    let mut svc = service.lock().await;
+                    svc.backend_mut().attach_transfer_events(xfer_tx);
+                    svc.backend_mut().rate_limit_handle()
+                };
+                let mut coord = DaemonTransferCoordinator::new(
                     service.clone(),
                     c.clone(),
                     m.clone(),
                     config.state_dir.join("transfers"),
                 );
+                if let Some(c_mut) = Arc::get_mut(&mut coord) {
+                    c_mut.set_rate_limit_handle(rate_handle);
+                }
+                let coordinator = coord;
                 coordinator.attach_to_mesh();
                 (
                     Some(tokio::spawn(run_mesh_accept_loop(m.clone(), c.clone()))),

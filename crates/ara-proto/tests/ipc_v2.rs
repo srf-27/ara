@@ -3,10 +3,10 @@ use ara_proto::{
     ipc::{
         Mode, Policy,
         v2::{
-            BodyV2, CommandV2, EnvelopeV2, FILE_GRANT_TOKEN_LEN, GrantPurpose, IssueFileGrant,
-            MAX_FILE_GRANT_TTL_SECS, MAX_GRANT_PATH_LEN, MAX_RANGE_ALLOC_COUNT, OpState,
-            OperationStatus, PolicyState, RequestRange, RequestV2, SetPeerFileGrant, SetPolicyCas,
-            VERSION_V2, VersionInfo, peek_version,
+            BodyV2, CommandV2, EnvelopeV2, FILE_GRANT_TOKEN_LEN, GrantPurpose, IdentityInfo,
+            IssueFileGrant, MAX_DIAGNOSTICS_TEXT_LEN, MAX_FILE_GRANT_TTL_SECS, MAX_GRANT_PATH_LEN,
+            MAX_RANGE_ALLOC_COUNT, OpState, OperationStatus, PeerMeta, PolicyState, RequestRange,
+            RequestV2, SetPeerFileGrant, SetPolicyCas, VERSION_V2, VersionInfo, peek_version,
         },
     },
 };
@@ -453,4 +453,96 @@ fn c7_v2_version_info_roundtrip_and_rejections() {
     ] {
         assert!(EnvelopeV2::decode_response(&resp_v2(92, BodyV2::VersionInfo(bad))).is_err());
     }
+}
+
+#[test]
+fn c7_v2_diagnostics_and_identity_info_roundtrip_and_rejections() {
+    let token = Bytes::from_static(&[0x5a; FILE_GRANT_TOKEN_LEN]);
+    let redeem = req_v2(93, CommandV2::RedeemDiagnostics(token.clone()));
+    assert_eq!(
+        EnvelopeV2::decode_request(&redeem),
+        Ok((93, CommandV2::RedeemDiagnostics(token)))
+    );
+    assert!(
+        EnvelopeV2::decode_request(&req_v2(
+            93,
+            CommandV2::RedeemDiagnostics(Bytes::from_static(&[0x5a; 15]))
+        ))
+        .is_err()
+    );
+
+    let diag_resp = resp_v2(93, BodyV2::DiagnosticsText("seq=1 ok".to_owned()));
+    assert_eq!(
+        EnvelopeV2::decode_response(&diag_resp),
+        Ok((93, BodyV2::DiagnosticsText("seq=1 ok".to_owned())))
+    );
+    assert!(
+        EnvelopeV2::decode_response(&resp_v2(
+            93,
+            BodyV2::DiagnosticsText("x".repeat(MAX_DIAGNOSTICS_TEXT_LEN + 1))
+        ))
+        .is_err()
+    );
+
+    let id_req = req_v2(94, CommandV2::GetIdentityInfo(()));
+    assert_eq!(
+        EnvelopeV2::decode_request(&id_req),
+        Ok((94, CommandV2::GetIdentityInfo(())))
+    );
+
+    let id_body = BodyV2::IdentityInfo(IdentityInfo {
+        local_peer_id: Bytes::from_static(&[0x11; 32]),
+        local_virtual_ip: Some("10.100.0.2".to_owned()),
+        room_code: Some("012345".to_owned()),
+        peer_meta: vec![PeerMeta {
+            peer_id: Bytes::from_static(&[0x22; 32]),
+            virtual_ip: Some("10.100.0.3".to_owned()),
+            allow_files: true,
+        }],
+    });
+    assert_eq!(
+        EnvelopeV2::decode_response(&resp_v2(94, id_body.clone())),
+        Ok((94, id_body))
+    );
+
+    assert!(
+        EnvelopeV2::decode_response(&resp_v2(
+            94,
+            BodyV2::IdentityInfo(IdentityInfo {
+                local_peer_id: Bytes::from_static(&[0x11; 31]),
+                local_virtual_ip: None,
+                room_code: None,
+                peer_meta: vec![],
+            })
+        ))
+        .is_err()
+    );
+    assert!(
+        EnvelopeV2::decode_response(&resp_v2(
+            94,
+            BodyV2::IdentityInfo(IdentityInfo {
+                local_peer_id: Bytes::from_static(&[0x11; 32]),
+                local_virtual_ip: None,
+                room_code: Some("12345".to_owned()),
+                peer_meta: vec![],
+            })
+        ))
+        .is_err()
+    );
+    assert!(
+        EnvelopeV2::decode_response(&resp_v2(
+            94,
+            BodyV2::IdentityInfo(IdentityInfo {
+                local_peer_id: Bytes::from_static(&[0x11; 32]),
+                local_virtual_ip: None,
+                room_code: None,
+                peer_meta: vec![PeerMeta {
+                    peer_id: Bytes::from_static(&[0x22; 16]),
+                    virtual_ip: None,
+                    allow_files: false,
+                }],
+            })
+        ))
+        .is_err()
+    );
 }

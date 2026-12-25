@@ -20,8 +20,9 @@ use ara_proto::{
         Body, Command, Envelope, MAX_REQUEST_LEN, MAX_RESPONSE_LEN, Mode, Policy, Request,
         Snapshot,
         v2::{
-            BodyV2, CommandV2, EnvelopeV2, GrantPurpose, OpState, OperationStatus, PolicyState,
-            RequestRange, RequestV2, VERSION_V2, VersionInfo, peek_version,
+            BodyV2, CommandV2, EnvelopeV2, GrantPurpose, IdentityInfo, MAX_DIAGNOSTICS_TEXT_LEN,
+            OpState, OperationStatus, PolicyState, RequestRange, RequestV2, VERSION_V2,
+            VersionInfo, peek_version,
         },
     },
     version::{CLIENT_IPC_RANGE, CONTROL_API_RANGE, Component},
@@ -43,6 +44,7 @@ pub const C7_IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 const RANGE_FILE_NAME: &str = "c7-id-ranges.bin";
 const WRITE_JOURNAL_NAME: &str = "c7-write-journal.bin";
+const MAX_WRITE_JOURNAL_BYTES: usize = 256 * 1024;
 const POLICY_REV_FILE_NAME: &str = "c7-policy-rev.bin";
 const LOCK_FILE_NAME: &str = "c7-service.lock";
 const WRITE_LOCK_FILE_NAME: &str = "c7-write-journal.lock";
@@ -322,6 +324,10 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), ErrorCode> {
             return Err(ErrorCode::Forbidden);
         }
     }
+    #[cfg(windows)]
+    {
+        super::windows::apply_owner_only_dacl(dir, true)?;
+    }
     Ok(())
 }
 
@@ -369,6 +375,11 @@ pub(crate) fn atomic_write_verified(
     if write_res.is_err() {
         let _ = fs::remove_file(&tmp_path);
         return Err(ErrorCode::Unspecified);
+    }
+    #[cfg(windows)]
+    if let Err(err) = super::windows::apply_owner_only_dacl(&tmp_path, false) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
     if fs::rename(&tmp_path, &final_path).is_err() {
         let _ = fs::remove_file(&tmp_path);
@@ -630,27 +641,34 @@ impl RequestRangeAllocator {
         cleanup_stale_tmp(&state_dir, RANGE_FILE_NAME);
         let path = state_dir.join(RANGE_FILE_NAME);
         let mut next_free_id = 1u64;
-        if path.exists() {
-            let mut bytes = Vec::new();
-            File::open(&path)
-                .and_then(|mut f| f.read_to_end(&mut bytes))
-                .map_err(|_| ErrorCode::Unspecified)?;
-            if bytes.len() != 44 || &bytes[..4] != RANGE_MAGIC {
-                return Err(ErrorCode::InvalidFrame);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(ErrorCode::Unspecified),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(ErrorCode::Forbidden);
+                }
+                let mut bytes = Vec::new();
+                File::open(&path)
+                    .and_then(|f| f.take(45).read_to_end(&mut bytes))
+                    .map_err(|_| ErrorCode::Unspecified)?;
+                if bytes.len() != 44 || &bytes[..4] != RANGE_MAGIC {
+                    return Err(ErrorCode::InvalidFrame);
+                }
+                let expected = blake3::hash(&bytes[..12]);
+                if expected.as_bytes() != &bytes[12..44] {
+                    return Err(ErrorCode::Crypto);
+                }
+                let stored = u64::from_be_bytes(
+                    bytes[4..12]
+                        .try_into()
+                        .map_err(|_| ErrorCode::InvalidFrame)?,
+                );
+                if stored == 0 {
+                    return Err(ErrorCode::InvalidFrame);
+                }
+                next_free_id = stored;
             }
-            let expected = blake3::hash(&bytes[..12]);
-            if expected.as_bytes() != &bytes[12..44] {
-                return Err(ErrorCode::Crypto);
-            }
-            let stored = u64::from_be_bytes(
-                bytes[4..12]
-                    .try_into()
-                    .map_err(|_| ErrorCode::InvalidFrame)?,
-            );
-            if stored == 0 {
-                return Err(ErrorCode::InvalidFrame);
-            }
-            next_free_id = stored;
         }
         Ok(Self {
             state_dir: Some(state_dir),
@@ -863,11 +881,27 @@ impl WriteDedupeTable {
         cleanup_stale_tmp(&journal_dir, WRITE_JOURNAL_NAME);
         let path = journal_dir.join(WRITE_JOURNAL_NAME);
         let mut entries = HashMap::new();
-        if path.exists() {
-            let mut bytes = Vec::new();
-            File::open(&path)
-                .and_then(|mut f| f.read_to_end(&mut bytes))
-                .map_err(|_| ErrorCode::Unspecified)?;
+        let bytes_opt = match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return Err(ErrorCode::Unspecified),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(ErrorCode::Forbidden);
+                }
+                let mut buf = Vec::new();
+                File::open(&path)
+                    .and_then(|f| {
+                        f.take((MAX_WRITE_JOURNAL_BYTES + 1) as u64)
+                            .read_to_end(&mut buf)
+                    })
+                    .map_err(|_| ErrorCode::Unspecified)?;
+                if buf.len() > MAX_WRITE_JOURNAL_BYTES {
+                    return Err(ErrorCode::InvalidLength);
+                }
+                Some(buf)
+            }
+        };
+        if let Some(bytes) = bytes_opt {
             if bytes.len() < 40 || &bytes[..4] != WRITE_MAGIC {
                 return Err(ErrorCode::InvalidFrame);
             }
@@ -1099,8 +1133,18 @@ impl WriteDedupeTable {
                 WriteState::Completed(outcome) => Ok(Some((outcome.clone(), same_context))),
             };
         }
+        let mut evicted: Option<(([u8; 32], u64), WriteRecord)> = None;
         if self.entries.len() >= self.capacity {
-            return Err(ErrorCode::Busy);
+            let oldest = self
+                .entries
+                .iter()
+                .filter(|(_, r)| matches!(r.state, WriteState::Completed(_)))
+                .min_by_key(|((_, rid), _)| *rid)
+                .map(|(k, _)| *k);
+            let Some(victim_key) = oldest else {
+                return Err(ErrorCode::Busy);
+            };
+            evicted = self.entries.remove(&victim_key).map(|v| (victim_key, v));
         }
         self.entries.insert(
             key,
@@ -1113,6 +1157,9 @@ impl WriteDedupeTable {
         );
         if let Err(err) = self.persist() {
             self.entries.remove(&key);
+            if let Some((ek, ev)) = evicted {
+                self.entries.insert(ek, ev);
+            }
             return Err(err);
         }
         Ok(None)
@@ -1410,6 +1457,7 @@ pub struct C7Service<B: C7Backend> {
     writes: WriteDedupeTable,
     grants: FileGrantStore,
     available_update: Option<String>,
+    identity_info: IdentityInfo,
     backend: B,
 }
 
@@ -1472,8 +1520,22 @@ impl<B: C7Backend> C7Service<B> {
             writes,
             grants,
             available_update: None,
+            identity_info: IdentityInfo {
+                local_peer_id: Bytes::from_static(&[0u8; 32]),
+                local_virtual_ip: None,
+                room_code: None,
+                peer_meta: Vec::new(),
+            },
             backend,
         }
+    }
+
+    pub fn set_identity_info(&mut self, info: IdentityInfo) {
+        self.identity_info = info;
+    }
+
+    pub fn identity_info(&self) -> &IdentityInfo {
+        &self.identity_info
     }
 
     pub fn set_available_update(&mut self, version: Option<String>) {
@@ -1702,6 +1764,60 @@ impl<B: C7Backend> C7Service<B> {
         Ok(None)
     }
 
+    pub fn begin_v2_write(
+        &mut self,
+        conn: &ConnectionState,
+        principal: [u8; 32],
+        session: SessionId,
+        request_id: u64,
+        command: &CommandV2,
+    ) -> Result<Option<BodyV2>, ErrorCode> {
+        if request_id == 0 {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        self.backend.authorize_user(principal)?;
+        if conn.seen_in_any_non_write(request_id) {
+            return Err(ErrorCode::Replay);
+        }
+        if !self.writes.contains_key(principal, request_id)
+            && request_id <= conn.max_evicted_watermark()
+        {
+            return Err(ErrorCode::Replay);
+        }
+        let digest = command_v2_digest(command);
+        match self.writes.begin_or_replay_outcome(
+            principal,
+            session,
+            request_id,
+            digest,
+            conn.generation,
+        )? {
+            None => Ok(None),
+            Some((CachedWriteOutcome::Success, _)) => Ok(Some(BodyV2::Success(()))),
+            Some((CachedWriteOutcome::Error(code), _)) => Ok(Some(BodyV2::Error(code as i32))),
+            Some(_) => Ok(Some(BodyV2::Error(ErrorCode::Unspecified as i32))),
+        }
+    }
+
+    pub fn finish_v2_write(
+        &mut self,
+        principal: [u8; 32],
+        request_id: u64,
+        outcome: CachedWriteOutcome,
+    ) -> BodyV2 {
+        match self.writes.finish(principal, request_id, outcome.clone()) {
+            Ok(_) => match outcome {
+                CachedWriteOutcome::Success => BodyV2::Success(()),
+                CachedWriteOutcome::Error(code) => BodyV2::Error(code as i32),
+                _ => BodyV2::Error(ErrorCode::Unspecified as i32),
+            },
+            Err(code) => {
+                self.writes.mark_unknown(principal, request_id);
+                BodyV2::Error(code as i32)
+            }
+        }
+    }
+
     pub fn finish_v2_ctrl(
         &self,
         conn: &mut ConnectionState,
@@ -1792,6 +1908,51 @@ impl<B: C7Backend> C7Service<B> {
                         control_api_max: CONTROL_API_RANGE.max,
                         update_available: self.available_update.clone(),
                     }),
+                    CommandV2::GetIdentityInfo(()) => {
+                        BodyV2::IdentityInfo(self.identity_info.clone())
+                    }
+                    CommandV2::RedeemDiagnostics(token) => {
+                        if !self.capabilities.diagnostics {
+                            BodyV2::Error(ErrorCode::Forbidden as i32)
+                        } else if let Ok(tok) = <[u8; GRANT_TOKEN_LEN]>::try_from(token.as_ref()) {
+                            match self.grants.consume(
+                                &tok,
+                                principal,
+                                session,
+                                FileGrantPurpose::DiagnosticsExport,
+                                now,
+                            ) {
+                                Ok(grant) => {
+                                    let read_res = fs::symlink_metadata(&grant.path)
+                                        .map_err(|_| ErrorCode::NotFound)
+                                        .and_then(|meta| {
+                                            if meta.file_type().is_symlink() || !meta.is_file() {
+                                                return Err(ErrorCode::Forbidden);
+                                            }
+                                            let mut buf = Vec::new();
+                                            File::open(&grant.path)
+                                                .and_then(|f| {
+                                                    f.take((MAX_DIAGNOSTICS_TEXT_LEN + 1) as u64)
+                                                        .read_to_end(&mut buf)
+                                                })
+                                                .map_err(|_| ErrorCode::Unspecified)?;
+                                            if buf.len() > MAX_DIAGNOSTICS_TEXT_LEN {
+                                                return Err(ErrorCode::InvalidLength);
+                                            }
+                                            String::from_utf8(buf)
+                                                .map_err(|_| ErrorCode::InvalidFrame)
+                                        });
+                                    match read_res {
+                                        Ok(text) => BodyV2::DiagnosticsText(text),
+                                        Err(code) => BodyV2::Error(code as i32),
+                                    }
+                                }
+                                Err(code) => BodyV2::Error(code as i32),
+                            }
+                        } else {
+                            BodyV2::Error(ErrorCode::InvalidFrame as i32)
+                        }
+                    }
                     CommandV2::QueryOperation(target_id) => {
                         match self.query_operation(principal, target_id) {
                             Ok(OperationQueryResult::NotFound) => {

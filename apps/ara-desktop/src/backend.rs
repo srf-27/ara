@@ -18,12 +18,12 @@ use crate::launcher::{OwnedDaemon, default_state_dir, start_owned_daemon};
 use crate::live_driver::{LiveC7Driver, LiveCommand, LiveEndpoint};
 use crate::model::{
     CloseBehavior, FileConflictPolicy, LogEntry, LogLevel, MAX_HISTORY_SAMPLES, MAX_PATH_CHANGES,
-    PathChange, PathKind, PeerStatus, Policy, RateUnit, ReceiveMode, SortColumn, TransferState,
-    TransferStatus, format_rate, normalize_room_code, parse_canonical_u64, valid_room_code,
-    validate_control_url, validate_server_name, validate_username,
+    MIB, PathChange, PathKind, PeerStatus, Policy, RateUnit, ReceiveMode, SortColumn,
+    TransferState, TransferStatus, format_rate, normalize_room_code, parse_canonical_u64,
+    valid_room_code, validate_control_url, validate_server_name, validate_username,
 };
 #[cfg(feature = "test-harness")]
-use crate::model::{MIB, format_iec_bytes, peer_hex_from_index};
+use crate::model::{format_iec_bytes, peer_hex_from_index};
 use crate::prefs::{UiPrefs, resolve_receive_path};
 use crate::win_platform::is_process_elevated;
 
@@ -117,9 +117,11 @@ impl DiagnosticsState {
     }
 }
 
+#[cfg(any(target_os = "linux", windows))]
+type DaemonLaunchResult = Result<OwnedDaemon, String>;
+
 pub struct AppBackend {
     #[cfg(feature = "test-harness")]
-    #[allow(dead_code)]
     pub dev_mode: bool,
     #[cfg(feature = "test-harness")]
     pub demo_mode: bool,
@@ -136,10 +138,15 @@ pub struct AppBackend {
     pub control_url: String,
     last_valid_control_url: String,
     pub authority_peer_id: Option<String>,
+    pub authority_peer_id_input: String,
+    pub authority_peer_id_error: Option<String>,
+    pub daemon_config_dirty: bool,
     pub custom_state_dir: Option<PathBuf>,
 
     // Identity & runtime state
     pub local_peer_hex: String,
+    local_virtual_ip: Option<String>,
+    pub peer_virtual_ips: HashMap<[u8; 32], String>,
     pub daemon_pid: Option<u64>,
     pub daemon_version: Option<String>,
     pub daemon_ipc_range: Option<ProtocolRange>,
@@ -152,12 +159,18 @@ pub struct AppBackend {
     pub tx_bytes_per_sec: u64,
     pub preferred: Policy,
     pub effective: Policy,
+    last_synced_rate: Option<u64>,
 
     // Live driver + owned daemon
     #[cfg(any(target_os = "linux", windows))]
     owned_daemon: Option<OwnedDaemon>,
     #[cfg(any(target_os = "linux", windows))]
     live_driver: Option<LiveC7Driver>,
+    #[cfg(any(target_os = "linux", windows))]
+    daemon_launch_rx: Option<std::sync::mpsc::Receiver<DaemonLaunchResult>>,
+    #[cfg(any(target_os = "linux", windows))]
+    last_live_target: Option<(u64, LiveEndpoint)>,
+    external_daemon: bool,
     connection_generation: u64,
     auto_reconnect_attempted: bool,
     auto_accepted_transfers: HashSet<u64>,
@@ -182,14 +195,11 @@ pub struct AppBackend {
 
     // Lobby / Create room / Policy inputs
     pub join_code_input: String,
-    pub room_password_input: String,
-    pub show_room_password: bool,
     pub join_error: Option<String>,
     pending_join_code: Option<String>,
     pub expired_favorite_codes: HashSet<String>,
     pub replace_favorite_code: Option<String>,
     pub create_room_name: String,
-    pub create_room_password: String,
     pub create_room_error: Option<String>,
     pub rate_input: String,
     pub rate_unit: RateUnit,
@@ -240,6 +250,8 @@ impl AppBackend {
         let username = prefs.username.clone();
         let server_name = prefs.server_name.clone();
         let control_url = prefs.control_url.clone();
+        let auth_input = prefs.authority_peer_id.trim().to_owned();
+        let authority_peer_id = (!auth_input.is_empty()).then_some(auth_input.clone());
         let preferred = Policy::default();
         let effective = preferred;
 
@@ -256,10 +268,14 @@ impl AppBackend {
             last_valid_server_name: server_name,
             control_url: control_url.clone(),
             last_valid_control_url: control_url,
-            authority_peer_id: None,
+            authority_peer_id,
+            authority_peer_id_input: auth_input,
+            authority_peer_id_error: None,
+            daemon_config_dirty: false,
             custom_state_dir: None,
-            local_peer_hex: "a4f90c128b3e47d1c502984e71a6f30bc2198de4407fa13b66e8d21990cc4a01"
-                .to_owned(),
+            local_peer_hex: String::new(),
+            local_virtual_ip: None,
+            peer_virtual_ips: HashMap::new(),
             daemon_pid: None,
             daemon_version: None,
             daemon_ipc_range: None,
@@ -272,10 +288,16 @@ impl AppBackend {
             tx_bytes_per_sec: 0,
             preferred,
             effective,
+            last_synced_rate: None,
             #[cfg(any(target_os = "linux", windows))]
             owned_daemon: None,
             #[cfg(any(target_os = "linux", windows))]
             live_driver: None,
+            #[cfg(any(target_os = "linux", windows))]
+            daemon_launch_rx: None,
+            #[cfg(any(target_os = "linux", windows))]
+            last_live_target: None,
+            external_daemon: false,
             connection_generation: 0,
             auto_reconnect_attempted: false,
             auto_accepted_transfers: HashSet::new(),
@@ -294,14 +316,11 @@ impl AppBackend {
             #[cfg(feature = "test-harness")]
             stress_1024: false,
             join_code_input: String::new(),
-            room_password_input: String::new(),
-            show_room_password: false,
             join_error: None,
             pending_join_code: None,
             expired_favorite_codes: HashSet::new(),
             replace_favorite_code: None,
             create_room_name: "周末联机室".to_owned(),
-            create_room_password: String::new(),
             create_room_error: None,
             rate_input: "0".to_owned(),
             rate_unit: RateUnit::Mib,
@@ -358,12 +377,15 @@ impl AppBackend {
             self.control_url = url.clone();
             self.last_valid_control_url = url;
         }
+        self.external_daemon = false;
         self.owned_daemon = Some(owned);
         self.connect_live_driver(pid, ep, 0.0);
     }
 
     #[cfg(any(target_os = "linux", windows))]
     pub fn attach_live_daemon(&mut self, pid: u64, endpoint: LiveEndpoint) {
+        self.external_daemon = true;
+        self.last_live_target = Some((pid, endpoint.clone()));
         self.connect_live_driver(pid, endpoint, 0.0);
     }
 
@@ -373,6 +395,7 @@ impl AppBackend {
         {
             self.demo_mode = false;
         }
+        self.last_live_target = Some((pid, endpoint.clone()));
         self.connection_generation = self.connection_generation.saturating_add(1);
         match LiveC7Driver::connect(pid, endpoint, self.connection_generation, None) {
             Ok(driver) => {
@@ -397,15 +420,22 @@ impl AppBackend {
     }
 
     pub fn local_short_id(&self) -> &str {
-        &self.local_peer_hex[..8.min(self.local_peer_hex.len())]
+        if self.local_peer_hex.is_empty() {
+            "—"
+        } else {
+            &self.local_peer_hex[..8.min(self.local_peer_hex.len())]
+        }
     }
 
-    pub fn local_virtual_ip(&self) -> Option<&'static str> {
-        if self.room_name.is_some() {
-            Some("10.100.0.1")
-        } else {
-            None
-        }
+    pub fn local_virtual_ip(&self) -> Option<&str> {
+        self.local_virtual_ip.as_deref()
+    }
+
+    pub fn peer_virtual_ip(&self, peer: &PeerStatus) -> String {
+        self.peer_virtual_ips
+            .get(&peer.peer_id)
+            .cloned()
+            .unwrap_or_else(|| peer.virtual_ip())
     }
 
     pub fn nat_path_summary(&self) -> (&'static str, bool) {
@@ -433,6 +463,9 @@ impl AppBackend {
     pub fn commit_username_or_revert(&mut self) {
         if validate_username(&self.local_username).is_ok() {
             let trimmed = self.local_username.trim().to_owned();
+            if trimmed != self.last_valid_username && self.scene != AppScene::Offline {
+                self.daemon_config_dirty = true;
+            }
             self.local_username = trimmed.clone();
             self.last_valid_username = trimmed.clone();
             self.prefs.username = trimmed;
@@ -457,6 +490,9 @@ impl AppBackend {
     pub fn commit_control_url_or_revert(&mut self) {
         if validate_control_url(&self.control_url).is_ok() {
             let trimmed = self.control_url.trim().to_owned();
+            if trimmed != self.last_valid_control_url && self.scene != AppScene::Offline {
+                self.daemon_config_dirty = true;
+            }
             self.control_url = trimmed.clone();
             self.last_valid_control_url = trimmed.clone();
             self.prefs.control_url = trimmed;
@@ -466,14 +502,59 @@ impl AppBackend {
         }
     }
 
+    pub fn commit_authority_peer_id(&mut self) {
+        let trimmed = self.authority_peer_id_input.trim().to_owned();
+        if trimmed.is_empty() {
+            self.authority_peer_id_error = None;
+            if self.authority_peer_id.is_some() && self.scene != AppScene::Offline {
+                self.daemon_config_dirty = true;
+            }
+            self.authority_peer_id = None;
+            self.authority_peer_id_input.clear();
+            self.prefs.authority_peer_id.clear();
+            self.prefs.save();
+            return;
+        }
+        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let lower = trimmed.to_ascii_lowercase();
+            self.authority_peer_id_error = None;
+            if self.authority_peer_id.as_deref() != Some(lower.as_str())
+                && self.scene != AppScene::Offline
+            {
+                self.daemon_config_dirty = true;
+            }
+            self.authority_peer_id = Some(lower.clone());
+            self.authority_peer_id_input = lower.clone();
+            self.prefs.authority_peer_id = lower;
+            self.prefs.save();
+        } else {
+            self.authority_peer_id_error = Some("须为 64 位十六进制公钥，或留空".to_owned());
+        }
+    }
+
+    pub fn reconnect(&mut self, now: f64) {
+        #[cfg(any(target_os = "linux", windows))]
+        if self.external_daemon
+            && let Some((pid, ep)) = self.last_live_target.clone()
+        {
+            self.stop_live_backend();
+            self.connect_live_driver(pid, ep, now);
+            return;
+        }
+        self.start_daemon(now);
+    }
+
     pub fn start_daemon(&mut self, now: f64) {
         self.commit_username_or_revert();
         self.commit_server_name_or_revert();
         self.commit_control_url_or_revert();
+        self.commit_authority_peer_id();
         self.prefs
             .record_recent_server(&self.server_name, &self.control_url);
         self.last_error = None;
         self.auto_reconnect_attempted = false;
+        self.daemon_config_dirty = false;
+        self.external_daemon = false;
 
         #[cfg(any(target_os = "linux", windows))]
         {
@@ -491,30 +572,25 @@ impl AppBackend {
                 },
             };
             let url = self.control_url.trim().to_owned();
-            match start_owned_daemon(
-                &dir,
-                (!url.is_empty()).then_some(url.as_str()),
-                self.authority_peer_id.as_deref(),
-            ) {
-                Ok(owned) => {
-                    let pid = owned.pid();
-                    let ep = owned.endpoint();
-                    self.owned_daemon = Some(owned);
-                    self.connect_live_driver(pid, ep, now);
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    self.scene = AppScene::Offline;
-                    self.last_error = Some(msg.clone());
-                    self.push_log(
-                        LogLevel::Error,
-                        "ara::daemon",
-                        format!("启动本机服务失败：{msg}"),
-                        now,
-                    );
-                    self.notify("启动本机服务失败", now);
-                }
-            }
+            let auth = self.authority_peer_id.clone();
+            let display_name = self.local_username.trim().to_owned();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.daemon_launch_rx = Some(rx);
+            self.scene = AppScene::StartingDaemon;
+            self.push_log(LogLevel::Info, "ara::daemon", "正在启动本机守护进程…", now);
+            std::thread::Builder::new()
+                .name("ara-daemon-launch".to_owned())
+                .spawn(move || {
+                    let res = start_owned_daemon(
+                        &dir,
+                        (!url.is_empty()).then_some(url.as_str()),
+                        auth.as_deref(),
+                        (!display_name.is_empty()).then_some(display_name.as_str()),
+                    )
+                    .map_err(|e| e.to_string());
+                    let _ = tx.send(res);
+                })
+                .ok();
         }
         #[cfg(all(feature = "test-harness", not(any(target_os = "linux", windows))))]
         {
@@ -526,6 +602,10 @@ impl AppBackend {
     pub fn enter_demo_mode(&mut self, now: f64) {
         self.stop_live_backend();
         self.demo_mode = true;
+        self.local_peer_hex =
+            "a4f90c128b3e47d1c502984e71a6f30bc2198de4407fa13b66e8d21990cc4a01".to_owned();
+        self.local_virtual_ip = None;
+        self.peer_virtual_ips.clear();
         self.daemon_pid = Some(18472);
         self.scene = AppScene::Lobby;
         self.room_name = None;
@@ -552,6 +632,7 @@ impl AppBackend {
         self.scene = AppScene::InRoom;
         self.room_name = Some("山谷联机室".to_owned());
         self.room_code = "072491".to_owned();
+        self.local_virtual_ip = Some("10.100.0.1".to_owned());
         self.populate_demo_room();
         self.push_log(
             LogLevel::Info,
@@ -569,6 +650,12 @@ impl AppBackend {
         }
         self.scene = AppScene::Offline;
         self.daemon_pid = None;
+        self.daemon_config_dirty = false;
+        self.external_daemon = false;
+        self.local_peer_hex.clear();
+        self.local_virtual_ip = None;
+        self.peer_virtual_ips.clear();
+        self.peer_acl.clear();
         self.room_name = None;
         self.room_code.clear();
         self.peers.clear();
@@ -582,12 +669,30 @@ impl AppBackend {
     fn stop_live_backend(&mut self) {
         #[cfg(any(target_os = "linux", windows))]
         {
+            self.daemon_launch_rx = None;
             if let Some(drv) = self.live_driver.take() {
                 drv.request_shutdown();
             }
             if let Some(owned) = self.owned_daemon.take() {
                 owned.shutdown();
             }
+        }
+    }
+
+    fn sync_rate_input_from_policy(&mut self, bps: u64) {
+        if self.last_synced_rate == Some(bps) {
+            return;
+        }
+        self.last_synced_rate = Some(bps);
+        if bps == 0 {
+            self.rate_input = "0".to_owned();
+            self.rate_unit = RateUnit::Mib;
+        } else if bps.is_multiple_of(MIB) {
+            self.rate_input = (bps / MIB).to_string();
+            self.rate_unit = RateUnit::Mib;
+        } else {
+            self.rate_input = bps.div_ceil(1024).to_string();
+            self.rate_unit = RateUnit::Kib;
         }
     }
 
@@ -600,6 +705,38 @@ impl AppBackend {
 
         #[cfg(any(target_os = "linux", windows))]
         {
+            if let Some(rx) = &self.daemon_launch_rx {
+                match rx.try_recv() {
+                    Ok(Ok(owned)) => {
+                        self.daemon_launch_rx = None;
+                        let pid = owned.pid();
+                        let ep = owned.endpoint();
+                        self.owned_daemon = Some(owned);
+                        self.connect_live_driver(pid, ep, now);
+                    }
+                    Ok(Err(msg)) => {
+                        self.daemon_launch_rx = None;
+                        self.scene = AppScene::Offline;
+                        self.last_error = Some(msg.clone());
+                        self.push_log(
+                            LogLevel::Error,
+                            "ara::daemon",
+                            format!("启动本机服务失败：{msg}"),
+                            now,
+                        );
+                        self.notify("启动本机服务失败", now);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        ctx.request_repaint_after(Duration::from_millis(50));
+                        return;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.daemon_launch_rx = None;
+                        self.scene = AppScene::Offline;
+                        self.last_error = Some("守护进程启动线程意外终止".to_owned());
+                    }
+                }
+            }
             let mut snap_update = None;
             let mut replies = Vec::new();
             let mut meta_opt = None;
@@ -654,9 +791,27 @@ impl AppBackend {
                 self.daemon_update_available = meta.daemon_update_available;
                 if let Some(pref) = meta.preferred {
                     self.preferred = pref;
+                    self.sync_rate_input_from_policy(pref.file_bytes_per_sec);
                 }
                 if let Some(eff) = meta.effective {
                     self.effective = eff;
+                }
+                if let Some(hex) = meta.local_peer_hex {
+                    self.local_peer_hex = hex;
+                }
+                if meta.local_virtual_ip.is_some() || self.room_name.is_none() {
+                    self.local_virtual_ip = meta.local_virtual_ip;
+                }
+                if let Some(code) = meta.room_code
+                    && self.room_code.is_empty()
+                {
+                    self.room_code = code;
+                }
+                if !meta.peer_virtual_ips.is_empty() || self.peers.is_empty() {
+                    self.peer_virtual_ips = meta.peer_virtual_ips;
+                }
+                if !meta.peer_allow_files.is_empty() || self.peers.is_empty() {
+                    self.peer_acl = meta.peer_allow_files;
                 }
                 if let Some(code) = meta.created_room_code {
                     self.room_code = code.clone();
@@ -687,8 +842,14 @@ impl AppBackend {
                     self.push_log(LogLevel::Info, "ara::diag", diag, now);
                 }
                 if let Some(reason) = meta.disconnected_reason {
-                    if self.scene != AppScene::Error && self.scene != AppScene::Offline {
-                        self.scene = AppScene::Error;
+                    if self.scene != AppScene::Error
+                        && self.scene != AppScene::Reconnecting
+                        && self.scene != AppScene::Offline
+                    {
+                        self.scene = match self.scene {
+                            AppScene::InRoom | AppScene::Lobby => AppScene::Reconnecting,
+                            _ => AppScene::Error,
+                        };
                         self.last_error = Some(reason.clone());
                         self.push_log(
                             LogLevel::Error,
@@ -744,6 +905,7 @@ impl AppBackend {
         self.tx_bytes_per_sec = snap.tx_bytes_per_sec;
         if let Some(pref) = snap.preferred {
             self.preferred = pref;
+            self.sync_rate_input_from_policy(pref.file_bytes_per_sec);
         }
         if let Some(eff) = snap.effective {
             self.effective = eff;
@@ -929,6 +1091,8 @@ impl AppBackend {
         if self.demo_mode {
             self.room_name = None;
             self.room_code.clear();
+            self.local_virtual_ip = None;
+            self.peer_virtual_ips.clear();
             self.peers.clear();
             self.transfers.clear();
             self.scene = AppScene::Lobby;
@@ -940,6 +1104,8 @@ impl AppBackend {
         if let Some(driver) = &self.live_driver {
             let _ = driver.send(LiveCommand::LeaveRoom);
             self.room_code.clear();
+            self.local_virtual_ip = None;
+            self.peer_virtual_ips.clear();
             self.push_log(LogLevel::Info, "ara::room", "正在退出当前房间…", now);
         }
     }
@@ -1163,6 +1329,7 @@ impl AppBackend {
     }
 
     pub fn toggle_peer_acl(&mut self, peer_id: [u8; 32], now: f64) {
+        let prev = self.peer_acl.get(&peer_id).copied();
         let next = !self.peer_allows_files(&peer_id);
         self.peer_acl.insert(peer_id, next);
 
@@ -1174,6 +1341,14 @@ impl AppBackend {
                 allow_files: next,
             })
         {
+            match prev {
+                Some(v) => {
+                    self.peer_acl.insert(peer_id, v);
+                }
+                None => {
+                    self.peer_acl.remove(&peer_id);
+                }
+            }
             self.notify(e, now);
             return;
         }
@@ -1187,7 +1362,7 @@ impl AppBackend {
     }
 
     pub fn peer_allows_files(&self, peer_id: &[u8; 32]) -> bool {
-        *self.peer_acl.get(peer_id).unwrap_or(&true)
+        *self.peer_acl.get(peer_id).unwrap_or(&false)
     }
 
     pub fn repair_network(&mut self, now: f64) {
@@ -1240,7 +1415,7 @@ impl AppBackend {
 
     pub fn run_diagnostics_check(&mut self, ctx: &egui::Context, now: f64) {
         self.diagnostics.tun_elevated = is_process_elevated();
-        self.diagnostics.last_checked_label = format_clock_secs(now);
+        self.diagnostics.last_checked_label = format_wall_clock_now();
         let url = self.control_url.clone();
         let probe_arc = self.diagnostics.control_probe.clone();
         if let Ok(mut g) = probe_arc.lock() {
@@ -1468,7 +1643,11 @@ impl AppBackend {
             self.scene.label(),
             self.daemon_pid
                 .map_or_else(|| "未启动".to_owned(), |p| p.to_string()),
-            self.control_url,
+            if self.control_url.trim().is_empty() {
+                "未配置（单机模式）"
+            } else {
+                &self.control_url
+            },
             probe,
             if self.diagnostics.tun_elevated {
                 "就绪（管理员权限）"
@@ -1508,10 +1687,10 @@ impl AppBackend {
         level: LogLevel,
         target: &'static str,
         message: impl Into<String>,
-        now: f64,
+        _now: f64,
     ) {
         self.logs.push_back(LogEntry {
-            time_label: format_clock_secs(now),
+            time_label: format_wall_clock_now(),
             level,
             target,
             message: message.into(),
@@ -1676,6 +1855,9 @@ impl AppBackend {
                 }
             })
             .collect();
+        self.local_virtual_ip = Some("10.100.0.1".to_owned());
+        self.peer_virtual_ips.clear();
+        self.peer_acl = self.peers.iter().map(|p| (p.peer_id, true)).collect();
         self.transfers = vec![
             TransferStatus {
                 transfer_id: 4001,
@@ -1787,31 +1969,93 @@ impl Drop for AppBackend {
     }
 }
 
-fn format_clock_secs(secs: f64) -> String {
-    let total = secs.max(0.0) as u64;
-    let h = (total / 3600) % 24;
-    let m = (total / 60) % 60;
-    let s = total % 60;
-    format!("{h:02}:{m:02}:{s:02}")
+fn format_wall_clock_now() -> String {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct WinSystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        unsafe extern "system" {
+            fn GetLocalTime(lp_system_time: *mut WinSystemTime);
+        }
+        let mut st = WinSystemTime {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        };
+        unsafe {
+            GetLocalTime(&mut st);
+        }
+        format!("{:02}:{:02}:{:02}", st.hour, st.minute, st.second)
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let h = (secs / 3600) % 24;
+        let m = (secs / 60) % 60;
+        let s = secs % 60;
+        format!("{h:02}:{m:02}:{s:02}")
+    }
+}
+
+fn parse_host_port(url: &str) -> Result<String, &'static str> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("未配置控制面地址（单机模式）");
+    }
+    let (rest, default_port) = trimmed
+        .strip_prefix("https://")
+        .map(|rest| (rest, 443u16))
+        .or_else(|| trimmed.strip_prefix("http://").map(|rest| (rest, 80u16)))
+        .ok_or("URL 格式无效")?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("缺少主机地址");
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err("IPv6 地址缺少闭合括号");
+        };
+        if ipv6.is_empty() {
+            return Err("IPv6 地址为空");
+        }
+        if tail.is_empty() {
+            Ok(format!("[{ipv6}]:{default_port}"))
+        } else if let Some(port) = tail.strip_prefix(':') {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("端口格式无效");
+            }
+            Ok(format!("[{ipv6}]:{port}"))
+        } else {
+            Err("IPv6 地址后缀无效")
+        }
+    } else if authority.contains(':') {
+        Ok(authority.to_owned())
+    } else {
+        Ok(format!("{authority}:{default_port}"))
+    }
 }
 
 fn probe_control_plane_tcp(url: &str) -> ControlProbeState {
-    let stripped = url
-        .trim()
-        .strip_prefix("https://")
-        .map(|rest| (rest, 443u16))
-        .or_else(|| url.trim().strip_prefix("http://").map(|rest| (rest, 80u16)));
-    let Some((rest, default_port)) = stripped else {
-        return ControlProbeState::Unreachable("URL 格式无效".to_owned());
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() {
-        return ControlProbeState::Unreachable("缺少主机地址".to_owned());
-    }
-    let host_port = if authority.contains(':') {
-        authority.to_owned()
-    } else {
-        format!("{authority}:{default_port}")
+    let host_port = match parse_host_port(url) {
+        Ok(hp) => hp,
+        Err(msg) => return ControlProbeState::Unreachable(msg.to_owned()),
     };
     let Ok(mut addrs) = host_port.to_socket_addrs() else {
         return ControlProbeState::Unreachable(format!("DNS 解析失败：{host_port}"));
@@ -1826,5 +2070,56 @@ fn probe_control_plane_tcp(url: &str) -> ControlProbeState {
             addr: addr.to_string(),
         },
         Err(e) => ControlProbeState::Unreachable(format!("{addr} ({e})")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_host_port_handles_empty_and_ipv6() {
+        assert!(parse_host_port("").is_err());
+        assert!(parse_host_port("   ").is_err());
+        assert_eq!(parse_host_port("http://[::1]"), Ok("[::1]:80".to_owned()));
+        assert_eq!(
+            parse_host_port("https://[::1]:8443/v1"),
+            Ok("[::1]:8443".to_owned())
+        );
+        assert_eq!(
+            parse_host_port("http://127.0.0.1:8080/healthz"),
+            Ok("127.0.0.1:8080".to_owned())
+        );
+        assert!(parse_host_port("http://[::1").is_err());
+    }
+
+    #[test]
+    fn backend_defaults_fail_closed_and_syncs_rate_and_authority() {
+        let mut backend = AppBackend::new(false);
+        assert!(backend.local_peer_hex.is_empty());
+        assert_eq!(backend.local_short_id(), "—");
+        assert!(!backend.peer_allows_files(&[7u8; 32]));
+        assert_eq!(backend.local_virtual_ip(), None);
+
+        backend.sync_rate_input_from_policy(3 * MIB);
+        assert_eq!(backend.rate_input, "3");
+        assert_eq!(backend.rate_unit, RateUnit::Mib);
+        backend.sync_rate_input_from_policy(512 * 1024);
+        assert_eq!(backend.rate_input, "512");
+        assert_eq!(backend.rate_unit, RateUnit::Kib);
+        backend.sync_rate_input_from_policy(0);
+        assert_eq!(backend.rate_input, "0");
+
+        backend.authority_peer_id_input = "not-hex".to_owned();
+        backend.commit_authority_peer_id();
+        assert!(backend.authority_peer_id_error.is_some());
+        assert!(backend.authority_peer_id.is_none());
+
+        backend.authority_peer_id_input = "AB".repeat(32);
+        backend.commit_authority_peer_id();
+        assert!(backend.authority_peer_id_error.is_none());
+        assert_eq!(backend.authority_peer_id, Some("ab".repeat(32)));
+        let clock = format_wall_clock_now();
+        assert_eq!(clock.len(), 8);
     }
 }

@@ -5,58 +5,58 @@ use ipnet::IpNet;
 use std::{net::IpAddr, num::NonZeroU64};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Adapter {
-    guid: u128,
-    luid: u64,
-    index: u32,
+pub struct Adapter {
+    pub guid: u128,
+    pub luid: u64,
+    pub index: u32,
 }
 
 impl Adapter {
-    fn valid(self) -> bool {
+    pub fn valid(self) -> bool {
         self.guid != 0 && self.luid != 0 && self.index != 0
     }
 
-    fn distinct(self, other: Self) -> bool {
+    pub fn distinct(self, other: Self) -> bool {
         self.guid != other.guid && self.luid != other.luid && self.index != other.index
     }
 }
 
 /// A live service-issued lease, not fields recovered from a historical route.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Binding {
-    owner: RouteOwner,
-    lease_epoch: NonZeroU64,
-    endpoint_epoch: NonZeroU64,
-    compartment: u32,
-    device: Adapter,
-    physical: Adapter,
-    source: IpAddr,
-    peer: IpAddr,
+pub struct Binding {
+    pub owner: RouteOwner,
+    pub lease_epoch: NonZeroU64,
+    pub endpoint_epoch: NonZeroU64,
+    pub compartment: u32,
+    pub device: Adapter,
+    pub physical: Adapter,
+    pub source: IpAddr,
+    pub peer: IpAddr,
 }
 
 /// Every row belongs to the sampled compartment. Zero next hop denotes on-link.
 /// Preserve scope on *all* raw rows; this predicate cannot project scoped IPs.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Row {
-    adapter: Adapter,
-    prefix: IpNet,
-    prefix_scope: u32,
-    next_hop: IpAddr,
-    hop_scope: u32,
-    site_prefix_len: u8,
-    valid_lifetime: u32,
-    preferred_lifetime: u32,
-    metric: u32,
-    protocol: i32,
-    origin: i32,
-    loopback: bool,
-    autoconfigure: bool,
-    publish: bool,
-    immortal: bool,
+pub struct Row {
+    pub adapter: Adapter,
+    pub prefix: IpNet,
+    pub prefix_scope: u32,
+    pub next_hop: IpAddr,
+    pub hop_scope: u32,
+    pub site_prefix_len: u8,
+    pub valid_lifetime: u32,
+    pub preferred_lifetime: u32,
+    pub metric: u32,
+    pub protocol: i32,
+    pub origin: i32,
+    pub loopback: bool,
+    pub autoconfigure: bool,
+    pub publish: bool,
+    pub immortal: bool,
 }
 
 impl Row {
-    fn key(self) -> (Adapter, IpNet, u32, IpAddr, u32) {
+    pub fn key(self) -> (Adapter, IpNet, u32, IpAddr, u32) {
         (
             self.adapter,
             self.prefix,
@@ -66,7 +66,7 @@ impl Row {
         )
     }
 
-    fn usable(self) -> bool {
+    pub fn usable(self) -> bool {
         self.prefix_scope == 0
             && self.hop_scope == 0
             && self.prefix.addr().is_ipv4() == self.next_hop.is_ipv4()
@@ -79,24 +79,24 @@ impl Row {
 
 /// GetBestInterfaceEx index and GetBestRoute2 row for the same source and target.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Lookup {
-    target: IpAddr,
-    source: IpAddr,
-    best_index: u32,
-    row: Row,
+pub struct Lookup {
+    pub target: IpAddr,
+    pub source: IpAddr,
+    pub best_index: u32,
+    pub row: Row,
 }
 
 #[derive(Clone)]
-struct Sample {
+pub struct Sample {
     // None on lost lease, incomplete capture or failure of any native identity,
     // physical-media, source-address, compartment or epoch proof.
-    live: Option<Binding>,
-    rows: Vec<Row>,
-    peer: Lookup,
-    gateway: Option<Lookup>,
+    pub live: Option<Binding>,
+    pub rows: Vec<Row>,
+    pub peer: Lookup,
+    pub gateway: Option<Lookup>,
 }
 
-fn safe_unicast(ip: IpAddr) -> bool {
+pub fn safe_unicast(ip: IpAddr) -> bool {
     !ip.is_unspecified()
         && !ip.is_loopback()
         && !ip.is_multicast()
@@ -113,7 +113,7 @@ fn safe_unicast(ip: IpAddr) -> bool {
 
 /// Fail closed on any tie or more specific route. The OS, not this predicate,
 /// must select the route. Never synthesize a best route from metric ordering.
-fn matches_lookup(binding: Binding, rows: &[Row], lookup: Lookup, target: IpAddr) -> bool {
+pub fn matches_lookup(binding: Binding, rows: &[Row], lookup: Lookup, target: IpAddr) -> bool {
     let route = lookup.row;
     if lookup.source != binding.source
         || lookup.target != target
@@ -132,7 +132,11 @@ fn matches_lookup(binding: Binding, rows: &[Row], lookup: Lookup, target: IpAddr
 
 /// The receipt is the service's original successful create/readback under
 /// this uninterrupted binding. None means unknown, not permission to add.
-fn stable_match(receipt: (Binding, Row), mut before: Sample, mut after: Sample) -> Option<IpNet> {
+pub fn stable_match(
+    receipt: (Binding, Row),
+    mut before: Sample,
+    mut after: Sample,
+) -> Option<IpNet> {
     let (bound, owned) = receipt;
     if before.live != Some(bound)
         || after.live != Some(bound)
@@ -428,3 +432,4 @@ mod tests {
 }
 
 mod windows_read;
+pub use windows_read::observe;

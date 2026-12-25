@@ -39,7 +39,7 @@ pub struct EnvelopeV2 {
     pub version: u32,
     #[prost(uint64, tag = "2")]
     pub request_id: u64,
-    #[prost(oneof = "BodyV2", tags = "3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(oneof = "BodyV2", tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12")]
     pub body: Option<BodyV2>,
 }
 
@@ -61,11 +61,15 @@ pub enum BodyV2 {
     Success(()),
     #[prost(message, tag = "10")]
     VersionInfo(VersionInfo),
+    #[prost(string, tag = "11")]
+    DiagnosticsText(String),
+    #[prost(message, tag = "12")]
+    IdentityInfo(IdentityInfo),
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct RequestV2 {
-    #[prost(oneof = "CommandV2", tags = "10, 11, 12, 13, 14, 15, 16")]
+    #[prost(oneof = "CommandV2", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18")]
     pub command: Option<CommandV2>,
 }
 
@@ -114,6 +118,35 @@ pub enum CommandV2 {
     SetPeerFileGrant(SetPeerFileGrant),
     #[prost(message, tag = "16")]
     GetVersionInfo(()),
+    #[prost(bytes = "bytes", tag = "17")]
+    RedeemDiagnostics(Bytes),
+    #[prost(message, tag = "18")]
+    GetIdentityInfo(()),
+}
+
+pub const MAX_DIAGNOSTICS_TEXT_LEN: usize = 65_536;
+pub const MAX_IDENTITY_PEERS: usize = 2_048;
+
+#[derive(Clone, PartialEq, Message)]
+pub struct PeerMeta {
+    #[prost(bytes = "bytes", tag = "1")]
+    pub peer_id: Bytes,
+    #[prost(string, optional, tag = "2")]
+    pub virtual_ip: Option<String>,
+    #[prost(bool, tag = "3")]
+    pub allow_files: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct IdentityInfo {
+    #[prost(bytes = "bytes", tag = "1")]
+    pub local_peer_id: Bytes,
+    #[prost(string, optional, tag = "2")]
+    pub local_virtual_ip: Option<String>,
+    #[prost(string, optional, tag = "3")]
+    pub room_code: Option<String>,
+    #[prost(message, repeated, tag = "4")]
+    pub peer_meta: Vec<PeerMeta>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -194,7 +227,8 @@ fn valid_stable_id(id: &str) -> bool {
 impl CommandV2 {
     fn valid(&self) -> bool {
         match self {
-            Self::GetPolicyState(()) | Self::GetVersionInfo(()) => true,
+            Self::GetPolicyState(()) | Self::GetVersionInfo(()) | Self::GetIdentityInfo(()) => true,
+            Self::RedeemDiagnostics(token) => token.len() == FILE_GRANT_TOKEN_LEN,
             Self::SetPolicyCas(cas) => cas.policy.as_ref().is_some_and(valid_policy),
             Self::QueryOperation(id) => *id != 0,
             Self::AllocateRequestRange(count) => (1..=MAX_RANGE_ALLOC_COUNT).contains(count),
@@ -283,6 +317,26 @@ impl EnvelopeV2 {
                     && v.update_available
                         .as_deref()
                         .is_none_or(|s| crate::version::SemVer::parse(s).is_ok())
+            }
+            BodyV2::DiagnosticsText(text) => text.len() <= MAX_DIAGNOSTICS_TEXT_LEN,
+            BodyV2::IdentityInfo(info) => {
+                info.local_peer_id.len() == 32
+                    && info
+                        .local_virtual_ip
+                        .as_deref()
+                        .is_none_or(|s| !s.is_empty() && s.len() <= 64)
+                    && info
+                        .room_code
+                        .as_deref()
+                        .is_none_or(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit()))
+                    && info.peer_meta.len() <= MAX_IDENTITY_PEERS
+                    && info.peer_meta.iter().all(|pm| {
+                        pm.peer_id.len() == 32
+                            && pm
+                                .virtual_ip
+                                .as_deref()
+                                .is_none_or(|s| !s.is_empty() && s.len() <= 64)
+                    })
             }
         };
         if !valid {

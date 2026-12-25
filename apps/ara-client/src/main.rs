@@ -24,6 +24,9 @@ enum Command {
         /// Live PID supplied by your trusted daemon launcher or supervisor.
         #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
         daemon_pid: i32,
+        /// Optional isolated Unix socket path.
+        #[arg(long)]
+        socket_path: Option<std::path::PathBuf>,
     },
     /// Read one C7 snapshot from an already running trusted Windows daemon.
     #[cfg(windows)]
@@ -31,6 +34,9 @@ enum Command {
         /// Live PID supplied by your trusted daemon launcher or supervisor.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         daemon_pid: u32,
+        /// Optional isolated Windows named pipe path.
+        #[arg(long)]
+        pipe_name: Option<String>,
     },
     /// Serve only the real idle state to the trusted native parent over Linux C7.
     #[cfg(target_os = "linux")]
@@ -194,26 +200,49 @@ fn observe(args: Observe) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn snapshot(daemon_pid: i32) -> io::Result<()> {
-    snapshot_with_pid(daemon_pid)
+fn snapshot(daemon_pid: i32, socket_path: Option<std::path::PathBuf>) -> io::Result<()> {
+    snapshot_with_pid(daemon_pid, socket_path)
 }
 
 #[cfg(windows)]
-fn snapshot(daemon_pid: u32) -> io::Result<()> {
-    snapshot_with_pid(daemon_pid)
+fn snapshot(daemon_pid: u32, pipe_name: Option<String>) -> io::Result<()> {
+    snapshot_with_pid(daemon_pid, pipe_name)
 }
 
 #[cfg(any(target_os = "linux", windows))]
 fn snapshot_with_pid(
     #[cfg(target_os = "linux")] daemon_pid: i32,
     #[cfg(windows)] daemon_pid: u32,
+    #[cfg(target_os = "linux")] socket_path: Option<std::path::PathBuf>,
+    #[cfg(windows)] pipe_name: Option<String>,
 ) -> io::Result<()> {
     use std::io::Write;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()?;
-    let report = runtime.block_on(ara_client::ipc::get_snapshot(daemon_pid))?;
+    #[cfg(target_os = "linux")]
+    let report = runtime.block_on(async {
+        match socket_path {
+            Some(p) => {
+                ara_client::ipc::SnapshotClient::pin_on_socket(daemon_pid, p)?
+                    .snapshot()
+                    .await
+            }
+            None => ara_client::ipc::get_snapshot(daemon_pid).await,
+        }
+    })?;
+    #[cfg(windows)]
+    let report = runtime.block_on(async {
+        match pipe_name {
+            Some(name) => {
+                ara_client::ipc::SnapshotClient::pin_on_pipe(daemon_pid, name)?
+                    .snapshot()
+                    .await
+            }
+            None => ara_client::ipc::get_snapshot(daemon_pid).await,
+        }
+    })?;
     writeln!(
         io::stdout().lock(),
         "sequence={} peers={} transfers={} tx_bytes_per_sec={} game_p99_ms={}",
@@ -334,9 +363,21 @@ fn run_update(command: UpdateCommand) -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
+    let _ = tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
     let result = match Cli::parse().command {
-        #[cfg(any(target_os = "linux", windows))]
-        Command::Snapshot { daemon_pid } => snapshot(daemon_pid),
+        #[cfg(target_os = "linux")]
+        Command::Snapshot {
+            daemon_pid,
+            socket_path,
+        } => snapshot(daemon_pid, socket_path),
+        #[cfg(windows)]
+        Command::Snapshot {
+            daemon_pid,
+            pipe_name,
+        } => snapshot(daemon_pid, pipe_name),
         #[cfg(target_os = "linux")]
         Command::SnapshotServe { supervisor_fd } => snapshot_service::run(supervisor_fd),
         #[cfg(windows)]

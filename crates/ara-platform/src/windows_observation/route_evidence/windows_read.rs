@@ -60,7 +60,7 @@ fn unknown() -> io::Error {
 /// Trusted caller retains the original receipt and observes an uninterrupted
 /// service lease, including the exact source, peer and compartment of its flow.
 /// No adoption by name/index, no ownership inference from a route table.
-pub(super) fn observe(
+pub fn observe(
     receipt: &(Binding, Row),
     live_lease: impl Fn() -> Option<Binding>,
 ) -> io::Result<Vec<Row>> {

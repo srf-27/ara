@@ -32,6 +32,8 @@ pub struct UiPrefs {
     pub recent_servers: Vec<ServerBookmark>,
     pub favorite_rooms: Vec<FavoriteRoom>,
     pub last_room_code: Option<String>,
+    #[serde(default)]
+    pub authority_peer_id: String,
     pub close_behavior: CloseBehavior,
     pub start_hidden_to_tray: bool,
     pub auto_reconnect_last_room: bool,
@@ -46,13 +48,14 @@ impl Default for UiPrefs {
         Self {
             username: "本机用户".to_owned(),
             server_name: "本地控制面".to_owned(),
-            control_url: "http://127.0.0.1:8080".to_owned(),
+            control_url: String::new(),
             recent_servers: vec![ServerBookmark {
                 name: "本地控制面".to_owned(),
                 url: "http://127.0.0.1:8080".to_owned(),
             }],
             favorite_rooms: Vec::new(),
             last_room_code: None,
+            authority_peer_id: String::new(),
             close_behavior: CloseBehavior::Ask,
             start_hidden_to_tray: false,
             auto_reconnect_last_room: false,
@@ -90,6 +93,13 @@ impl UiPrefs {
                 prefs.default_save_dir = default_downloads_dir().to_string_lossy().into_owned();
             }
             prefs.log_max_entries = prefs.log_max_entries.clamp(200, 5000);
+            #[cfg(not(windows))]
+            {
+                if prefs.close_behavior == CloseBehavior::HideToTray {
+                    prefs.close_behavior = CloseBehavior::Ask;
+                }
+                prefs.start_hidden_to_tray = false;
+            }
             return prefs;
         }
         Self::default()

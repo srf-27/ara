@@ -9,20 +9,21 @@ use sqlx::{PgConnection, PgPool, Row, postgres::PgPoolOptions};
 
 use crate::{
     idempotency::{
-        IdempotencyKey, IdempotentContext, IdempotentOutcome, StoredIdempotency, advisory_lock_key,
-        encode_json_bounded, opt_str_bytes, opt_u64_bytes,
+        IDEMPOTENCY_TTL_SECS, IdempotencyKey, IdempotentContext, IdempotentOutcome,
+        StoredIdempotency, advisory_lock_key, encode_json_bounded, opt_str_bytes, opt_u64_bytes,
     },
     model::{
         AclRuleDto, BootstrapDirectoryConfig, CandidateEndpoint, CandidateLeaseDto, ControlError,
         CreateRoomRequest, CreateRoomResponse, DEFAULT_OFFLINE_GRACE_SECS,
-        DEFAULT_ROOM_CODE_TTL_SECS, DEFAULT_SNAPSHOT_TTL_SECS, DirectoryResponse, FileGrantRequest,
-        IngressEndpoint, JoinRoomResponse, MAX_ROOM_CODE_ATTEMPTS, PublishSnapshotRequest,
-        PublishedSnapshot, RedactedRoomCode, RegisterDeviceResponse, RelayDirectoryEntry,
-        RelayInterconnectPolicy, SnapshotEnvelopeDto, SnapshotMemberInput, UpsertCandidatesRequest,
-        allocate_virtual_ip, compute_device_token, compute_room_code_mac, default_room_subnet,
-        format_virtual_ip, i64_from_u64, mint_and_verify_snapshot, parse_network_id, parse_peer_id,
-        random_bytes, validate_peer_public_key, validate_snapshot_windows, validate_subnet,
-        verify_device_token,
+        DEFAULT_ROOM_CODE_TTL_SECS, DEFAULT_SNAPSHOT_TTL_SECS, DeleteAclRuleRequest,
+        DirectoryResponse, FileGrantEntryDto, FileGrantRequest, IngressEndpoint, JoinRoomResponse,
+        MAX_ROOM_CODE_ATTEMPTS, PublishSnapshotRequest, PublishedSnapshot, RedactedRoomCode,
+        RegisterDeviceResponse, RelayDirectoryEntry, RelayHeartbeatRequest,
+        RelayInterconnectPolicy, RoomSummaryDto, RotateRoomCodeResponse, SnapshotEnvelopeDto,
+        SnapshotMemberInput, UpsertCandidatesRequest, allocate_virtual_ip, compute_device_token,
+        compute_room_code_mac, default_room_subnet, format_virtual_ip, i64_from_u64,
+        mint_and_verify_snapshot, parse_network_id, parse_peer_id, random_bytes,
+        validate_peer_public_key, validate_snapshot_windows, validate_subnet, verify_device_token,
     },
     store::{validate_candidates_req, validate_display_name, validate_room_name},
 };
@@ -33,7 +34,8 @@ pub struct PgStore {
     identity: Arc<()>,
 }
 
-fn db_err(_err: sqlx::Error) -> ControlError {
+fn db_err(err: sqlx::Error) -> ControlError {
+    tracing::warn!(error = %err, "control database operation failed");
     ControlError::internal("database operation failed")
 }
 
@@ -106,11 +108,14 @@ impl PgStore {
     pub async fn migrate(&self, migrations_dir: &Path) -> Result<(), ControlError> {
         let migrator = sqlx::migrate::Migrator::new(migrations_dir)
             .await
-            .map_err(|_| ControlError::internal("failed to load migrations"))?;
-        migrator
-            .run(&self.pool)
-            .await
-            .map_err(|_| ControlError::internal("failed to execute migrations"))
+            .map_err(|err| {
+                tracing::warn!(error = %err, dir = %migrations_dir.display(), "failed to load migrations");
+                ControlError::internal("failed to load migrations")
+            })?;
+        migrator.run(&self.pool).await.map_err(|err| {
+            tracing::warn!(error = %err, dir = %migrations_dir.display(), "failed to execute migrations");
+            ControlError::internal("failed to execute migrations")
+        })
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -314,7 +319,10 @@ impl PgStore {
                 let mut resp: RegisterDeviceResponse = stored.decode_json()?;
                 resp.auth_token = hex::encode(compute_device_token(hmac_secret, peer_id, &nonce));
                 tx.commit().await.map_err(db_err)?;
-                return Ok(IdempotentOutcome::replayed(resp));
+                return Ok(IdempotentOutcome::replayed_status(
+                    resp,
+                    stored.response_status,
+                ));
             }
             sqlx::query("UPDATE devices SET display_name = $2 WHERE peer_id = $1")
                 .bind(&peer_id.0[..])
@@ -490,7 +498,10 @@ impl PgStore {
             && let Some(stored) = check_pg_idem(&mut tx, owner, c).await?
         {
             tx.commit().await.map_err(db_err)?;
-            return Ok(IdempotentOutcome::replayed(stored.decode_json()?));
+            return Ok(IdempotentOutcome::replayed_status(
+                stored.decode_json()?,
+                stored.response_status,
+            ));
         }
 
         let network_id = random_bytes::<16>()?;
@@ -647,7 +658,10 @@ impl PgStore {
             }
             ensure_active_member_tx(&mut tx, nid, peer).await?;
             tx.commit().await.map_err(db_err)?;
-            return Ok(IdempotentOutcome::replayed(replay));
+            return Ok(IdempotentOutcome::replayed_status(
+                replay,
+                stored.response_status,
+            ));
         }
         // Row-level `FOR UPDATE` serializes concurrent IP allocations and snapshot version bumps per room.
         let room_row = sqlx::query(
@@ -853,7 +867,10 @@ impl PgStore {
             && let Some(stored) = check_pg_idem(&mut tx, caller, c).await?
         {
             tx.commit().await.map_err(db_err)?;
-            return Ok((None, IdempotentOutcome::replayed(stored.decode_json()?)));
+            return Ok((
+                None,
+                IdempotentOutcome::replayed_status(stored.decode_json()?, stored.response_status),
+            ));
         }
 
         if (req.version.is_some()
@@ -961,6 +978,25 @@ impl PgStore {
         authority_key: &DeviceKey,
         now: u64,
     ) -> Result<PublishedSnapshot, ControlError> {
+        // Fast path: read-only transaction compatible with read replicas when snapshot is still fresh.
+        {
+            let mut ro = self.pool.begin().await.map_err(db_err)?;
+            sqlx::raw_sql("SET TRANSACTION READ ONLY")
+                .execute(&mut *ro)
+                .await
+                .map_err(db_err)?;
+            let room_meta = check_room_member_ro_tx(&mut ro, network_id, caller).await?;
+            let snap = load_snapshot_tx(&mut ro, network_id, room_meta.snapshot_version).await?;
+            ro.commit().await.map_err(db_err)?;
+            if snap.expires_at_unix_secs <= now {
+                return Err(ControlError::expired(
+                    "offline authorization window expired; refresh snapshot required",
+                ));
+            }
+            if snap.refresh_after_unix_secs > now {
+                return Ok(snap);
+            }
+        }
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let room_meta = lock_room_and_check_member_tx(&mut tx, network_id, caller).await?;
         let snap = load_snapshot_tx(&mut tx, network_id, room_meta.snapshot_version).await?;
@@ -1012,10 +1048,13 @@ impl PgStore {
             return Err(ControlError::forbidden("room owner privilege required"));
         }
         if let Some(ref c) = ctx
-            && check_pg_idem(&mut tx, caller, c).await?.is_some()
+            && let Some(stored) = check_pg_idem(&mut tx, caller, c).await?
         {
             tx.commit().await.map_err(db_err)?;
-            return Ok(IdempotentOutcome::replayed(()));
+            return Ok(IdempotentOutcome::replayed_status(
+                (),
+                stored.response_status,
+            ));
         }
         ensure_active_member_tx(&mut tx, network_id, src).await?;
         ensure_active_member_tx(&mut tx, network_id, dst).await?;
@@ -1063,7 +1102,11 @@ impl PgStore {
         network_id: [u8; 16],
     ) -> Result<Vec<AclRuleDto>, ControlError> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        let _ = lock_room_and_check_member_tx(&mut tx, network_id, caller).await?;
+        sqlx::raw_sql("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let _ = check_room_member_ro_tx(&mut tx, network_id, caller).await?;
         let rows = sqlx::query(
             "SELECT src_peer_id, dst_peer_id, allow_network
              FROM room_acl_rules
@@ -1135,7 +1178,10 @@ impl PgStore {
             && let Some(stored) = check_pg_idem(&mut tx, caller, c).await?
         {
             tx.commit().await.map_err(db_err)?;
-            return Ok((None, IdempotentOutcome::replayed(stored.decode_json()?)));
+            return Ok((
+                None,
+                IdempotentOutcome::replayed_status(stored.decode_json()?, stored.response_status),
+            ));
         }
         ensure_active_member_tx(&mut tx, network_id, target).await?;
 
@@ -1261,7 +1307,10 @@ impl PgStore {
             && let Some(stored) = check_pg_idem(&mut tx, caller, c).await?
         {
             tx.commit().await.map_err(db_err)?;
-            return Ok((None, IdempotentOutcome::replayed(stored.decode_json()?)));
+            return Ok((
+                None,
+                IdempotentOutcome::replayed_status(stored.decode_json()?, stored.response_status),
+            ));
         }
         if target == room_meta.owner_peer_id {
             return Err(ControlError::forbidden("room owner cannot be revoked"));
@@ -1301,6 +1350,15 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+
+        sqlx::query(
+            "DELETE FROM room_acl_rules WHERE network_id = $1 AND (src_peer_id = $2 OR dst_peer_id = $2)",
+        )
+        .bind(&network_id[..])
+        .bind(&target.0[..])
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
 
         let members = load_active_members_tx(&mut tx, network_id).await?;
         let next_ver = room_meta.snapshot_version + 1;
@@ -1391,7 +1449,10 @@ impl PgStore {
             && let Some(stored) = check_pg_idem(&mut tx, caller, c).await?
         {
             tx.commit().await.map_err(db_err)?;
-            return Ok(IdempotentOutcome::replayed(stored.decode_json()?));
+            return Ok(IdempotentOutcome::replayed_status(
+                stored.decode_json()?,
+                stored.response_status,
+            ));
         }
 
         let existing = sqlx::query(
@@ -1420,6 +1481,14 @@ impl PgStore {
             ControlError::bad_request(ErrorCode::InvalidFrame, "timestamp overflow")
         })?;
         let now_i64 = i64_from_u64(now)?;
+        sqlx::query(
+            "DELETE FROM nat_candidate_leases WHERE network_id = $1 AND lease_expires_at_unix_secs <= $2",
+        )
+        .bind(&network_id[..])
+        .bind(now_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
         let json_str = serde_json::to_string(&req.candidates)
             .map_err(|_| ControlError::internal("failed to serialize candidates"))?;
         sqlx::query(
@@ -1483,16 +1552,11 @@ impl PgStore {
         now: u64,
     ) -> Result<Vec<CandidateLeaseDto>, ControlError> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        let _ = lock_room_and_check_member_tx(&mut tx, network_id, caller).await?;
-
-        sqlx::query(
-            "DELETE FROM nat_candidate_leases WHERE network_id = $1 AND lease_expires_at_unix_secs <= $2",
-        )
-        .bind(&network_id[..])
-        .bind(i64_from_u64(now)?)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        sqlx::raw_sql("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let _ = check_room_member_ro_tx(&mut tx, network_id, caller).await?;
 
         let rows = sqlx::query(
             "SELECT l.peer_id, l.generation, l.candidates_json::text AS candidates_json, l.lease_expires_at_unix_secs
@@ -1654,6 +1718,335 @@ impl PgStore {
             interconnect_policies,
         })
     }
+
+    pub async fn revoke_device(&self, target: PeerId, now: u64) -> Result<(), ControlError> {
+        let now_i64 = i64_from_u64(now)?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let updated = sqlx::query(
+            "UPDATE devices SET revoked_at_unix_secs = COALESCE(revoked_at_unix_secs, $2) WHERE peer_id = $1",
+        )
+        .bind(&target.0[..])
+        .bind(now_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if updated.rows_affected() == 0 {
+            return Err(ControlError::not_found("device not found"));
+        }
+        sqlx::query("DELETE FROM nat_candidate_leases WHERE peer_id = $1")
+            .bind(&target.0[..])
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn list_rooms(&self, caller: PeerId) -> Result<Vec<RoomSummaryDto>, ControlError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::raw_sql("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        sqlx::query("SELECT 1 FROM devices WHERE peer_id = $1 AND revoked_at_unix_secs IS NULL")
+            .bind(&caller.0[..])
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| ControlError::forbidden("device is not active"))?;
+        let rows = sqlx::query(
+            "SELECT r.network_id, r.room_name, m.role, m.virtual_ip, r.snapshot_version
+             FROM rooms r
+             JOIN room_members m ON m.network_id = r.network_id
+             WHERE m.peer_id = $1 AND m.revoked_at_unix_secs IS NULL
+             ORDER BY r.network_id",
+        )
+        .bind(&caller.0[..])
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let nid: Vec<u8> = r.try_get("network_id").map_err(db_err)?;
+            let vip: Vec<u8> = r.try_get("virtual_ip").map_err(db_err)?;
+            out.push(RoomSummaryDto {
+                network_id: hex::encode(nid),
+                room_name: r.try_get("room_name").map_err(db_err)?,
+                role: r.try_get("role").map_err(db_err)?,
+                virtual_ip: format_virtual_ip(&vip)?.to_string(),
+                snapshot_version: u64_from_i64(r.try_get("snapshot_version").map_err(db_err)?)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn leave_room(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<Option<SnapshotEnvelopeDto>, ControlError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let room_meta = lock_room_and_check_member_tx(&mut tx, network_id, caller).await?;
+        let now_i64 = i64_from_u64(now)?;
+        if caller == room_meta.owner_peer_id {
+            let others: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM room_members
+                 WHERE network_id = $1 AND peer_id <> $2 AND revoked_at_unix_secs IS NULL",
+            )
+            .bind(&network_id[..])
+            .bind(&caller.0[..])
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if others > 0 {
+                return Err(ControlError::new(
+                    ErrorCode::Busy,
+                    StatusCode::CONFLICT,
+                    "room owner cannot leave while other active members remain",
+                ));
+            }
+            sqlx::query("DELETE FROM rooms WHERE network_id = $1")
+                .bind(&network_id[..])
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
+            return Ok(None);
+        }
+        sqlx::query(
+            "UPDATE room_members
+             SET revoked_at_unix_secs = $3, allow_files = FALSE, file_grant_expires_at_unix_secs = NULL
+             WHERE network_id = $1 AND peer_id = $2 AND revoked_at_unix_secs IS NULL",
+        )
+        .bind(&network_id[..])
+        .bind(&caller.0[..])
+        .bind(now_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "UPDATE room_file_grants
+             SET allow_files = FALSE, expires_at_unix_secs = NULL, updated_at_unix_secs = $3
+             WHERE network_id = $1 AND target_peer_id = $2",
+        )
+        .bind(&network_id[..])
+        .bind(&caller.0[..])
+        .bind(now_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        sqlx::query("DELETE FROM nat_candidate_leases WHERE network_id = $1 AND peer_id = $2")
+            .bind(&network_id[..])
+            .bind(&caller.0[..])
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        sqlx::query(
+            "DELETE FROM room_acl_rules WHERE network_id = $1 AND (src_peer_id = $2 OR dst_peer_id = $2)",
+        )
+        .bind(&network_id[..])
+        .bind(&caller.0[..])
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let members = load_active_members_tx(&mut tx, network_id).await?;
+        let next_ver = room_meta.snapshot_version + 1;
+        let published = mint_and_verify_snapshot(
+            authority_key,
+            network_id,
+            (room_meta.snapshot_version, next_ver),
+            now,
+            (room_meta.ttl_secs, room_meta.grace_secs),
+            members,
+        )?;
+        advance_room_version_tx(&mut tx, network_id, room_meta.snapshot_version, next_ver).await?;
+        insert_snapshot_tx(&mut tx, &published).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(Some(SnapshotEnvelopeDto::from_published(
+            &published,
+            authority_key.peer_id(),
+        )))
+    }
+
+    pub async fn delete_room(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+    ) -> Result<(), ControlError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let room_meta = lock_room_and_check_member_tx(&mut tx, network_id, caller).await?;
+        if room_meta.owner_peer_id != caller {
+            return Err(ControlError::forbidden("room owner privilege required"));
+        }
+        sqlx::query("DELETE FROM rooms WHERE network_id = $1")
+            .bind(&network_id[..])
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn rotate_room_code(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        hmac_secret: &[u8; 32],
+        now: u64,
+    ) -> Result<RotateRoomCodeResponse, ControlError> {
+        let expires = now.checked_add(DEFAULT_ROOM_CODE_TTL_SECS).ok_or_else(|| {
+            ControlError::bad_request(ErrorCode::InvalidFrame, "timestamp overflow")
+        })?;
+        let expires_i64 = i64_from_u64(expires)?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let room_meta = lock_room_and_check_member_tx(&mut tx, network_id, caller).await?;
+        if room_meta.owner_peer_id != caller {
+            return Err(ControlError::forbidden("room owner privilege required"));
+        }
+        sqlx::query(
+            "UPDATE rooms SET room_code_mac = NULL, room_code_expires_at_unix_secs = $2 WHERE network_id = $1",
+        )
+        .bind(&network_id[..])
+        .bind(expires_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let mut found_code = None;
+        for _ in 0..MAX_ROOM_CODE_ATTEMPTS {
+            let candidate = RedactedRoomCode::generate()?;
+            let mac = compute_room_code_mac(hmac_secret, &candidate);
+            if sqlx::query_scalar::<_, bool>("SELECT try_assign_room_code($1,$2,$3)")
+                .bind(&network_id[..])
+                .bind(&mac[..])
+                .bind(i64_from_u64(now)?)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?
+            {
+                found_code = Some(candidate);
+                break;
+            }
+        }
+        let code = found_code.ok_or_else(|| {
+            ControlError::busy(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "room code allocation saturated",
+            )
+        })?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(RotateRoomCodeResponse {
+            room_code: code.expose_once().to_owned(),
+            room_code_expires_at_unix_secs: expires,
+        })
+    }
+
+    pub async fn delete_acl_rule(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        req: DeleteAclRuleRequest,
+    ) -> Result<(), ControlError> {
+        let src = parse_peer_id(&req.src_peer_id)?;
+        let dst = parse_peer_id(&req.dst_peer_id)?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let room_meta = lock_room_and_check_member_tx(&mut tx, network_id, caller).await?;
+        if room_meta.owner_peer_id != caller {
+            return Err(ControlError::forbidden("room owner privilege required"));
+        }
+        sqlx::query(
+            "DELETE FROM room_acl_rules WHERE network_id = $1 AND src_peer_id = $2 AND dst_peer_id = $3",
+        )
+        .bind(&network_id[..])
+        .bind(&src.0[..])
+        .bind(&dst.0[..])
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn list_file_grants(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+    ) -> Result<Vec<FileGrantEntryDto>, ControlError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::raw_sql("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let _ = check_room_member_ro_tx(&mut tx, network_id, caller).await?;
+        let rows = sqlx::query(
+            "SELECT target_peer_id, allow_files, expires_at_unix_secs
+             FROM room_file_grants
+             WHERE network_id = $1
+             ORDER BY target_peer_id",
+        )
+        .bind(&network_id[..])
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let tid: Vec<u8> = r.try_get("target_peer_id").map_err(db_err)?;
+            let exp: Option<i64> = r.try_get("expires_at_unix_secs").map_err(db_err)?;
+            out.push(FileGrantEntryDto {
+                target_peer_id: hex::encode(tid),
+                allow_files: r.try_get("allow_files").map_err(db_err)?,
+                expires_at_unix_secs: exp.map(u64_from_i64).transpose()?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn heartbeat_relay(
+        &self,
+        relay_id: &str,
+        req: RelayHeartbeatRequest,
+        now: u64,
+    ) -> Result<RelayDirectoryEntry, ControlError> {
+        if req.lease_ttl_secs == 0 || req.lease_ttl_secs > 86_400 {
+            return Err(ControlError::bad_request(
+                ErrorCode::InvalidFrame,
+                "lease_ttl_secs must be in 1..=86400",
+            ));
+        }
+        let expires = now.checked_add(req.lease_ttl_secs).ok_or_else(|| {
+            ControlError::bad_request(ErrorCode::InvalidFrame, "timestamp overflow")
+        })?;
+        let expires_i64 = i64_from_u64(expires)?;
+        let row = sqlx::query(
+            "UPDATE relay_nodes
+             SET healthy = $2, lease_expires_at_unix_secs = $3
+             WHERE relay_id = $1
+             RETURNING relay_id, region, peer_id, udp_endpoint, tcp_endpoint, capacity_mbps, healthy, lease_expires_at_unix_secs",
+        )
+        .bind(relay_id)
+        .bind(req.healthy)
+        .bind(expires_i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| ControlError::not_found("relay not found"))?;
+        let pid: Vec<u8> = row.try_get("peer_id").map_err(db_err)?;
+        Ok(RelayDirectoryEntry {
+            relay_id: row.try_get("relay_id").map_err(db_err)?,
+            region: row.try_get("region").map_err(db_err)?,
+            peer_id: hex::encode(pid),
+            udp_endpoint: row.try_get("udp_endpoint").map_err(db_err)?,
+            tcp_endpoint: row.try_get("tcp_endpoint").map_err(db_err)?,
+            capacity_mbps: row.try_get("capacity_mbps").map_err(db_err)?,
+            healthy: row.try_get("healthy").map_err(db_err)?,
+            lease_expires_at_unix_secs: u64_from_i64(
+                row.try_get("lease_expires_at_unix_secs").map_err(db_err)?,
+            )?,
+        })
+    }
 }
 
 struct LockedRoomMeta {
@@ -1689,7 +2082,7 @@ async fn check_pg_idem(
     ctx: &IdempotentContext<'_>,
 ) -> Result<Option<StoredIdempotency>, ControlError> {
     let row = sqlx::query(
-        "SELECT operation, scope_key, request_digest, response_status, response_body
+        "SELECT operation, scope_key, request_digest, response_status, response_body, created_at_unix_secs
          FROM control_write_idempotency
          WHERE operator_peer_id = $1 AND request_id = $2",
     )
@@ -1707,12 +2100,14 @@ async fn check_pg_idem(
         .map_err(|_| ControlError::internal("corrupt idempotency digest"))?;
     let status_i32: i32 = row.try_get("response_status").map_err(db_err)?;
     let status = u16::try_from(status_i32).map_err(|_| ControlError::internal("corrupt status"))?;
+    let created_at_unix_secs = u64_from_i64(row.try_get("created_at_unix_secs").map_err(db_err)?)?;
     let stored = StoredIdempotency {
         operation: row.try_get("operation").map_err(db_err)?,
         scope_key: row.try_get("scope_key").map_err(db_err)?,
         request_digest: digest,
         response_status: status,
         response_body: row.try_get("response_body").map_err(db_err)?,
+        created_at_unix_secs,
     };
     stored.verify_match(ctx)?;
     Ok(Some(stored))
@@ -1726,6 +2121,12 @@ async fn save_pg_idem(
     body: &[u8],
     now_i64: i64,
 ) -> Result<(), ControlError> {
+    let cutoff = now_i64.saturating_sub(IDEMPOTENCY_TTL_SECS as i64);
+    sqlx::query("DELETE FROM control_write_idempotency WHERE created_at_unix_secs < $1")
+        .bind(cutoff)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
     sqlx::query(
         "INSERT INTO control_write_idempotency
          (operator_peer_id, request_id, operation, scope_key, request_digest, response_status, response_body, created_at_unix_secs)
@@ -1743,6 +2144,57 @@ async fn save_pg_idem(
     .await
     .map_err(db_err)?;
     Ok(())
+}
+
+async fn check_room_member_ro_tx(
+    conn: &mut PgConnection,
+    network_id: [u8; 16],
+    caller: PeerId,
+) -> Result<LockedRoomMeta, ControlError> {
+    let row = sqlx::query(
+        "SELECT owner_peer_id, snapshot_version, snapshot_ttl_secs, offline_grace_secs
+         FROM rooms
+         WHERE network_id = $1",
+    )
+    .bind(&network_id[..])
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?
+    .ok_or_else(|| ControlError::not_found("room not found"))?;
+    sqlx::query("SELECT 1 FROM devices WHERE peer_id = $1 AND revoked_at_unix_secs IS NULL")
+        .bind(&caller.0[..])
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| ControlError::forbidden("device is not active"))?;
+    let member = sqlx::query(
+        "SELECT revoked_at_unix_secs FROM room_members WHERE network_id = $1 AND peer_id = $2",
+    )
+    .bind(&network_id[..])
+    .bind(&caller.0[..])
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?
+    .ok_or_else(|| ControlError::forbidden("caller is not a member of this room"))?;
+    if member
+        .try_get::<Option<i64>, _>("revoked_at_unix_secs")
+        .map_err(db_err)?
+        .is_some()
+    {
+        return Err(ControlError::forbidden("member access has been revoked"));
+    }
+    let owner_vec: Vec<u8> = row.try_get("owner_peer_id").map_err(db_err)?;
+    let owner_peer_id = PeerId(
+        owner_vec
+            .try_into()
+            .map_err(|_| ControlError::internal("corrupt owner_peer_id"))?,
+    );
+    Ok(LockedRoomMeta {
+        owner_peer_id,
+        snapshot_version: u64_from_i64(row.try_get("snapshot_version").map_err(db_err)?)?,
+        ttl_secs: u64_from_i64(row.try_get("snapshot_ttl_secs").map_err(db_err)?)?,
+        grace_secs: u64_from_i64(row.try_get("offline_grace_secs").map_err(db_err)?)?,
+    })
 }
 
 async fn lock_room_and_check_member_tx(

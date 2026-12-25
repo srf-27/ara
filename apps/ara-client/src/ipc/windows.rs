@@ -98,6 +98,81 @@ unsafe extern "system" {
         security_descriptor: *mut *mut c_void,
         security_descriptor_size: *mut u32,
     ) -> i32;
+    fn GetSecurityDescriptorDacl(
+        security_descriptor: *const c_void,
+        dacl_present: *mut i32,
+        dacl: *mut *mut c_void,
+        dacl_defaulted: *mut i32,
+    ) -> i32;
+    fn SetNamedSecurityInfoW(
+        object_name: *const u16,
+        object_type: u32,
+        security_info: u32,
+        sid_owner: *const c_void,
+        sid_group: *const c_void,
+        dacl: *const c_void,
+        sacl: *const c_void,
+    ) -> u32;
+}
+
+/// Apply a protected current-user-only DACL to a state directory or private file on Windows.
+pub(crate) fn apply_owner_only_dacl(path: &std::path::Path, is_dir: bool) -> Result<(), ErrorCode> {
+    use std::os::windows::ffi::OsStrExt;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    let sid = current_user_sid_string().map_err(|_| ErrorCode::Forbidden)?;
+    let sddl = if is_dir {
+        format!("D:P(A;OICI;GA;;;{sid})")
+    } else {
+        format!("D:P(A;;GA;;;{sid})")
+    };
+    let mut sddl_wide: Vec<u16> = sddl.encode_utf16().collect();
+    sddl_wide.push(0);
+    let mut sd: *mut c_void = ptr::null_mut();
+    // SAFETY: sddl_wide is NUL-terminated UTF-16; sd is freed by LocalAllocGuard.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            ptr::null_mut(),
+        )
+    } == 0
+        || sd.is_null()
+    {
+        return Err(ErrorCode::Forbidden);
+    }
+    let _sd_guard = LocalAllocGuard(sd);
+    let mut dacl_present = 0i32;
+    let mut dacl: *mut c_void = ptr::null_mut();
+    let mut dacl_defaulted = 0i32;
+    // SAFETY: sd is a valid self-relative security descriptor owned by _sd_guard.
+    if unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) }
+        == 0
+        || dacl_present == 0
+    {
+        return Err(ErrorCode::Forbidden);
+    }
+    let mut path_wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    path_wide.push(0);
+    // SAFETY: path_wide is NUL-terminated UTF-16; dacl remains valid for the call duration.
+    let rc = unsafe {
+        SetNamedSecurityInfoW(
+            path_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null(),
+            ptr::null(),
+            dacl.cast_const(),
+            ptr::null(),
+        )
+    };
+    if rc != 0 {
+        return Err(ErrorCode::Forbidden);
+    }
+    Ok(())
 }
 
 #[link(name = "bcrypt")]
@@ -760,11 +835,16 @@ impl FullPipeServer {
             u64,
         )>,
     > {
+        // Await connect BEFORE taking ownership so cancellation/errors keep the listening instance.
+        self.next_instance
+            .as_mut()
+            .ok_or_else(|| io::Error::other("pipe server has no active instance"))?
+            .connect()
+            .await?;
         let connected = self
             .next_instance
             .take()
             .ok_or_else(|| io::Error::other("pipe server has no active instance"))?;
-        connected.connect().await?;
         self.next_instance = Some(create_user_only_pipe_instance(
             &self.pipe_name,
             &self.user_sid_string,
@@ -899,11 +979,16 @@ impl ReadonlyPipeServer {
 
     /// Accept and handle one connection, immediately creating the next listening instance.
     pub async fn accept_one(&mut self) -> io::Result<()> {
+        // Await connect BEFORE taking ownership so cancellation/errors keep the listening instance.
+        self.next_instance
+            .as_mut()
+            .ok_or_else(|| io::Error::other("pipe server has no active instance"))?
+            .connect()
+            .await?;
         let mut connected = self
             .next_instance
             .take()
             .ok_or_else(|| io::Error::other("pipe server has no active instance"))?;
-        connected.connect().await?;
         // Keep the pipe name continuously available while serving this client.
         self.next_instance = Some(create_user_only_pipe_instance(
             &self.pipe_name,

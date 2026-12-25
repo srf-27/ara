@@ -231,7 +231,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "ara-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ara-core",
  "ara-identity",
@@ -257,12 +257,13 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "ara-control"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ara-core",
  "ara-identity",
@@ -317,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "ara-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ara-client",
  "ara-proto",
@@ -437,6 +438,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

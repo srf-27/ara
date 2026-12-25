@@ -60,12 +60,22 @@ pub const CMD_INSTALL_OUTBOUND_REGION: u8 = 0x07;
 pub const CMD_INSTALL_INBOUND_REGION: u8 = 0x08;
 pub const CMD_STATS: u8 = 0x09;
 pub const CMD_REVOKE_BRIDGE_ROUTE: u8 = 0x0a;
+pub const CMD_REVOKE_ALLOCATION_GEN: u8 = 0x0b;
+pub const CMD_REVOKE_ROUTE_GEN: u8 = 0x0c;
 
 const CTRL_REQ_DOMAIN: &[u8] = b"Ara-Relay-Ctrl-Req-v1\0";
 const CTRL_RESP_DOMAIN: &[u8] = b"Ara-Relay-Ctrl-Resp-v1\0";
 pub const CTRL_BOOT_ID_LEN: usize = 16;
 const CTRL_NONCE_LEN: usize = 8;
 const CTRL_MAC_LEN: usize = 16;
+
+#[derive(Clone, Copy, Debug)]
+pub struct EgressBudgets {
+    pub max_global_bytes: usize,
+    pub max_dest_bytes: usize,
+    pub max_dest_packets: usize,
+    pub max_packet_age: Duration,
+}
 
 #[derive(Clone)]
 pub struct DynamicRelayConfig {
@@ -78,6 +88,7 @@ pub struct DynamicRelayConfig {
     pub control_ops_per_sec: NonZeroU32,
     pub region: Option<RegionId>,
     pub peer_regions: Vec<RegionPeer>,
+    pub egress_budgets: Option<EgressBudgets>,
 }
 
 impl fmt::Debug for DynamicRelayConfig {
@@ -345,7 +356,11 @@ impl BoundDynamicRelay {
                 };
                 let (stream, _) = match accepted {
                     Ok(pair) => pair,
-                    Err(_) => continue,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "dynamic relay control accept error; backing off");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
                 };
                 let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
                     drop(stream);
@@ -361,7 +376,21 @@ impl BoundDynamicRelay {
             }
         });
 
-        let mut egress = EgressScheduler::with_default_budgets();
+        let mut egress = match self.config.egress_budgets {
+            Some(b) => EgressScheduler::with_limits(
+                b.max_global_bytes,
+                b.max_dest_bytes,
+                b.max_dest_packets,
+                b.max_packet_age,
+            )
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid egress budgets: {e:?}"),
+                )
+            })?,
+            None => EgressScheduler::with_default_budgets(),
+        };
         let mut frame = [0u8; MAX_FRAME + 1];
         let mut sweep_interval = tokio::time::interval(Duration::from_secs(1));
         sweep_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -836,6 +865,24 @@ fn handle_control_cmd(
                 let in_handle = c.u64()?;
                 c.end()?;
                 Ok(vec![u8::from(engine.revoke_route(in_handle))])
+            }
+            CMD_REVOKE_ALLOCATION_GEN => {
+                let alloc_id = c.u64()?;
+                let expected_gen = c.u64()?;
+                c.end()?;
+                let found = engine.revoke_allocation_generation(alloc_id, expected_gen);
+                if let Some(b) = bridge {
+                    b.sweep_expired(engine, now);
+                }
+                Ok(vec![u8::from(found)])
+            }
+            CMD_REVOKE_ROUTE_GEN => {
+                let in_handle = c.u64()?;
+                let expected_gen = c.u64()?;
+                c.end()?;
+                Ok(vec![u8::from(
+                    engine.revoke_route_generation(in_handle, expected_gen),
+                )])
             }
             CMD_INSTALL_OUTBOUND_REGION => {
                 let src_alloc = c.u64()?;

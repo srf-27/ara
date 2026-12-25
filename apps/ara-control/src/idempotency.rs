@@ -11,6 +11,7 @@ pub const HEADER_IDEMPOTENCY_REPLAYED: &str = "idempotency-replayed";
 pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 pub const MAX_IDEMPOTENCY_ENTRIES: usize = 16_384;
 pub const MAX_IDEMPOTENCY_RESPONSE_BYTES: usize = 1_048_576;
+pub const IDEMPOTENCY_TTL_SECS: u64 = 86_400;
 
 const DIGEST_DOMAIN: &[u8] = b"Ara-Control-Idempotency-v1\0";
 const LOCK_DOMAIN: &[u8] = b"Ara-Control-Idem-Lock-v1\0";
@@ -82,6 +83,7 @@ impl<'a> IdempotentContext<'a> {
 pub struct IdempotentOutcome<T> {
     pub value: T,
     pub replayed: bool,
+    pub status_code: Option<u16>,
 }
 
 impl<T> IdempotentOutcome<T> {
@@ -89,6 +91,7 @@ impl<T> IdempotentOutcome<T> {
         Self {
             value,
             replayed: false,
+            status_code: None,
         }
     }
 
@@ -96,6 +99,15 @@ impl<T> IdempotentOutcome<T> {
         Self {
             value,
             replayed: true,
+            status_code: None,
+        }
+    }
+
+    pub fn replayed_status(value: T, status: u16) -> Self {
+        Self {
+            value,
+            replayed: true,
+            status_code: Some(status),
         }
     }
 }
@@ -107,6 +119,7 @@ pub struct StoredIdempotency {
     pub request_digest: [u8; 32],
     pub response_status: u16,
     pub response_body: Vec<u8>,
+    pub created_at_unix_secs: u64,
 }
 
 impl StoredIdempotency {

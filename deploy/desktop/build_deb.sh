@@ -28,7 +28,7 @@ fi
 
 RELEASE_DIR="$(cd -- "$1" && pwd)"
 OUT_DEB="$2"
-VERSION="${3:-0.1.0-rc1}"
+VERSION="${3:-0.1.1}"
 
 if [[ "$OUT_DEB" == -* ]]; then
   echo "error: out-deb must not start with '-': $OUT_DEB" >&2
@@ -65,12 +65,57 @@ trap 'rm -rf "$WORK"' EXIT
 
 STAGE="$WORK/pkg"
 EXTRACT="$WORK/extract"
-mkdir -p "$STAGE/DEBIAN" "$STAGE/opt/ara/bin" "$STAGE/opt/ara/share/doc/ara" "$EXTRACT"
-chmod 0755 "$STAGE" "$STAGE/DEBIAN" "$STAGE/opt" "$STAGE/opt/ara" "$STAGE/opt/ara/bin" "$STAGE/opt/ara/share" "$STAGE/opt/ara/share/doc" "$STAGE/opt/ara/share/doc/ara"
+mkdir -p \
+  "$STAGE/DEBIAN" \
+  "$STAGE/opt/ara/bin" \
+  "$STAGE/opt/ara/share/doc/ara" \
+  "$STAGE/usr/bin" \
+  "$STAGE/usr/share/applications" \
+  "$STAGE/usr/share/icons/hicolor/scalable/apps" \
+  "$EXTRACT"
+chmod 0755 \
+  "$STAGE" \
+  "$STAGE/DEBIAN" \
+  "$STAGE/opt" \
+  "$STAGE/opt/ara" \
+  "$STAGE/opt/ara/bin" \
+  "$STAGE/opt/ara/share" \
+  "$STAGE/opt/ara/share/doc" \
+  "$STAGE/opt/ara/share/doc/ara" \
+  "$STAGE/usr" \
+  "$STAGE/usr/bin" \
+  "$STAGE/usr/share" \
+  "$STAGE/usr/share/applications" \
+  "$STAGE/usr/share/icons" \
+  "$STAGE/usr/share/icons/hicolor" \
+  "$STAGE/usr/share/icons/hicolor/scalable" \
+  "$STAGE/usr/share/icons/hicolor/scalable/apps"
 
 for bin in "${BINS[@]}"; do
   install -m 0755 "$RELEASE_DIR/$bin" "$STAGE/opt/ara/bin/$bin"
+  ln -s "/opt/ara/bin/$bin" "$STAGE/usr/bin/$bin"
 done
+
+cat > "$STAGE/usr/share/applications/ara.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Ara
+Comment=Weak-network overlay networking and P2P file transfer
+Exec=/usr/bin/ara-desktop
+Icon=ara
+Terminal=false
+Categories=Network;FileTransfer;
+EOF
+chmod 0644 "$STAGE/usr/share/applications/ara.desktop"
+
+cat > "$STAGE/usr/share/icons/hicolor/scalable/apps/ara.svg" <<'EOF'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="14" fill="#181c24"/>
+  <path d="M16 44L32 14L48 44" fill="none" stroke="#50afff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M23 36H41" fill="none" stroke="#50dca0" stroke-width="5" stroke-linecap="round"/>
+</svg>
+EOF
+chmod 0644 "$STAGE/usr/share/icons/hicolor/scalable/apps/ara.svg"
 
 (
   cd "$STAGE/opt/ara/bin"
@@ -92,7 +137,7 @@ Section: net
 Priority: optional
 Architecture: amd64
 Maintainer: Ara Engineering <noreply@localhost>
-Depends: libc6 (>= 2.31)
+Depends: libc6 (>= 2.31), libgl1, libx11-6, libwayland-client0, libfontconfig1, libgtk-3-0 | zenity
 Description: Ara overlay networking client, egui desktop, control plane, relay, and TCP bridge
  Installs ara-client, ara-desktop, ara-control, ara-relayd, and ara-tcp-bridge
  under /opt/ara/bin with SHA256SUMS verification metadata.
@@ -123,7 +168,7 @@ done
 if [[ "$VERIFY_HARNESS" == "1" ]]; then
   SMOKE_JSON="$("$EXTRACT/opt/ara/bin/ara-desktop" --offscreen-smoke | tail -n 1)"
   echo "DEB_SMOKE=$SMOKE_JSON"
-  echo "$SMOKE_JSON" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"OK"' || { echo "error: offscreen smoke failed" >&2; exit 1; }
+  python3 -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("status") == "OK" and d.get("frames_rendered", 0) > 0 and d.get("idle_zero_damage_checks", 0) > 0, d' "$SMOKE_JSON"
   if [[ "$(id -u)" -ne 0 ]]; then
     mkdir -m 0700 "$WORK/desktop-state"
     LAUNCH_JSON="$("$EXTRACT/opt/ara/bin/ara-desktop" --verify-daemon-launch --state-dir "$WORK/desktop-state" | tail -n 1)"

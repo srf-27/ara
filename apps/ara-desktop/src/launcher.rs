@@ -222,10 +222,17 @@ pub fn start_owned_daemon(
     state_dir: &Path,
     control_url: Option<&str>,
     authority_peer_id: Option<&str>,
+    display_name: Option<&str>,
 ) -> io::Result<OwnedDaemon> {
     let exe = std::env::current_exe()?;
     let client_bin = resolve_sibling_client(&exe)?;
-    start_owned_daemon_with_bin(&client_bin, state_dir, control_url, authority_peer_id)
+    start_owned_daemon_with_bin(
+        &client_bin,
+        state_dir,
+        control_url,
+        authority_peer_id,
+        display_name,
+    )
 }
 
 pub fn start_owned_daemon_with_bin(
@@ -233,6 +240,7 @@ pub fn start_owned_daemon_with_bin(
     state_dir: &Path,
     control_url: Option<&str>,
     authority_peer_id: Option<&str>,
+    display_name: Option<&str>,
 ) -> io::Result<OwnedDaemon> {
     validate_client_binary(client_bin)?;
     ensure_private_state_dir(state_dir)?;
@@ -267,6 +275,9 @@ pub fn start_owned_daemon_with_bin(
     }
     if let Some(auth) = authority_peer_id {
         cmd.arg("--authority-peer-id").arg(auth);
+    }
+    if let Some(name) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("--display-name").arg(name);
     }
 
     #[cfg(target_os = "linux")]
