@@ -2,7 +2,7 @@
 
 use std::{
     fs::{self, File},
-    io::Write,
+    io::{Read, Write},
     net::{IpAddr, SocketAddr},
     path::Path,
     sync::Arc,
@@ -111,6 +111,17 @@ fn parse_url(raw: &str, allow_loopback_http: bool) -> Result<ParsedUrl, UpdateEr
     })
 }
 
+fn is_allowed_redirect_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+    ) || lower.ends_with(".githubusercontent.com")
+}
+
 fn resolve_redirect(
     base: &ParsedUrl,
     location: &str,
@@ -143,6 +154,12 @@ fn resolve_redirect(
             "refused HTTPS to HTTP redirect downgrade".to_owned(),
         ));
     }
+    if !allow_loopback_http && !is_allowed_redirect_host(&next.host) {
+        return Err(UpdateError::Http(format!(
+            "refused redirect to untrusted host: {}",
+            next.host
+        )));
+    }
     Ok(next)
 }
 
@@ -152,7 +169,7 @@ fn tls_connector() -> Result<TlsConnector, UpdateError> {
     #[expect(deprecated, reason = "workspace pins rustls to ring")]
     let config =
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| UpdateError::Http(format!("TLS protocol init failed: {e}")))?
             .with_root_certificates(roots)
             .with_no_client_auth();
@@ -505,6 +522,68 @@ pub async fn fetch_bytes(
     .map_err(|_| UpdateError::Http("update request timed out".to_owned()))?
 }
 
+fn create_new_private_file(path: &Path) -> std::io::Result<File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const O_NOFOLLOW: i32 = 0x20000;
+        #[cfg(not(target_os = "linux"))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.mode(0o700).custom_flags(O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "staging path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+pub(crate) fn verify_file_sha256(
+    path: &Path,
+    expected_sha256_hex: &str,
+) -> Result<(), UpdateError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const O_NOFOLLOW: i32 = 0x20000;
+        #[cfg(not(target_os = "linux"))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(UpdateError::InvalidTarget(
+            "staged update must be a regular non-symlink file".to_owned(),
+        ));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; READ_BUF_LEN];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual_hex = hex::encode(hasher.finalize());
+    if !actual_hex.eq_ignore_ascii_case(expected_sha256_hex.trim()) {
+        return Err(UpdateError::ChecksumMismatch {
+            expected: expected_sha256_hex.trim().to_ascii_lowercase(),
+            actual: actual_hex,
+        });
+    }
+    Ok(())
+}
+
 pub async fn download_to_file_verified(
     url: &str,
     dest: &Path,
@@ -518,7 +597,7 @@ pub async fn download_to_file_verified(
     }
     let result = timeout(req_timeout, async {
         let (stream, head) = open_following_redirects(url, allow_loopback_http).await?;
-        let mut file = File::create(dest)?;
+        let mut file = create_new_private_file(dest)?;
         let mut hasher = Sha256::new();
         let written = stream_body(stream, head, expected_size, |chunk| {
             file.write_all(chunk)?;

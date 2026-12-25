@@ -145,6 +145,10 @@ impl EgressScheduler {
         .expect("default egress budgets are valid")
     }
 
+    pub fn has_pending_for(&self, target: SocketAddr) -> bool {
+        self.queues.contains_key(&target)
+    }
+
     pub fn counters(&self) -> EgressCounters {
         EgressCounters {
             pending_bytes: self.pending_bytes,

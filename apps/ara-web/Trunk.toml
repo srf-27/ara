@@ -1,0 +1,8 @@
+[build]
+target = "index.html"
+dist = "dist"
+
+[[hooks]]
+stage = "pre_build"
+command = "python3"
+command_arguments = ["scripts/subset_cjk_font.py"]

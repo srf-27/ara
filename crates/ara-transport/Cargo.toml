@@ -11,6 +11,7 @@ ara-identity = { workspace = true }
 ara-proto = { workspace = true }
 bytes = { workspace = true }
 quinn = { workspace = true }
+quinn-proto = { workspace = true }
 rustls = { workspace = true }
 socket2 = { workspace = true }
 tokio = { workspace = true }

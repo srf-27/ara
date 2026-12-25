@@ -31,6 +31,7 @@ fn sample_manifest(
         version: version.to_owned(),
         tag: format!("{}{version}", component.tag_prefix()),
         notes: "release notes".to_owned(),
+        expires_at_unix_secs: None,
         protocols: ManifestProtocols::from_protocol_set(ProtocolSet::for_component(component)),
         assets: vec![ReleaseAsset {
             target: current_target_triple().to_owned(),
@@ -38,21 +39,63 @@ fn sample_manifest(
             url,
             sha256: hex::encode(Sha256::digest(payload)),
             size: payload.len() as u64,
+            archive_member: None,
+            binary_sha256: None,
         }],
+        components: Vec::new(),
     }
 }
 
 #[test]
 fn manifest_sign_verify_and_tamper_rejections() {
     let (seed, pubkey) = test_keypair();
-    let url =
-        "https://github.com/srf-27/ara/releases/download/client%2Fv0.2.0/ara-client-bin".to_owned();
+    let url = "https://github.com/srf-27/ara/releases/download/v0.2.0/ara-client-bin".to_owned();
     let manifest = sample_manifest(Component::Client, "0.2.0", url.clone(), b"binary-v2");
     let signed = sign_manifest(&manifest, &seed).unwrap();
     let raw = serde_json::to_vec(&signed).unwrap();
 
     let verified = verify_signed_manifest(&raw, Component::Client, &pubkey, false).unwrap();
     assert_eq!(verified.version, "0.2.0");
+
+    // Unified suite manifest resolves per-component entry cleanly.
+    let suite = ReleaseManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        component: "suite".to_owned(),
+        version: "0.2.0".to_owned(),
+        tag: "v0.2.0".to_owned(),
+        notes: "unified".to_owned(),
+        expires_at_unix_secs: None,
+        protocols: ManifestProtocols::from_protocol_set(ProtocolSet::for_component(
+            Component::Client,
+        )),
+        assets: Vec::new(),
+        components: vec![ara_update::ComponentEntry {
+            component: "desktop".to_owned(),
+            protocols: ManifestProtocols::from_protocol_set(ProtocolSet::for_component(
+                Component::Desktop,
+            )),
+            assets: vec![ReleaseAsset {
+                target: current_target_triple().to_owned(),
+                filename: "ara-v0.2.0-windows-x86_64-portable.zip".to_owned(),
+                url: "https://github.com/srf-27/ara/releases/download/v0.2.0/ara-v0.2.0-windows-x86_64-portable.zip".to_owned(),
+                sha256: hex::encode(Sha256::digest(b"zip-bytes")),
+                size: 9,
+                archive_member: Some("ara-suite-0.2.0/bin/ara-desktop.exe".to_owned()),
+                binary_sha256: Some(hex::encode(Sha256::digest(b"exe-bytes"))),
+            }],
+        }],
+    };
+    let suite_raw = serde_json::to_vec(&sign_manifest(&suite, &seed).unwrap()).unwrap();
+    let resolved = verify_signed_manifest(&suite_raw, Component::Desktop, &pubkey, false).unwrap();
+    assert_eq!(resolved.component, "desktop");
+    assert_eq!(resolved.assets.len(), 1);
+    assert!(verify_signed_manifest(&suite_raw, Component::Control, &pubkey, false).is_err());
+
+    // Unsafe archive member path must be rejected.
+    let mut bad_suite = suite;
+    bad_suite.components[0].assets[0].archive_member = Some("../escape.exe".to_owned());
+    let bad_raw = serde_json::to_vec(&sign_manifest(&bad_suite, &seed).unwrap()).unwrap();
+    assert!(verify_signed_manifest(&bad_raw, Component::Desktop, &pubkey, false).is_err());
 
     // Wrong pinned public key rejected.
     let other_pub = SigningKey::from_bytes(&[0x99u8; 32])
@@ -203,6 +246,117 @@ async fn update_check_redirect_download_compat_and_atomic_swap() {
     assert_eq!(fs::read(&backup).unwrap(), b"old-binary-v0.1.0");
     cleanup_stale_backup(&target_exe);
     assert!(!backup.exists());
+
+    let _ = fs::remove_dir_all(&temp_dir);
+    server.abort();
+}
+
+#[tokio::test]
+async fn archive_backed_download_and_stage_verifies_member_sha256() {
+    let (seed, pubkey) = test_keypair();
+    let temp_dir = std::env::temp_dir().join(format!("ara-update-archive-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    let inner_dir = temp_dir.join("src").join("pkg");
+    fs::create_dir_all(&inner_dir).unwrap();
+    let raw_bin = b"fake-extracted-ara-client-payload-v0.4.0".to_vec();
+    let bin_path = inner_dir.join("ara-client");
+    fs::write(&bin_path, &raw_bin).unwrap();
+    let archive_path = temp_dir.join("ara-v0.4.0-test.tar.gz");
+    let status = std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(temp_dir.join("src"))
+        .arg("pkg/ara-client")
+        .status()
+        .expect("tar must be available");
+    assert!(status.success());
+    let archive_bytes = fs::read(&archive_path).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound = listener.local_addr().unwrap();
+    let suite = ReleaseManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        component: "suite".to_owned(),
+        version: "0.4.0".to_owned(),
+        tag: "v0.4.0".to_owned(),
+        notes: "archive test".to_owned(),
+        expires_at_unix_secs: None,
+        protocols: ManifestProtocols::from_protocol_set(ProtocolSet::for_component(
+            Component::Client,
+        )),
+        assets: Vec::new(),
+        components: vec![ara_update::ComponentEntry {
+            component: "client".to_owned(),
+            protocols: ManifestProtocols::from_protocol_set(ProtocolSet::for_component(
+                Component::Client,
+            )),
+            assets: vec![ReleaseAsset {
+                target: current_target_triple().to_owned(),
+                filename: "ara-v0.4.0-test.tar.gz".to_owned(),
+                url: format!("http://{bound}/bundle.tar.gz"),
+                sha256: hex::encode(Sha256::digest(&archive_bytes)),
+                size: archive_bytes.len() as u64,
+                archive_member: Some("pkg/ara-client".to_owned()),
+                binary_sha256: Some(hex::encode(Sha256::digest(&raw_bin))),
+            }],
+        }],
+    };
+    let manifest_bytes = serde_json::to_vec(&sign_manifest(&suite, &seed).unwrap()).unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let manifest_bytes = manifest_bytes.clone();
+            let archive_bytes = archive_bytes.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = if path == "/manifest.json" {
+                    manifest_bytes
+                } else {
+                    archive_bytes
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+        }
+    });
+
+    let cfg = UpdateConfig {
+        component: Component::Client,
+        current_version: SemVer::parse("0.2.0").unwrap(),
+        public_key: pubkey,
+        peer_protocols: None,
+        manifest_url_override: Some(format!("http://{bound}/manifest.json")),
+        allow_loopback_http: true,
+    };
+    let UpdateCheckResult::UpdateAvailable { asset, latest, .. } =
+        check_update(&cfg).await.unwrap()
+    else {
+        panic!("expected UpdateAvailable");
+    };
+    assert_eq!(latest.to_string(), "0.4.0");
+    let extracted = download_and_stage(&cfg, &asset, &temp_dir.join("stage"))
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&extracted).unwrap(), raw_bin);
 
     let _ = fs::remove_dir_all(&temp_dir);
     server.abort();

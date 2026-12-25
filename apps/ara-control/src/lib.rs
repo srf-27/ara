@@ -35,7 +35,9 @@ pub mod transport;
 
 use std::path::Path;
 
-pub use api::{ControlConfig, ControlState, RateLimitConfig, build_router};
+pub use api::{
+    ControlConfig, ControlState, PASSKEY_DOWNLOAD_TTL_SECS, RateLimitConfig, build_router,
+};
 pub use model::{
     AclRuleDto, CandidateEndpoint, CandidateLeaseDto, ControlError, DirectoryResponse,
     FileGrantRequest, IngressEndpoint, NatTransport, PublishedSnapshot, RedactedRoomCode,

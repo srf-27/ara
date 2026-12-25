@@ -1,7 +1,10 @@
 //! Contract 2. Bounded handoff to a physical path driver.
 
+pub mod congestion;
 mod quinn_session;
 pub mod tls_fallback;
+
+pub use congestion::{AraBbr, AraBbrConfig};
 
 pub use quinn_session::{
     BoundQuinnSession, LoopbackQuinnEndpoint, PeerAllowlist, PeerQuinnEndpoint,

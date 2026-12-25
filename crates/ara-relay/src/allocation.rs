@@ -1,9 +1,8 @@
 //! Lightweight relay allocations (120 s), stateless address verification,
-//! bounded route leases (60 s), and per-IP governor control rate limiting.
-use crate::{ByteBudget, MAX_FRAME};
+//! bounded route leases (60 s), and memory-bounded per-IP control rate limiting.
+use crate::{BoundedIpLimiter, ByteBudget, MAX_FRAME, MAX_LIMITER_KEYS};
 use ara_identity::{RelaySigner, ReplayWindow};
 use ara_proto::{ErrorCode, PeerId, RelayHeader};
-use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::{
@@ -12,6 +11,7 @@ use std::{
     num::NonZeroU32,
     time::{Duration, Instant},
 };
+use zeroize::Zeroize;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -19,11 +19,24 @@ pub const ALLOCATION_TTL: Duration = Duration::from_secs(120);
 pub const ROUTE_TTL: Duration = Duration::from_secs(60);
 pub const CHALLENGE_TTL: Duration = Duration::from_secs(15);
 pub const DEFAULT_MAX_ALLOCATIONS: usize = 100_000;
+pub const DEFAULT_MAX_ALLOCATIONS_PER_IP: usize = 64;
 pub const DEFAULT_MAX_ROUTES: usize = 500_000;
+
+fn random_nonzero_u64() -> Result<u64, ErrorCode> {
+    let mut buf = [0u8; 8];
+    loop {
+        getrandom::fill(&mut buf).map_err(|_| ErrorCode::Busy)?;
+        let val = u64::from_be_bytes(buf);
+        if val != 0 {
+            return Ok(val);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct RelayEngineConfig {
     pub max_allocations: usize,
+    pub max_allocations_per_ip: usize,
     pub max_routes: usize,
     pub control_ops_per_sec: NonZeroU32,
     pub global_bytes_per_sec: NonZeroU32,
@@ -33,6 +46,7 @@ impl Default for RelayEngineConfig {
     fn default() -> Self {
         Self {
             max_allocations: DEFAULT_MAX_ALLOCATIONS,
+            max_allocations_per_ip: DEFAULT_MAX_ALLOCATIONS_PER_IP,
             max_routes: DEFAULT_MAX_ROUTES,
             control_ops_per_sec: NonZeroU32::new(16).expect("non-zero"),
             global_bytes_per_sec: NonZeroU32::new(1_000_000_000).expect("non-zero"),
@@ -127,20 +141,33 @@ struct DynamicRoute {
     generation: u64,
 }
 
+impl Drop for DynamicRoute {
+    fn drop(&mut self) {
+        self.incoming_key.zeroize();
+        self.outgoing_key.zeroize();
+    }
+}
+
 /// Stateful relay engine enforcing address validation before any forwarding.
 pub struct RelayEngine {
     challenge_secret: [u8; 32],
     epoch_origin: Instant,
-    next_nonce: u64,
-    next_allocation_id: u64,
     next_generation: u64,
     config: RelayEngineConfig,
-    control_limiter: DefaultKeyedRateLimiter<IpAddr>,
+    control_limiter: BoundedIpLimiter,
     allocations: HashMap<u64, Allocation>,
+    allocations_by_ip: HashMap<IpAddr, usize>,
+    used_challenges: HashMap<u64, Instant>,
     routes: HashMap<u64, DynamicRoute>,
     active_handles: HashSet<u64>,
     global_budget: ByteBudget,
     stats: RelayStats,
+}
+
+impl Drop for RelayEngine {
+    fn drop(&mut self) {
+        self.challenge_secret.zeroize();
+    }
 }
 
 impl RelayEngine {
@@ -150,6 +177,7 @@ impl RelayEngine {
         now: Instant,
     ) -> Result<Self, ErrorCode> {
         if config.max_allocations == 0
+            || config.max_allocations_per_ip == 0
             || config.max_routes == 0
             || config.global_bytes_per_sec.get() < MAX_FRAME as u32
         {
@@ -158,11 +186,15 @@ impl RelayEngine {
         Ok(Self {
             challenge_secret,
             epoch_origin: now,
-            next_nonce: 1,
-            next_allocation_id: 1,
             next_generation: 1,
-            control_limiter: RateLimiter::keyed(Quota::per_second(config.control_ops_per_sec)),
+            control_limiter: BoundedIpLimiter::new(
+                config.control_ops_per_sec,
+                MAX_LIMITER_KEYS,
+                now,
+            ),
             allocations: HashMap::new(),
+            allocations_by_ip: HashMap::new(),
+            used_challenges: HashMap::new(),
             routes: HashMap::new(),
             active_handles: HashSet::new(),
             global_budget: ByteBudget::new(config.global_bytes_per_sec, now),
@@ -202,11 +234,17 @@ impl RelayEngine {
         self.active_handles.contains(&handle)
     }
 
-    /// Enforce the per-IP control rate limiter for stateless reflexive queries.
-    pub fn check_control_rate(&self, ip: IpAddr) -> Result<(), ErrorCode> {
-        self.control_limiter
-            .check_key(&ip)
-            .map_err(|_| ErrorCode::Busy)
+    /// Enforce the bounded per-IP control rate limiter for stateless reflexive queries.
+    pub fn check_control_rate(&mut self, ip: IpAddr, now: Instant) -> Result<(), ErrorCode> {
+        if self.control_limiter.check_key(ip, now) {
+            Ok(())
+        } else {
+            Err(ErrorCode::Busy)
+        }
+    }
+
+    pub fn allocation_peer(&self, allocation_id: u64) -> Option<PeerId> {
+        self.allocations.get(&allocation_id).map(|a| a.peer)
     }
 
     pub fn is_route_live(&self, incoming_handle: u64, generation: u64, now: Instant) -> bool {
@@ -277,11 +315,10 @@ impl RelayEngine {
         if observed_addr.port() == 0 {
             return Err(ErrorCode::InvalidFrame);
         }
-        if self.control_limiter.check_key(&observed_addr.ip()).is_err() {
+        if !self.control_limiter.check_key(observed_addr.ip(), now) {
             return Err(ErrorCode::Busy);
         }
-        let nonce = self.next_nonce;
-        self.next_nonce = self.next_nonce.wrapping_add(1).max(1);
+        let nonce = random_nonzero_u64()?;
         let expires_at = now + CHALLENGE_TTL;
         let token = self.compute_token(peer, observed_addr, nonce, expires_at);
         Ok(AddressChallenge {
@@ -314,7 +351,7 @@ impl RelayEngine {
         if observed_addr.port() == 0 {
             return Err(ErrorCode::InvalidFrame);
         }
-        if self.control_limiter.check_key(&observed_addr.ip()).is_err() {
+        if !self.control_limiter.check_key(observed_addr.ip(), now) {
             return Err(ErrorCode::Busy);
         }
         if now >= challenge.expires_at || auth_expires_at.is_some_and(|lim| now >= lim) {
@@ -333,21 +370,48 @@ impl RelayEngine {
         if check.verify_slice(&expected_tag).is_err() {
             return Err(ErrorCode::Unauthenticated);
         }
-
-        if self.allocations.len() >= self.config.max_allocations {
-            self.sweep_expired(now);
-            if self.allocations.len() >= self.config.max_allocations {
+        // Single-use challenge enforcement stops one solved challenge from minting repeated allocations.
+        if let Some(&exp) = self.used_challenges.get(&challenge.nonce) {
+            if now < exp {
+                return Err(ErrorCode::Replay);
+            }
+            self.used_challenges.remove(&challenge.nonce);
+        }
+        let max_used = self
+            .config
+            .max_allocations
+            .saturating_mul(2)
+            .clamp(1024, 262_144);
+        if self.used_challenges.len() >= max_used {
+            self.used_challenges.retain(|_, &mut exp| now < exp);
+            if self.used_challenges.len() >= max_used {
                 return Err(ErrorCode::Busy);
             }
         }
-        let allocation_id = self.next_allocation_id;
-        self.next_allocation_id = self
-            .next_allocation_id
-            .checked_add(1)
-            .ok_or(ErrorCode::Busy)?;
+
+        let ip = observed_addr.ip();
+        if self.allocations.len() >= self.config.max_allocations
+            || self.allocations_by_ip.get(&ip).copied().unwrap_or(0)
+                >= self.config.max_allocations_per_ip
+        {
+            self.sweep_expired(now);
+            if self.allocations.len() >= self.config.max_allocations
+                || self.allocations_by_ip.get(&ip).copied().unwrap_or(0)
+                    >= self.config.max_allocations_per_ip
+            {
+                return Err(ErrorCode::Busy);
+            }
+        }
+        let mut allocation_id = random_nonzero_u64()?;
+        while self.allocations.contains_key(&allocation_id) {
+            allocation_id = random_nonzero_u64()?;
+        }
         let generation = self.alloc_generation()?;
         let expires_at =
             auth_expires_at.map_or(now + ALLOCATION_TTL, |lim| (now + ALLOCATION_TTL).min(lim));
+        self.used_challenges
+            .insert(challenge.nonce, challenge.expires_at);
+        *self.allocations_by_ip.entry(ip).or_insert(0) += 1;
         self.allocations.insert(
             allocation_id,
             Allocation {
@@ -386,7 +450,7 @@ impl RelayEngine {
         auth_expires_at: Option<Instant>,
         now: Instant,
     ) -> Result<Instant, ErrorCode> {
-        if self.control_limiter.check_key(&observed_addr.ip()).is_err() {
+        if !self.control_limiter.check_key(observed_addr.ip(), now) {
             return Err(ErrorCode::Busy);
         }
         let alloc = self
@@ -413,6 +477,31 @@ impl RelayEngine {
         now: Instant,
     ) -> Result<RouteLease, ErrorCode> {
         self.install_route_with_expiry(req, None, now)
+    }
+
+    /// Install a route after verifying both allocation endpoints belong to the expected peers.
+    pub fn install_route_bound_with_expiry(
+        &mut self,
+        req: RouteInstall,
+        expected_src_peer: PeerId,
+        expected_dst_peer: PeerId,
+        auth_expires_at: Option<Instant>,
+        now: Instant,
+    ) -> Result<RouteLease, ErrorCode> {
+        let src_peer = self
+            .allocations
+            .get(&req.source_allocation)
+            .map(|a| a.peer)
+            .ok_or(ErrorCode::Unauthenticated)?;
+        let dst_peer = self
+            .allocations
+            .get(&req.dest_allocation)
+            .map(|a| a.peer)
+            .ok_or(ErrorCode::Unauthenticated)?;
+        if src_peer != expected_src_peer || dst_peer != expected_dst_peer {
+            return Err(ErrorCode::Forbidden);
+        }
+        self.install_route_with_expiry(req, auth_expires_at, now)
     }
 
     /// Same as `install_route`, additionally capping the lease at `auth_expires_at`.
@@ -655,8 +744,15 @@ impl RelayEngine {
 
     /// Revoke a live allocation and immediately evict all dependent routes and handles.
     pub fn revoke_allocation(&mut self, allocation_id: u64) -> bool {
-        if self.allocations.remove(&allocation_id).is_none() {
+        let Some(removed) = self.allocations.remove(&allocation_id) else {
             return false;
+        };
+        let ip = removed.verified_addr.ip();
+        if let Some(count) = self.allocations_by_ip.get_mut(&ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.allocations_by_ip.remove(&ip);
+            }
         }
         let active_handles = &mut self.active_handles;
         self.routes.retain(|&in_handle, route| {
@@ -765,14 +861,23 @@ impl RelayEngine {
     /// Evict expired allocations and any expired or orphaned routes.
     pub fn sweep_expired(&mut self, now: Instant) -> SweepStats {
         let mut stats = SweepStats::default();
+        let by_ip = &mut self.allocations_by_ip;
         self.allocations.retain(|_, alloc| {
             if now >= alloc.expires_at {
                 stats.expired_allocations += 1;
+                let ip = alloc.verified_addr.ip();
+                if let Some(count) = by_ip.get_mut(&ip) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        by_ip.remove(&ip);
+                    }
+                }
                 false
             } else {
                 true
             }
         });
+        self.used_challenges.retain(|_, &mut exp| now < exp);
         let allocations = &self.allocations;
         let active_handles = &mut self.active_handles;
         self.routes.retain(|&in_handle, route| {

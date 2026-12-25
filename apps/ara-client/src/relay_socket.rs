@@ -1,34 +1,36 @@
 //! Dual direct + `ara-relayd` UDP socket adapter implementing `quinn::AsyncUdpSocket`.
 //!
-//! Direct peer packets pass through untouched. Packets addressed to synthetic `198.18.x.y`
-//! relay addresses are wrapped with `RelayHeader` (28B) signed by `RelaySigner` and verified
-//! on ingress with `ReplayWindow`. `ARACTRL1` packets are intercepted for reflexive discovery
-//! and relay allocation without spawning a second socket or recv loop.
+//! Direct peer packets apply a 0-byte QUIC v1 Initial Long-Header DPI mask on non-loopback WAN
+//! traffic (1-RTT Short-Header packets pass through untouched with zero copy). Packets addressed
+//! to synthetic `198.18.x.y` relay addresses are wrapped with `RelayHeader` (28 B) signed via
+//! atomic counters into a stack buffer and verified on ingress with per-route `ReplayWindow`.
+//! `ARACTRL1` and `ARAPUNCH` packets are intercepted without spawning a second socket.
 
 use std::{
     collections::HashMap,
     fmt,
-    future::Future,
     io::{self, IoSliceMut},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU32, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
 };
 
-use ara_identity::{RelaySigner, ReplayWindow};
+use ara_identity::{RelaySigner, ReplayWindow, fill_secure_random};
 use ara_proto::{ErrorCode, PeerId, RelayHeader};
 use quinn::{
     AsyncUdpSocket, UdpPoller,
     udp::{RecvMeta, Transmit},
 };
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{io::ReadBuf, net::UdpSocket as TokioUdpSocket, sync::oneshot, time::timeout};
 
 const UDP_CTRL_MAGIC: &[u8; 8] = b"ARACTRL1";
+const UDP_PUNCH_MAGIC: &[u8; 8] = b"ARAPUNCH";
 const UDP_REQ_CHALLENGE: u8 = 0x01;
 const UDP_REQ_CONFIRM: u8 = 0x02;
 const UDP_REQ_REFLEXIVE: u8 = 0x03;
@@ -38,29 +40,55 @@ const UDP_RESP_REFLEXIVE: u8 = 0x83;
 const UDP_CHALLENGE_REQ_LEN: usize = 41;
 const UDP_CHALLENGE_RESP_LEN: usize = 41;
 const UDP_CONFIRM_REQ_LEN: usize = 73;
-const UDP_CONFIRM_RESP_LEN: usize = 25;
+const UDP_CONFIRM_RESP_LEN: usize = 57;
 const UDP_REFLEXIVE_REQ_LEN: usize = 40;
 const UDP_REFLEXIVE_RESP_LEN: usize = 36;
+const UDP_PUNCH_LEN: usize = 16;
 const MAX_RELAY_ROUTES: usize = 256;
 const MAX_PENDING_CTRL: usize = 64;
+const QUIC_V1_VERSION: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
+const ARA_DPI_MASK_VERSION: [u8; 4] = [0x61, 0x72, 0x61, 0x01];
 
-struct RelayRouteState {
-    peer_id: PeerId,
+/// Verified allocation lease returned by `ara-relayd --dynamic`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayAllocationLease {
+    pub allocation_id: u64,
+    pub ttl_ms: u64,
+    pub boot_id: [u8; 16],
+    pub proof_mac: [u8; 16],
+}
+
+struct RelayRouteEntry {
+    _peer_id: PeerId,
     relay_udp: SocketAddr,
-    tx_handle: u64,
     signer: RelaySigner,
-    tx_counter: u32,
+    tx_counter: AtomicU32,
     rx_handle: u64,
-    rx_window: ReplayWindow,
+    rx_window: Mutex<ReplayWindow>,
 }
 
 #[derive(Default)]
 struct Routes {
-    by_synth: HashMap<SocketAddr, u64>,
     by_rx_handle: HashMap<u64, SocketAddr>,
     synth_by_peer: HashMap<PeerId, SocketAddr>,
-    entries: HashMap<SocketAddr, RelayRouteState>,
+    entries: HashMap<SocketAddr, Arc<RelayRouteEntry>>,
+    known_relays: HashMap<SocketAddr, usize>,
     next_synth_id: u32,
+}
+
+impl Routes {
+    fn add_relay_addr(&mut self, addr: SocketAddr) {
+        *self.known_relays.entry(addr).or_insert(0) += 1;
+    }
+
+    fn remove_relay_addr(&mut self, addr: SocketAddr) {
+        if let Some(cnt) = self.known_relays.get_mut(&addr) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.known_relays.remove(&addr);
+            }
+        }
+    }
 }
 
 struct ChallengeReply {
@@ -69,20 +97,24 @@ struct ChallengeReply {
     token: [u8; 16],
 }
 
+struct PendingEntry<T> {
+    expected_from: SocketAddr,
+    tx: oneshot::Sender<T>,
+}
+
 #[derive(Default)]
 struct PendingCtrl {
-    reflexive: HashMap<u64, oneshot::Sender<SocketAddr>>,
-    challenges: HashMap<PeerId, oneshot::Sender<ChallengeReply>>,
-    confirms: HashMap<PeerId, oneshot::Sender<(u64, u64)>>,
+    reflexive: HashMap<u64, PendingEntry<SocketAddr>>,
+    challenges: HashMap<PeerId, PendingEntry<ChallengeReply>>,
+    confirms: HashMap<PeerId, PendingEntry<RelayAllocationLease>>,
 }
 
 pub struct RelayMuxUdpSocket {
     udp: Arc<TokioUdpSocket>,
     local_addr: SocketAddr,
-    routes: Mutex<Routes>,
+    routes: RwLock<Routes>,
     pending: Mutex<PendingCtrl>,
-    next_nonce: AtomicU64,
-    recv_scratch: Mutex<Vec<u8>>,
+    known_ctrl_relay: Mutex<Option<SocketAddr>>,
 }
 
 impl fmt::Debug for RelayMuxUdpSocket {
@@ -107,7 +139,7 @@ pub fn is_synthetic_relay_addr(addr: SocketAddr) -> bool {
 pub fn discover_local_lan_ips() -> Vec<IpAddr> {
     let mut out = Vec::new();
     for probe in ["8.8.8.8:53", "1.1.1.1:53"] {
-        if let Ok(sock) = StdUdpSocket::bind("0.0.0.0:0")
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
             && sock.connect(probe).is_ok()
             && let Ok(addr) = sock.local_addr()
         {
@@ -120,24 +152,111 @@ pub fn discover_local_lan_ips() -> Vec<IpAddr> {
     out
 }
 
+fn random_nonzero_u64() -> Result<u64, ErrorCode> {
+    let mut buf = [0u8; 8];
+    loop {
+        fill_secure_random(&mut buf)?;
+        let v = u64::from_be_bytes(buf);
+        if v != 0 {
+            return Ok(v);
+        }
+    }
+}
+
+fn next_tx_counter(counter: &AtomicU32) -> io::Result<u32> {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+            (c < u32::MAX).then_some(c + 1)
+        })
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "relay route counter exhausted",
+            )
+        })
+}
+
+fn mask_long_header_if_wan(
+    dest: SocketAddr,
+    chunk: &[u8],
+    stack: &mut [u8; 1600],
+) -> Option<usize> {
+    // Only mask non-loopback QUIC v1 Long-Header packets; 1-RTT Short Headers pass zero-copy.
+    if dest.ip().is_loopback()
+        || chunk.len() < 5
+        || chunk.len() > stack.len()
+        || (chunk[0] & 0x80) == 0
+        || chunk[1..5] != QUIC_V1_VERSION
+    {
+        return None;
+    }
+    stack[..chunk.len()].copy_from_slice(chunk);
+    stack[1..5].copy_from_slice(&ARA_DPI_MASK_VERSION);
+    Some(chunk.len())
+}
+
+fn unmask_long_header_if_wan(from: SocketAddr, payload: &mut [u8]) {
+    if !from.ip().is_loopback()
+        && payload.len() >= 5
+        && (payload[0] & 0x80) != 0
+        && payload[1..5] == ARA_DPI_MASK_VERSION
+    {
+        payload[1..5].copy_from_slice(&QUIC_V1_VERSION);
+    }
+}
+
 impl RelayMuxUdpSocket {
     pub fn bind(bind_addr: SocketAddr) -> io::Result<Arc<Self>> {
-        let std_sock = StdUdpSocket::bind(bind_addr)?;
-        std_sock.set_nonblocking(true)?;
+        let sock = Socket::new(
+            Domain::for_address(bind_addr),
+            Type::DGRAM,
+            Some(Protocol::UDP),
+        )?;
+        sock.set_nonblocking(true)?;
+        for size in [
+            8 * 1024 * 1024,
+            4 * 1024 * 1024,
+            2 * 1024 * 1024,
+            1024 * 1024,
+        ] {
+            if sock.set_recv_buffer_size(size).is_ok() {
+                break;
+            }
+        }
+        for size in [
+            8 * 1024 * 1024,
+            4 * 1024 * 1024,
+            2 * 1024 * 1024,
+            1024 * 1024,
+        ] {
+            if sock.set_send_buffer_size(size).is_ok() {
+                break;
+            }
+        }
+        sock.bind(&bind_addr.into())?;
+        let std_sock: std::net::UdpSocket = sock.into();
         let local_addr = std_sock.local_addr()?;
         let udp = Arc::new(TokioUdpSocket::from_std(std_sock)?);
         Ok(Arc::new(Self {
             udp,
             local_addr,
-            routes: Mutex::new(Routes::default()),
+            routes: RwLock::new(Routes::default()),
             pending: Mutex::new(PendingCtrl::default()),
-            next_nonce: AtomicU64::new(1),
-            recv_scratch: Mutex::new(vec![0u8; 2048]),
+            known_ctrl_relay: Mutex::new(None),
         }))
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Send a 16-byte UDP NAT hole-punch probe (`ARAPUNCH || token`) from this exact socket.
+    pub async fn send_hole_punch(&self, target: SocketAddr, token: [u8; 8]) -> io::Result<()> {
+        let mut pkt = [0u8; UDP_PUNCH_LEN];
+        pkt[..8].copy_from_slice(UDP_PUNCH_MAGIC);
+        pkt[8..16].copy_from_slice(&token);
+        let _ = self.udp.send_to(&pkt, target).await?;
+        Ok(())
     }
 
     /// Install or replace the bidirectional relay mapping for `peer_id`.
@@ -151,10 +270,10 @@ impl RelayMuxUdpSocket {
         rx_handle: u64,
         rx_key: [u8; 32],
     ) -> Result<SocketAddr, ErrorCode> {
-        let mut guard = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
         if let Some(prev_synth) = guard.synth_by_peer.get(&peer_id).copied()
             && let Some(prev) = guard.entries.get(&prev_synth)
-            && prev.tx_handle == tx_handle
+            && prev.signer.handle() == tx_handle
             && prev.rx_handle == rx_handle
             && prev.relay_udp == relay_udp
         {
@@ -163,8 +282,8 @@ impl RelayMuxUdpSocket {
         if let Some(prev_synth) = guard.synth_by_peer.remove(&peer_id)
             && let Some(old) = guard.entries.remove(&prev_synth)
         {
-            guard.by_synth.remove(&prev_synth);
             guard.by_rx_handle.remove(&old.rx_handle);
+            guard.remove_relay_addr(old.relay_udp);
         }
         if guard.entries.len() >= MAX_RELAY_ROUTES {
             return Err(ErrorCode::Busy);
@@ -175,36 +294,53 @@ impl RelayMuxUdpSocket {
         let synth_port = 40_000u16.wrapping_add((id % 20_000) as u16);
         let synth = SocketAddr::new(IpAddr::V4(synth_ip), synth_port);
         guard.synth_by_peer.insert(peer_id, synth);
-        guard.by_synth.insert(synth, tx_handle);
         guard.by_rx_handle.insert(rx_handle, synth);
+        guard.add_relay_addr(relay_udp);
         guard.entries.insert(
             synth,
-            RelayRouteState {
-                peer_id,
+            Arc::new(RelayRouteEntry {
+                _peer_id: peer_id,
                 relay_udp,
-                tx_handle,
                 signer: RelaySigner::new(tx_handle, tx_key),
-                tx_counter: 0,
+                tx_counter: AtomicU32::new(0),
                 rx_handle,
-                rx_window: ReplayWindow::new(rx_handle, rx_key),
-            },
+                rx_window: Mutex::new(ReplayWindow::new(rx_handle, rx_key)),
+            }),
         );
         Ok(synth)
     }
 
     pub fn remove_relay_route(&self, peer_id: PeerId) {
-        let mut guard = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
         if let Some(synth) = guard.synth_by_peer.remove(&peer_id)
             && let Some(old) = guard.entries.remove(&synth)
         {
-            guard.by_synth.remove(&synth);
             guard.by_rx_handle.remove(&old.rx_handle);
+            guard.remove_relay_addr(old.relay_udp);
+        }
+    }
+
+    pub fn retain_routes(&self, keep: &std::collections::HashSet<PeerId>) {
+        let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
+        let departed: Vec<PeerId> = guard
+            .synth_by_peer
+            .keys()
+            .copied()
+            .filter(|peer_id| !keep.contains(peer_id))
+            .collect();
+        for peer_id in departed {
+            if let Some(synth) = guard.synth_by_peer.remove(&peer_id)
+                && let Some(old) = guard.entries.remove(&synth)
+            {
+                guard.by_rx_handle.remove(&old.rx_handle);
+                guard.remove_relay_addr(old.relay_udp);
+            }
         }
     }
 
     pub fn synthetic_addr_for(&self, peer_id: PeerId) -> Option<SocketAddr> {
         self.routes
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .synth_by_peer
             .get(&peer_id)
@@ -212,11 +348,11 @@ impl RelayMuxUdpSocket {
     }
 
     pub fn clear_routes(&self) {
-        let mut guard = self.routes.lock().unwrap_or_else(|e| e.into_inner());
-        guard.by_synth.clear();
+        let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
         guard.by_rx_handle.clear();
         guard.synth_by_peer.clear();
         guard.entries.clear();
+        guard.known_relays.clear();
     }
 
     /// Ask `ara-relayd` for this socket's observed public `(ip, port)` via `UDP_REQ_REFLEXIVE`.
@@ -225,14 +361,24 @@ impl RelayMuxUdpSocket {
         relay_addr: SocketAddr,
         wait: Duration,
     ) -> Result<SocketAddr, ErrorCode> {
-        let nonce = self.next_nonce.fetch_add(1, Ordering::Relaxed);
+        *self
+            .known_ctrl_relay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(relay_addr);
+        let nonce = random_nonzero_u64()?;
         let (tx, rx) = oneshot::channel();
         {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             if pending.reflexive.len() >= MAX_PENDING_CTRL {
                 pending.reflexive.clear();
             }
-            pending.reflexive.insert(nonce, tx);
+            pending.reflexive.insert(
+                nonce,
+                PendingEntry {
+                    expected_from: relay_addr,
+                    tx,
+                },
+            );
         }
         let mut req = [0u8; UDP_REFLEXIVE_REQ_LEN];
         req[..8].copy_from_slice(UDP_CTRL_MAGIC);
@@ -265,11 +411,24 @@ impl RelayMuxUdpSocket {
         relay_addr: SocketAddr,
         peer_id: PeerId,
         wait: Duration,
-    ) -> Result<(u64, u64), ErrorCode> {
+    ) -> Result<RelayAllocationLease, ErrorCode> {
+        *self
+            .known_ctrl_relay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(relay_addr);
         let (ch_tx, ch_rx) = oneshot::channel();
         {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending.challenges.insert(peer_id, ch_tx);
+            if pending.challenges.len() >= MAX_PENDING_CTRL {
+                pending.challenges.clear();
+            }
+            pending.challenges.insert(
+                peer_id,
+                PendingEntry {
+                    expected_from: relay_addr,
+                    tx: ch_tx,
+                },
+            );
         }
         let mut ch_req = [0u8; UDP_CHALLENGE_REQ_LEN];
         ch_req[..8].copy_from_slice(UDP_CTRL_MAGIC);
@@ -298,7 +457,16 @@ impl RelayMuxUdpSocket {
         let (ok_tx, ok_rx) = oneshot::channel();
         {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending.confirms.insert(peer_id, ok_tx);
+            if pending.confirms.len() >= MAX_PENDING_CTRL {
+                pending.confirms.clear();
+            }
+            pending.confirms.insert(
+                peer_id,
+                PendingEntry {
+                    expected_from: relay_addr,
+                    tx: ok_tx,
+                },
+            );
         }
         let mut cfm_req = [0u8; UDP_CONFIRM_REQ_LEN];
         cfm_req[..8].copy_from_slice(UDP_CTRL_MAGIC);
@@ -316,7 +484,7 @@ impl RelayMuxUdpSocket {
             return Err(ErrorCode::NotFound);
         }
         match timeout(wait, ok_rx).await {
-            Ok(Ok(pair)) => Ok(pair),
+            Ok(Ok(lease)) => Ok(lease),
             _ => {
                 self.pending
                     .lock()
@@ -328,7 +496,7 @@ impl RelayMuxUdpSocket {
         }
     }
 
-    fn handle_ctrl_reply(&self, pkt: &[u8]) {
+    fn handle_ctrl_reply(&self, from: SocketAddr, pkt: &[u8]) {
         if pkt.len() < 9 || &pkt[..8] != UDP_CTRL_MAGIC {
             return;
         }
@@ -347,14 +515,14 @@ impl RelayMuxUdpSocket {
                     _ => return,
                 };
                 let port = u16::from_be_bytes(pkt[34..36].try_into().expect("2 bytes"));
-                let tx = self
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                if pending
                     .reflexive
-                    .remove(&nonce);
-                if let Some(tx) = tx {
-                    let _ = tx.send(SocketAddr::new(ip, port));
+                    .get(&nonce)
+                    .is_some_and(|e| e.expected_from == from)
+                    && let Some(entry) = pending.reflexive.remove(&nonce)
+                {
+                    let _ = entry.tx.send(SocketAddr::new(ip, port));
                 }
             }
             UDP_RESP_CHALLENGE if pkt.len() == UDP_CHALLENGE_RESP_LEN => {
@@ -363,10 +531,16 @@ impl RelayMuxUdpSocket {
                 let mut token = [0u8; 16];
                 token.copy_from_slice(&pkt[25..41]);
                 let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(peer) = pending.challenges.keys().next().copied()
-                    && let Some(tx) = pending.challenges.remove(&peer)
+                // Match strictly by expected relay source address; never pop unrelated entries.
+                let matching_peer = pending
+                    .challenges
+                    .iter()
+                    .find(|(_, e)| e.expected_from == from)
+                    .map(|(p, _)| *p);
+                if let Some(peer) = matching_peer
+                    && let Some(entry) = pending.challenges.remove(&peer)
                 {
-                    let _ = tx.send(ChallengeReply {
+                    let _ = entry.tx.send(ChallengeReply {
                         nonce,
                         expiry_ms,
                         token,
@@ -374,23 +548,109 @@ impl RelayMuxUdpSocket {
                 }
             }
             UDP_RESP_CONFIRM_OK if pkt.len() == UDP_CONFIRM_RESP_LEN => {
-                let alloc_id = u64::from_be_bytes(pkt[9..17].try_into().expect("8 bytes"));
+                let allocation_id = u64::from_be_bytes(pkt[9..17].try_into().expect("8 bytes"));
                 let ttl_ms = u64::from_be_bytes(pkt[17..25].try_into().expect("8 bytes"));
+                let mut boot_id = [0u8; 16];
+                boot_id.copy_from_slice(&pkt[25..41]);
+                let mut proof_mac = [0u8; 16];
+                proof_mac.copy_from_slice(&pkt[41..57]);
                 let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(peer) = pending.confirms.keys().next().copied()
-                    && let Some(tx) = pending.confirms.remove(&peer)
+                let matching_peer = pending
+                    .confirms
+                    .iter()
+                    .find(|(_, e)| e.expected_from == from)
+                    .map(|(p, _)| *p);
+                if let Some(peer) = matching_peer
+                    && let Some(entry) = pending.confirms.remove(&peer)
                 {
-                    let _ = tx.send((alloc_id, ttl_ms));
+                    let _ = entry.tx.send(RelayAllocationLease {
+                        allocation_id,
+                        ttl_ms,
+                        boot_id,
+                        proof_mac,
+                    });
                 }
             }
             _ => {}
         }
     }
+
+    fn process_incoming_packet(
+        &self,
+        from: SocketAddr,
+        data: &[u8],
+        out_buf: &mut IoSliceMut<'_>,
+    ) -> Option<RecvMeta> {
+        if data.len() >= UDP_CTRL_MAGIC.len() && &data[..UDP_CTRL_MAGIC.len()] == UDP_CTRL_MAGIC {
+            self.handle_ctrl_reply(from, data);
+            return None;
+        }
+        if data.len() >= UDP_PUNCH_MAGIC.len() && &data[..UDP_PUNCH_MAGIC.len()] == UDP_PUNCH_MAGIC
+        {
+            return None;
+        }
+        let is_known_relay = self
+            .known_ctrl_relay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|r| r == from)
+            || self
+                .routes
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .known_relays
+                .contains_key(&from);
+        if data.len() > RelayHeader::LEN
+            && let Ok(hdr) = RelayHeader::decode(&data[..RelayHeader::LEN])
+        {
+            let entry_opt = {
+                let guard = self.routes.read().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .by_rx_handle
+                    .get(&hdr.route_handle)
+                    .copied()
+                    .and_then(|synth| guard.entries.get(&synth).cloned().map(|e| (synth, e)))
+            };
+            if let Some((synth, entry)) = entry_opt
+                && entry.relay_udp == from
+                && entry
+                    .rx_window
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .verify(&hdr, &data[RelayHeader::LEN..])
+                    .is_ok()
+            {
+                let payload = &data[RelayHeader::LEN..];
+                let take = payload.len().min(out_buf.len());
+                out_buf[..take].copy_from_slice(&payload[..take]);
+                return Some(RecvMeta {
+                    addr: synth,
+                    len: take,
+                    stride: take,
+                    ecn: None,
+                    dst_ip: None,
+                });
+            }
+        }
+        // Drop unverified packets originating from any known relay address or spoofed synthetic IP.
+        if is_known_relay || is_synthetic_relay_addr(from) {
+            return None;
+        }
+        let take = data.len().min(out_buf.len());
+        out_buf[..take].copy_from_slice(&data[..take]);
+        unmask_long_header_if_wan(from, &mut out_buf[..take]);
+        Some(RecvMeta {
+            addr: from,
+            len: take,
+            stride: take,
+            ecn: None,
+            dst_ip: None,
+        })
+    }
 }
 
 struct RelayUdpPoller {
     udp: Arc<TokioUdpSocket>,
-    fut: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync>>>,
 }
 
 impl fmt::Debug for RelayUdpPoller {
@@ -400,21 +660,9 @@ impl fmt::Debug for RelayUdpPoller {
 }
 
 impl UdpPoller for RelayUdpPoller {
-    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.fut.is_none() {
-            let sock = self.udp.clone();
-            self.fut = Some(Box::pin(async move { sock.writable().await }));
-        }
-        let res = self
-            .fut
-            .as_mut()
-            .expect("poller initialized")
-            .as_mut()
-            .poll(cx);
-        if res.is_ready() {
-            self.fut = None;
-        }
-        res
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // Zero-allocation readiness polling.
+        self.udp.poll_send_ready(cx)
     }
 }
 
@@ -422,7 +670,6 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         Box::pin(RelayUdpPoller {
             udp: self.udp.clone(),
-            fut: None,
         })
     }
 
@@ -431,34 +678,25 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
             .segment_size
             .unwrap_or(transmit.contents.len())
             .max(1);
-        let relay_dest = {
-            let guard = self.routes.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .entries
-                .get(&transmit.destination)
-                .map(|r| r.relay_udp)
+        let route = {
+            let guard = self.routes.read().unwrap_or_else(|e| e.into_inner());
+            guard.entries.get(&transmit.destination).cloned()
         };
-        if let Some(relay_udp) = relay_dest {
+        let mut stack = [0u8; 1600];
+        if let Some(entry) = route {
             for chunk in transmit.contents.chunks(seg_size) {
-                let (hdr, _peer) = {
-                    let mut guard = self.routes.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(route) = guard.entries.get_mut(&transmit.destination) else {
-                        return Ok(());
-                    };
-                    if route.tx_counter == u32::MAX {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "relay route counter exhausted",
-                        ));
-                    }
-                    let ctr = route.tx_counter;
-                    route.tx_counter = ctr + 1;
-                    (route.signer.sign(ctr, chunk), route.peer_id)
-                };
-                let mut frame = Vec::with_capacity(RelayHeader::LEN + chunk.len());
-                frame.extend_from_slice(&hdr.encode());
-                frame.extend_from_slice(chunk);
-                let _ = self.udp.try_send_to(&frame, relay_udp)?;
+                let frame_len = RelayHeader::LEN + chunk.len();
+                if frame_len > stack.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "relay datagram exceeds buffer",
+                    ));
+                }
+                let ctr = next_tx_counter(&entry.tx_counter)?;
+                let hdr = entry.signer.sign(ctr, chunk);
+                stack[..RelayHeader::LEN].copy_from_slice(&hdr.encode());
+                stack[RelayHeader::LEN..frame_len].copy_from_slice(chunk);
+                let _ = self.udp.try_send_to(&stack[..frame_len], entry.relay_udp)?;
             }
             return Ok(());
         }
@@ -469,7 +707,11 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
             ));
         }
         for chunk in transmit.contents.chunks(seg_size) {
-            match self.udp.try_send_to(chunk, transmit.destination) {
+            let slice = match mask_long_header_if_wan(transmit.destination, chunk, &mut stack) {
+                Some(n) => &stack[..n],
+                None => chunk,
+            };
+            match self.udp.try_send_to(slice, transmit.destination) {
                 Ok(_) => {}
                 Err(err) if cfg!(windows) && err.raw_os_error() == Some(10054) => {}
                 Err(err) => return Err(err),
@@ -484,74 +726,93 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        if bufs.is_empty() || meta.is_empty() {
+        let cap = bufs.len().min(meta.len()).min(32);
+        if cap == 0 {
             return Poll::Ready(Ok(0));
         }
-        let mut scratch = self.recv_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let mut scratch = [0u8; 2048];
+        let mut count = 0usize;
         loop {
-            let mut rb = ReadBuf::new(&mut scratch);
-            let from = match self.udp.poll_recv_from(cx, &mut rb) {
-                Poll::Ready(Ok(addr)) => addr,
-                Poll::Ready(Err(err))
-                    if cfg!(windows) && matches!(err.raw_os_error(), Some(10040 | 10054)) =>
-                {
-                    continue;
-                }
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                Poll::Pending => return Poll::Pending,
-            };
-            let data = rb.filled();
-            if data.len() >= UDP_CTRL_MAGIC.len() && &data[..UDP_CTRL_MAGIC.len()] == UDP_CTRL_MAGIC
-            {
-                self.handle_ctrl_reply(data);
-                continue;
-            }
-            if data.len() > RelayHeader::LEN
-                && let Ok(hdr) = RelayHeader::decode(&data[..RelayHeader::LEN])
-            {
-                let maybe_synth = {
-                    let mut guard = self.routes.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(synth) = guard.by_rx_handle.get(&hdr.route_handle).copied()
-                        && let Some(route) = guard.entries.get_mut(&synth)
-                        && route.relay_udp == from
-                        && route
-                            .rx_window
-                            .verify(&hdr, &data[RelayHeader::LEN..])
-                            .is_ok()
-                    {
-                        Some(synth)
-                    } else {
-                        None
+            while count < cap {
+                let (len, from) = if count == 0 {
+                    let mut rb = ReadBuf::new(&mut scratch);
+                    match self.udp.poll_recv_from(cx, &mut rb) {
+                        Poll::Ready(Ok(addr)) => (rb.filled().len(), addr),
+                        Poll::Ready(Err(err))
+                            if cfg!(windows)
+                                && matches!(err.raw_os_error(), Some(10040 | 10054)) =>
+                        {
+                            continue;
+                        }
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Pending => return Poll::Pending,
+                    }
+                } else {
+                    match self.udp.try_recv_from(&mut scratch) {
+                        Ok((n, addr)) => (n, addr),
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(err)
+                            if cfg!(windows)
+                                && matches!(err.raw_os_error(), Some(10040 | 10054)) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
                     }
                 };
-                if let Some(synth) = maybe_synth {
-                    let payload = &data[RelayHeader::LEN..];
-                    let take = payload.len().min(bufs[0].len());
-                    bufs[0][..take].copy_from_slice(&payload[..take]);
-                    meta[0] = RecvMeta {
-                        addr: synth,
-                        len: take,
-                        stride: take,
-                        ecn: None,
-                        dst_ip: None,
-                    };
-                    return Poll::Ready(Ok(1));
+                if let Some(m) =
+                    self.process_incoming_packet(from, &scratch[..len], &mut bufs[count])
+                {
+                    meta[count] = m;
+                    count += 1;
                 }
             }
-            let take = data.len().min(bufs[0].len());
-            bufs[0][..take].copy_from_slice(&data[..take]);
-            meta[0] = RecvMeta {
-                addr: from,
-                len: take,
-                stride: take,
-                ecn: None,
-                dst_ip: None,
-            };
-            return Poll::Ready(Ok(1));
+            if count > 0 {
+                return Poll::Ready(Ok(count));
+            }
         }
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.local_addr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wan_dpi_mask_roundtrips_long_header_and_skips_short_header() {
+        let wan: SocketAddr = "114.55.224.84:51820".parse().unwrap();
+        let lo: SocketAddr = "127.0.0.1:51820".parse().unwrap();
+        let mut stack = [0u8; 1600];
+
+        let mut initial = vec![0xc3, 0x00, 0x00, 0x00, 0x01, 0x08, 0xaa, 0xbb];
+        let masked_len = mask_long_header_if_wan(wan, &initial, &mut stack).expect("masked");
+        assert_eq!(&stack[1..5], &ARA_DPI_MASK_VERSION);
+        unmask_long_header_if_wan(wan, &mut stack[..masked_len]);
+        assert_eq!(&stack[..masked_len], &initial[..]);
+
+        // Loopback stays unmodified so local raw Quinn tests remain compatible.
+        assert!(mask_long_header_if_wan(lo, &initial, &mut stack).is_none());
+
+        // 1-RTT Short-Header packets have high bit 0 -> zero-copy bypass.
+        let short_hdr = vec![0x40, 0x00, 0x00, 0x00, 0x01, 0x99];
+        assert!(mask_long_header_if_wan(wan, &short_hdr, &mut stack).is_none());
+        initial[0] = 0x40;
+        assert!(mask_long_header_if_wan(wan, &initial, &mut stack).is_none());
+    }
+
+    #[tokio::test]
+    async fn process_incoming_drops_spoofed_synthetic_relay_source() {
+        let sock = RelayMuxUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let spoof: SocketAddr = "198.18.0.1:51820".parse().unwrap();
+        let mut out = [0u8; 2048];
+        let mut slice = IoSliceMut::new(&mut out);
+        assert!(
+            sock.process_incoming_packet(spoof, &[0x40; 64], &mut slice)
+                .is_none()
+        );
     }
 }

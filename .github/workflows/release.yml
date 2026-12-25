@@ -2,21 +2,12 @@ name: Release
 
 on:
   push:
-    branches: [main]
     tags:
-      - 'control/v*'
-      - 'client/v*'
-      - 'desktop/v*'
+      - 'v*'
   workflow_dispatch:
-    inputs:
-      component:
-        description: 'Component to release (control, client, desktop)'
-        required: true
-        type: choice
-        options:
-          - control
-          - client
-          - desktop
+
+permissions:
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -27,50 +18,42 @@ env:
 
 jobs:
   detect:
-    name: Detect Component Releases
+    name: Detect Unified Release
     runs-on: ubuntu-latest
     outputs:
       should_release: ${{ steps.detect.outputs.should_release }}
-      matrix: ${{ steps.detect.outputs.matrix }}
+      version: ${{ steps.detect.outputs.version }}
+      tag: ${{ steps.detect.outputs.tag }}
+      prerelease: ${{ steps.detect.outputs.prerelease }}
+      create_tag: ${{ steps.detect.outputs.create_tag }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - id: detect
-        name: Evaluate release triggers
+        name: Evaluate release version
         env:
           EVENT_REF: ${{ github.ref }}
-          BEFORE_SHA: ${{ github.event.before }}
-          MANUAL_COMPONENT: ${{ inputs.component }}
+          IS_MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
+          EXTRA=""
+          if [ "$IS_MANUAL" = "true" ]; then EXTRA="--manual"; fi
           python3 deploy/release/detect_release.py \
             --event-ref "$EVENT_REF" \
-            --before "$BEFORE_SHA" \
             --head "${{ github.sha }}" \
-            --component "$MANUAL_COMPONENT" \
+            $EXTRA \
             --github-output "$GITHUB_OUTPUT"
 
-  build:
-    name: Build ${{ matrix.rel.component }} v${{ matrix.rel.version }} (${{ matrix.platform.target }})
+  build-windows:
+    name: Build Windows x86_64 (Installer + Portable ZIP)
     needs: detect
     if: needs.detect.outputs.should_release == 'true'
-    runs-on: ${{ matrix.platform.os }}
-    strategy:
-      fail-fast: true
-      matrix:
-        rel: ${{ fromJson(needs.detect.outputs.matrix) }}
-        platform:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            ext: ''
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            ext: '.exe'
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
 
-      - name: Verify release signing secret is configured
+      - name: Verify release signing secret
         shell: bash
         env:
           ARA_RELEASE_SIGNING_KEY_HEX: ${{ secrets.ARA_RELEASE_SIGNING_KEY_HEX }}
@@ -84,55 +67,156 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0
-          targets: ${{ matrix.platform.target }}
+          targets: x86_64-pc-windows-msvc
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Derive and mask update public key
+      - name: Build ara-release-tool and derive public key
         id: pubkey
         shell: bash
         env:
           ARA_RELEASE_SIGNING_KEY_HEX: ${{ secrets.ARA_RELEASE_SIGNING_KEY_HEX }}
         run: |
           cargo +1.95.0 build --release --locked -p ara-update --bin ara-release-tool
-          TOOL="target/release/ara-release-tool"
-          if [ -f "${TOOL}.exe" ]; then TOOL="${TOOL}.exe"; fi
-          PUBKEY="$("$TOOL" pubkey --signing-key-env ARA_RELEASE_SIGNING_KEY_HEX | tr -d '\r')"
+          PUBKEY="$(target/release/ara-release-tool.exe pubkey --signing-key-env ARA_RELEASE_SIGNING_KEY_HEX | tr -d '\r')"
           echo "key=$PUBKEY" >> "$GITHUB_OUTPUT"
 
-      - name: Build ara-${{ matrix.rel.component }} (${{ matrix.platform.target }})
-        shell: bash
+      - name: Build Windows client & desktop binaries
+        shell: pwsh
         env:
           ARA_UPDATE_PUBLIC_KEY_HEX: ${{ steps.pubkey.outputs.key }}
         run: |
-          cargo +1.95.0 build --release --locked --target "${{ matrix.platform.target }}" -p "ara-${{ matrix.rel.component }}"
-          SRC="target/${{ matrix.platform.target }}/release/ara-${{ matrix.rel.component }}${{ matrix.platform.ext }}"
-          OUT_NAME="ara-${{ matrix.rel.component }}-${{ matrix.platform.target }}${{ matrix.platform.ext }}"
-          mkdir -p dist
-          cp "$SRC" "dist/$OUT_NAME"
-          chmod +x "dist/$OUT_NAME" || true
-          VER_OUT="$("dist/$OUT_NAME" --version | tr -d '\r')"
-          echo "BUILT_VERSION=$VER_OUT"
-          echo "$VER_OUT" | grep -F "${{ matrix.rel.version }}"
+          cargo +1.95.0 build --release --locked --target x86_64-pc-windows-msvc -p ara-client -p ara-desktop
+          $rel = "target/x86_64-pc-windows-msvc/release"
+          foreach ($b in @("ara-client.exe", "ara-desktop.exe")) {
+            $out = & "$rel/$b" --version
+            if ($out -notmatch [regex]::Escape("${{ needs.detect.outputs.version }}")) {
+              throw "Version mismatch for ${b}: $out"
+            }
+          }
+
+      - name: Package Windows Portable ZIP (client + desktop)
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.detect.outputs.version }}"
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File deploy/desktop/build_windows_bundle.ps1 `
+            -ReleaseDir "target/x86_64-pc-windows-msvc/release" `
+            -OutZip "dist/ara-v${ver}-windows-x86_64-portable.zip" `
+            -Version "$ver" `
+            -ClientOnly
+
+      - name: Build Windows Inno Setup Installer
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.detect.outputs.version }}"
+          powershell -NoProfile -ExecutionPolicy Bypass -File deploy/installer/build_windows_installer.ps1 `
+            -ReleaseDir "target/x86_64-pc-windows-msvc/release" `
+            -OutDir "dist" `
+            -Version "$ver"
+
+      - name: Stage raw binaries for updater binary SHA-256 calculation
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist-raw -Force | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/ara-client.exe" "dist-raw/ara-client.exe"
+          Copy-Item "target/x86_64-pc-windows-msvc/release/ara-desktop.exe" "dist-raw/ara-desktop.exe"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.rel.component }}-${{ matrix.platform.target }}
+          name: release-windows
           path: dist/*
           if-no-files-found: error
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raw-windows
+          path: dist-raw/*
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux x86_64 (Client + Server tar.gz)
+    needs: detect
+    if: needs.detect.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify release signing secret
+        env:
+          ARA_RELEASE_SIGNING_KEY_HEX: ${{ secrets.ARA_RELEASE_SIGNING_KEY_HEX }}
+        run: |
+          if [ -z "$ARA_RELEASE_SIGNING_KEY_HEX" ]; then
+            echo "::error::ARA_RELEASE_SIGNING_KEY_HEX secret is required for signed releases"
+            exit 1
+          fi
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config
+
+      - name: Setup Rust 1.95.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build ara-release-tool and derive public key
+        id: pubkey
+        env:
+          ARA_RELEASE_SIGNING_KEY_HEX: ${{ secrets.ARA_RELEASE_SIGNING_KEY_HEX }}
+        run: |
+          cargo +1.95.0 build --release --locked -p ara-update --bin ara-release-tool
+          PUBKEY="$(target/release/ara-release-tool pubkey --signing-key-env ARA_RELEASE_SIGNING_KEY_HEX | tr -d '\r')"
+          echo "key=$PUBKEY" >> "$GITHUB_OUTPUT"
+
+      - name: Build all 5 Linux binaries & create client/server archives
+        env:
+          ARA_UPDATE_PUBLIC_KEY_HEX: ${{ steps.pubkey.outputs.key }}
+        run: |
+          VER="${{ needs.detect.outputs.version }}"
+          REL="target/x86_64-unknown-linux-gnu/release"
+          cargo +1.95.0 build --release --locked --target x86_64-unknown-linux-gnu --workspace
+
+          for b in ara-desktop ara-client ara-control ara-relayd ara-tcp-bridge; do
+            "$REL/$b" --version | grep -F "$VER"
+          done
+
+          mkdir -p dist dist-raw stage-client "stage-client/ara-v${VER}-linux-x86_64" \
+            stage-server "stage-server/ara-v${VER}-server-linux-x86_64"
+
+          cp "$REL/ara-desktop" "$REL/ara-client" LICENSE-MIT LICENSE-APACHE "stage-client/ara-v${VER}-linux-x86_64/"
+          tar -czf "dist/ara-v${VER}-linux-x86_64.tar.gz" -C stage-client "ara-v${VER}-linux-x86_64"
+
+          cp "$REL/ara-control" "$REL/ara-relayd" "$REL/ara-tcp-bridge" LICENSE-MIT LICENSE-APACHE "stage-server/ara-v${VER}-server-linux-x86_64/"
+          tar -czf "dist/ara-v${VER}-server-linux-x86_64.tar.gz" -C stage-server "ara-v${VER}-server-linux-x86_64"
+
+          cp "$REL/ara-desktop" "$REL/ara-client" "$REL/ara-control" dist-raw/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/*
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raw-linux
+          path: dist-raw/*
+          if-no-files-found: error
+
   publish:
-    name: Sign & Publish ${{ matrix.rel.component }} v${{ matrix.rel.version }}
-    needs: [detect, build]
+    name: Sign & Publish Unified Release ${{ needs.detect.outputs.tag }}
+    needs: [detect, build-windows, build-linux]
     if: needs.detect.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    strategy:
-      fail-fast: true
-      matrix:
-        rel: ${{ fromJson(needs.detect.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -146,77 +230,94 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Download built artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          pattern: release-${{ matrix.rel.component }}-*
+          name: release-windows
           path: dist
-          merge-multiple: true
 
-      - name: Sign and verify release manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-linux
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: raw-windows
+          path: raw-win
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: raw-linux
+          path: raw-linux
+
+      - name: Sign unified manifest and generate SHA256SUMS.txt
         env:
           ARA_RELEASE_SIGNING_KEY_HEX: ${{ secrets.ARA_RELEASE_SIGNING_KEY_HEX }}
         run: |
-          COMP="${{ matrix.rel.component }}"
-          VER="${{ matrix.rel.version }}"
-          TAG="${{ matrix.rel.tag }}"
+          VER="${{ needs.detect.outputs.version }}"
+          TAG="${{ needs.detect.outputs.tag }}"
+          WIN_ZIP="ara-v${VER}-windows-x86_64-portable.zip"
+          WIN_SETUP="ara-v${VER}-windows-x86_64-setup.exe"
+          LIN_CLIENT="ara-v${VER}-linux-x86_64.tar.gz"
+          LIN_SERVER="ara-v${VER}-server-linux-x86_64.tar.gz"
+
           cargo +1.95.0 build --release --locked -p ara-update --bin ara-release-tool
           TOOL="target/release/ara-release-tool"
           PUBKEY="$("$TOOL" pubkey --signing-key-env ARA_RELEASE_SIGNING_KEY_HEX)"
-          "$TOOL" sign \
-            --component "$COMP" \
+
+          "$TOOL" sign-suite \
             --version "$VER" \
             --tag "$TAG" \
-            --asset "x86_64-unknown-linux-gnu=ara-${COMP}-x86_64-unknown-linux-gnu=dist/ara-${COMP}-x86_64-unknown-linux-gnu" \
-            --asset "x86_64-pc-windows-msvc=ara-${COMP}-x86_64-pc-windows-msvc.exe=dist/ara-${COMP}-x86_64-pc-windows-msvc.exe" \
-            --notes "Automated release for ${COMP} v${VER}" \
+            --asset "desktop:x86_64-pc-windows-msvc=${WIN_ZIP}=dist/${WIN_ZIP}=ara-suite-${VER}/bin/ara-desktop.exe:raw-win/ara-desktop.exe" \
+            --asset "client:x86_64-pc-windows-msvc=${WIN_ZIP}=dist/${WIN_ZIP}=ara-suite-${VER}/bin/ara-client.exe:raw-win/ara-client.exe" \
+            --asset "desktop:x86_64-unknown-linux-gnu=${LIN_CLIENT}=dist/${LIN_CLIENT}=ara-v${VER}-linux-x86_64/ara-desktop:raw-linux/ara-desktop" \
+            --asset "client:x86_64-unknown-linux-gnu=${LIN_CLIENT}=dist/${LIN_CLIENT}=ara-v${VER}-linux-x86_64/ara-client:raw-linux/ara-client" \
+            --asset "control:x86_64-unknown-linux-gnu=${LIN_SERVER}=dist/${LIN_SERVER}=ara-v${VER}-server-linux-x86_64/ara-control:raw-linux/ara-control" \
+            --notes "Ara ${TAG} unified release" \
             --signing-key-env ARA_RELEASE_SIGNING_KEY_HEX \
             --out dist/manifest.json
-          "$TOOL" verify --manifest dist/manifest.json --component "$COMP" --public-key-hex "$PUBKEY"
-          (cd dist && sha256sum "ara-${COMP}-x86_64-unknown-linux-gnu" "ara-${COMP}-x86_64-pc-windows-msvc.exe" > SHA256SUMS.txt)
 
-      - name: Create version tag and publish immutable + channel releases
+          for comp in desktop client control; do
+            "$TOOL" verify --manifest dist/manifest.json --component "$comp" --public-key-hex "$PUBKEY"
+          done
+
+          (cd dist && sha256sum "$WIN_SETUP" "$WIN_ZIP" "$LIN_CLIENT" "$LIN_SERVER" manifest.json > SHA256SUMS.txt)
+
+      - name: Create single GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          COMP="${{ matrix.rel.component }}"
-          VER="${{ matrix.rel.version }}"
-          TAG="${{ matrix.rel.tag }}"
-          CREATE_TAG="${{ matrix.rel.create_tag }}"
-          CHANNEL="latest-${COMP}"
+          VER="${{ needs.detect.outputs.version }}"
+          TAG="${{ needs.detect.outputs.tag }}"
+          CREATE_TAG="${{ needs.detect.outputs.create_tag }}"
+          PRERELEASE="${{ needs.detect.outputs.prerelease }}"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           if [ "$CREATE_TAG" = "true" ]; then
-            git tag -a "$TAG" -m "Release ${COMP} v${VER}" "${{ github.sha }}"
+            git tag -a "$TAG" -m "Release ${TAG}" "${{ github.sha }}"
             git push origin "$TAG"
           fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" --clobber \
-              "dist/ara-${COMP}-x86_64-unknown-linux-gnu" \
-              "dist/ara-${COMP}-x86_64-pc-windows-msvc.exe" \
-              "dist/SHA256SUMS.txt" \
-              "dist/manifest.json"
-          else
-            gh release create "$TAG" \
-              --title "${COMP} v${VER}" \
-              --notes "Independent release for \`ara-${COMP}\` v${VER}." \
-              "dist/ara-${COMP}-x86_64-unknown-linux-gnu" \
-              "dist/ara-${COMP}-x86_64-pc-windows-msvc.exe" \
-              "dist/SHA256SUMS.txt" \
-              "dist/manifest.json"
+            echo "::error::Release $TAG already exists; refusing to overwrite"
+            exit 1
           fi
 
-          # Update rolling channel pointer release so clients fetch latest manifest without API quota.
-          git tag -f "$CHANNEL" "${{ github.sha }}"
-          git push -f origin "refs/tags/$CHANNEL"
-          if gh release view "$CHANNEL" >/dev/null 2>&1; then
-            gh release upload "$CHANNEL" --clobber "dist/manifest.json"
+          FLAGS="--generate-notes"
+          if [ "$PRERELEASE" = "true" ]; then
+            FLAGS="$FLAGS --prerelease"
           else
-            gh release create "$CHANNEL" \
-              --title "Latest ${COMP} channel" \
-              --notes "Rolling channel manifest pointing to the newest signed \`ara-${COMP}\` release." \
-              "dist/manifest.json"
+            FLAGS="$FLAGS --latest"
           fi
+
+          gh release create "$TAG" \
+            --title "Ara ${TAG}" \
+            $FLAGS \
+            "dist/ara-v${VER}-windows-x86_64-setup.exe" \
+            "dist/ara-v${VER}-windows-x86_64-portable.zip" \
+            "dist/ara-v${VER}-linux-x86_64.tar.gz" \
+            "dist/ara-v${VER}-server-linux-x86_64.tar.gz" \
+            "dist/SHA256SUMS.txt" \
+            "dist/manifest.json"

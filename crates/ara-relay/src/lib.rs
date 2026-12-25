@@ -8,12 +8,61 @@ use ara_identity::{RelaySigner, ReplayWindow};
 use ara_proto::{ErrorCode, RelayHeader};
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     num::NonZeroU32,
     time::{Duration, Instant},
 };
 
-pub const MAX_FRAME: usize = RelayHeader::LEN + 1400;
+/// 28 B `RelayHeader` + 1444 B QUIC datagram = 1472 B UDP payload (1500 B IPv4 MTU, zero fragmentation).
+pub const MAX_FRAME: usize = RelayHeader::LEN + 1444;
+pub const MAX_LIMITER_KEYS: usize = 65_536;
+
+/// Memory-bounded per-IP token-bucket rate limiter with overflow fallback so spoofed-IP
+/// floods cannot grow memory past `max_keys` or starve already-tracked peers.
+pub struct BoundedIpLimiter {
+    rate: NonZeroU32,
+    max_keys: usize,
+    buckets: HashMap<IpAddr, ByteBudget>,
+    overflow: ByteBudget,
+}
+
+impl BoundedIpLimiter {
+    pub fn new(rate: NonZeroU32, max_keys: usize, now: Instant) -> Self {
+        let max_keys = max_keys.max(1);
+        let overflow_rate = rate.saturating_mul(NonZeroU32::new(16).expect("non-zero"));
+        Self {
+            rate,
+            max_keys,
+            buckets: HashMap::new(),
+            overflow: ByteBudget::new(overflow_rate, now),
+        }
+    }
+
+    pub fn check_key(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if let Some(bucket) = self.buckets.get_mut(&ip) {
+            return bucket.take(1, now);
+        }
+        if self.buckets.len() >= self.max_keys {
+            self.buckets
+                .retain(|_, b| now.saturating_duration_since(b.at) < Duration::from_secs(2));
+            if self.buckets.len() > self.max_keys / 2 && self.buckets.capacity() > self.max_keys * 2
+            {
+                self.buckets.shrink_to_fit();
+            }
+            if self.buckets.len() >= self.max_keys {
+                return self.overflow.take(1, now);
+            }
+        }
+        let mut bucket = ByteBudget::new(self.rate, now);
+        let ok = bucket.take(1, now);
+        self.buckets.insert(ip, bucket);
+        ok
+    }
+
+    pub fn tracked_keys(&self) -> usize {
+        self.buckets.len()
+    }
+}
 
 pub struct VerifiedRoute {
     pub source: SocketAddr,

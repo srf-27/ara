@@ -83,8 +83,7 @@ pub async fn receive_to_staging<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 
 pub(super) fn validate_offer(id: u64, offer: &Offer) -> Result<(), ErrorCode> {
     if id == 0
-        || offer.display_name.is_empty()
-        || offer.display_name.contains('\0')
+        || crate::sanitize_display_name(&offer.display_name).is_err()
         || offer.sha256.len() != 32
     {
         return Err(ErrorCode::InvalidFrame);

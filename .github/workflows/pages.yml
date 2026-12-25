@@ -1,0 +1,64 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/ara-web/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Ara eframe+egui WASM Showcase
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install CJK font and fontTools for minimal WASM subset
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk python3-fonttools
+
+      - name: Setup Rust 1.95.0 with wasm32-unknown-unknown
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          targets: wasm32-unknown-unknown
+
+      - name: Install Trunk
+        uses: taiki-e/install-action@trunk
+
+      - name: Cache Cargo (ara-web)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/ara-web -> target
+
+      - name: Build WASM site with Trunk
+        working-directory: apps/ara-web
+        run: |
+          python3 scripts/subset_cjk_font.py
+          trunk build --release --public-url /ara/
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: apps/ara-web/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

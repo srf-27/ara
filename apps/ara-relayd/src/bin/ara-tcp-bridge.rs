@@ -11,7 +11,7 @@ use ara_relay::tcp_bridge::{
 use clap::Parser;
 use metrics_exporter_prometheus::PrometheusBuilder;
 use std::{
-    io::{self, Read},
+    io,
     net::SocketAddr,
     num::NonZeroU32,
     path::{Path, PathBuf},
@@ -52,29 +52,7 @@ struct Args {
 }
 
 fn read_secret_file(path: &Path) -> io::Result<[u8; 32]> {
-    const MAX_KEY_FILE_BYTES: u64 = 256;
-    let file = std::fs::File::open(path)?;
-    let mut raw = String::new();
-    file.take(MAX_KEY_FILE_BYTES + 1).read_to_string(&mut raw)?;
-    if raw.len() as u64 > MAX_KEY_FILE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "ticket key file exceeds 256 bytes",
-        ));
-    }
-    let trimmed = raw.trim();
-    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "ticket key file must contain 64 hex characters",
-        ));
-    }
-    let mut key = [0u8; 32];
-    for (i, slot) in key.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid ticket key hex"))?;
-    }
-    Ok(key)
+    ara_relayd::server::read_admin_key_file(path)
 }
 
 #[tokio::main]

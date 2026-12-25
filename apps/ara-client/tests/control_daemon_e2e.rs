@@ -233,7 +233,7 @@ async fn spawn_stub(state: Arc<Mutex<StubState>>) -> (SocketAddr, tokio::task::J
                                             let frame = sign_frame(
                                                 &g.authority,
                                                 g.network_id,
-                                                2,
+                                                4,
                                                 unix_now() + 300,
                                                 vec![
                                                     (other, [100, 64, 0, 1]),
@@ -553,7 +553,8 @@ async fn control_bridge_verifies_signatures_rejects_attacks_and_syncs_daemon() {
         PollOutcome::SelfRevoked { .. }
     ));
 
-    // 9. JoinRoom + expired snapshot poll clears active room.
+    // 9. JoinRoom with strictly higher snapshot version=4 succeeds, then expired version=4 poll clears room.
+    stub.lock().unwrap().poll_override = None;
     let good_join = encode_c7_request(3, Command::JoinRoom("042199".to_owned())).unwrap();
     write_c7_frame(&mut client, &good_join, MAX_REQUEST_LEN)
         .await
@@ -565,7 +566,7 @@ async fn control_bridge_verifies_signatures_rejects_attacks_and_syncs_daemon() {
     let expired = sign_frame(
         &authority,
         net_id,
-        3,
+        5,
         unix_now().saturating_sub(10),
         vec![(self_id, [100, 64, 0, 2])],
     );
@@ -1140,8 +1141,8 @@ async fn two_daemons_establish_direct_quic_mesh_and_handle_revocation_and_leave(
     // 2. Live QUIC stream echo across mesh_a <-> mesh_b on ALPN_PEER_V2.
     let sess_a = mesh_a.session(&peer_b).expect("live session A->B");
     let sess_b = mesh_b.session(&peer_a).expect("live session B->A");
-    assert_eq!(sess_a.require_alpn(ALPN_PEER_V2), Ok(()));
-    assert_eq!(sess_b.require_alpn(ALPN_PEER_V2), Ok(()));
+    assert_eq!(sess_a.require_peer_alpn(), Ok(()));
+    assert_eq!(sess_b.require_peer_alpn(), Ok(()));
     tokio::time::timeout(Duration::from_secs(5), async {
         let tx = async {
             let mut st = sess_a.open_stream().await.unwrap();
@@ -1410,6 +1411,29 @@ async fn two_daemons_transfer_decline_and_enforce_acl_over_live_quic_mesh() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(mesh_a.session(&peer_b).is_some() && mesh_b.session(&peer_a).is_some());
+
+    // 0. Production daemon rejects synthetic BulkStream (default-off DoS guard).
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let sess_ab = mesh_a.session(&peer_b).unwrap();
+        let bulk = sess_ab.open_stream_with_priority(0).await.unwrap();
+        let (mut brx, mut btx) = bulk.into_inner();
+        let _ = btx
+            .write_all(&[
+                ara_proto::mux::StreamHeader::BulkStream.encode(),
+                0x01,
+                0xAA,
+                0xBB,
+            ])
+            .await;
+        let _ = btx.shutdown().await;
+        let mut ack = [0u8; 8];
+        let res = tokio::time::timeout(Duration::from_secs(3), brx.read_exact(&mut ack)).await;
+        assert!(
+            !matches!(res, Ok(Ok(_))),
+            "production daemon must reject BulkStream by default"
+        );
+    }
 
     // 1. Live 2.5 MiB transfer over Direct QUIC mesh with SHA-256 verification.
     let payload: Vec<u8> = (0..(2 * 1024 * 1024 + 512 * 1024 + 37))
@@ -2717,9 +2741,6 @@ async fn incoming_transfers_concurrent_and_sequential_do_not_collide_in_state_di
 }
 
 struct StubPasskeyEntry {
-    key_id: String,
-    kind: ara_proto::passkey::PasskeyKind,
-    label: String,
     secret_hex: String,
     max_uses: Option<u32>,
     use_count: u32,
@@ -2749,6 +2770,7 @@ struct HttpsTestStubState {
     relay_routes: Vec<StubRelayRoute>,
     relay_installer: Option<Arc<InProcessUdpRelay>>,
     force_unreachable_candidate: bool,
+    #[allow(dead_code)]
     next_pk_seq: u8,
     next_handle: u64,
 }
@@ -2806,11 +2828,13 @@ impl InProcessUdpRelay {
                                 t.alloc_addrs.insert(id, from);
                                 id
                             };
-                            let mut resp = [0u8; 25];
+                            let mut resp = [0u8; 57];
                             resp[..8].copy_from_slice(b"ARACTRL1");
                             resp[8] = 0x82;
                             resp[9..17].copy_from_slice(&alloc_id.to_be_bytes());
                             resp[17..25].copy_from_slice(&120_000u64.to_be_bytes());
+                            resp[25..41].copy_from_slice(&[0x55; 16]);
+                            resp[41..57].copy_from_slice(&[0x66; 16]);
                             let _ = udp_c.send_to(&resp, from).await;
                         }
                         0x03 if pkt.len() == 40 => {
@@ -2910,7 +2934,7 @@ async fn spawn_https_control_stub(
     #[expect(deprecated, reason = "workspace pins rustls to ring")]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)
@@ -2926,7 +2950,7 @@ async fn spawn_https_control_stub(
         while let Ok((tcp, _)) = listener.accept().await {
             let acceptor = acceptor.clone();
             let st = state.clone();
-            let base_url = url_c.clone();
+            let _base_url = url_c.clone();
             tokio::spawn(async move {
                 let Ok(mut stream) = acceptor.accept(tcp).await else {
                     return;
@@ -2985,19 +3009,35 @@ async fn spawn_https_control_stub(
                                         }))
                                         .unwrap(),
                                     ),
-                                    ("GET", "/v1/netcheck") => (
-                                        200u16,
-                                        "application/json",
-                                        serde_json::to_vec(&serde_json::json!({
-                                            "region": "test-https",
-                                            "authority_peer_id": auth_hex,
-                                            "observed_ip": "127.0.0.1",
-                                            "public_https": true,
-                                            "relay_udp_endpoint": g.relay_udp_endpoint.map(|a| a.to_string()),
-                                            "server_time_unix_secs": unix_now(),
-                                        }))
-                                        .unwrap(),
-                                    ),
+                                    ("GET", p)
+                                        if p == "/v1/netcheck"
+                                            || p.starts_with("/v1/netcheck?challenge=") =>
+                                    {
+                                        let ch = p.strip_prefix("/v1/netcheck?challenge=");
+                                        let sig_hex = ch.and_then(|c| {
+                                            let b = hex::decode(c).ok()?;
+                                            let s = g.authority.sign_domain_message(
+                                                b"Ara-Control-Netcheck-v1\0",
+                                                &b,
+                                            );
+                                            Some(hex::encode(s))
+                                        });
+                                        (
+                                            200u16,
+                                            "application/json",
+                                            serde_json::to_vec(&serde_json::json!({
+                                                "region": "test-https",
+                                                "authority_peer_id": auth_hex,
+                                                "observed_ip": "127.0.0.1",
+                                                "public_https": true,
+                                                "relay_udp_endpoint": g.relay_udp_endpoint.map(|a| a.to_string()),
+                                                "server_time_unix_secs": unix_now(),
+                                                "challenge": ch,
+                                                "challenge_sig_hex": sig_hex,
+                                            }))
+                                            .unwrap(),
+                                        )
+                                    }
                                     ("POST", "/v1/passkeys/redeem") => {
                                         let v: serde_json::Value =
                                             serde_json::from_slice(body).unwrap();
@@ -3007,9 +3047,10 @@ async fn spawn_https_control_stub(
                                         let pid = PeerId(
                                             hex::decode(&peer_hex).unwrap().try_into().unwrap(),
                                         );
-                                        let found = g.passkeys.iter_mut().find(|p| {
-                                            p.secret_hex.eq_ignore_ascii_case(&secret)
-                                        });
+                                        let found = g
+                                            .passkeys
+                                            .iter_mut()
+                                            .find(|p| p.secret_hex.eq_ignore_ascii_case(&secret));
                                         match found {
                                             None => (
                                                 401u16,
@@ -3021,8 +3062,12 @@ async fn spawn_https_control_stub(
                                             ),
                                             Some(pk)
                                                 if pk.revoked
-                                                    || pk.max_uses.is_some_and(|m| pk.use_count >= m)
-                                                    || pk.expires_at.is_some_and(|e| e <= unix_now()) =>
+                                                    || pk
+                                                        .max_uses
+                                                        .is_some_and(|m| pk.use_count >= m)
+                                                    || pk
+                                                        .expires_at
+                                                        .is_some_and(|e| e <= unix_now()) =>
                                             {
                                                 (
                                                     403u16,
@@ -3035,57 +3080,20 @@ async fn spawn_https_control_stub(
                                             }
                                             Some(pk) => {
                                                 pk.use_count += 1;
-                                                let kind = pk.kind;
                                                 let tok = *g
                                                     .tokens
                                                     .entry(pid)
                                                     .or_insert_with(|| [pid.0[0] ^ 0x3c; 16]);
-                                                let room_json = if kind == ara_proto::passkey::PasskeyKind::Room {
-                                                    if !g.members.contains(&pid) {
-                                                        g.members.push(pid);
-                                                    }
-                                                    g.room_version += 1;
-                                                    let members: Vec<(PeerId, [u8; 4])> = g
-                                                        .members
-                                                        .iter()
-                                                        .enumerate()
-                                                        .map(|(i, p)| (*p, [100, 64, 0, i as u8 + 1]))
-                                                        .collect();
-                                                    let frame = sign_frame_acl(
-                                                        &g.authority,
-                                                        g.network_id,
-                                                        g.room_version,
-                                                        unix_now() + 300,
-                                                        members,
-                                                        true,
-                                                    );
-                                                    serde_json::json!({
-                                                        "network_id": net_hex,
-                                                        "room_name": g.room_name,
-                                                        "virtual_ip": "100.64.0.2",
-                                                        "snapshot": {
-                                                            "network_id": net_hex,
-                                                            "authority_peer_id": auth_hex,
-                                                            "version": g.room_version,
-                                                            "issued_at_unix_secs": unix_now(),
-                                                            "refresh_after_unix_secs": unix_now() + 120,
-                                                            "expires_at_unix_secs": unix_now() + 300,
-                                                            "signed_snapshot_hex": hex::encode(frame),
-                                                        }
-                                                    })
-                                                } else {
-                                                    serde_json::Value::Null
-                                                };
                                                 (
                                                     200u16,
                                                     "application/json",
                                                     serde_json::to_vec(&serde_json::json!({
-                                                        "kind": if kind == ara_proto::passkey::PasskeyKind::Room { "room" } else { "enrollment" },
+                                                        "kind": "enrollment",
                                                         "peer_id": peer_hex,
                                                         "auth_token": hex::encode(tok),
                                                         "authority_peer_id": auth_hex,
                                                         "registered_at_unix_secs": unix_now(),
-                                                        "room": room_json,
+                                                        "room": serde_json::Value::Null,
                                                     }))
                                                     .unwrap(),
                                                 )
@@ -3172,85 +3180,6 @@ async fn spawn_https_control_stub(
                                                 .unwrap(),
                                             )
                                         }
-                                    }
-                                    ("POST", p) if p.ends_with("/passkeys") => {
-                                        let v: serde_json::Value =
-                                            serde_json::from_slice(body).unwrap();
-                                        let seq = g.next_pk_seq;
-                                        g.next_pk_seq = seq.wrapping_add(1);
-                                        let key_id = [seq; 8];
-                                        let secret = [seq ^ 0xab; 24];
-                                        let label =
-                                            v["label"].as_str().unwrap_or("").to_owned();
-                                        let ttl_secs = v["ttl_secs"].as_u64();
-                                        let expires_at = ttl_secs.map(|t| unix_now() + t);
-                                        let max_uses =
-                                            v["max_uses"].as_u64().map(|m| m as u32);
-                                        let tok = ara_proto::passkey::PasskeyToken {
-                                            version: 1,
-                                            kind: ara_proto::passkey::PasskeyKind::Room,
-                                            control_url: base_url.clone(),
-                                            authority_peer_id: auth_id,
-                                            secret,
-                                            key_id,
-                                            label: label.clone(),
-                                            expires_at_unix_secs: expires_at,
-                                            max_uses,
-                                        };
-                                        let key_id_hex = hex::encode(key_id);
-                                        let token_str = tok.encode_token().unwrap();
-                                        let doc_str = tok.encode_file_document().unwrap();
-                                        g.passkeys.push(StubPasskeyEntry {
-                                            key_id: key_id_hex.clone(),
-                                            kind: ara_proto::passkey::PasskeyKind::Room,
-                                            label: label.clone(),
-                                            secret_hex: hex::encode(secret),
-                                            max_uses,
-                                            use_count: 0,
-                                            expires_at,
-                                            revoked: false,
-                                        });
-                                        (
-                                            201u16,
-                                            "application/json",
-                                            serde_json::to_vec(&serde_json::json!({
-                                                "key_id": key_id_hex,
-                                                "kind": "room",
-                                                "network_id": net_hex,
-                                                "label": label,
-                                                "passkey_token": token_str,
-                                                "arakey_document": doc_str,
-                                                "expires_at_unix_secs": expires_at,
-                                                "max_uses": max_uses,
-                                                "created_at_unix_secs": unix_now(),
-                                            }))
-                                            .unwrap(),
-                                        )
-                                    }
-                                    ("GET", p) if p.ends_with("/passkeys") => {
-                                        let list: Vec<serde_json::Value> = g
-                                            .passkeys
-                                            .iter()
-                                            .filter(|pk| {
-                                                pk.kind == ara_proto::passkey::PasskeyKind::Room
-                                            })
-                                            .map(|pk| {
-                                                serde_json::json!({
-                                                    "key_id": pk.key_id,
-                                                    "kind": "room",
-                                                    "label": pk.label,
-                                                    "use_count": pk.use_count,
-                                                    "max_uses": pk.max_uses,
-                                                    "expires_at_unix_secs": pk.expires_at,
-                                                    "revoked_at_unix_secs": pk.revoked.then_some(unix_now()),
-                                                })
-                                            })
-                                            .collect();
-                                        (
-                                            200u16,
-                                            "application/json",
-                                            serde_json::to_vec(&list).unwrap(),
-                                        )
                                     }
                                     ("GET", p) if p.ends_with("/snapshots/latest.pb") => {
                                         let members: Vec<(PeerId, [u8; 4])> = g
@@ -3463,9 +3392,9 @@ async fn https_self_signed_control_passkeys_ping_and_file_transfer() {
     use ara_proto::{
         ipc::{
             AcceptFile, SendFile, TransferState,
-            v2::{BodyV2, CommandV2, CreatePasskeyReq},
+            v2::{BodyV2, CommandV2},
         },
-        passkey::{PasskeyKind, PasskeyToken, parse_passkey_input},
+        passkey::{PasskeyKind, PasskeyToken},
     };
     use std::time::{Duration, Instant};
 
@@ -3488,9 +3417,6 @@ async fn https_self_signed_control_passkeys_ping_and_file_transfer() {
         tokens: std::collections::HashMap::new(),
         candidates: std::collections::HashMap::new(),
         passkeys: vec![StubPasskeyEntry {
-            key_id: hex::encode([0x01; 8]),
-            kind: PasskeyKind::Enrollment,
-            label: "bootstrap".to_owned(),
             secret_hex: hex::encode(enroll_secret),
             max_uses: Some(1),
             use_count: 0,
@@ -3505,7 +3431,7 @@ async fn https_self_signed_control_passkeys_ping_and_file_transfer() {
         next_pk_seq: 10,
         next_handle: 1000,
     }));
-    let (_addr, url, stub_task) = spawn_https_control_stub(stub).await;
+    let (_addr, url, stub_task) = spawn_https_control_stub(stub.clone()).await;
     let endpoint = ControlEndpoint::parse(&url).unwrap();
 
     let nc = ControlBridge::netcheck_control(&endpoint, Some(authority_id))
@@ -3579,62 +3505,52 @@ async fn https_self_signed_control_passkeys_ping_and_file_transfer() {
         (1, Body::RoomCode("112233".to_owned()))
     );
 
-    // Mint single-use room passkey via C7 v2 and verify list.
-    let req_pk = encode_c7_v2_request(
-        2,
-        CommandV2::CreateRoomPasskey(CreatePasskeyReq {
-            label: "invite-b".to_owned(),
-            ttl_secs: 300,
-            max_uses: 1,
-        }),
-    )
-    .unwrap();
-    write_c7_frame(&mut ipc_a, &req_pk, MAX_REQUEST_LEN)
-        .await
-        .unwrap();
-    let (_, BodyV2::CreatedPasskey(created_pk)) = read_c7_v2_response(&mut ipc_a).await.unwrap()
-    else {
-        panic!("expected CreatedPasskey");
+    // Seed single-use enrollment passkey in stub control store for daemon B.
+    let enroll_b_secret = [0x77; 24];
+    stub.lock().unwrap().passkeys.push(StubPasskeyEntry {
+        secret_hex: hex::encode(enroll_b_secret),
+        max_uses: Some(1),
+        use_count: 0,
+        expires_at: Some(unix_now() + 300),
+        revoked: false,
+    });
+    let enroll_b_tok = PasskeyToken {
+        version: 1,
+        kind: PasskeyKind::Enrollment,
+        control_url: url.clone(),
+        authority_peer_id: authority_id,
+        secret: enroll_b_secret,
+        key_id: [0x42; 8],
+        label: "enroll-b".to_owned(),
+        expires_at_unix_secs: Some(unix_now() + 300),
+        max_uses: Some(1),
     };
-    let room_tok = parse_passkey_input(&created_pk.token).unwrap();
-    assert_eq!(
-        parse_passkey_input(&created_pk.file_document).unwrap(),
-        room_tok
-    );
 
-    let req_list = encode_c7_v2_request(3, CommandV2::ListRoomPasskeys(())).unwrap();
-    write_c7_frame(&mut ipc_a, &req_list, MAX_REQUEST_LEN)
-        .await
-        .unwrap();
-    let (_, BodyV2::PasskeyList(pk_list)) = read_c7_v2_response(&mut ipc_a).await.unwrap() else {
-        panic!("expected PasskeyList");
-    };
-    assert_eq!(pk_list.items.len(), 1);
-    assert_eq!(pk_list.items[0].key_id_hex, created_pk.key_id_hex);
-
-    // Daemon B enrolls & auto-joins using the single-use room passkey.
+    // Daemon B enrolls with single-use enrollment passkey and joins via room code.
     let (bridge_b, joined_b) = ControlBridge::connect_with_passkey(
         &dir_b,
         endpoint.clone(),
         "node-b",
         Some(authority_id),
-        Some(&room_tok),
+        Some(&enroll_b_tok),
     )
     .await
     .unwrap();
-    let joined_b = joined_b.expect("room passkey must auto-join");
+    assert!(joined_b.is_none(), "enrollment passkey must not auto-join");
+    let eb = bridge_b.begin_room_op();
+    let joined_b = bridge_b.join_room(eb, "112233").await.unwrap();
     bridge_b.install_room(&joined_b).unwrap();
     let bridge_b = Arc::new(bridge_b);
     let peer_b = bridge_b.self_peer_id();
 
-    // Third peer trying to reuse the single-use room passkey fails.
+    // Third peer trying to reuse the single-use enrollment passkey fails.
     assert!(
         ControlBridge::connect_with_passkey(
             &dir_c,
             endpoint,
             "node-c",
             Some(authority_id),
-            Some(&room_tok),
+            Some(&enroll_b_tok),
         )
         .await
         .is_err()
@@ -3868,9 +3784,6 @@ async fn two_daemons_fallback_to_udp_relay_and_transfer_file() {
         tokens: std::collections::HashMap::new(),
         candidates: std::collections::HashMap::new(),
         passkeys: vec![StubPasskeyEntry {
-            key_id: hex::encode([0x02; 8]),
-            kind: PasskeyKind::Enrollment,
-            label: "relay-enroll".to_owned(),
             secret_hex: hex::encode(enroll_secret),
             max_uses: Some(2),
             use_count: 0,

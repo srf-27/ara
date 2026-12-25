@@ -135,6 +135,12 @@ pub struct ReleaseAsset {
     pub url: String,
     pub sha256: String,
     pub size: u64,
+    /// Optional archive member path when the asset is a `.zip` or `.tar.gz` release bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_member: Option<String>,
+    /// Expected SHA-256 of the extracted binary when `archive_member` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +151,18 @@ pub struct ReleaseManifest {
     pub tag: String,
     #[serde(default)]
     pub notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_secs: Option<u64>,
+    pub protocols: ManifestProtocols,
+    pub assets: Vec<ReleaseAsset>,
+    /// Optional per-component entries in a unified `vX.Y.Z` release manifest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ComponentEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentEntry {
+    pub component: String,
     pub protocols: ManifestProtocols,
     pub assets: Vec<ReleaseAsset>,
 }
@@ -156,19 +174,12 @@ pub struct SignedReleaseManifest {
     pub signature_hex: String,
 }
 
-pub fn manifest_url(component: Component) -> String {
-    format!(
-        "{GITHUB_DOWNLOAD_PREFIX}{}/manifest.json",
-        component.channel_tag()
-    )
+pub fn manifest_url(_component: Component) -> String {
+    ara_proto::version::LATEST_MANIFEST_URL.to_owned()
 }
 
 pub fn asset_download_url(tag: &str, asset_name: &str) -> String {
-    format!(
-        "{GITHUB_DOWNLOAD_PREFIX}{}/{}",
-        tag.replace('/', "%2F"),
-        asset_name
-    )
+    format!("{GITHUB_DOWNLOAD_PREFIX}{tag}/{asset_name}")
 }
 
 pub fn current_target_triple() -> &'static str {
@@ -200,18 +211,19 @@ pub fn parse_hex_fixed<const N: usize>(raw: &str) -> Result<[u8; N], UpdateError
 }
 
 pub fn resolve_pinned_public_key(explicit_hex: Option<&str>) -> Result<[u8; 32], UpdateError> {
+    // Compile-time embedded key takes precedence over runtime env so env cannot hijack official builds.
     let candidate = explicit_hex
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned)
         .or_else(|| {
-            std::env::var("ARA_UPDATE_PUBLIC_KEY_HEX")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .or_else(|| {
             option_env!("ARA_UPDATE_PUBLIC_KEY_HEX")
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned)
+        })
+        .or_else(|| {
+            std::env::var("ARA_UPDATE_PUBLIC_KEY_HEX")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
         });
     let Some(hex_str) = candidate else {
         return Err(UpdateError::MissingPublicKey);
@@ -244,6 +256,18 @@ fn is_safe_filename(name: &str) -> bool {
         && name != "."
         && name != ".."
         && !name.contains(['/', '\\', ':', '\0', '\r', '\n'])
+}
+
+pub fn is_safe_archive_member(member: &str) -> bool {
+    if member.is_empty()
+        || member.starts_with('/')
+        || member.contains(['\\', ':', '\0', '\r', '\n'])
+    {
+        return false;
+    }
+    member
+        .split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
 pub fn sign_manifest(
@@ -310,7 +334,7 @@ pub fn verify_signed_manifest(
         .verify_strict(&message, &sig)
         .map_err(|e| UpdateError::SignatureVerificationFailed(e.to_string()))?;
 
-    let manifest: ReleaseManifest = serde_json::from_str(&signed.payload_json)
+    let mut manifest: ReleaseManifest = serde_json::from_str(&signed.payload_json)
         .map_err(|e| UpdateError::InvalidManifest(format!("malformed payload JSON: {e}")))?;
     if manifest.schema_version != MANIFEST_SCHEMA_VERSION {
         return Err(UpdateError::InvalidManifest(format!(
@@ -318,19 +342,45 @@ pub fn verify_signed_manifest(
             manifest.schema_version
         )));
     }
-    if manifest.component != expected_component.as_str() {
-        return Err(UpdateError::InvalidManifest(format!(
-            "component mismatch: expected {}, got {}",
-            expected_component, manifest.component
-        )));
-    }
     let parsed_ver = SemVer::parse(&manifest.version)
         .map_err(|e| UpdateError::InvalidManifest(e.to_string()))?;
-    let expected_tag = format!("{}{}", expected_component.tag_prefix(), parsed_ver);
+    let expected_tag = format!("{}{}", ara_proto::version::UNIFIED_TAG_PREFIX, parsed_ver);
     if manifest.tag != expected_tag {
         return Err(UpdateError::InvalidManifest(format!(
             "tag mismatch: expected {expected_tag}, got {}",
             manifest.tag
+        )));
+    }
+    if let Some(expires_at) = manifest.expires_at_unix_secs {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if expires_at <= now {
+            return Err(UpdateError::InvalidManifest(
+                "release manifest has expired".to_owned(),
+            ));
+        }
+    }
+    // In unified multi-component manifests (`component == "suite"`), resolve the requested entry.
+    if !manifest.components.is_empty() {
+        let entry = manifest
+            .components
+            .iter()
+            .find(|c| c.component == expected_component.as_str())
+            .cloned()
+            .ok_or_else(|| {
+                UpdateError::InvalidManifest(format!(
+                    "unified manifest missing component {expected_component}"
+                ))
+            })?;
+        manifest.component = entry.component;
+        manifest.protocols = entry.protocols;
+        manifest.assets = entry.assets;
+    } else if manifest.component != expected_component.as_str() {
+        return Err(UpdateError::InvalidManifest(format!(
+            "component mismatch: expected {}, got {}",
+            expected_component, manifest.component
         )));
     }
     let _ = manifest.protocols.to_protocol_set()?;
@@ -350,6 +400,25 @@ pub fn verify_signed_manifest(
                 "unsafe asset filename: {}",
                 asset.filename
             )));
+        }
+        if let Some(member) = asset.archive_member.as_deref() {
+            if !is_safe_archive_member(member) {
+                return Err(UpdateError::InvalidManifest(format!(
+                    "unsafe archive member path: {member}"
+                )));
+            }
+            let Some(bin_sha) = asset.binary_sha256.as_deref() else {
+                return Err(UpdateError::InvalidManifest(format!(
+                    "archive asset {} missing binary_sha256",
+                    asset.filename
+                )));
+            };
+            let _ = parse_hex_fixed::<32>(bin_sha).map_err(|_| {
+                UpdateError::InvalidManifest(format!(
+                    "invalid binary_sha256 for asset {}",
+                    asset.filename
+                ))
+            })?;
         }
         let _ = parse_hex_fixed::<32>(&asset.sha256).map_err(|_| {
             UpdateError::InvalidManifest(format!("invalid sha256 for asset {}", asset.filename))

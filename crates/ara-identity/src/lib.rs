@@ -18,7 +18,7 @@ pub use tls::TlsSession;
 
 use ara_proto::{ErrorCode, PeerId};
 use ed25519_dalek::{
-    SigningKey, VerifyingKey,
+    Signature, Signer, SigningKey, VerifyingKey,
     pkcs8::{DecodePrivateKey, EncodePrivateKey},
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -40,6 +40,14 @@ impl DeviceKey {
 
     pub fn peer_id(&self) -> PeerId {
         PeerId(self.0.verifying_key().to_bytes())
+    }
+
+    /// Sign `domain || msg` with this device's Ed25519 key.
+    pub fn sign_domain_message(&self, domain: &[u8], msg: &[u8]) -> [u8; 64] {
+        let mut buf = Vec::with_capacity(domain.len() + msg.len());
+        buf.extend_from_slice(domain);
+        buf.extend_from_slice(msg);
+        self.0.sign(&buf).to_bytes()
     }
 
     pub fn tls_identity(
@@ -206,4 +214,20 @@ fn verifying_key(id: PeerId) -> Result<VerifyingKey, ErrorCode> {
         return Err(ErrorCode::Unauthenticated);
     }
     Ok(key)
+}
+
+/// Strictly verify an Ed25519 signature over `domain || msg`, rejecting weak keys and malleability.
+pub fn verify_peer_signature(
+    peer: PeerId,
+    domain: &[u8],
+    msg: &[u8],
+    sig_bytes: &[u8; 64],
+) -> Result<(), ErrorCode> {
+    let key = verifying_key(peer)?;
+    let sig = Signature::from_bytes(sig_bytes);
+    let mut buf = Vec::with_capacity(domain.len() + msg.len());
+    buf.extend_from_slice(domain);
+    buf.extend_from_slice(msg);
+    key.verify_strict(&buf, &sig)
+        .map_err(|_| ErrorCode::Unauthenticated)
 }

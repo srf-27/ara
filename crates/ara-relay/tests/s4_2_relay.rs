@@ -233,8 +233,8 @@ fn egress_enforces_32_packet_cap_64_kib_cap_and_20ms_expiry() {
     let mut byte_sched =
         EgressScheduler::with_limits(256 * 1024, 64 * 1024, 128, Duration::from_millis(20))
             .unwrap();
-    let large = Bytes::from(vec![0x22; MAX_FRAME]); // 1428 B => 45 fit (64,260 B)
-    for _ in 0..45 {
+    let large = Bytes::from(vec![0x22; MAX_FRAME]); // 1472 B => 44 fit (64,768 B)
+    for _ in 0..44 {
         assert!(byte_sched.enqueue_at(dst_byte, large.clone(), t0).is_ok());
     }
     assert_eq!(

@@ -2,6 +2,7 @@ use ara_proto::{ErrorCode, RelayHeader};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
 
 fn keyed(key: &[u8]) -> Hmac<Sha256> {
     Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length")
@@ -70,9 +71,19 @@ pub struct RelaySigner {
     key: [u8; 32],
 }
 
+impl Drop for RelaySigner {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
 impl RelaySigner {
     pub fn new(handle: u64, key: [u8; 32]) -> Self {
         Self { handle, key }
+    }
+
+    pub fn handle(&self) -> u64 {
+        self.handle
     }
 
     pub fn sign(&self, counter: u32, payload: &[u8]) -> RelayHeader {
@@ -92,6 +103,12 @@ pub struct ReplayWindow {
     key: [u8; 32],
     highest: u32,
     seen: u128,
+}
+
+impl Drop for ReplayWindow {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
 }
 
 impl ReplayWindow {

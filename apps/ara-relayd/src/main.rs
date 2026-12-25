@@ -27,7 +27,7 @@ use tracing_subscriber::EnvFilter;
 struct Args {
     #[arg(long, default_value = "127.0.0.1:0")]
     bind: SocketAddr,
-    #[arg(long, default_value = "2000000")]
+    #[arg(long, default_value = "1000000000")]
     bytes_per_second: NonZeroU32,
     #[arg(long)]
     metrics_bind: Option<SocketAddr>,
@@ -130,8 +130,15 @@ fn parse_peer_region(raw: &str) -> Result<RegionPeer, Box<dyn std::error::Error>
     Ok(RegionPeer { region, addr })
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Single-threaded runtime eliminates cross-core wake/steal jitter for the single-actor relay loop.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt()
         .with_writer(io::stderr)
         .with_env_filter(EnvFilter::from_default_env())

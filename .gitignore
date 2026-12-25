@@ -3,3 +3,7 @@
 /bench/harness/results/
 /docs/benchmarks/raw/
 /vps-login.txt
+/target-harness/
+/apps/ara-web/target/
+/apps/ara-web/dist/
+/apps/ara-web/assets/ara-cjk-subset.ttf

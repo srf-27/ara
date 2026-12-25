@@ -69,12 +69,21 @@ impl PathKind {
     ];
 
     pub const fn label(self) -> &'static str {
-        match self {
-            Self::Direct => "直连",
-            Self::UdpRelay => "UDP 中继",
-            Self::RelayPair => "双中继 R1→R2",
-            Self::TcpRelay => "TCP 443 降级",
-            Self::Offline => "离线",
+        self.label_i18n(crate::i18n::Language::ZhCn)
+    }
+
+    pub const fn label_i18n(self, lang: crate::i18n::Language) -> &'static str {
+        match (lang, self) {
+            (crate::i18n::Language::ZhCn, Self::Direct) => "直连",
+            (crate::i18n::Language::ZhCn, Self::UdpRelay) => "UDP 中继",
+            (crate::i18n::Language::ZhCn, Self::RelayPair) => "双中继 R1→R2",
+            (crate::i18n::Language::ZhCn, Self::TcpRelay) => "TCP 443 降级",
+            (crate::i18n::Language::ZhCn, Self::Offline) => "离线",
+            (crate::i18n::Language::EnUs, Self::Direct) => "Direct",
+            (crate::i18n::Language::EnUs, Self::UdpRelay) => "UDP Relay",
+            (crate::i18n::Language::EnUs, Self::RelayPair) => "Dual Relay",
+            (crate::i18n::Language::EnUs, Self::TcpRelay) => "TCP 443",
+            (crate::i18n::Language::EnUs, Self::Offline) => "Offline",
         }
     }
 
@@ -107,11 +116,19 @@ pub enum PolicyMode {
 }
 
 impl PolicyMode {
+    #[cfg(feature = "test-harness")]
     pub const fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "自动",
-            Self::LowLatency => "低延迟",
-            Self::Throughput => "吞吐优先",
+        self.label_i18n(crate::i18n::Language::ZhCn)
+    }
+
+    pub const fn label_i18n(self, lang: crate::i18n::Language) -> &'static str {
+        match (lang, self) {
+            (crate::i18n::Language::ZhCn, Self::Auto) => "自动",
+            (crate::i18n::Language::ZhCn, Self::LowLatency) => "低延迟",
+            (crate::i18n::Language::ZhCn, Self::Throughput) => "吞吐优先",
+            (crate::i18n::Language::EnUs, Self::Auto) => "Auto",
+            (crate::i18n::Language::EnUs, Self::LowLatency) => "Low Latency",
+            (crate::i18n::Language::EnUs, Self::Throughput) => "Throughput",
         }
     }
 }
@@ -169,14 +186,20 @@ pub enum TransferState {
 }
 
 impl TransferState {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Offered => "待接受",
-            Self::Active => "传输中",
-            Self::Paused => "已暂停",
-            Self::Complete => "已完成",
-            Self::Cancelled => "已取消",
-            Self::Failed => "失败",
+    pub const fn label_i18n(self, lang: crate::i18n::Language) -> &'static str {
+        match (lang, self) {
+            (crate::i18n::Language::ZhCn, Self::Offered) => "待接受",
+            (crate::i18n::Language::ZhCn, Self::Active) => "传输中",
+            (crate::i18n::Language::ZhCn, Self::Paused) => "已暂停",
+            (crate::i18n::Language::ZhCn, Self::Complete) => "已完成",
+            (crate::i18n::Language::ZhCn, Self::Cancelled) => "已取消",
+            (crate::i18n::Language::ZhCn, Self::Failed) => "失败",
+            (crate::i18n::Language::EnUs, Self::Offered) => "Incoming",
+            (crate::i18n::Language::EnUs, Self::Active) => "Active",
+            (crate::i18n::Language::EnUs, Self::Paused) => "Paused",
+            (crate::i18n::Language::EnUs, Self::Complete) => "Done",
+            (crate::i18n::Language::EnUs, Self::Cancelled) => "Cancelled",
+            (crate::i18n::Language::EnUs, Self::Failed) => "Failed",
         }
     }
 }
@@ -300,12 +323,16 @@ pub enum CloseBehavior {
 }
 
 impl CloseBehavior {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Ask => "每次询问",
-            Self::HideToTray => "隐藏到系统托盘",
-            Self::MiniBar => "收起为迷你状态条",
-            Self::Quit => "直接退出",
+    pub const fn label_i18n(self, lang: crate::i18n::Language) -> &'static str {
+        match (lang, self) {
+            (crate::i18n::Language::ZhCn, Self::Ask) => "每次询问",
+            (crate::i18n::Language::ZhCn, Self::HideToTray) => "隐藏到系统托盘",
+            (crate::i18n::Language::ZhCn, Self::MiniBar) => "收起为迷你状态条",
+            (crate::i18n::Language::ZhCn, Self::Quit) => "直接退出",
+            (crate::i18n::Language::EnUs, Self::Ask) => "Ask every time",
+            (crate::i18n::Language::EnUs, Self::HideToTray) => "Hide to tray",
+            (crate::i18n::Language::EnUs, Self::MiniBar) => "Collapse to mini bar",
+            (crate::i18n::Language::EnUs, Self::Quit) => "Quit Ara",
         }
     }
 }
@@ -318,10 +345,12 @@ pub enum ReceiveMode {
 }
 
 impl ReceiveMode {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Prompt => "手动确认后接收",
-            Self::AutoAccept => "自动接收（存入默认目录）",
+    pub const fn label_i18n(self, lang: crate::i18n::Language) -> &'static str {
+        match (lang, self) {
+            (crate::i18n::Language::ZhCn, Self::Prompt) => "手动确认后接收",
+            (crate::i18n::Language::ZhCn, Self::AutoAccept) => "自动接收（存入默认目录）",
+            (crate::i18n::Language::EnUs, Self::Prompt) => "Ask before saving",
+            (crate::i18n::Language::EnUs, Self::AutoAccept) => "Auto-accept to folder",
         }
     }
 }
@@ -334,10 +363,12 @@ pub enum FileConflictPolicy {
 }
 
 impl FileConflictPolicy {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::AutoRename => "自动重命名（保留原文件）",
-            Self::Overwrite => "覆盖同名文件",
+    pub const fn label_i18n(self, lang: crate::i18n::Language) -> &'static str {
+        match (lang, self) {
+            (crate::i18n::Language::ZhCn, Self::AutoRename) => "自动重命名（保留原文件）",
+            (crate::i18n::Language::ZhCn, Self::Overwrite) => "覆盖同名文件",
+            (crate::i18n::Language::EnUs, Self::AutoRename) => "Auto-rename (keep both)",
+            (crate::i18n::Language::EnUs, Self::Overwrite) => "Overwrite existing",
         }
     }
 }

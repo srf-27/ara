@@ -20,6 +20,8 @@ use egui::{
 
 use crate::ara_logo::{paint_ara_logo, paint_ara_wordmark};
 use crate::backend::{AppBackend, AppScene, ControlProbeState, UpdateUiState};
+use crate::egui_official::{click_to_copy, spoiler_strikethrough};
+use crate::i18n::Language;
 use crate::model::{
     CloseBehavior, FileConflictPolicy, LogLevel, PathKind, ReceiveMode, format_rate,
     normalize_room_code, validate_control_url, validate_server_name, validate_username,
@@ -230,7 +232,7 @@ impl AraWorkbenchApp {
                 self.mini_bar_ui(ui, now);
             });
             if hovering_file {
-                paint_drop_overlay(&ctx, screen_rect);
+                paint_drop_overlay(&ctx, screen_rect, self.backend.language());
             }
             let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
             ctx.debug_painter()
@@ -257,7 +259,7 @@ impl AraWorkbenchApp {
                 self.close_prompt_modal_ui(&ctx, now);
             }
             if hovering_file {
-                paint_drop_overlay(&ctx, screen_rect);
+                paint_drop_overlay(&ctx, screen_rect, self.backend.language());
             }
             if !is_maximized {
                 let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
@@ -299,9 +301,17 @@ impl AraWorkbenchApp {
             }
         });
 
+        let lang = self.backend.language();
         let organize = self.organize_windows_pending;
         self.organize_windows_pending = false;
         let in_room = self.backend.room_name.is_some();
+        let workspace_rect = Rect::from_min_max(
+            pos2(
+                screen_rect.left(),
+                (screen_rect.top() + 66.0).min(screen_rect.bottom()),
+            ),
+            screen_rect.max,
+        );
         let left_x = if self.service_panel_open { 220.0 } else { 0.0 } + 16.0;
         let top_y = 66.0 + 14.0;
         let right_x = (screen_rect.right() - 196.0 - 16.0).max(left_x + 320.0);
@@ -336,12 +346,15 @@ impl AraWorkbenchApp {
         if in_room {
             if self.win_members {
                 let mut open = self.win_members;
-                let mut win = egui::Window::new("📡 房间成员")
+                let mut win = egui::Window::new(lang.tr("📡 房间成员", "📡 Room Peers"))
+                    .id(egui::Id::unique("ara_win_members"))
                     .open(&mut open)
+                    .constrain_to(workspace_rect)
                     .default_pos([left_x, top_y])
-                    .default_size([660.0, 260.0])
+                    .default_size([740.0, 300.0])
+                    .min_size([520.0, 200.0])
                     .resizable(true);
-                if let Some(pos) = next_organized_pos(660.0, 260.0) {
+                if let Some(pos) = next_organized_pos(740.0, 300.0) {
                     win = win.current_pos(pos);
                 }
                 win.show(&ctx, |ui| {
@@ -356,12 +369,15 @@ impl AraWorkbenchApp {
 
             if self.win_transfers {
                 let mut open = self.win_transfers;
-                let mut win = egui::Window::new("📦 文件传输")
+                let mut win = egui::Window::new(lang.tr("📦 文件传输", "📦 File Transfers"))
+                    .id(egui::Id::unique("ara_win_transfers"))
                     .open(&mut open)
+                    .constrain_to(workspace_rect)
                     .default_pos([left_x + 36.0, top_y + 32.0])
-                    .default_size([520.0, 210.0])
+                    .default_size([520.0, 240.0])
+                    .min_size([360.0, 160.0])
                     .resizable(true);
-                if let Some(pos) = next_organized_pos(520.0, 210.0) {
+                if let Some(pos) = next_organized_pos(520.0, 240.0) {
                     win = win.current_pos(pos);
                 }
                 win.show(&ctx, |ui| {
@@ -372,12 +388,15 @@ impl AraWorkbenchApp {
 
             if self.win_quality {
                 let mut open = self.win_quality;
-                let mut win = egui::Window::new("📈 链路质量")
+                let mut win = egui::Window::new(lang.tr("📈 链路质量", "📈 Link Quality"))
+                    .id(egui::Id::unique("ara_win_quality"))
                     .open(&mut open)
+                    .constrain_to(workspace_rect)
                     .default_pos([left_x + 72.0, top_y + 64.0])
-                    .default_size([360.0, 330.0])
+                    .default_size([380.0, 340.0])
+                    .min_size([300.0, 240.0])
                     .resizable(true);
-                if let Some(pos) = next_organized_pos(360.0, 330.0) {
+                if let Some(pos) = next_organized_pos(380.0, 340.0) {
                     win = win.current_pos(pos);
                 }
                 win.show(&ctx, |ui| {
@@ -388,12 +407,15 @@ impl AraWorkbenchApp {
 
             if self.win_inspector {
                 let mut open = self.win_inspector;
-                let mut win = egui::Window::new("🔍 节点详情")
+                let mut win = egui::Window::new(lang.tr("🔍 节点详情", "🔍 Peer Inspector"))
+                    .id(egui::Id::unique("ara_win_inspector"))
                     .open(&mut open)
+                    .constrain_to(workspace_rect)
                     .default_pos([left_x + 108.0, top_y + 96.0])
-                    .default_size([320.0, 250.0])
+                    .default_size([340.0, 270.0])
+                    .min_size([280.0, 220.0])
                     .resizable(true);
-                if let Some(pos) = next_organized_pos(320.0, 250.0) {
+                if let Some(pos) = next_organized_pos(340.0, 270.0) {
                     win = win.current_pos(pos);
                 }
                 win.show(&ctx, |ui| {
@@ -404,12 +426,15 @@ impl AraWorkbenchApp {
 
             if self.win_settings {
                 let mut open = self.win_settings;
-                let mut win = egui::Window::new("⚙ 传输策略")
+                let mut win = egui::Window::new(lang.tr("⚙ 传输策略", "⚙ Transport Policy"))
+                    .id(egui::Id::unique("ara_win_settings"))
                     .open(&mut open)
+                    .constrain_to(workspace_rect)
                     .default_pos([left_x + 144.0, top_y + 128.0])
-                    .default_size([480.0, 280.0])
+                    .default_size([480.0, 290.0])
+                    .min_size([380.0, 220.0])
                     .resizable(true);
-                if let Some(pos) = next_organized_pos(480.0, 280.0) {
+                if let Some(pos) = next_organized_pos(480.0, 290.0) {
                     win = win.current_pos(pos);
                 }
                 win.show(&ctx, |ui| {
@@ -422,13 +447,25 @@ impl AraWorkbenchApp {
         }
 
         if self.win_diagnostics {
-            let diag_pos = next_organized_pos(480.0, 340.0);
-            self.diagnostics_window_ui(&ctx, now, diag_pos, pos2(left_x + 28.0, top_y + 24.0));
+            let diag_pos = next_organized_pos(500.0, 340.0);
+            self.diagnostics_window_ui(
+                &ctx,
+                now,
+                diag_pos,
+                pos2(left_x + 28.0, top_y + 24.0),
+                workspace_rect,
+            );
         }
 
         if self.win_about {
-            let about_pos = next_organized_pos(540.0, 480.0);
-            self.about_window_ui(&ctx, now, about_pos, pos2(left_x + 40.0, top_y + 20.0));
+            let about_pos = next_organized_pos(560.0, 500.0);
+            self.about_window_ui(
+                &ctx,
+                now,
+                about_pos,
+                pos2(left_x + 40.0, top_y + 20.0),
+                workspace_rect,
+            );
         }
 
         if self.close_prompt_open {
@@ -437,12 +474,8 @@ impl AraWorkbenchApp {
 
         shared_modals_ui(&ctx, &mut self.backend, &mut self.create_room_open);
 
-        if self.backend.passkey_modal_open {
-            self.passkey_modal_ui(&ctx, now);
-        }
-
         if hovering_file {
-            paint_drop_overlay(&ctx, screen_rect);
+            paint_drop_overlay(&ctx, screen_rect, lang);
         }
 
         if !is_maximized {
@@ -477,18 +510,23 @@ impl AraWorkbenchApp {
                 }
             }
             TrayAction::CopyLocalId => {
+                let lang = self.backend.language();
                 if let Some(ip) = self.backend.local_virtual_ip() {
                     ctx.copy_text(ip.to_owned());
-                    self.backend.notify("已复制本机虚拟地址", now);
+                    self.backend
+                        .notify(lang.tr("已复制本机虚拟地址", "Copied virtual IP"), now);
                 } else {
                     ctx.copy_text(format!("#{}", self.backend.local_short_id()));
-                    self.backend.notify("已复制本机编号", now);
+                    self.backend
+                        .notify(lang.tr("已复制本机编号", "Copied local ID"), now);
                 }
             }
             TrayAction::CopyRoomCode => {
                 if !self.backend.room_code.is_empty() {
+                    let lang = self.backend.language();
                     ctx.copy_text(self.backend.room_code.clone());
-                    self.backend.notify("已复制房间码", now);
+                    self.backend
+                        .notify(lang.tr("已复制房间码", "Copied room code"), now);
                 }
             }
             TrayAction::SetPolicyMode(mode) => {
@@ -596,6 +634,7 @@ impl AraWorkbenchApp {
 
     /// Stage 1: Compact Launcher window.
     fn compact_launcher_ui(&mut self, ui: &mut Ui) {
+        let lang = self.backend.language();
         let now = ui.input(|i| i.time);
         ui.vertical_centered(|ui| {
             ui.add_space(6.0);
@@ -612,7 +651,9 @@ impl AraWorkbenchApp {
                             ui.vertical_centered(|ui| {
                                 ui.spinner();
                                 ui.add_space(8.0);
-                                ui.strong("正在连接本机服务…");
+                                ui.strong(
+                                    lang.tr("正在连接本机服务…", "Connecting to local service…"),
+                                );
                             });
                             ui.add_space(16.0);
                         } else {
@@ -626,14 +667,14 @@ impl AraWorkbenchApp {
                                 .num_columns(2)
                                 .spacing([12.0, 8.0])
                                 .show(ui, |ui| {
-                                    ui.label("用户名");
+                                    ui.label(lang.tr("用户名", "Username"));
                                     ui.horizontal(|ui| {
                                         ui.add(
                                             egui::TextEdit::singleline(
                                                 &mut self.backend.local_username,
                                             )
                                             .desired_width(88.0)
-                                            .hint_text("限 16 字节"),
+                                            .hint_text(lang.tr("限 16 字节", "Max 16 B")),
                                         );
                                         if let Some(err) = user_err {
                                             ui.colored_label(ui.visuals().error_fg_color, err);
@@ -641,19 +682,19 @@ impl AraWorkbenchApp {
                                     });
                                     ui.end_row();
 
-                                    ui.label("服务器名称");
+                                    ui.label(lang.tr("服务器名称", "Server name"));
                                     ui.horizontal(|ui| {
                                         ui.add(
                                             egui::TextEdit::singleline(
                                                 &mut self.backend.server_name,
                                             )
                                             .desired_width(88.0)
-                                            .hint_text("限 16 字节"),
+                                            .hint_text(lang.tr("限 16 字节", "Max 16 B")),
                                         );
                                         if self.backend.prefs.recent_servers.len() > 1 {
                                             let recent = self.backend.prefs.recent_servers.clone();
                                             egui::ComboBox::from_id_salt("ara_recent_srv_combo")
-                                                .selected_text("历史")
+                                                .selected_text(lang.tr("历史", "Recent"))
                                                 .width(56.0)
                                                 .show_ui(ui, |ui| {
                                                     for bm in &recent {
@@ -680,7 +721,7 @@ impl AraWorkbenchApp {
                                     });
                                     ui.end_row();
 
-                                    ui.label("控制面地址");
+                                    ui.label(lang.tr("控制面地址", "Control URL"));
                                     ui.vertical(|ui| {
                                         ui.add(
                                             egui::TextEdit::singleline(
@@ -688,9 +729,10 @@ impl AraWorkbenchApp {
                                             )
                                             .desired_width(220.0)
                                             .char_limit(256)
-                                            .hint_text(
+                                            .hint_text(lang.tr(
                                                 "https://ctrl.example.com 或 http://127.0.0.1:8080",
-                                            )
+                                                "https://ctrl.example.com or http://127.0.0.1:8080",
+                                            ))
                                             .font(egui::TextStyle::Monospace),
                                         );
                                         if let Some(err) = url_err {
@@ -712,7 +754,10 @@ impl AraWorkbenchApp {
                             ui.horizontal(|ui| {
                                 ui.add_enabled_ui(all_valid, |ui| {
                                     if ui
-                                        .add_sized([120.0, 26.0], egui::Button::new("▶ 启动服务"))
+                                        .add_sized(
+                                            [120.0, 26.0],
+                                            egui::Button::new(lang.tr("▶ 启动服务", "▶ Start")),
+                                        )
                                         .clicked()
                                     {
                                         self.backend.start_daemon(now);
@@ -720,8 +765,11 @@ impl AraWorkbenchApp {
                                 });
                                 #[cfg(feature = "test-harness")]
                                 if ui
-                                    .small_button("演示")
-                                    .on_hover_text("无需本机守护进程，体验完整交互界面")
+                                    .small_button(lang.tr("演示", "Demo"))
+                                    .on_hover_text(lang.tr(
+                                        "无需本机守护进程，体验完整交互界面",
+                                        "Explore the UI without a local daemon",
+                                    ))
                                     .clicked()
                                 {
                                     self.backend.enter_demo_mode(now);
@@ -729,14 +777,28 @@ impl AraWorkbenchApp {
                                 if let UpdateUiState::Available { version, .. } =
                                     self.backend.update_snapshot()
                                     && ui
-                                        .small_button(format!("更新 v{version}"))
-                                        .on_hover_text("点击下载校验并自动重启")
+                                        .small_button(format!(
+                                            "{} v{version}",
+                                            lang.tr("更新", "Update")
+                                        ))
+                                        .on_hover_text(lang.tr(
+                                            "点击下载校验并自动重启",
+                                            "Click to download, verify, and restart",
+                                        ))
                                         .clicked()
                                 {
                                     self.backend.apply_available_update(ui.ctx(), now);
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     egui::widgets::global_theme_preference_buttons(ui);
+                                    let lang = self.backend.language();
+                                    if ui
+                                        .small_button(lang.button_label())
+                                        .on_hover_text(lang.switch_tooltip())
+                                        .clicked()
+                                    {
+                                        self.backend.toggle_language();
+                                    }
                                 });
                             });
                         }
@@ -754,16 +816,25 @@ impl AraWorkbenchApp {
                 ui.horizontal(|ui| {
                     daemon_status_indicator(ui, &self.backend);
                     ui.weak("·");
-                    ui.strong(&self.backend.server_name);
+                    ui.add(egui::Label::new(RichText::new(&self.backend.server_name).strong()).truncate())
+                        .on_hover_text(&self.backend.server_name);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("断开").clicked() {
+                        let lang = self.backend.language();
+                        if ui.small_button(lang.tr("断开", "Disconnect")).clicked() {
                             self.backend.disconnect(now);
+                        }
+                        if ui
+                            .small_button(lang.button_label())
+                            .on_hover_text(lang.switch_tooltip())
+                            .clicked()
+                        {
+                            self.backend.toggle_language();
                         }
                     });
                 });
                 ui.separator();
 
-                ui.strong("选择房间");
+                ui.strong(self.backend.language().tr("选择房间", "Select room"));
                 ui.add_space(4.0);
 
                 let favs = self.backend.prefs.favorite_rooms.clone();
@@ -778,7 +849,10 @@ impl AraWorkbenchApp {
                                 if favs.is_empty() {
                                     ui.add_space(28.0);
                                     ui.vertical_centered(|ui| {
-                                        ui.weak("暂无收藏房间（加入房间后可点击顶部 ☆ 收藏）");
+                                        ui.weak(self.backend.language().tr(
+                                            "暂无收藏房间（加入房间后可点击顶部 ☆ 收藏）",
+                                            "No favorite rooms yet (click ☆ after joining)",
+                                        ));
                                     });
                                 } else {
                                     for fav in &favs {
@@ -787,22 +861,6 @@ impl AraWorkbenchApp {
                                             .expired_favorite_codes
                                             .contains(&fav.code);
                                         ui.horizontal(|ui| {
-                                            let label = if is_expired {
-                                                format!("★ {}  [{}] (已失效)", fav.name, fav.code)
-                                            } else {
-                                                format!("★ {}  [{}]", fav.name, fav.code)
-                                            };
-                                            let resp = ui.selectable_label(
-                                                self.backend.join_code_input == fav.code,
-                                                label,
-                                            );
-                                            if resp.clicked() {
-                                                self.backend.join_code_input = fav.code.clone();
-                                            }
-                                            if resp.double_clicked() {
-                                                self.backend.join_code_input = fav.code.clone();
-                                                self.backend.join_room_code(&fav.code, now);
-                                            }
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
@@ -816,10 +874,11 @@ impl AraWorkbenchApp {
                                                     }
                                                     if is_expired
                                                         && ui
-                                                            .small_button("重建")
-                                                            .on_hover_text(
+                                                            .small_button(self.backend.language().tr("重建", "Recreate"))
+                                                            .on_hover_text(self.backend.language().tr(
                                                                 "以同名新建房间并自动更新收藏的房间码",
-                                                            )
+                                                                "Create a room with the same name and update this favorite",
+                                                            ))
                                                             .clicked()
                                                     {
                                                         self.backend.create_room_name =
@@ -828,6 +887,37 @@ impl AraWorkbenchApp {
                                                             Some(fav.code.clone());
                                                         self.create_room_open = true;
                                                     }
+                                                    let label = if is_expired {
+                                                        format!(
+                                                            "★ {}  [{}] ({})",
+                                                            fav.name,
+                                                            fav.code,
+                                                            self.backend.language().tr("已失效", "Expired")
+                                                        )
+                                                    } else {
+                                                        format!("★ {}  [{}]", fav.name, fav.code)
+                                                    };
+                                                    ui.with_layout(
+                                                        Layout::left_to_right(Align::Center),
+                                                        |ui| {
+                                                            let resp = ui
+                                                                .add(
+                                                                    egui::Button::selectable(
+                                                                        self.backend.join_code_input == fav.code,
+                                                                        label.clone(),
+                                                                    )
+                                                                    .truncate(),
+                                                                )
+                                                                .on_hover_text(&fav.name);
+                                                            if resp.clicked() {
+                                                                self.backend.join_code_input = fav.code.clone();
+                                                            }
+                                                            if resp.double_clicked() {
+                                                                self.backend.join_code_input = fav.code.clone();
+                                                                self.backend.join_room_code(&fav.code, now);
+                                                            }
+                                                        },
+                                                    );
                                                 },
                                             );
                                         });
@@ -843,8 +933,11 @@ impl AraWorkbenchApp {
                     ui.colored_label(ui.visuals().error_fg_color, &err);
                     let sel_code = self.backend.join_code_input.trim().to_owned();
                     if self.backend.expired_favorite_codes.contains(&sel_code) {
+                        let lang = self.backend.language();
                         ui.horizontal(|ui| {
-                            if ui.small_button("以同名重建房间").clicked()
+                            if ui
+                                .small_button(lang.tr("以同名重建房间", "Recreate with same name"))
+                                .clicked()
                                 && let Some(fav) = self
                                     .backend
                                     .prefs
@@ -857,7 +950,10 @@ impl AraWorkbenchApp {
                                 self.backend.replace_favorite_code = Some(sel_code.clone());
                                 self.create_room_open = true;
                             }
-                            if ui.small_button("移除该收藏").clicked() {
+                            if ui
+                                .small_button(lang.tr("移除该收藏", "Remove favorite"))
+                                .clicked()
+                            {
                                 self.backend.expired_favorite_codes.remove(&sel_code);
                                 self.backend.prefs.remove_favorite_room(&sel_code);
                                 self.backend.join_error = None;
@@ -867,24 +963,28 @@ impl AraWorkbenchApp {
                 }
 
                 ui.add_space(8.0);
+                let lang = self.backend.language();
                 ui.horizontal(|ui| {
                     let can_join = self.backend.join_code_input.trim().len() == 6;
                     ui.add_enabled_ui(can_join, |ui| {
                         if ui
-                            .add_sized([116.0, 26.0], egui::Button::new("▶ 加入房间"))
+                            .add_sized(
+                                [116.0, 26.0],
+                                egui::Button::new(lang.tr("▶ 加入房间", "▶ Join room")),
+                            )
                             .clicked()
                         {
                             let code = self.backend.join_code_input.clone();
                             self.backend.join_room_code(&code, now);
                         }
                     });
-                    if ui.button("＋ 创建房间…").clicked() {
+                    if ui.button(lang.tr("＋ 创建房间…", "＋ Create room…")).clicked() {
                         self.create_room_open = true;
                     }
                     #[cfg(feature = "test-harness")]
                     if self.backend.demo_mode
                         && self.backend.dev_mode
-                        && ui.small_button("示例房间").clicked()
+                        && ui.small_button(lang.tr("示例房间", "Sample room")).clicked()
                     {
                         self.backend.enter_demo_room(now);
                     }
@@ -893,12 +993,12 @@ impl AraWorkbenchApp {
                 ui.add_space(8.0);
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label("房间码直连");
+                    ui.label(lang.tr("房间码直连", "Room code"));
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.backend.join_code_input)
                             .desired_width(88.0)
                             .char_limit(6)
-                            .hint_text("6 位数字")
+                            .hint_text(lang.tr("6 位数字", "6 digits"))
                             .font(egui::TextStyle::Monospace),
                     );
                     if resp.changed() {
@@ -906,34 +1006,39 @@ impl AraWorkbenchApp {
                             normalize_room_code(&self.backend.join_code_input);
                     }
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui.button("加入").clicked() || enter {
+                    if ui.button(lang.tr("加入", "Join")).clicked() || enter {
                         let code = self.backend.join_code_input.clone();
                         self.backend.join_room_code(&code, now);
                     }
                 });
-                ui.add_space(6.0);
-                self.passkey_quick_connect_ui(ui, now);
             });
     }
 
     fn passkey_quick_connect_ui(&mut self, ui: &mut Ui, now: f64) {
+        let lang = self.backend.language();
         ui.horizontal(|ui| {
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.backend.passkey_input)
                     .desired_width(184.0)
                     .password(true)
-                    .hint_text("🔑 粘贴通行密钥或拖入 .arakey")
+                    .hint_text(lang.tr(
+                        "🔑 粘贴通行密钥或拖入 .arakey",
+                        "🔑 Paste passkey or drop .arakey",
+                    ))
                     .font(egui::TextStyle::Monospace),
             );
             if resp.changed() {
                 self.backend.preview_passkey_input();
             }
             if ui
-                .small_button("导入 .arakey…")
-                .on_hover_text("选择 .arakey 通行密钥文件并自动连接")
+                .small_button(lang.tr("导入 .arakey…", "Import .arakey…"))
+                .on_hover_text(lang.tr(
+                    "选择 .arakey 通行密钥文件并自动连接",
+                    "Pick an .arakey passkey file to connect",
+                ))
                 .clicked()
                 && let Some(path) = rfd::FileDialog::new()
-                    .set_title("选择 .arakey 通行密钥文件")
+                    .set_title(lang.tr("选择 .arakey 通行密钥文件", "Select .arakey passkey file"))
                     .add_filter("Ara Passkey", &["arakey", "json", "txt"])
                     .pick_file()
             {
@@ -941,7 +1046,7 @@ impl AraWorkbenchApp {
             }
             let can_connect = !self.backend.passkey_input.trim().is_empty();
             ui.add_enabled_ui(can_connect, |ui| {
-                if ui.small_button("密钥连接").clicked() {
+                if ui.small_button(lang.tr("密钥连接", "Connect")).clicked() {
                     self.backend.connect_with_passkey(now);
                 }
             });
@@ -949,146 +1054,32 @@ impl AraWorkbenchApp {
         if let Some(err) = &self.backend.passkey_error {
             ui.colored_label(ui.visuals().error_fg_color, err);
         } else if let Some(tok) = &self.backend.passkey_preview {
-            let kind_lbl = match tok.kind {
-                ara_proto::passkey::PasskeyKind::Enrollment => "设备接入",
-                ara_proto::passkey::PasskeyKind::Room => "房间通行",
-                ara_proto::passkey::PasskeyKind::Unspecified => "未知",
-            };
             let uses_lbl = match tok.max_uses {
-                Some(1) => "单次".to_owned(),
-                Some(m) => format!("限 {m} 次"),
-                None => "不限次".to_owned(),
+                Some(1) => lang.tr("单次", "1 use").to_owned(),
+                Some(m) => {
+                    if lang.is_en() {
+                        format!("{m} uses")
+                    } else {
+                        format!("限 {m} 次")
+                    }
+                }
+                None => lang.tr("不限次", "Unlimited").to_owned(),
             };
             let exp_lbl = if tok.expires_at_unix_secs.is_some() {
-                "限时"
+                lang.tr("限时", "Expiring")
             } else {
-                "永久"
+                lang.tr("永久", "Never expires")
             };
             ui.weak(format!(
-                "已识别：{kind_lbl} · {} · {exp_lbl} · {uses_lbl}",
+                "{}: {} · {exp_lbl} · {uses_lbl}",
+                lang.tr("已识别：设备接入", "Detected: enrollment"),
                 tok.control_url
             ));
         }
     }
 
-    fn passkey_modal_ui(&mut self, ctx: &egui::Context, now: f64) {
-        let mut open = self.backend.passkey_modal_open;
-        egui::Window::new("🔑 房间通行密钥")
-            .open(&mut open)
-            .resizable(true)
-            .default_width(480.0)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("标签");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.backend.pk_label_input)
-                            .desired_width(140.0)
-                            .hint_text("例如：朋友电脑"),
-                    );
-                    egui::ComboBox::from_id_salt("ara_pk_ttl")
-                        .selected_text(self.backend.pk_ttl_choice.label())
-                        .width(92.0)
-                        .show_ui(ui, |ui| {
-                            for opt in crate::backend::PasskeyTtlChoice::ALL {
-                                ui.selectable_value(
-                                    &mut self.backend.pk_ttl_choice,
-                                    opt,
-                                    opt.label(),
-                                );
-                            }
-                        });
-                    egui::ComboBox::from_id_salt("ara_pk_uses")
-                        .selected_text(self.backend.pk_uses_choice.label())
-                        .width(92.0)
-                        .show_ui(ui, |ui| {
-                            for opt in crate::backend::PasskeyUsesChoice::ALL {
-                                ui.selectable_value(
-                                    &mut self.backend.pk_uses_choice,
-                                    opt,
-                                    opt.label(),
-                                );
-                            }
-                        });
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("生成通行密钥").clicked() {
-                        self.backend.create_room_passkey(now);
-                    }
-                    if ui.small_button("刷新列表").clicked() {
-                        self.backend.refresh_room_passkeys();
-                    }
-                });
-
-                if let Some(created) = self.backend.created_passkey.clone() {
-                    ui.add_space(6.0);
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.strong(format!(
-                            "新密钥 #{}（仅显示一次，请妥善保管）",
-                            created.key_id_hex
-                        ));
-                        ui.horizontal(|ui| {
-                            if ui.button("复制密钥字符串").clicked() {
-                                ui.ctx().copy_text(created.token.clone());
-                                self.backend.notify("已复制 arakey1_ 通行密钥", now);
-                            }
-                            if ui.button("导出 .arakey 文件…").clicked()
-                                && let Some(path) = rfd::FileDialog::new()
-                                    .set_title("导出 .arakey 通行密钥")
-                                    .set_file_name("room.arakey")
-                                    .add_filter("Ara Passkey", &["arakey"])
-                                    .save_file()
-                            {
-                                match std::fs::write(&path, created.file_document.as_bytes()) {
-                                    Ok(()) => self.backend.notify("已导出 .arakey 文件", now),
-                                    Err(e) => self.backend.notify(format!("导出失败：{e}"), now),
-                                }
-                            }
-                            if ui.small_button("隐藏").clicked() {
-                                self.backend.created_passkey = None;
-                            }
-                        });
-                    });
-                }
-
-                ui.separator();
-                let list = self.backend.room_passkeys.clone();
-                if list.is_empty() {
-                    ui.weak("暂无通行密钥（仅房主可生成和管理）");
-                } else {
-                    egui::ScrollArea::vertical()
-                        .max_height(200.0)
-                        .show(ui, |ui| {
-                            for pk in list {
-                                ui.horizontal(|ui| {
-                                    ui.monospace(&pk.key_id_hex);
-                                    if !pk.label.is_empty() {
-                                        ui.label(&pk.label);
-                                    }
-                                    let max_lbl = pk
-                                        .max_uses
-                                        .map_or_else(|| "不限".to_owned(), |m| m.to_string());
-                                    ui.weak(format!("{}/{max_lbl}", pk.use_count));
-                                    if pk.expires_at_unix_secs.is_some() {
-                                        ui.weak("限时");
-                                    } else {
-                                        ui.weak("永久");
-                                    }
-                                    if pk.revoked {
-                                        ui.colored_label(ui.visuals().error_fg_color, "已吊销");
-                                    } else if ui.small_button("吊销").clicked() {
-                                        self.backend
-                                            .revoke_room_passkey(pk.key_id_hex.clone(), now);
-                                    }
-                                });
-                            }
-                        });
-                }
-            });
-        self.backend.passkey_modal_open = open;
-    }
-
     fn mini_bar_ui(&mut self, ui: &mut Ui, now: f64) {
+        let lang = self.backend.language();
         let bar_rect = ui.max_rect();
         let drag_resp = ui.interact(
             bar_rect,
@@ -1113,16 +1104,24 @@ impl AraWorkbenchApp {
                 ui.label(room);
                 ui.monospace(format!("{} ms", self.backend.game_p99_ms));
             } else {
-                ui.weak(self.backend.scene.label());
+                ui.weak(self.backend.scene.label_i18n(lang));
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if window_chrome_button(ui, ChromeIcon::Close, "退出 Ara").clicked() {
+                if window_chrome_button(ui, ChromeIcon::Close, lang.tr("退出 Ara", "Quit Ara"))
+                    .clicked()
+                {
                     self.allow_close = true;
                     ui.send_viewport_cmd(ViewportCommand::Close);
                 }
-                if window_chrome_button(ui, ChromeIcon::Restore, "还原窗口").clicked() {
+                if window_chrome_button(
+                    ui,
+                    ChromeIcon::Restore,
+                    lang.tr("还原窗口", "Restore window"),
+                )
+                .clicked()
+                {
                     self.mini_mode = false;
                 }
             });
@@ -1130,6 +1129,7 @@ impl AraWorkbenchApp {
     }
 
     fn minimize_context_menu_ui(&mut self, ui: &mut Ui, now: f64) {
+        let lang = self.backend.language();
         let ctx = ui.ctx().clone();
         ui.strong(format!(
             "{}  #{}",
@@ -1138,43 +1138,60 @@ impl AraWorkbenchApp {
         ));
         if let Some(room) = &self.backend.room_name {
             ui.weak(format!(
-                "房间：{room} · P99 {} ms · TX {}",
+                "{}: {room} · P99 {} ms · TX {}",
+                lang.tr("房间", "Room"),
                 self.backend.game_p99_ms,
                 format_rate(self.backend.tx_bytes_per_sec)
             ));
         } else {
-            ui.weak(format!("状态：{}", self.backend.scene.label()));
+            ui.weak(format!(
+                "{}: {}",
+                lang.tr("状态", "Status"),
+                self.backend.scene.label_i18n(lang)
+            ));
         }
         ui.separator();
 
-        if ui.button("还原完整窗口").clicked() {
+        if ui
+            .button(lang.tr("还原完整窗口", "Restore window"))
+            .clicked()
+        {
             self.mini_mode = false;
             ui.close();
         }
         #[cfg(windows)]
-        if ui.button("隐藏到系统托盘").clicked() {
+        if ui
+            .button(lang.tr("隐藏到系统托盘", "Hide to tray"))
+            .clicked()
+        {
             self.hide_to_tray(&ctx, now);
             ui.close();
         }
-        if ui.button("最小化到任务栏").clicked() {
+        if ui.button(lang.tr("最小化到任务栏", "Minimize")).clicked() {
             ui.send_viewport_cmd(ViewportCommand::Minimized(true));
             ui.close();
         }
         if self.backend.room_name.is_some() {
             ui.separator();
-            if !self.backend.room_code.is_empty() && ui.button("复制房间码").clicked() {
+            if !self.backend.room_code.is_empty()
+                && ui.button(lang.tr("复制房间码", "Copy room code")).clicked()
+            {
                 ctx.copy_text(self.backend.room_code.clone());
-                self.backend.notify("已复制房间码", now);
+                self.backend
+                    .notify(lang.tr("已复制房间码", "Copied room code"), now);
                 ui.close();
             }
-            if ui.button("返回大厅（切换房间）").clicked() {
+            if ui
+                .button(lang.tr("返回大厅（切换房间）", "Back to lobby"))
+                .clicked()
+            {
                 self.mini_mode = false;
                 self.backend.leave_room(now);
                 ui.close();
             }
         }
         ui.separator();
-        if ui.button("退出 Ara").clicked() {
+        if ui.button(lang.tr("退出 Ara", "Quit Ara")).clicked() {
             self.allow_close = true;
             ui.send_viewport_cmd(ViewportCommand::Close);
             ui.close();
@@ -1182,6 +1199,7 @@ impl AraWorkbenchApp {
     }
 
     fn window_title_bar_ui(&mut self, ui: &mut Ui, is_maximized: bool, compact: bool, now: f64) {
+        let lang = self.backend.language();
         let ctx = ui.ctx().clone();
         let bar_rect = ui.max_rect();
         let drag_resp = ui.interact(
@@ -1203,7 +1221,8 @@ impl AraWorkbenchApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
 
-                if window_chrome_button(ui, ChromeIcon::Close, "关闭").clicked() {
+                if window_chrome_button(ui, ChromeIcon::Close, lang.tr("关闭", "Close")).clicked()
+                {
                     self.trigger_close_action(&ctx, now);
                 }
                 if !compact {
@@ -1215,7 +1234,11 @@ impl AraWorkbenchApp {
                     if window_chrome_button(
                         ui,
                         max_icon,
-                        if is_maximized { "还原" } else { "最大化" },
+                        if is_maximized {
+                            lang.tr("还原", "Restore")
+                        } else {
+                            lang.tr("最大化", "Maximize")
+                        },
                     )
                     .clicked()
                     {
@@ -1225,7 +1248,10 @@ impl AraWorkbenchApp {
                 let min_resp = window_chrome_button(
                     ui,
                     ChromeIcon::Minimize,
-                    "左键最小化，右键直接收起为迷你状态条",
+                    lang.tr(
+                        "左键最小化，右键直接收起为迷你状态条",
+                        "Click to minimize, right-click for mini bar",
+                    ),
                 );
                 if min_resp.clicked() {
                     ui.send_viewport_cmd(ViewportCommand::Minimized(true));
@@ -1238,6 +1264,7 @@ impl AraWorkbenchApp {
     }
 
     fn close_prompt_modal_ui(&mut self, ctx: &egui::Context, now: f64) {
+        let lang = self.backend.language();
         let modal = egui::Modal::new(ctx.viewport_id().0.with("ara_close_modal")).show(ctx, |ui| {
             ui.set_width(268.0);
 
@@ -1247,7 +1274,7 @@ impl AraWorkbenchApp {
             ui.painter().text(
                 header_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "关闭 Ara",
+                lang.tr("关闭 Ara", "Close Ara"),
                 egui::FontId::proportional(14.5),
                 ui.visuals().strong_text_color(),
             );
@@ -1279,7 +1306,10 @@ impl AraWorkbenchApp {
 
             ui.separator();
             ui.vertical_centered(|ui| {
-                ui.weak("请选择关闭主窗口后的行为");
+                ui.weak(lang.tr(
+                    "请选择关闭主窗口后的行为",
+                    "Choose what happens when closing",
+                ));
             });
             ui.add_space(8.0);
 
@@ -1287,7 +1317,13 @@ impl AraWorkbenchApp {
             #[cfg(windows)]
             {
                 if ui
-                    .add_sized([w, 26.0], egui::Button::new("隐藏到系统托盘（后台运行）"))
+                    .add_sized(
+                        [w, 26.0],
+                        egui::Button::new(lang.tr(
+                            "隐藏到系统托盘（后台运行）",
+                            "Hide to system tray (background)",
+                        )),
+                    )
                     .clicked()
                 {
                     if self.close_remember {
@@ -1298,7 +1334,10 @@ impl AraWorkbenchApp {
                 ui.add_space(4.0);
             }
             if ui
-                .add_sized([w, 26.0], egui::Button::new("收起为迷你状态条"))
+                .add_sized(
+                    [w, 26.0],
+                    egui::Button::new(lang.tr("收起为迷你状态条", "Switch to mini bar")),
+                )
                 .clicked()
             {
                 if self.close_remember {
@@ -1312,7 +1351,8 @@ impl AraWorkbenchApp {
                 .add_sized(
                     [w, 26.0],
                     egui::Button::new(
-                        RichText::new("直接退出 Ara").color(ui.visuals().error_fg_color),
+                        RichText::new(lang.tr("直接退出 Ara", "Quit Ara"))
+                            .color(ui.visuals().error_fg_color),
                     ),
                 )
                 .clicked()
@@ -1327,7 +1367,10 @@ impl AraWorkbenchApp {
 
             ui.add_space(8.0);
             ui.vertical_centered(|ui| {
-                ui.checkbox(&mut self.close_remember, "不再提示（记住本次选择）");
+                ui.checkbox(
+                    &mut self.close_remember,
+                    lang.tr("不再提示（记住本次选择）", "Don't ask again"),
+                );
             });
         });
 
@@ -1351,19 +1394,38 @@ impl AraWorkbenchApp {
     }
 
     fn anchor_bar_ui(&mut self, ui: &mut Ui) {
+        let lang = self.backend.language();
         let now = ui.input(|i| i.time);
         ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.spacing_mut().button_padding = vec2(8.0, 4.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().button_padding = vec2(7.0, 4.0);
 
             egui::widgets::global_theme_preference_buttons(ui);
+            if ui
+                .small_button(lang.button_label())
+                .on_hover_text(lang.switch_tooltip())
+                .clicked()
+            {
+                self.backend.toggle_language();
+            }
             ui.separator();
 
-            ui.toggle_value(&mut self.service_panel_open, "💻 本机服务");
+            ui.toggle_value(
+                &mut self.service_panel_open,
+                lang.tr("💻 本机服务", "💻 Local"),
+            );
             ui.separator();
 
-            ui.selectable_value(&mut self.active_anchor, WorkspaceAnchor::Logs, "📋 日志");
-            ui.selectable_value(&mut self.active_anchor, WorkspaceAnchor::Config, "⚙ 配置");
+            ui.selectable_value(
+                &mut self.active_anchor,
+                WorkspaceAnchor::Logs,
+                lang.tr("📋 日志", "📋 Logs"),
+            );
+            ui.selectable_value(
+                &mut self.active_anchor,
+                WorkspaceAnchor::Config,
+                lang.tr("⚙ 配置", "⚙ Config"),
+            );
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -1372,8 +1434,11 @@ impl AraWorkbenchApp {
                     ui.separator();
                     if ui
                         .small_button(
-                            RichText::new(format!("⬆ 新版本 v{version}"))
-                                .color(ui.visuals().selection.stroke.color),
+                            RichText::new(format!(
+                                "{} v{version}",
+                                lang.tr("⬆ 新版本", "⬆ Update")
+                            ))
+                            .color(ui.visuals().selection.stroke.color),
                         )
                         .clicked()
                     {
@@ -1382,7 +1447,12 @@ impl AraWorkbenchApp {
                 }
                 if let Some(toast) = self.backend.current_toast(now) {
                     ui.separator();
-                    ui.label(RichText::new(toast).italics());
+                    ui.add(
+                        egui::Label::new(RichText::new(toast).italics())
+                            .truncate()
+                            .selectable(false),
+                    )
+                    .on_hover_text(toast);
                 }
             });
         });
@@ -1391,11 +1461,12 @@ impl AraWorkbenchApp {
     /// Left Panel: `本机服务` — Identity, Virtual IP, TUN privilege status, NAT status,
     /// Metrics, and action buttons (`🩺 网络诊断`, `🔧 修复网络`, `🛡 以管理员权限重启`).
     fn service_panel_ui(&mut self, ui: &mut Ui, now: f64) {
+        let lang = self.backend.language();
         let ctx = ui.ctx().clone();
         let dark = ui.visuals().dark_mode;
         ui.add_space(6.0);
         ui.vertical_centered(|ui| {
-            ui.heading("本机服务");
+            ui.heading(lang.tr("本机服务", "Local Service"));
         });
         ui.separator();
 
@@ -1411,60 +1482,91 @@ impl AraWorkbenchApp {
                     .num_columns(2)
                     .spacing([10.0, 5.0])
                     .show(ui, |ui| {
-                        ui.weak("用户");
-                        ui.strong(&self.backend.local_username);
+                        ui.weak(lang.tr("用户", "User"));
+                        ui.add(
+                            egui::Label::new(RichText::new(&self.backend.local_username).strong())
+                                .truncate(),
+                        )
+                        .on_hover_text(&self.backend.local_username);
                         ui.end_row();
 
-                        ui.weak("编号");
-                        ui.horizontal(|ui| {
-                            ui.monospace(format!("#{}", self.backend.local_short_id()))
-                                .on_hover_text(&self.backend.local_peer_hex);
-                            if ui.small_button("复制").clicked() {
-                                ctx.copy_text(self.backend.local_peer_hex.clone());
-                                self.backend.notify("已复制节点 ID", now);
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.weak("虚拟地址");
-                        if let Some(ip) = self.backend.local_virtual_ip().map(str::to_owned) {
-                            ui.horizontal(|ui| {
-                                ui.monospace(&ip);
-                                if ui.small_button("复制").clicked() {
-                                    ctx.copy_text(ip);
-                                    self.backend.notify("已复制本机虚拟地址", now);
-                                }
-                            });
+                        ui.weak(lang.tr("编号", "ID"));
+                        if self.backend.local_peer_hex.is_empty() {
+                            ui.weak("—");
                         } else {
-                            ui.weak("未分配");
+                            let short = format!("#{}", self.backend.local_short_id());
+                            if click_to_copy(
+                                ui,
+                                "svc_local_id",
+                                &short,
+                                &self.backend.local_peer_hex,
+                                &format!(
+                                    "{}\n{}",
+                                    lang.tr("点击复制完整节点 ID", "Click to copy full peer ID"),
+                                    self.backend.local_peer_hex
+                                ),
+                                lang.tr("已复制", "Copied"),
+                            ) {
+                                self.backend
+                                    .notify(lang.tr("已复制节点 ID", "Copied peer ID"), now);
+                            }
                         }
                         ui.end_row();
 
-                        ui.weak("服务器");
-                        if self.backend.scene == AppScene::Offline {
-                            ui.weak("未连接");
+                        ui.weak(lang.tr("虚拟地址", "Virtual IP"));
+                        if let Some(ip) = self.backend.local_virtual_ip().map(str::to_owned) {
+                            if click_to_copy(
+                                ui,
+                                "svc_local_vip",
+                                &ip,
+                                &ip,
+                                lang.tr("点击复制本机虚拟地址", "Click to copy virtual IP"),
+                                lang.tr("已复制", "Copied"),
+                            ) {
+                                self.backend.notify(
+                                    lang.tr("已复制本机虚拟地址", "Copied virtual IP"),
+                                    now,
+                                );
+                            }
                         } else {
-                            ui.label(&self.backend.server_name)
+                            ui.weak(lang.tr("未分配", "Unassigned"));
+                        }
+                        ui.end_row();
+
+                        ui.weak(lang.tr("服务器", "Server"));
+                        if self.backend.scene == AppScene::Offline {
+                            ui.weak(lang.tr("未连接", "Offline"));
+                        } else {
+                            ui.add(egui::Label::new(&self.backend.server_name).truncate())
                                 .on_hover_text(&self.backend.control_url);
                         }
                         ui.end_row();
 
-                        ui.weak("状态");
+                        ui.weak(lang.tr("状态", "Status"));
                         ui.horizontal(|ui| {
                             daemon_status_indicator(ui, &self.backend);
                         });
                         ui.end_row();
 
-                        ui.weak("虚拟网卡");
+                        ui.weak(lang.tr("虚拟网卡", "TUN"));
                         if self.backend.diagnostics.tun_elevated {
-                            ui.colored_label(PathKind::Direct.color(dark), "就绪");
+                            ui.colored_label(
+                                PathKind::Direct.color(dark),
+                                lang.tr("就绪", "Ready"),
+                            );
                         } else {
-                            ui.colored_label(ui.visuals().warn_fg_color, "需管理员权限")
-                                .on_hover_text("Windows 创建虚拟网卡 (TUN) 需要管理员权限");
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                lang.tr("需管理员权限", "Needs admin"),
+                            )
+                            .on_hover_text(lang.tr(
+                                "Windows 创建虚拟网卡 (TUN) 需要管理员权限",
+                                "Creating a virtual TUN adapter on Windows requires elevation",
+                            ));
                         }
                         ui.end_row();
 
-                        ui.weak("NAT/路径");
+                        ui.weak(lang.tr("NAT/路径", "NAT/Path"));
                         let (nat_text, nat_good) = self.backend.nat_path_summary();
                         if nat_good {
                             ui.colored_label(PathKind::Direct.color(dark), nat_text);
@@ -1473,19 +1575,44 @@ impl AraWorkbenchApp {
                         }
                         ui.end_row();
 
-                        if let Some(ns) = &self.backend.net_status {
-                            ui.weak("隧道模式");
-                            ui.label(&ns.tun_status);
+                        if let Some(ns) = self.backend.net_status.clone() {
+                            ui.weak(lang.tr("隧道模式", "Tunnel"));
+                            ui.add(egui::Label::new(&ns.tun_status).truncate())
+                                .on_hover_text(&ns.tun_status);
                             ui.end_row();
 
                             if let Some(pub_addr) = &ns.public_addr {
-                                ui.weak("公网映射");
-                                ui.monospace(pub_addr);
+                                ui.weak(lang.tr("公网映射", "Public"));
+                                if click_to_copy(
+                                    ui,
+                                    "svc_pub_addr",
+                                    pub_addr,
+                                    pub_addr,
+                                    lang.tr("点击复制公网地址", "Click to copy public endpoint"),
+                                    lang.tr("已复制", "Copied"),
+                                ) {
+                                    self.backend.notify(
+                                        lang.tr("已复制公网地址", "Copied public endpoint"),
+                                        now,
+                                    );
+                                }
                                 ui.end_row();
                             }
                             if let Some(relay_addr) = &ns.relay_addr {
-                                ui.weak("中继节点");
-                                ui.monospace(relay_addr);
+                                ui.weak(lang.tr("中继节点", "Relay"));
+                                if click_to_copy(
+                                    ui,
+                                    "svc_relay_addr",
+                                    relay_addr,
+                                    relay_addr,
+                                    lang.tr("点击复制中继地址", "Click to copy relay endpoint"),
+                                    lang.tr("已复制", "Copied"),
+                                ) {
+                                    self.backend.notify(
+                                        lang.tr("已复制中继地址", "Copied relay endpoint"),
+                                        now,
+                                    );
+                                }
                                 ui.end_row();
                             }
                         }
@@ -1504,7 +1631,7 @@ impl AraWorkbenchApp {
                         }
                         ui.end_row();
 
-                        ui.weak("服务版本");
+                        ui.weak(lang.tr("服务版本", "Version"));
                         if let Some(ver) = &self.backend.daemon_version {
                             ui.horizontal(|ui| {
                                 ui.monospace(format!("v{ver}"));
@@ -1534,14 +1661,20 @@ impl AraWorkbenchApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if ui
-                        .add_sized([half_w, 24.0], egui::Button::new("诊断"))
+                        .add_sized(
+                            [half_w, 24.0],
+                            egui::Button::new(lang.tr("诊断", "Diagnose")),
+                        )
                         .clicked()
                     {
                         self.win_diagnostics = true;
                         self.backend.run_diagnostics_check(&ctx, now);
                     }
                     if ui
-                        .add_sized([half_w, 24.0], egui::Button::new("修复网络"))
+                        .add_sized(
+                            [half_w, 24.0],
+                            egui::Button::new(lang.tr("修复网络", "Repair")),
+                        )
                         .clicked()
                     {
                         self.backend.repair_network(now);
@@ -1556,10 +1689,14 @@ impl AraWorkbenchApp {
                         .add_sized(
                             [full_w, 24.0],
                             egui::Button::new(
-                                RichText::new("以管理员权限重启").color(ui.visuals().warn_fg_color),
+                                RichText::new(lang.tr("以管理员权限重启", "Restart as admin"))
+                                    .color(ui.visuals().warn_fg_color),
                             ),
                         )
-                        .on_hover_text("Windows 创建虚拟网卡 (TUN) 需要管理员权限")
+                        .on_hover_text(lang.tr(
+                            "Windows 创建虚拟网卡 (TUN) 需要管理员权限",
+                            "Creating a virtual TUN adapter on Windows requires elevation",
+                        ))
                         .clicked()
                     {
                         match restart_as_admin() {
@@ -1578,11 +1715,23 @@ impl AraWorkbenchApp {
                 #[cfg(feature = "test-harness")]
                 if self.backend.demo_mode {
                     ui.separator();
-                    ui.checkbox(&mut self.backend.sim_running, "实时遥测 (1 Hz)");
-                    let mut stress = self.backend.stress_1024;
-                    if ui.checkbox(&mut stress, "1,024 节点").changed() {
-                        self.backend.toggle_stress_1024(stress, now);
-                    }
+                    ui.checkbox(
+                        &mut self.backend.sim_running,
+                        lang.tr("实时遥测 (1 Hz)", "Live telemetry (1 Hz)"),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        for ds in crate::backend::DemoDataset::ALL {
+                            if ui
+                                .selectable_label(
+                                    self.backend.demo_dataset == ds,
+                                    ds.label_i18n(lang),
+                                )
+                                .clicked()
+                            {
+                                self.backend.apply_demo_dataset(ds, now);
+                            }
+                        }
+                    });
                 }
             });
 
@@ -1590,11 +1739,15 @@ impl AraWorkbenchApp {
             ui.add_space(8.0);
             let w = ui.available_width();
             if ui
-                .add_sized([w, 24.0], egui::Button::new("重置界面内存"))
+                .add_sized(
+                    [w, 24.0],
+                    egui::Button::new(lang.tr("重置界面内存", "Reset UI layout")),
+                )
                 .clicked()
             {
                 ctx.memory_mut(|mem| *mem = Default::default());
-                self.backend.notify("已重置界面内存", now);
+                self.backend
+                    .notify(lang.tr("已重置界面内存", "Reset UI layout"), now);
             }
             ui.add_space(4.0);
             ui.separator();
@@ -1602,13 +1755,14 @@ impl AraWorkbenchApp {
     }
 
     fn right_windows_panel_ui(&mut self, ui: &mut Ui, now: f64) {
+        let lang = self.backend.language();
         let ctx = ui.ctx().clone();
 
         ui.add_space(8.0);
         ui.vertical_centered(|ui| {
             paint_ara_wordmark(ui, 152.0);
             ui.add_space(4.0);
-            ui.toggle_value(&mut self.win_about, "关于 Ara");
+            ui.toggle_value(&mut self.win_about, lang.tr("关于 Ara", "About Ara"));
         });
         ui.add_space(4.0);
         ui.separator();
@@ -1627,21 +1781,45 @@ impl AraWorkbenchApp {
                     ui,
                     &mut self.win_members,
                     "📡",
-                    "房间成员",
+                    lang.tr("房间成员", "Room Peers"),
                     Some(self.backend.peers.len()),
                 );
                 aligned_window_toggle(
                     ui,
                     &mut self.win_transfers,
                     "📦",
-                    "文件传输",
+                    lang.tr("文件传输", "Transfers"),
                     Some(self.backend.transfers.len()),
                 );
-                aligned_window_toggle(ui, &mut self.win_quality, "📈", "链路质量", None);
-                aligned_window_toggle(ui, &mut self.win_inspector, "🔍", "节点详情", None);
-                aligned_window_toggle(ui, &mut self.win_settings, "⚙", "传输策略", None);
+                aligned_window_toggle(
+                    ui,
+                    &mut self.win_quality,
+                    "📈",
+                    lang.tr("链路质量", "Link Quality"),
+                    None,
+                );
+                aligned_window_toggle(
+                    ui,
+                    &mut self.win_inspector,
+                    "🔍",
+                    lang.tr("节点详情", "Inspector"),
+                    None,
+                );
+                aligned_window_toggle(
+                    ui,
+                    &mut self.win_settings,
+                    "⚙",
+                    lang.tr("传输策略", "Policy"),
+                    None,
+                );
                 let prev_diag = self.win_diagnostics;
-                aligned_window_toggle(ui, &mut self.win_diagnostics, "🩺", "网络诊断", None);
+                aligned_window_toggle(
+                    ui,
+                    &mut self.win_diagnostics,
+                    "🩺",
+                    lang.tr("网络诊断", "Diagnostics"),
+                    None,
+                );
                 if !prev_diag && self.win_diagnostics {
                     self.backend.run_diagnostics_check(&ctx, now);
                 }
@@ -1653,7 +1831,10 @@ impl AraWorkbenchApp {
             let w = ui.available_width();
             ui.add_enabled_ui(has_open_windows, |ui| {
                 if ui
-                    .add_sized([w, 24.0], egui::Button::new("整理窗口"))
+                    .add_sized(
+                        [w, 24.0],
+                        egui::Button::new(lang.tr("整理窗口", "Organize windows")),
+                    )
                     .clicked()
                 {
                     ctx.memory_mut(|mem| mem.reset_areas());
@@ -1661,7 +1842,10 @@ impl AraWorkbenchApp {
                 }
                 ui.add_space(4.0);
                 if ui
-                    .add_sized([w, 24.0], egui::Button::new("关闭所有窗口"))
+                    .add_sized(
+                        [w, 24.0],
+                        egui::Button::new(lang.tr("关闭所有窗口", "Close all windows")),
+                    )
                     .clicked()
                 {
                     self.set_all_windows(false);
@@ -1697,17 +1881,25 @@ impl AraWorkbenchApp {
         let now = ui.input(|i| i.time);
         let dark = ui.visuals().dark_mode;
 
-        ui.horizontal(|ui| {
+        let lang = self.backend.language();
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.strong("运行日志");
+            ui.strong(lang.tr("运行日志", "Logs"));
             ui.separator();
 
-            let level_label = self.backend.log_filter_level.map_or("全部", LogLevel::tag);
+            let level_label = self
+                .backend
+                .log_filter_level
+                .map_or(lang.tr("全部", "All"), LogLevel::tag);
             egui::ComboBox::from_id_salt("ara_log_level_filter")
                 .selected_text(level_label)
                 .width(66.0)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.backend.log_filter_level, None, "全部");
+                    ui.selectable_value(
+                        &mut self.backend.log_filter_level,
+                        None,
+                        lang.tr("全部", "All"),
+                    );
                     ui.selectable_value(
                         &mut self.backend.log_filter_level,
                         Some(LogLevel::Info),
@@ -1730,15 +1922,18 @@ impl AraWorkbenchApp {
                 egui::TextEdit::singleline(&mut self.backend.log_search)
                     .desired_width(search_w)
                     .char_limit(64)
-                    .hint_text("筛选日志"),
+                    .hint_text(lang.tr("筛选日志", "Filter logs")),
             );
             if !self.backend.log_search.is_empty() && ui.small_button("✕").clicked() {
                 self.backend.log_search.clear();
             }
 
-            ui.checkbox(&mut self.backend.log_auto_scroll, "自动滚动");
-            ui.checkbox(&mut self.backend.log_wrap, "自动换行");
-            if ui.small_button("清空").clicked() {
+            ui.checkbox(
+                &mut self.backend.log_auto_scroll,
+                lang.tr("自动滚动", "Auto-scroll"),
+            );
+            ui.checkbox(&mut self.backend.log_wrap, lang.tr("自动换行", "Wrap"));
+            if ui.small_button(lang.tr("清空", "Clear")).clicked() {
                 self.backend.logs.clear();
             }
         });
@@ -1809,27 +2004,43 @@ impl AraWorkbenchApp {
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.weak(format!(
-                "内存日志：{shown_count} / {} 条",
-                self.backend.logs.len()
-            ));
+            ui.weak(if lang.is_en() {
+                format!(
+                    "In-memory logs: {shown_count} / {}",
+                    self.backend.logs.len()
+                )
+            } else {
+                format!("内存日志：{shown_count} / {} 条", self.backend.logs.len())
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("💾 导出日志…").clicked()
+                if ui
+                    .button(lang.tr("💾 导出日志…", "💾 Export logs…"))
+                    .clicked()
                     && let Some(path) = rfd::FileDialog::new()
-                        .set_title("导出 Ara 运行日志")
+                        .set_title(lang.tr("导出 Ara 运行日志", "Export Ara runtime logs"))
                         .set_file_name("ara-runtime.log")
-                        .add_filter("日志文件", &["log", "txt"])
+                        .add_filter(lang.tr("日志文件", "Log files"), &["log", "txt"])
                         .save_file()
                 {
                     let text = self.backend.export_logs_text();
                     match std::fs::write(&path, text) {
-                        Ok(()) => self.backend.notify("已导出日志", now),
-                        Err(e) => self.backend.notify(format!("导出失败：{e}"), now),
+                        Ok(()) => self
+                            .backend
+                            .notify(lang.tr("已导出日志", "Exported logs"), now),
+                        Err(e) => self.backend.notify(
+                            if lang.is_en() {
+                                format!("Export failed: {e}")
+                            } else {
+                                format!("导出失败：{e}")
+                            },
+                            now,
+                        ),
                     }
                 }
-                if ui.button("复制日志").clicked() {
+                if ui.button(lang.tr("复制日志", "Copy logs")).clicked() {
                     ui.ctx().copy_text(self.backend.export_logs_text());
-                    self.backend.notify("已复制日志", now);
+                    self.backend
+                        .notify(lang.tr("已复制日志", "Copied logs"), now);
                 }
             });
         });
@@ -1837,6 +2048,7 @@ impl AraWorkbenchApp {
     }
 
     fn config_page_ui(&mut self, ui: &mut Ui) {
+        let lang = self.backend.language();
         let now = ui.input(|i| i.time);
         let avail_w = ui.available_width();
         let card_inner_w = (avail_w - 64.0).max(260.0);
@@ -1863,13 +2075,13 @@ impl AraWorkbenchApp {
                                 .inner_margin(egui::Margin::same(14))
                                 .show(ui, |ui| {
                                     ui.set_width(card_inner_w);
-                                    ui.strong("本机与服务器");
+                                    ui.strong(lang.tr("本机与服务器", "Local & Server"));
                                     ui.separator();
                                     egui::Grid::new("ara_cfg_identity_grid")
                                         .num_columns(2)
                                         .spacing([16.0, 10.0])
                                         .show(ui, |ui| {
-                                            ui.label("用户名");
+                                            ui.label(lang.tr("用户名", "Username"));
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 4.0;
                                                 let resp = ui.add(
@@ -1877,7 +2089,7 @@ impl AraWorkbenchApp {
                                                         &mut self.backend.local_username,
                                                     )
                                                     .desired_width(116.0)
-                                                    .hint_text("限 16 字节"),
+                                                    .hint_text(lang.tr("限 16 字节", "Max 16 B")),
                                                 );
                                                 if resp.lost_focus() {
                                                     self.backend.commit_username_or_revert();
@@ -1891,57 +2103,67 @@ impl AraWorkbenchApp {
                                             });
                                             ui.end_row();
 
-                                            ui.label("本机编号");
-                                            ui.vertical(|ui| {
-                                                ui.spacing_mut().item_spacing.y = 6.0;
-                                                let hex = &self.backend.local_peer_hex;
-                                                if hex.is_empty() {
-                                                    ui.weak("未连接（启动本机服务后生成）");
-                                                } else {
-                                                    let id_text = format!(
-                                                        "#{} ({}…{})",
-                                                        self.backend.local_short_id(),
-                                                        &hex[..8.min(hex.len())],
-                                                        &hex[hex.len().saturating_sub(8)..]
+                                            ui.label(self.backend.language().tr("本机编号", "Local ID"));
+                                            let hex = &self.backend.local_peer_hex;
+                                            if hex.is_empty() {
+                                                ui.weak(self.backend.language().tr(
+                                                    "未连接（启动本机服务后生成）",
+                                                    "Offline (generated when started)",
+                                                ));
+                                            } else {
+                                                let id_text = format!(
+                                                    "#{} ({}…{})",
+                                                    self.backend.local_short_id(),
+                                                    &hex[..8.min(hex.len())],
+                                                    &hex[hex.len().saturating_sub(8)..]
+                                                );
+                                                let lang = self.backend.language();
+                                                if click_to_copy(
+                                                    ui,
+                                                    "cfg_local_id",
+                                                    &id_text,
+                                                    hex,
+                                                    &format!(
+                                                        "{}\n{hex}",
+                                                        lang.tr("点击复制完整公钥 / 节点 ID", "Click to copy full public key / peer ID")
+                                                    ),
+                                                    lang.tr("已复制", "Copied"),
+                                                ) {
+                                                    self.backend.notify(
+                                                        lang.tr("已复制节点 ID", "Copied peer ID"),
+                                                        now,
                                                     );
-                                                    let copy_clicked = if ui.available_width()
-                                                        >= 310.0
-                                                    {
-                                                        ui.horizontal(|ui| {
-                                                            ui.monospace(&id_text);
-                                                            ui.small_button("复制公钥").clicked()
-                                                        })
-                                                        .inner
-                                                    } else {
-                                                        ui.monospace(&id_text);
-                                                        ui.small_button("复制公钥").clicked()
-                                                    };
-                                                    if copy_clicked {
-                                                        ui.ctx().copy_text(
-                                                            self.backend.local_peer_hex.clone(),
-                                                        );
-                                                        self.backend.notify("已复制节点 ID", now);
-                                                    }
                                                 }
-                                            });
+                                            }
                                             ui.end_row();
 
-                                            ui.label("虚拟地址");
-                                            ui.horizontal(|ui| {
-                                                if let Some(ip) = self.backend.local_virtual_ip() {
-                                                    ui.monospace(ip);
-                                                    if ui.small_button("复制地址").clicked() {
-                                                        ui.ctx().copy_text(ip.to_owned());
-                                                        self.backend
-                                                            .notify("已复制本机虚拟地址", now);
-                                                    }
-                                                } else {
-                                                    ui.weak("未分配（加入房间后自动分配）");
+                                            ui.label(self.backend.language().tr("虚拟地址", "Virtual IP"));
+                                            if let Some(ip) =
+                                                self.backend.local_virtual_ip().map(str::to_owned)
+                                            {
+                                                let lang = self.backend.language();
+                                                if click_to_copy(
+                                                    ui,
+                                                    "cfg_local_vip",
+                                                    &ip,
+                                                    &ip,
+                                                    lang.tr("点击复制本机虚拟地址", "Click to copy virtual IP"),
+                                                    lang.tr("已复制", "Copied"),
+                                                ) {
+                                                    self.backend.notify(
+                                                        lang.tr("已复制本机虚拟地址", "Copied virtual IP"),
+                                                        now,
+                                                    );
                                                 }
-                                            });
+                                            } else {
+                                                ui.weak(self.backend.language().tr(
+                                                    "未分配（加入房间后自动分配）",
+                                                    "Unassigned (allocated in room)",
+                                                ));
+                                            }
                                             ui.end_row();
 
-                                            ui.label("服务器名称");
+                                            ui.label(lang.tr("服务器名称", "Server name"));
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 4.0;
                                                 let resp = ui.add(
@@ -1949,7 +2171,7 @@ impl AraWorkbenchApp {
                                                         &mut self.backend.server_name,
                                                     )
                                                     .desired_width(116.0)
-                                                    .hint_text("限 16 字节"),
+                                                    .hint_text(lang.tr("限 16 字节", "Max 16 B")),
                                                 );
                                                 if resp.lost_focus() {
                                                     self.backend.commit_server_name_or_revert();
@@ -1963,7 +2185,7 @@ impl AraWorkbenchApp {
                                             });
                                             ui.end_row();
 
-                                            ui.label("控制面地址");
+                                            ui.label(lang.tr("控制面地址", "Control URL"));
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 4.0;
                                                 let resp = ui.add(
@@ -1972,7 +2194,10 @@ impl AraWorkbenchApp {
                                                     )
                                                     .desired_width(220.0)
                                                     .char_limit(256)
-                                                    .hint_text("https://ctrl.example.com 或 http://127.0.0.1:8080")
+                                                    .hint_text(lang.tr(
+                                                        "https://ctrl.example.com 或 http://127.0.0.1:8080",
+                                                        "https://ctrl.example.com or http://127.0.0.1:8080",
+                                                    ))
                                                     .font(egui::TextStyle::Monospace),
                                                 );
                                                 if resp.lost_focus() {
@@ -1987,7 +2212,7 @@ impl AraWorkbenchApp {
                                             });
                                             ui.end_row();
 
-                                            ui.label("权威公钥");
+                                            ui.label(lang.tr("权威公钥", "Authority key"));
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 4.0;
                                                 let resp = ui.add(
@@ -1996,7 +2221,10 @@ impl AraWorkbenchApp {
                                                     )
                                                     .desired_width(220.0)
                                                     .char_limit(64)
-                                                    .hint_text("可选：64 位十六进制 Ed25519 公钥")
+                                                    .hint_text(lang.tr(
+                                                        "可选：64 位十六进制 Ed25519 公钥",
+                                                        "Optional: 64-hex Ed25519 pubkey",
+                                                    ))
                                                     .font(egui::TextStyle::Monospace),
                                                 );
                                                 if resp.lost_focus() {
@@ -2013,25 +2241,34 @@ impl AraWorkbenchApp {
                                                 if self.backend.daemon_config_dirty {
                                                     ui.colored_label(
                                                         ui.visuals().warn_fg_color,
-                                                        "修改将在重新启动本机服务后生效",
+                                                        lang.tr(
+                                                            "修改将在重新启动本机服务后生效",
+                                                            "Restart local service to apply",
+                                                        ),
                                                     );
                                                 }
                                             });
                                             ui.end_row();
 
-                                            ui.label("L3 虚拟网卡");
+                                            ui.label(lang.tr("L3 虚拟网卡", "L3 TUN"));
                                             ui.vertical(|ui| {
                                                 if ui
                                                     .checkbox(
                                                         &mut self.backend.prefs.enable_tun,
-                                                        "启用 L3 虚拟网卡 (TUN，可选)",
+                                                        lang.tr(
+                                                            "启用 L3 虚拟网卡 (TUN，可选)",
+                                                            "Enable L3 virtual adapter (TUN, optional)",
+                                                        ),
                                                     )
                                                     .changed()
                                                 {
                                                     self.backend.prefs.save();
                                                     self.backend.daemon_config_dirty = true;
                                                 }
-                                                ui.weak("无管理员权限或缺失 WinTun 时自动回退到用户态模式");
+                                                ui.weak(lang.tr(
+                                                    "无管理员权限或缺失 WinTun 时自动回退到用户态模式",
+                                                    "Falls back to userspace mode without admin or WinTun",
+                                                ));
                                             });
                                             ui.end_row();
                                         });
@@ -2044,7 +2281,7 @@ impl AraWorkbenchApp {
                                 .inner_margin(egui::Margin::same(14))
                                 .show(ui, |ui| {
                                     ui.set_width(card_inner_w);
-                                    ui.strong("传输策略");
+                                    ui.strong(lang.tr("传输策略", "Transport Policy"));
                                     ui.separator();
                                     settings_form_ui(ui, &mut self.backend);
                                 });
@@ -2056,13 +2293,13 @@ impl AraWorkbenchApp {
                                 .inner_margin(egui::Margin::same(14))
                                 .show(ui, |ui| {
                                     ui.set_width(card_inner_w);
-                                    ui.strong("文件接收设置");
+                                    ui.strong(lang.tr("文件接收设置", "File Receive"));
                                     ui.separator();
                                     egui::Grid::new("ara_cfg_file_grid")
                                         .num_columns(2)
                                         .spacing([16.0, 10.0])
                                         .show(ui, |ui| {
-                                            ui.label("默认保存目录");
+                                            ui.label(lang.tr("默认保存目录", "Default folder"));
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 6.0;
                                                 let mut pick_clicked = false;
@@ -2079,10 +2316,15 @@ impl AraWorkbenchApp {
                                                             .desired_width(220.0)
                                                             .interactive(false),
                                                         );
-                                                        pick_clicked =
-                                                            ui.small_button("选择目录…").clicked();
-                                                        open_clicked =
-                                                            ui.small_button("打开").clicked();
+                                                        pick_clicked = ui
+                                                            .small_button(lang.tr(
+                                                                "选择目录…",
+                                                                "Browse…",
+                                                            ))
+                                                            .clicked();
+                                                        open_clicked = ui
+                                                            .small_button(lang.tr("打开", "Open"))
+                                                            .clicked();
                                                     });
                                                 } else {
                                                     ui.add(
@@ -2096,16 +2338,24 @@ impl AraWorkbenchApp {
                                                         .interactive(false),
                                                     );
                                                     ui.horizontal(|ui| {
-                                                        pick_clicked =
-                                                            ui.small_button("选择目录…").clicked();
-                                                        open_clicked =
-                                                            ui.small_button("打开").clicked();
+                                                        pick_clicked = ui
+                                                            .small_button(lang.tr(
+                                                                "选择目录…",
+                                                                "Browse…",
+                                                            ))
+                                                            .clicked();
+                                                        open_clicked = ui
+                                                            .small_button(lang.tr("打开", "Open"))
+                                                            .clicked();
                                                     });
                                                     ui.add_space(2.0);
                                                 }
                                                 if pick_clicked
                                                     && let Some(dir) = rfd::FileDialog::new()
-                                                        .set_title("选择默认接收目录")
+                                                        .set_title(lang.tr(
+                                                            "选择默认接收目录",
+                                                            "Select default receive folder",
+                                                        ))
                                                         .pick_folder()
                                                 {
                                                     self.backend.set_default_save_dir(
@@ -2120,10 +2370,10 @@ impl AraWorkbenchApp {
                                             });
                                             ui.end_row();
 
-                                            ui.label("接收方式");
+                                            ui.label(lang.tr("接收方式", "Receive mode"));
                                             let mut recv_mode = self.backend.prefs.receive_mode;
                                             egui::ComboBox::from_id_salt("ara_recv_mode_combo")
-                                                .selected_text(recv_mode.label())
+                                                .selected_text(recv_mode.label_i18n(lang))
                                                 .width(200.0)
                                                 .show_ui(ui, |ui| {
                                                     for m in [
@@ -2134,7 +2384,7 @@ impl AraWorkbenchApp {
                                                             .selectable_value(
                                                                 &mut recv_mode,
                                                                 m,
-                                                                m.label(),
+                                                                m.label_i18n(lang),
                                                             )
                                                             .changed()
                                                         {
@@ -2144,11 +2394,11 @@ impl AraWorkbenchApp {
                                                 });
                                             ui.end_row();
 
-                                            ui.label("同名文件处理");
+                                            ui.label(lang.tr("同名文件处理", "Name conflict"));
                                             let mut conflict =
                                                 self.backend.prefs.file_conflict_policy;
                                             egui::ComboBox::from_id_salt("ara_conflict_combo")
-                                                .selected_text(conflict.label())
+                                                .selected_text(conflict.label_i18n(lang))
                                                 .width(200.0)
                                                 .show_ui(ui, |ui| {
                                                     for c in [
@@ -2159,7 +2409,7 @@ impl AraWorkbenchApp {
                                                             .selectable_value(
                                                                 &mut conflict,
                                                                 c,
-                                                                c.label(),
+                                                                c.label_i18n(lang),
                                                             )
                                                             .changed()
                                                         {
@@ -2178,18 +2428,18 @@ impl AraWorkbenchApp {
                                 .inner_margin(egui::Margin::same(14))
                                 .show(ui, |ui| {
                                     ui.set_width(card_inner_w);
-                                    ui.strong("常规与安全");
+                                    ui.strong(lang.tr("常规与安全", "General & Security"));
                                     ui.separator();
                                     egui::Grid::new("ara_cfg_diag_grid")
                                         .num_columns(2)
                                         .spacing([16.0, 10.0])
                                         .show(ui, |ui| {
-                                            ui.label("关闭主窗口时");
+                                            ui.label(lang.tr("关闭主窗口时", "On close"));
                                             let mut cb = self.backend.prefs.close_behavior;
                                             egui::ComboBox::from_id_salt(
                                                 "ara_close_behavior_combo",
                                             )
-                                            .selected_text(cb.label())
+                                            .selected_text(cb.label_i18n(lang))
                                             .width(156.0)
                                             .show_ui(
                                                 ui,
@@ -2211,7 +2461,11 @@ impl AraWorkbenchApp {
                                                     };
                                                     for &b in choices {
                                                         if ui
-                                                            .selectable_value(&mut cb, b, b.label())
+                                                            .selectable_value(
+                                                                &mut cb,
+                                                                b,
+                                                                b.label_i18n(lang),
+                                                            )
                                                             .changed()
                                                         {
                                                             self.backend.set_close_behavior(b);
@@ -2221,7 +2475,7 @@ impl AraWorkbenchApp {
                                             );
                                             ui.end_row();
 
-                                            ui.label("启动与重连");
+                                            ui.label(lang.tr("启动与重连", "Startup"));
                                             ui.vertical(|ui| {
                                                 #[cfg(windows)]
                                                 if ui
@@ -2230,7 +2484,10 @@ impl AraWorkbenchApp {
                                                             .backend
                                                             .prefs
                                                             .start_hidden_to_tray,
-                                                        "启动时直接隐藏到系统托盘",
+                                                        lang.tr(
+                                                            "启动时直接隐藏到系统托盘",
+                                                            "Start hidden to system tray",
+                                                        ),
                                                     )
                                                     .changed()
                                                 {
@@ -2242,7 +2499,10 @@ impl AraWorkbenchApp {
                                                             .backend
                                                             .prefs
                                                             .auto_reconnect_last_room,
-                                                        "连接服务后自动重连上次房间",
+                                                        lang.tr(
+                                                            "连接服务后自动重连上次房间",
+                                                            "Auto-rejoin last room on connect",
+                                                        ),
                                                     )
                                                     .changed()
                                                 {
@@ -2251,7 +2511,7 @@ impl AraWorkbenchApp {
                                             });
                                             ui.end_row();
 
-                                            ui.label("内存日志上限");
+                                            ui.label(lang.tr("内存日志上限", "Log buffer cap"));
                                             ui.horizontal_wrapped(|ui| {
                                                 if ui
                                                     .add(
@@ -2260,19 +2520,25 @@ impl AraWorkbenchApp {
                                                         )
                                                         .range(200..=5000)
                                                         .speed(50)
-                                                        .suffix(" 条"),
+                                                        .suffix(lang.tr(" 条", " rows")),
                                                     )
                                                     .changed()
                                                 {
                                                     self.backend.trim_logs_to_cap();
                                                     self.backend.prefs.save();
                                                 }
-                                                ui.weak("仅内存保存，手动导出才落盘");
+                                                ui.weak(lang.tr(
+                                                    "仅内存保存，手动导出才落盘",
+                                                    "In-memory only; written on export",
+                                                ));
                                             });
                                             ui.end_row();
 
-                                            ui.label("敏感信息脱敏");
-                                            ui.label("已启用（房间码与私钥不写入日志）");
+                                            ui.label(lang.tr("敏感信息脱敏", "Redaction"));
+                                            ui.label(lang.tr(
+                                                "已启用（房间码与私钥不写入日志）",
+                                                "Enabled (room codes and keys omitted)",
+                                            ));
                                             ui.end_row();
                                         });
                                 });
@@ -2289,126 +2555,174 @@ impl AraWorkbenchApp {
         now: f64,
         organize_pos: Option<egui::Pos2>,
         default_pos: egui::Pos2,
+        workspace_rect: Rect,
     ) {
+        let lang = self.backend.language();
         let mut open = self.win_diagnostics;
-        let mut win = egui::Window::new("🩺 网络诊断")
+        let mut win = egui::Window::new(lang.tr("🩺 网络诊断", "🩺 Diagnostics"))
+            .id(egui::Id::unique("ara_win_diagnostics"))
             .open(&mut open)
+            .constrain_to(workspace_rect)
             .collapsible(false)
             .resizable(true)
             .default_pos(default_pos)
-            .default_size([480.0, 320.0])
-            .min_width(400.0);
+            .default_size([500.0, 340.0])
+            .min_size([400.0, 260.0]);
         if let Some(pos) = organize_pos {
             win = win.current_pos(pos);
         }
 
         win.show(ctx, |ui| {
-            let dark = ui.visuals().dark_mode;
-            let ok_color = PathKind::Direct.color(dark);
-            let warn_color = ui.visuals().warn_fg_color;
-            let err_color = ui.visuals().error_fg_color;
-
-            egui::Grid::new("ara_diag_table")
-                .num_columns(2)
-                .spacing([14.0, 10.0])
-                .striped(true)
+            egui::ScrollArea::vertical()
+                .id_salt("ara_diag_scroll")
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.strong("本机守护进程");
-                    #[cfg(feature = "test-harness")]
-                    let is_demo = self.backend.demo_mode;
-                    #[cfg(not(feature = "test-harness"))]
-                    let is_demo = false;
-                    if is_demo {
-                        ui.colored_label(warn_color, "本地演示模式（未连接真实守护进程）");
-                    } else if let Some(pid) = self.backend.daemon_pid {
-                        ui.colored_label(
-                            ok_color,
-                            format!(
-                                "已连接（PID {pid} · 策略版本 {}）",
-                                self.backend
+                    let dark = ui.visuals().dark_mode;
+                    let ok_color = PathKind::Direct.color(dark);
+                    let warn_color = ui.visuals().warn_fg_color;
+                    let err_color = ui.visuals().error_fg_color;
+
+                    egui::Grid::new("ara_diag_table")
+                        .num_columns(2)
+                        .spacing([14.0, 10.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.strong(lang.tr("本机守护进程", "Local daemon"));
+                            #[cfg(feature = "test-harness")]
+                            let is_demo = self.backend.demo_mode;
+                            #[cfg(not(feature = "test-harness"))]
+                            let is_demo = false;
+                            if is_demo {
+                                ui.colored_label(
+                                    warn_color,
+                                    lang.tr(
+                                        "本地演示模式（未连接真实守护进程）",
+                                        "Local demo mode (no real daemon)",
+                                    ),
+                                );
+                            } else if let Some(pid) = self.backend.daemon_pid {
+                                let rev = self
+                                    .backend
                                     .policy_revision
-                                    .map_or_else(|| "—".to_owned(), |r| format!("rev {r}"))
-                            ),
-                        );
-                    } else {
-                        ui.colored_label(err_color, "未启动");
-                    }
-                    ui.end_row();
+                                    .map_or_else(|| "—".to_owned(), |r| format!("rev {r}"));
+                                ui.colored_label(
+                                    ok_color,
+                                    if lang.is_en() {
+                                        format!("Connected (PID {pid} · policy {rev})")
+                                    } else {
+                                        format!("已连接（PID {pid} · 策略版本 {rev}）")
+                                    },
+                                );
+                            } else {
+                                ui.colored_label(err_color, lang.tr("未启动", "Not running"));
+                            }
+                            ui.end_row();
 
-                    ui.strong("控制面连通性");
-                    match self.backend.diagnostics.probe_state() {
-                        ControlProbeState::Idle => {
-                            ui.weak("尚未检测");
-                        }
-                        ControlProbeState::Checking => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.weak("正在探测 TCP 连通性…");
-                            });
-                        }
-                        ControlProbeState::Reachable { rtt_ms, addr } => {
-                            ui.colored_label(ok_color, format!("可达 · {addr} ({rtt_ms} ms)"));
-                        }
-                        ControlProbeState::Unreachable(err) => {
-                            ui.colored_label(err_color, format!("不可达：{err}"));
-                        }
-                    }
-                    ui.end_row();
-
-                    ui.strong("虚拟网卡 (TUN)");
-                    if self.backend.diagnostics.tun_elevated {
-                        ui.colored_label(ok_color, "就绪（已具备管理员权限）");
-                    } else {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.colored_label(warn_color, "缺少管理员权限");
-                            #[cfg(windows)]
-                            if ui.small_button("以管理员权限重启").clicked() {
-                                match restart_as_admin() {
-                                    Ok(()) => {
-                                        self.backend.disconnect(now);
-                                        self.allow_close = true;
-                                        ctx.send_viewport_cmd(ViewportCommand::Close);
-                                    }
-                                    Err(e) => self.backend.notify(e, now),
+                            ui.strong(lang.tr("控制面连通性", "Control plane"));
+                            match self.backend.diagnostics.probe_state() {
+                                ControlProbeState::Idle => {
+                                    ui.weak(lang.tr("尚未检测", "Not checked"));
+                                }
+                                ControlProbeState::Checking => {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.weak(lang.tr(
+                                            "正在探测 TCP 连通性…",
+                                            "Probing TCP reachability…",
+                                        ));
+                                    });
+                                }
+                                ControlProbeState::Reachable { rtt_ms, addr } => {
+                                    ui.colored_label(
+                                        ok_color,
+                                        format!(
+                                            "{} · {addr} ({rtt_ms} ms)",
+                                            lang.tr("可达", "Reachable")
+                                        ),
+                                    );
+                                }
+                                ControlProbeState::Unreachable(err) => {
+                                    ui.colored_label(
+                                        err_color,
+                                        format!("{}: {err}", lang.tr("不可达", "Unreachable")),
+                                    );
                                 }
                             }
+                            ui.end_row();
+
+                            ui.strong(lang.tr("虚拟网卡 (TUN)", "Virtual NIC (TUN)"));
+                            if self.backend.diagnostics.tun_elevated {
+                                ui.colored_label(
+                                    ok_color,
+                                    lang.tr("就绪（已具备管理员权限）", "Ready (elevated)"),
+                                );
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(
+                                        warn_color,
+                                        lang.tr("缺少管理员权限", "Needs admin"),
+                                    );
+                                    #[cfg(windows)]
+                                    if ui
+                                        .small_button(
+                                            lang.tr("以管理员权限重启", "Restart as admin"),
+                                        )
+                                        .clicked()
+                                    {
+                                        match restart_as_admin() {
+                                            Ok(()) => {
+                                                self.backend.disconnect(now);
+                                                self.allow_close = true;
+                                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                                            }
+                                            Err(e) => self.backend.notify(e, now),
+                                        }
+                                    }
+                                });
+                            }
+                            ui.end_row();
+
+                            ui.strong(lang.tr("NAT / 路径评估", "NAT / Path"));
+                            let (nat_text, nat_good) = self.backend.nat_path_summary();
+                            if nat_good {
+                                ui.colored_label(ok_color, nat_text);
+                            } else {
+                                ui.colored_label(warn_color, nat_text);
+                            }
+                            ui.end_row();
+
+                            ui.strong(lang.tr("最近检测时间", "Last checked"));
+                            ui.monospace(&self.backend.diagnostics.last_checked_label);
+                            ui.end_row();
                         });
-                    }
-                    ui.end_row();
 
-                    ui.strong("NAT / 路径评估");
-                    let (nat_text, nat_good) = self.backend.nat_path_summary();
-                    if nat_good {
-                        ui.colored_label(ok_color, nat_text);
-                    } else {
-                        ui.colored_label(warn_color, nat_text);
+                    if let Some(diag) = &self.backend.diagnostics.last_daemon_diag {
+                        ui.add_space(8.0);
+                        ui.weak(format!(
+                            "{}: {diag}",
+                            lang.tr("守护进程诊断", "Daemon diagnostics")
+                        ));
                     }
-                    ui.end_row();
 
-                    ui.strong("最近检测时间");
-                    ui.monospace(&self.backend.diagnostics.last_checked_label);
-                    ui.end_row();
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(lang.tr("🔄 重新检测", "🔄 Re-check")).clicked() {
+                            self.backend.run_diagnostics_check(ctx, now);
+                        }
+                        if ui.button(lang.tr("📦 导出诊断包", "📦 Export")).clicked() {
+                            self.backend.export_diagnostics(now);
+                        }
+                        if ui
+                            .button(lang.tr("📋 复制诊断报告", "📋 Copy report"))
+                            .clicked()
+                        {
+                            ctx.copy_text(self.backend.format_diagnostics_report());
+                            self.backend
+                                .notify(lang.tr("已复制诊断报告", "Copied report"), now);
+                        }
+                    });
                 });
-
-            if let Some(diag) = &self.backend.diagnostics.last_daemon_diag {
-                ui.add_space(8.0);
-                ui.weak(format!("守护进程诊断：{diag}"));
-            }
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("🔄 重新检测").clicked() {
-                    self.backend.run_diagnostics_check(ctx, now);
-                }
-                if ui.button("📦 导出诊断包").clicked() {
-                    self.backend.export_diagnostics(now);
-                }
-                if ui.button("📋 复制诊断报告").clicked() {
-                    ctx.copy_text(self.backend.format_diagnostics_report());
-                    self.backend.notify("已复制诊断报告", now);
-                }
-            });
         });
         self.win_diagnostics = open;
     }
@@ -2419,15 +2733,19 @@ impl AraWorkbenchApp {
         now: f64,
         organize_pos: Option<egui::Pos2>,
         default_pos: egui::Pos2,
+        workspace_rect: Rect,
     ) {
+        let lang = self.backend.language();
         let mut open = self.win_about;
-        let mut win = egui::Window::new("关于 Ara")
+        let mut win = egui::Window::new(lang.tr("关于 Ara", "About Ara"))
+            .id(egui::Id::unique("ara_win_about"))
             .open(&mut open)
+            .constrain_to(workspace_rect)
             .collapsible(false)
             .resizable(true)
             .default_pos(default_pos)
-            .default_size([540.0, 480.0])
-            .min_width(460.0);
+            .default_size([560.0, 500.0])
+            .min_size([460.0, 360.0]);
         if let Some(pos) = organize_pos {
             win = win.current_pos(pos);
         }
@@ -2442,7 +2760,10 @@ impl AraWorkbenchApp {
                         ui.add_space(8.0);
                         ui.vertical(|ui| {
                             ui.heading("Ara");
-                            ui.weak("面向弱网环境的纯 Rust 覆盖网络与点对点多流文件传输套件");
+                            ui.weak(lang.tr(
+                                "面向弱网环境的纯 Rust 覆盖网络与点对点多流文件传输套件",
+                                "Pure-Rust overlay networking & multi-stream P2P file transfer for weak links",
+                            ));
                         });
                     });
                     ui.add_space(6.0);
@@ -2451,7 +2772,7 @@ impl AraWorkbenchApp {
                         .num_columns(2)
                         .spacing([14.0, 5.0])
                         .show(ui, |ui| {
-                            ui.weak("版本");
+                            ui.weak(lang.tr("版本", "Version"));
                             ui.horizontal_wrapped(|ui| {
                                 ui.monospace(format!("v{}", env!("CARGO_PKG_VERSION")));
                                 let update_state = self.backend.update_snapshot();
@@ -2460,7 +2781,11 @@ impl AraWorkbenchApp {
                                     UpdateUiState::Checking | UpdateUiState::Downloading { .. }
                                 );
                                 if ui
-                                    .add_enabled(!busy, egui::Button::new("检查更新").small())
+                                    .add_enabled(
+                                        !busy,
+                                        egui::Button::new(lang.tr("检查更新", "Check updates"))
+                                            .small(),
+                                    )
                                     .clicked()
                                 {
                                     self.backend.check_for_updates(ctx, now, false);
@@ -2469,17 +2794,21 @@ impl AraWorkbenchApp {
                                     UpdateUiState::Idle => {}
                                     UpdateUiState::Checking => {
                                         ui.spinner();
-                                        ui.weak("正在检查…");
+                                        ui.weak(lang.tr("正在检查…", "Checking…"));
                                     }
                                     UpdateUiState::UpToDate => {
                                         ui.colored_label(
                                             PathKind::Direct.color(ui.visuals().dark_mode),
-                                            "已是最新版本",
+                                            lang.tr("已是最新版本", "Up to date"),
                                         );
                                     }
                                     UpdateUiState::Available { version, notes, .. } => {
                                         if ui
-                                            .small_button(format!("立即更新至 v{version}"))
+                                            .small_button(if lang.is_en() {
+                                                format!("Update to v{version}")
+                                            } else {
+                                                format!("立即更新至 v{version}")
+                                            })
                                             .on_hover_text(notes)
                                             .clicked()
                                         {
@@ -2489,13 +2818,21 @@ impl AraWorkbenchApp {
                                     UpdateUiState::Incompatible { version, reason } => {
                                         ui.colored_label(
                                             ui.visuals().warn_fg_color,
-                                            format!("v{version} 协议不兼容"),
+                                            if lang.is_en() {
+                                                format!("v{version} incompatible")
+                                            } else {
+                                                format!("v{version} 协议不兼容")
+                                            },
                                         )
                                         .on_hover_text(reason);
                                     }
                                     UpdateUiState::Downloading { version } => {
                                         ui.spinner();
-                                        ui.weak(format!("正在更新至 v{version}…"));
+                                        ui.weak(if lang.is_en() {
+                                            format!("Updating to v{version}…")
+                                        } else {
+                                            format!("正在更新至 v{version}…")
+                                        });
                                     }
                                     UpdateUiState::Error(err) => {
                                         ui.colored_label(ui.visuals().error_fg_color, err);
@@ -2504,11 +2841,11 @@ impl AraWorkbenchApp {
                             });
                             ui.end_row();
 
-                            ui.weak("工具链");
+                            ui.weak(lang.tr("工具链", "Toolchain"));
                             ui.monospace("Rust 1.95.0 (Edition 2024) · egui 0.38.1");
                             ui.end_row();
 
-                            ui.weak("许可证");
+                            ui.weak(lang.tr("许可证", "License"));
                             ui.monospace("MIT OR Apache-2.0");
                             ui.end_row();
                         });
@@ -2519,11 +2856,30 @@ impl AraWorkbenchApp {
                         .inner_margin(egui::Margin::same(12))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new("特别鸣谢")
-                                    .strong()
-                                    .color(ui.visuals().selection.stroke.color),
-                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let color = ui.visuals().selection.stroke.color;
+                                if lang.is_en() {
+                                    ui.label(RichText::new("Repos we learned from ").strong().color(color));
+                                    spoiler_strikethrough(
+                                        ui,
+                                        "about_spoiler_chao",
+                                        "stole",
+                                        14.0,
+                                        "Click or hover to reveal",
+                                    );
+                                } else {
+                                    ui.label(RichText::new("借鉴").strong().color(color));
+                                    spoiler_strikethrough(
+                                        ui,
+                                        "about_spoiler_chao",
+                                        "抄",
+                                        14.0,
+                                        "悬停或点击揭开",
+                                    );
+                                    ui.label(RichText::new("的仓库").strong().color(color));
+                                }
+                            });
                             ui.add_space(6.0);
 
                             const SPECIAL_THANKS: &[(&str, &str, &str, &str, &str)] = &[
@@ -2531,40 +2887,40 @@ impl AraWorkbenchApp {
                                     "egui",
                                     "egui / eframe",
                                     "提供原生即时模式 GUI 框架与官方演示界面设计参考",
-                                    "GitHub 页面",
+                                    "Native immediate-mode GUI framework and workbench reference",
                                     "https://github.com/emilk/egui",
                                 ),
                                 (
                                     "tauri",
                                     "tray-icon & muda",
                                     "提供 Windows 原生系统托盘图标与右键分段菜单能力",
-                                    "GitHub 页面",
+                                    "Native Windows system tray icon and context menus",
                                     "https://github.com/tauri-apps/tray-icon",
                                 ),
                                 (
                                     "tailscale",
                                     "Tailscale",
                                     "启发了 Windows 系统托盘状态图标与分段菜单交互",
-                                    "GitHub 页面",
+                                    "Inspired the tray status icon and segmented menu UX",
                                     "https://github.com/tailscale/tailscale/blob/main/LICENSE",
                                 ),
                                 (
                                     "quinn",
                                     "Quinn & Rustls",
                                     "提供纯 Rust QUIC 多路复用传输与 TLS 1.3 加密底座",
-                                    "GitHub 页面",
+                                    "Pure-Rust QUIC multiplexing and TLS 1.3 foundation",
                                     "https://github.com/quinn-rs/quinn",
                                 ),
                                 (
                                     "smoltcp",
                                     "smoltcp & tun-rs",
                                     "提供用户态 TCP/IP 协议栈与跨平台虚拟网卡支持",
-                                    "GitHub 页面",
+                                    "Userspace TCP/IP stack and cross-platform TUN support",
                                     "https://github.com/smoltcp-rs/smoltcp",
                                 ),
                             ];
 
-                            for (idx, (icon_kind, name, desc, btn_label, url)) in
+                            for (idx, (icon_kind, name, desc_zh, desc_en, url)) in
                                 SPECIAL_THANKS.iter().enumerate()
                             {
                                 if idx > 0 {
@@ -2573,21 +2929,25 @@ impl AraWorkbenchApp {
                                 ui.horizontal(|ui| {
                                     paint_repo_icon(ui, icon_kind, 32.0);
                                     ui.add_space(6.0);
-                                    let btn_w = 96.0;
-                                    let text_w = (ui.available_width() - btn_w - 12.0).max(160.0);
-                                    ui.allocate_ui(vec2(text_w, 34.0), |ui| {
+                                    let btn_label = lang.tr("GitHub 页面", "GitHub");
+                                    let btn_w = 88.0;
+                                    let text_w = (ui.available_width() - btn_w - 16.0).max(120.0);
+                                    ui.allocate_ui(vec2(text_w, 0.0), |ui| {
                                         ui.vertical(|ui| {
                                             ui.strong(*name);
-                                            ui.label(
-                                                RichText::new(*desc)
-                                                    .small()
-                                                    .color(ui.visuals().weak_text_color()),
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(lang.tr(desc_zh, desc_en))
+                                                        .small()
+                                                        .color(ui.visuals().weak_text_color()),
+                                                )
+                                                .wrap(),
                                             );
                                         });
                                     });
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if ui
-                                            .add_sized([btn_w, 26.0], egui::Button::new(*btn_label))
+                                            .add(egui::Button::new(btn_label).min_size(vec2(btn_w, 26.0)))
                                             .clicked()
                                         {
                                             open_external_url(url);
@@ -2604,9 +2964,12 @@ impl AraWorkbenchApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             egui::CollapsingHeader::new(
-                                RichText::new("许可与版权声明")
-                                    .strong()
-                                    .color(ui.visuals().selection.stroke.color),
+                                RichText::new(lang.tr(
+                                    "许可与版权声明",
+                                    "Licenses & Attributions",
+                                ))
+                                .strong()
+                                .color(ui.visuals().selection.stroke.color),
                             )
                             .id_salt("ara_about_licenses")
                             .default_open(false)
@@ -2727,9 +3090,7 @@ impl AraWorkbenchApp {
                                         for (name, copyright, license, site_url, license_url) in
                                             LICENSES
                                         {
-                                            ui.allocate_ui(vec2(148.0, 20.0), |ui| {
-                                                ui.strong(*name);
-                                            });
+                                            ui.add(egui::Label::new(RichText::new(*name).strong()).wrap());
                                             ui.vertical(|ui| {
                                                 ui.label(*copyright);
                                                 ui.weak(*license);
@@ -2738,7 +3099,9 @@ impl AraWorkbenchApp {
                                                     if ui
                                                         .add_sized(
                                                             [104.0, 24.0],
-                                                            egui::Button::new("查看来源网站"),
+                                                            egui::Button::new(
+                                                                lang.tr("查看来源网站", "Homepage"),
+                                                            ),
                                                         )
                                                         .clicked()
                                                     {
@@ -2747,7 +3110,9 @@ impl AraWorkbenchApp {
                                                     if ui
                                                         .add_sized(
                                                             [104.0, 24.0],
-                                                            egui::Button::new("查看许可文档"),
+                                                            egui::Button::new(
+                                                                lang.tr("查看许可文档", "License"),
+                                                            ),
                                                         )
                                                         .clicked()
                                                     {
@@ -3044,7 +3409,7 @@ fn handle_border_resize(ctx: &egui::Context, rect: Rect, margin: f32) {
     }
 }
 
-fn paint_drop_overlay(ctx: &egui::Context, screen_rect: Rect) {
+fn paint_drop_overlay(ctx: &egui::Context, screen_rect: Rect, lang: Language) {
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
         egui::Id::unique("ara_drop_overlay"),
@@ -3063,7 +3428,10 @@ fn paint_drop_overlay(ctx: &egui::Context, screen_rect: Rect) {
     painter.text(
         screen_rect.center(),
         egui::Align2::CENTER_CENTER,
-        "释放 .arakey 通行密钥文件以自动连接",
+        lang.tr(
+            "释放 .arakey 通行密钥文件以自动连接",
+            "Drop .arakey passkey file to connect",
+        ),
         egui::FontId::proportional(18.0),
         egui::Color32::WHITE,
     );
@@ -3125,22 +3493,10 @@ mod tests {
         );
         out.textures_delta.clear();
 
-        // In-room workbench + config tab + floating windows + passkey modal
+        // In-room workbench + config tab + floating windows
         app.backend.enter_demo_room(0.2);
         app.win_members = true;
         app.win_transfers = true;
-        app.backend.passkey_modal_open = true;
-        app.backend
-            .room_passkeys
-            .push(ara_proto::ipc::v2::PasskeySummary {
-                key_id_hex: "0102030405060708".to_owned(),
-                kind: "room".to_owned(),
-                label: "demo".to_owned(),
-                use_count: 1,
-                max_uses: Some(5),
-                expires_at_unix_secs: None,
-                revoked: false,
-            });
         app.active_anchor = WorkspaceAnchor::Config;
         let mut out = ctx.run_ui(
             egui::RawInput {
@@ -3151,5 +3507,58 @@ mod tests {
             |ui| app.draw_ui(ui),
         );
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn break_ui_all_datasets_bilingual_and_resize_bounds() {
+        let ctx = egui::Context::default();
+        configure_native_egui_fonts(&ctx);
+        let mut backend = AppBackend::new(true);
+        backend.auto_update_checked = true;
+        backend.sim_running = false;
+        backend.enter_demo_room(0.0);
+        let mut app = AraWorkbenchApp::new(backend, &ctx);
+        app.win_members = true;
+        app.win_transfers = true;
+        app.win_quality = true;
+        app.win_inspector = true;
+        app.win_settings = true;
+        app.win_diagnostics = true;
+        app.win_about = true;
+
+        let mut t = 0.0_f64;
+        for ds in crate::backend::DemoDataset::ALL {
+            app.backend.apply_demo_dataset(ds, t);
+            if let Some(first) = app.backend.peers.first() {
+                app.backend.selected_peer_id = Some(first.peer_id);
+            }
+            for lang in [Language::ZhCn, Language::EnUs] {
+                app.backend.prefs.language = Some(lang);
+                for (w, h) in [(860.0_f32, 560.0_f32), (1280.0, 800.0)] {
+                    for dark in [true, false] {
+                        ctx.set_theme(if dark {
+                            egui::Theme::Dark
+                        } else {
+                            egui::Theme::Light
+                        });
+                        t += 0.016;
+                        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h));
+                        let mut out = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(rect),
+                                time: Some(t),
+                                ..Default::default()
+                            },
+                            |ui| app.draw_ui(ui),
+                        );
+                        out.textures_delta.clear();
+                        assert!(
+                            !crate::i18n::format_peer_count(lang, app.backend.peers.len())
+                                .is_empty()
+                        );
+                    }
+                }
+            }
+        }
     }
 }

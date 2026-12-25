@@ -4,6 +4,7 @@
 use std::fmt;
 
 use prost::Message;
+use zeroize::Zeroize;
 
 use crate::{ErrorCode, PeerId};
 
@@ -21,7 +22,6 @@ pub const PASSKEY_KEY_ID_LEN: usize = 8;
 pub enum PasskeyKind {
     Unspecified = 0,
     Enrollment = 1,
-    Room = 2,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -60,6 +60,12 @@ pub struct PasskeyToken {
     pub max_uses: Option<u32>,
 }
 
+impl Drop for PasskeyToken {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
 impl fmt::Debug for PasskeyToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PasskeyToken")
@@ -80,7 +86,6 @@ impl fmt::Display for PasskeyToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self.kind {
             PasskeyKind::Enrollment => "enrollment",
-            PasskeyKind::Room => "room",
             PasskeyKind::Unspecified => "unspecified",
         };
         write!(
@@ -276,7 +281,7 @@ impl PasskeyToken {
         if self.version != PASSKEY_VERSION {
             return Err(ErrorCode::UnsupportedVersion);
         }
-        if !matches!(self.kind, PasskeyKind::Enrollment | PasskeyKind::Room) {
+        if self.kind != PasskeyKind::Enrollment {
             return Err(ErrorCode::InvalidFrame);
         }
         if !valid_control_url(&self.control_url) {
@@ -369,7 +374,6 @@ impl PasskeyToken {
         let token = self.encode_token()?;
         let kind_str = match self.kind {
             PasskeyKind::Enrollment => "enrollment",
-            PasskeyKind::Room => "room",
             PasskeyKind::Unspecified => return Err(ErrorCode::InvalidFrame),
         };
         let exp = match self.expires_at_unix_secs {
@@ -439,8 +443,8 @@ mod tests {
         for (kind, exp, uses) in [
             (PasskeyKind::Enrollment, Some(1_800_000_000), Some(1)),
             (PasskeyKind::Enrollment, None, None),
-            (PasskeyKind::Room, Some(1_800_003_600), Some(5)),
-            (PasskeyKind::Room, None, Some(1)),
+            (PasskeyKind::Enrollment, Some(1_800_003_600), Some(5)),
+            (PasskeyKind::Enrollment, None, Some(1)),
         ] {
             let tok = sample(kind, exp, uses);
             let encoded = tok.encode_token().unwrap();
@@ -465,7 +469,7 @@ mod tests {
             assert!(!disp.contains(&tok.secret_hex()));
         }
 
-        let mut loop_tok = sample(PasskeyKind::Room, None, None);
+        let mut loop_tok = sample(PasskeyKind::Enrollment, None, None);
         loop_tok.control_url = "http://127.0.0.1:8080".to_owned();
         assert_eq!(
             PasskeyToken::decode_token(&loop_tok.encode_token().unwrap()),
@@ -475,11 +479,11 @@ mod tests {
 
     #[test]
     fn passkey_rejects_bad_url_non_canonical_and_oversize() {
-        let mut bad_url = sample(PasskeyKind::Room, None, None);
+        let mut bad_url = sample(PasskeyKind::Enrollment, None, None);
         bad_url.control_url = "http://example.com:8080".to_owned();
         assert!(bad_url.encode_token().is_err());
 
-        let mut zero_exp = sample(PasskeyKind::Room, Some(0), None);
+        let mut zero_exp = sample(PasskeyKind::Enrollment, Some(0), None);
         assert!(zero_exp.encode_token().is_err());
         zero_exp.expires_at_unix_secs = None;
         zero_exp.max_uses = Some(0);
@@ -490,7 +494,7 @@ mod tests {
         assert!(base64url_decode("AAB").is_err());
         assert!(base64url_decode("abc=").is_err());
         assert!(parse_passkey_input(&"a".repeat(MAX_PASSKEY_INPUT_BYTES + 1)).is_err());
-        let good = sample(PasskeyKind::Room, None, Some(1))
+        let good = sample(PasskeyKind::Enrollment, None, Some(1))
             .encode_token()
             .unwrap();
         assert!(parse_passkey_input(&format!("{good}\n{good}")).is_err());

@@ -3,6 +3,7 @@ use bytes::{Buf, BufMut, Bytes};
 use ed25519_dalek::{VerifyingKey, pkcs8::DecodePublicKey};
 use rustls::{ProtocolVersion, Side, pki_types::CertificateDer, server::ParsedCertificate};
 use std::sync::Arc;
+use zeroize::Zeroize;
 
 use crate::{DeviceKey, SnapshotVerifier, TlsSession, hmac_sha256_128, verify_hmac_sha256_128};
 
@@ -70,6 +71,12 @@ pub struct SessionBinding {
     secret: [u8; 32],
     outbound: &'static [u8],
     inbound: &'static [u8],
+}
+
+impl Drop for SessionBinding {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
 }
 
 /// Extract and validate the Ed25519 device identity from a leaf certificate.

@@ -16,11 +16,12 @@ use crate::{
     budget::{BudgetConfig, DeviceTransferBudget, LaneCreditLedger},
     receive_frame,
     storage::{
-        LocalPrincipalBinding, METADATA_OVERHEAD_BYTES, PageBitmap, ReceiverTaskStore,
-        StoreRecoveryState, TransferTaskKey, block_len, chunk_len, file_identity, page_chunk_count,
-        total_chunks, total_pages,
+        CommitPolicy, LocalPrincipalBinding, METADATA_OVERHEAD_BYTES, PageBitmap,
+        ReceiverTaskStore, StagingWriter, StoreRecoveryState, TransferTaskKey, block_len,
+        chunk_len, file_identity, page_chunk_count, total_chunks, total_pages,
+        write_chunk_positional,
     },
-    write_file_frame,
+    write_file_frame, write_file_frame_no_flush,
 };
 use ara_identity::AuthenticatedPeer;
 use ara_proto::{
@@ -33,12 +34,12 @@ use ara_proto::{
         CHUNKS_PER_PAGE, CoordFrame, CoordLaneReply, CoordStreamHeader, CoordV2Action,
         CoordV2Record, DataStreamHeader, MAX_LANES, MIN_LANES,
     },
-    mux::ALPN_PEER_V2,
 };
 use ara_transport::{BoundQuinnSession, ReliableStream};
 use bytes::{Buf, Bytes, BytesMut};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::VecDeque,
     future::Future,
     io::{ErrorKind, SeekFrom},
     path::{Path, PathBuf},
@@ -47,13 +48,16 @@ use std::{
 };
 use tokio::{
     fs,
-    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, watch},
     task::JoinSet,
 };
 
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(5);
+const BATCH_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
+const BATCH_CHECKPOINT_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_LANE_PIPELINE_DEPTH: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanePreference {
@@ -86,6 +90,7 @@ pub struct MultistreamConfig {
     pub progress_interval: Duration,
     pub hard_deadline: Option<Instant>,
     pub budget: BudgetConfig,
+    pub commit_policy: CommitPolicy,
 }
 
 impl Default for MultistreamConfig {
@@ -96,6 +101,7 @@ impl Default for MultistreamConfig {
             progress_interval: PROGRESS_REPORT_INTERVAL,
             hard_deadline: None,
             budget: BudgetConfig::default(),
+            commit_policy: CommitPolicy::BatchedCheckpoint,
         }
     }
 }
@@ -265,13 +271,23 @@ impl AttemptPauseState {
     }
 }
 
+pub const MAX_REMOTE_PAUSE: Duration = Duration::from_secs(600);
+
+async fn sleep_until_opt(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// No-progress watchdog bounded by caller's hard deadline. Task-level pause suspends the idle
-/// clock; single-lane zero credit never suspends it.
+/// clock; remote pauses are capped at `MAX_REMOTE_PAUSE` so a peer cannot pin a slot forever.
 pub struct ProgressWatchdog {
     idle_timeout: Duration,
     hard_deadline: Option<Instant>,
     last_progress: Instant,
     paused_at: Option<Instant>,
+    remote_paused_at: Option<Instant>,
 }
 
 impl ProgressWatchdog {
@@ -281,6 +297,7 @@ impl ProgressWatchdog {
             hard_deadline,
             last_progress: now,
             paused_at: None,
+            remote_paused_at: None,
         }
     }
 
@@ -303,8 +320,24 @@ impl ProgressWatchdog {
         }
     }
 
+    pub fn set_remote_paused(&mut self, remote_paused: bool, total_paused: bool, now: Instant) {
+        if remote_paused {
+            if self.remote_paused_at.is_none() {
+                self.remote_paused_at = Some(now);
+            }
+        } else {
+            self.remote_paused_at = None;
+        }
+        self.set_task_paused(total_paused, now);
+    }
+
     pub fn is_expired(&self, now: Instant) -> bool {
         if self.hard_deadline.is_some_and(|d| now >= d) {
+            return true;
+        }
+        if let Some(rp) = self.remote_paused_at
+            && now.saturating_duration_since(rp) >= MAX_REMOTE_PAUSE
+        {
             return true;
         }
         if self.paused_at.is_some() {
@@ -313,18 +346,20 @@ impl ProgressWatchdog {
         now.saturating_duration_since(self.last_progress) >= self.idle_timeout
     }
 
-    pub fn next_deadline(&self) -> Instant {
+    /// Returns `None` while paused with no hard/remote deadline so callers sleep without spinning.
+    pub fn next_deadline(&self) -> Option<Instant> {
         let idle = if self.paused_at.is_some() {
             None
         } else {
             self.last_progress.checked_add(self.idle_timeout)
         };
-        match (idle, self.hard_deadline) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => self.last_progress + self.idle_timeout,
-        }
+        let remote_cap = self
+            .remote_paused_at
+            .and_then(|rp| rp.checked_add(MAX_REMOTE_PAUSE));
+        [idle, remote_cap, self.hard_deadline]
+            .into_iter()
+            .flatten()
+            .min()
     }
 }
 
@@ -381,6 +416,12 @@ pub trait MultistreamTransport: Send + Sync {
     fn peer(&self) -> &AuthenticatedPeer;
     fn require_v2(&self) -> Result<(), ErrorCode>;
     fn open_stream(&self) -> impl Future<Output = Result<ReliableStream, ErrorCode>> + Send;
+    fn open_stream_with_priority(
+        &self,
+        _priority: i32,
+    ) -> impl Future<Output = Result<ReliableStream, ErrorCode>> + Send {
+        self.open_stream()
+    }
     fn accept_stream(&self) -> impl Future<Output = Result<ReliableStream, ErrorCode>> + Send;
 }
 
@@ -390,11 +431,17 @@ impl MultistreamTransport for Arc<BoundQuinnSession> {
     }
 
     fn require_v2(&self) -> Result<(), ErrorCode> {
-        self.require_alpn(ALPN_PEER_V2)
+        self.require_peer_alpn()
     }
 
     async fn open_stream(&self) -> Result<ReliableStream, ErrorCode> {
         BoundQuinnSession::open_stream(self)
+            .await
+            .map_err(|_| ErrorCode::NotFound)
+    }
+
+    async fn open_stream_with_priority(&self, priority: i32) -> Result<ReliableStream, ErrorCode> {
+        BoundQuinnSession::open_stream_with_priority(self, priority)
             .await
             .map_err(|_| ErrorCode::NotFound)
     }
@@ -493,8 +540,7 @@ pub enum ReceiveOutcome {
 
 fn validate_offer(id: u64, offer: &Offer) -> Result<(), ErrorCode> {
     if id == 0
-        || offer.display_name.is_empty()
-        || offer.display_name.contains('\0')
+        || crate::sanitize_display_name(&offer.display_name).is_err()
         || offer.sha256.len() != 32
     {
         return Err(ErrorCode::InvalidFrame);
@@ -658,6 +704,39 @@ impl SenderLaneCredit {
     }
 }
 
+fn read_source_chunk_at(
+    file: &std::fs::File,
+    offset: u64,
+    dst: &mut [u8],
+) -> Result<(), ErrorCode> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(dst, offset)
+            .map_err(|_| ErrorCode::Unspecified)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut pos = 0usize;
+        while pos < dst.len() {
+            let n = file
+                .seek_read(&mut dst[pos..], offset + pos as u64)
+                .map_err(|_| ErrorCode::Unspecified)?;
+            if n == 0 {
+                return Err(ErrorCode::Unspecified);
+            }
+            pos += n;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, offset, dst);
+        Err(ErrorCode::Unspecified)
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 async fn send_lane_worker(
     mut rx: Box<dyn AsyncRead + Send + Unpin>,
@@ -665,12 +744,11 @@ async fn send_lane_worker(
     transfer_id: u64,
     attempt: u64,
     lane: u8,
-    source_path: PathBuf,
-    source_id: crate::storage::FileIdentity,
+    source_file: Arc<std::fs::File>,
     expected_size: u64,
     chunk_hashes: Arc<Vec<[u8; 32]>>,
     budget: Arc<DeviceTransferBudget>,
-    work_rx: mpsc::Receiver<u64>,
+    mut work_rx: mpsc::Receiver<u64>,
     done_tx: mpsc::Sender<(u8, u64, Result<u64, ErrorCode>)>,
     mut cancel_rx: watch::Receiver<bool>,
     authorize: Arc<dyn Fn() -> Result<(), ErrorCode> + Send + Sync>,
@@ -681,7 +759,6 @@ async fn send_lane_worker(
     agreed_lanes: u8,
     remote_cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<(), ErrorCode> {
-    let mut work_rx = work_rx;
     let hdr = DataStreamHeader {
         transfer_id,
         attempt,
@@ -691,11 +768,6 @@ async fn send_lane_worker(
     tx.write_all(&hdr).await.map_err(|_| ErrorCode::NotFound)?;
     tx.flush().await.map_err(|_| ErrorCode::NotFound)?;
 
-    let mut file = fs::File::from_std(open_verified_source_file(
-        &source_path,
-        source_id,
-        expected_size,
-    )?);
     let buf_len = expected_size.min(u64::from(CHUNK_SIZE)) as usize;
     let _buf_guard = budget.try_reserve_memory(buf_len as u64)?;
     let mut credit = SenderLaneCredit::new();
@@ -703,29 +775,188 @@ async fn send_lane_worker(
     let mut chunk_buf = vec![0u8; buf_len];
     let mut lane_pending = BytesMut::new();
     let mut lane_sent = 0u64;
+    let mut pending_acks: VecDeque<(u64, usize)> = VecDeque::with_capacity(MAX_LANE_PIPELINE_DEPTH);
+    let mut work_closed = false;
 
     loop {
         if *cancel_rx.borrow() {
             let _ = tx.shutdown().await;
             return Err(ErrorCode::Unspecified);
         }
-        let next_chunk = tokio::select! {
-            biased;
-            _ = cancel_rx.changed() => {
-                if *cancel_rx.borrow() {
-                    let _ = tx.shutdown().await;
-                    return Err(ErrorCode::Unspecified);
+        if work_closed && pending_acks.is_empty() {
+            break;
+        }
+        let next_chunk = if !work_closed {
+            match work_rx.try_recv() {
+                Ok(c) => Some(c),
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    work_closed = true;
+                    continue;
                 }
-                continue;
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    if pending_acks.is_empty() {
+                        tokio::select! {
+                            biased;
+                            _ = cancel_rx.changed() => {
+                                if *cancel_rx.borrow() {
+                                    let _ = tx.shutdown().await;
+                                    return Err(ErrorCode::Unspecified);
+                                }
+                                continue;
+                            }
+                            maybe = work_rx.recv() => match maybe {
+                                Some(c) => Some(c),
+                                None => {
+                                    work_closed = true;
+                                    continue;
+                                }
+                            },
+                        }
+                    } else {
+                        tx.flush().await.map_err(|_| ErrorCode::NotFound)?;
+                        watchdog.set_task_paused(*paused_rx.borrow_and_update(), Instant::now());
+                        let deadline = watchdog.next_deadline();
+                        tokio::select! {
+                            biased;
+                            _ = cancel_rx.changed() => {
+                                if *cancel_rx.borrow_and_update() {
+                                    let _ = tx.shutdown().await;
+                                    return Err(ErrorCode::Unspecified);
+                                }
+                                continue;
+                            }
+                            changed = paused_rx.changed() => {
+                                if changed.is_err() {
+                                    return Err(ErrorCode::NotFound);
+                                }
+                                watchdog.set_task_paused(*paused_rx.borrow_and_update(), Instant::now());
+                                continue;
+                            }
+                            _ = sleep_until_opt(deadline) => {
+                                if watchdog.is_expired(Instant::now()) {
+                                    return Err(ErrorCode::Expired);
+                                }
+                                continue;
+                            }
+                            maybe = work_rx.recv() => match maybe {
+                                Some(c) => Some(c),
+                                None => {
+                                    work_closed = true;
+                                    continue;
+                                }
+                            },
+                            frame = receive_frame(&mut rx, &mut lane_pending) => {
+                                let msg = frame?.ok_or(ErrorCode::NotFound)?;
+                                if msg.transfer_id != transfer_id {
+                                    return Err(ErrorCode::InvalidFrame);
+                                }
+                                match msg.body {
+                                    Some(File::HaveRanges(h)) => {
+                                        let Some((ack_chunk, ack_len)) = pending_acks.pop_front() else {
+                                            return Err(ErrorCode::InvalidFrame);
+                                        };
+                                        if h.persisted != [ChunkRange { start: ack_chunk, end_exclusive: ack_chunk + 1 }] {
+                                            return Err(ErrorCode::InvalidFrame);
+                                        }
+                                        watchdog.record_progress(Instant::now());
+                                        if done_tx.send((lane, ack_chunk, Ok(ack_len as u64))).await.is_err() {
+                                            return Err(ErrorCode::NotFound);
+                                        }
+                                    }
+                                    Some(File::FileCredit(limit)) => {
+                                        let prev_h = credit.high_water;
+                                        let _ = credit.apply_peer_credit(limit)?;
+                                        if limit > prev_h {
+                                            watchdog.record_progress(Instant::now());
+                                        }
+                                    }
+                                    Some(File::Cancel(code)) => {
+                                        if let Some(flag) = &remote_cancel_flag {
+                                            flag.store(true, std::sync::atomic::Ordering::Release);
+                                        }
+                                        return Err(ErrorCode::try_from(code).unwrap_or(ErrorCode::InvalidFrame));
+                                    }
+                                    _ => return Err(ErrorCode::InvalidFrame),
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
-            maybe = work_rx.recv() => match maybe {
-                Some(c) => c,
-                None => break,
-            },
+        } else {
+            tx.flush().await.map_err(|_| ErrorCode::NotFound)?;
+            watchdog.set_task_paused(*paused_rx.borrow_and_update(), Instant::now());
+            let deadline = watchdog.next_deadline();
+            tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow_and_update() {
+                        let _ = tx.shutdown().await;
+                        return Err(ErrorCode::Unspecified);
+                    }
+                    continue;
+                }
+                changed = paused_rx.changed() => {
+                    if changed.is_err() {
+                        return Err(ErrorCode::NotFound);
+                    }
+                    watchdog.set_task_paused(*paused_rx.borrow_and_update(), Instant::now());
+                    continue;
+                }
+                _ = sleep_until_opt(deadline) => {
+                    if watchdog.is_expired(Instant::now()) {
+                        return Err(ErrorCode::Expired);
+                    }
+                    continue;
+                }
+                frame = receive_frame(&mut rx, &mut lane_pending) => {
+                    let msg = frame?.ok_or(ErrorCode::NotFound)?;
+                    if msg.transfer_id != transfer_id {
+                        return Err(ErrorCode::InvalidFrame);
+                    }
+                    match msg.body {
+                        Some(File::HaveRanges(h)) => {
+                            let Some((ack_chunk, ack_len)) = pending_acks.pop_front() else {
+                                return Err(ErrorCode::InvalidFrame);
+                            };
+                            if h.persisted != [ChunkRange { start: ack_chunk, end_exclusive: ack_chunk + 1 }] {
+                                return Err(ErrorCode::InvalidFrame);
+                            }
+                            watchdog.record_progress(Instant::now());
+                            if done_tx.send((lane, ack_chunk, Ok(ack_len as u64))).await.is_err() {
+                                return Err(ErrorCode::NotFound);
+                            }
+                        }
+                        Some(File::FileCredit(limit)) => {
+                            let prev_h = credit.high_water;
+                            let _ = credit.apply_peer_credit(limit)?;
+                            if limit > prev_h {
+                                watchdog.record_progress(Instant::now());
+                            }
+                        }
+                        Some(File::Cancel(code)) => {
+                            if let Some(flag) = &remote_cancel_flag {
+                                flag.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            return Err(ErrorCode::try_from(code).unwrap_or(ErrorCode::InvalidFrame));
+                        }
+                        _ => return Err(ErrorCode::InvalidFrame),
+                    }
+                    continue;
+                }
+            }
+        };
+        let Some(next_chunk) = next_chunk else {
+            continue;
         };
 
         authorize()?;
-        if open_verified_source_file(&source_path, source_id, expected_size).is_err() {
+        let cur_len = source_file
+            .metadata()
+            .map_err(|_| ErrorCode::InvalidFrame)?
+            .len();
+        if cur_len != expected_size {
             let _ = done_tx
                 .send((lane, next_chunk, Err(ErrorCode::InvalidFrame)))
                 .await;
@@ -734,12 +965,7 @@ async fn send_lane_worker(
 
         let clen = chunk_len(expected_size, next_chunk).ok_or(ErrorCode::InvalidFrame)?;
         let start = next_chunk * u64::from(CHUNK_SIZE);
-        file.seek(SeekFrom::Start(start))
-            .await
-            .map_err(|_| ErrorCode::Unspecified)?;
-        file.read_exact(&mut chunk_buf[..clen])
-            .await
-            .map_err(|_| ErrorCode::Unspecified)?;
+        read_source_chunk_at(&source_file, start, &mut chunk_buf[..clen])?;
         let digest: [u8; 32] = Sha256::digest(&chunk_buf[..clen]).into();
         if chunk_hashes.get(next_chunk as usize) != Some(&digest) {
             let _ = done_tx
@@ -755,7 +981,7 @@ async fn send_lane_worker(
                 hashes: Bytes::copy_from_slice(&digest),
             })),
         };
-        write_file_frame(&mut tx, &manifest).await?;
+        write_file_frame_no_flush(&mut tx, &manifest).await?;
 
         let mut offset = 0usize;
         let mut required_high_water = lane_sent;
@@ -765,7 +991,13 @@ async fn send_lane_worker(
                 .checked_add(blen as u64)
                 .ok_or(ErrorCode::InvalidLength)?;
 
-            // Wait for cumulative per-lane credit sufficient for this entire Block (and unpaused).
+            // Flush queued frames before waiting for cumulative peer credit (and drain any in-flight acks).
+            if credit.paused
+                || credit.high_water < required_high_water
+                || *paused_rx.borrow_and_update()
+            {
+                tx.flush().await.map_err(|_| ErrorCode::NotFound)?;
+            }
             while credit.paused
                 || credit.high_water < required_high_water
                 || *paused_rx.borrow_and_update()
@@ -787,7 +1019,7 @@ async fn send_lane_worker(
                         }
                         watchdog.set_task_paused(*paused_rx.borrow_and_update(), Instant::now());
                     }
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                    _ = sleep_until_opt(deadline) => {
                         if watchdog.is_expired(Instant::now()) {
                             return Err(ErrorCode::Expired);
                         }
@@ -798,6 +1030,18 @@ async fn send_lane_worker(
                             return Err(ErrorCode::InvalidFrame);
                         }
                         match msg.body {
+                            Some(File::HaveRanges(h)) => {
+                                let Some((ack_chunk, ack_len)) = pending_acks.pop_front() else {
+                                    return Err(ErrorCode::InvalidFrame);
+                                };
+                                if h.persisted != [ChunkRange { start: ack_chunk, end_exclusive: ack_chunk + 1 }] {
+                                    return Err(ErrorCode::InvalidFrame);
+                                }
+                                watchdog.record_progress(Instant::now());
+                                if done_tx.send((lane, ack_chunk, Ok(ack_len as u64))).await.is_err() {
+                                    return Err(ErrorCode::NotFound);
+                                }
+                            }
                             Some(File::FileCredit(limit)) => {
                                 let prev_h = credit.high_water;
                                 let _ = credit.apply_peer_credit(limit)?;
@@ -827,7 +1071,7 @@ async fn send_lane_worker(
                     data: Bytes::copy_from_slice(&chunk_buf[offset..offset + blen]),
                 })),
             };
-            write_file_frame(&mut tx, &block).await?;
+            write_file_frame_no_flush(&mut tx, &block).await?;
             lane_sent = required_high_water;
             offset += blen;
             watchdog.record_progress(Instant::now());
@@ -856,67 +1100,7 @@ async fn send_lane_worker(
             }
         }
 
-        // Wait for exact single-chunk durable ack on this same lane.
-        let expected_ack = File::HaveRanges(HaveRanges {
-            persisted: vec![ChunkRange {
-                start: next_chunk,
-                end_exclusive: next_chunk + 1,
-            }],
-        });
-        loop {
-            watchdog.set_task_paused(*paused_rx.borrow_and_update(), Instant::now());
-            let deadline = watchdog.next_deadline();
-            tokio::select! {
-                biased;
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow_and_update() {
-                        let _ = tx.shutdown().await;
-                        return Err(ErrorCode::Unspecified);
-                    }
-                }
-                changed = paused_rx.changed() => {
-                    if changed.is_err() {
-                        return Err(ErrorCode::NotFound);
-                    }
-                    watchdog.set_task_paused(*paused_rx.borrow_and_update(), Instant::now());
-                }
-                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                    if watchdog.is_expired(Instant::now()) {
-                        return Err(ErrorCode::Expired);
-                    }
-                }
-                frame = receive_frame(&mut rx, &mut lane_pending) => {
-                    let msg = frame?.ok_or(ErrorCode::NotFound)?;
-                    if msg.transfer_id != transfer_id {
-                        return Err(ErrorCode::InvalidFrame);
-                    }
-                    match msg.body {
-                        Some(body) if body == expected_ack => {
-                            watchdog.record_progress(Instant::now());
-                            break;
-                        }
-                        Some(File::FileCredit(limit)) => {
-                            credit.apply_peer_credit(limit)?;
-                        }
-                        Some(File::Cancel(code)) => {
-                            if let Some(flag) = &remote_cancel_flag {
-                                flag.store(true, std::sync::atomic::Ordering::Release);
-                            }
-                            return Err(ErrorCode::try_from(code).unwrap_or(ErrorCode::InvalidFrame));
-                        }
-                        _ => return Err(ErrorCode::InvalidFrame),
-                    }
-                }
-            }
-        }
-
-        if done_tx
-            .send((lane, next_chunk, Ok(clen as u64)))
-            .await
-            .is_err()
-        {
-            return Err(ErrorCode::NotFound);
-        }
+        pending_acks.push_back((next_chunk, clen));
     }
 
     tx.shutdown().await.map_err(|_| ErrorCode::NotFound)?;
@@ -1011,9 +1195,15 @@ impl MultistreamSender {
             &*authorize,
         )
         .await?;
+        let source_file = Arc::new(open_verified_source_file(
+            &source.source_path,
+            source_id,
+            source.offer.size,
+        )?);
         let chunk_hashes = Arc::new(hashes);
 
-        let (mut coord_rx, mut coord_tx) = transport.open_stream().await?.into_inner();
+        let (mut coord_rx, mut coord_tx) =
+            transport.open_stream_with_priority(100).await?.into_inner();
         let coord_hdr = CoordStreamHeader {
             transfer_id,
             attempt: source.attempt,
@@ -1115,8 +1305,10 @@ impl MultistreamSender {
         // Persistent pool of opened lane workers (opened lazily only when a missing chunk is assigned).
         let mut lane_senders: Vec<Option<mpsc::Sender<u64>>> =
             vec![None; usize::from(agreed_lanes)];
-        let (done_tx, mut done_rx) =
-            mpsc::channel::<(u8, u64, Result<u64, ErrorCode>)>(MAX_LANES as usize * 2);
+        let mut lane_acked: Vec<u64> = vec![0; usize::from(agreed_lanes)];
+        let (done_tx, mut done_rx) = mpsc::channel::<(u8, u64, Result<u64, ErrorCode>)>(
+            MAX_LANES as usize * MAX_LANE_PIPELINE_DEPTH * 2,
+        );
         let mut workers = JoinSet::new();
 
         let result: Result<ResumeStats, ErrorCode> = async {
@@ -1177,7 +1369,7 @@ impl MultistreamSender {
                         }
                         None => {}
                     },
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                    _ = sleep_until_opt(deadline) => {
                         if watchdog.is_expired(Instant::now()) {
                             return Err(ErrorCode::Expired);
                         }
@@ -1215,7 +1407,7 @@ impl MultistreamSender {
                                     if let Some(h) = &self.remote_pause_hook {
                                         h(pause_state.is_paused());
                                     }
-                                    watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
+                                    watchdog.set_remote_paused(true, pause_state.is_paused(), Instant::now());
                                 }
                                 CoordV2Action::Resume => {
                                     pause_state.apply_remote_resume();
@@ -1223,7 +1415,7 @@ impl MultistreamSender {
                                     if let Some(h) = &self.remote_pause_hook {
                                         h(pause_state.is_paused());
                                     }
-                                    watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
+                                    watchdog.set_remote_paused(false, pause_state.is_paused(), Instant::now());
                                 }
                                 action @ CoordV2Action::VerifyExistingProgress => {
                                     progress_validator.validate(action, record.value, false)?;
@@ -1239,11 +1431,12 @@ impl MultistreamSender {
                 }
             };
 
-            let mut map =
+            let map =
                 MissingChunkMap::from_have_ranges(page_index, count, &ranges, agreed_lanes)?;
+            let missing_chunks = map.missing_chunks();
             for i in 0..usize::from(count) {
                 let c = first_chunk + i as u64;
-                if map.missing_chunks().binary_search(&c).is_err() {
+                if missing_chunks.binary_search(&c).is_err() {
                     stats.reused = stats
                         .reused
                         .saturating_add(chunk_len(source.offer.size, c).unwrap_or(0) as u64);
@@ -1256,24 +1449,30 @@ impl MultistreamSender {
                 );
             }
 
-            if map.is_empty() {
+            if missing_chunks.is_empty() {
                 continue;
             }
 
+            let mut next_missing = 0usize;
+            let mut lane_in_flight: Vec<VecDeque<u64>> =
+                vec![VecDeque::with_capacity(MAX_LANE_PIPELINE_DEPTH); usize::from(agreed_lanes)];
             let mut in_flight = 0usize;
-            // Seed ready lanes in ascending lane order.
+            let allow_pipeline = self.config.commit_policy == CommitPolicy::BatchedCheckpoint;
+            // Seed ready lanes in ascending lane order (1 chunk first so small files stripe cleanly).
             for (lane, slot) in lane_senders
                 .iter_mut()
                 .enumerate()
                 .take(usize::from(agreed_lanes))
             {
-                let Some(chunk) = map.assign(lane)? else {
+                if next_missing >= missing_chunks.len() {
                     break;
-                };
+                }
+                let chunk = missing_chunks[next_missing];
+                next_missing += 1;
                 if slot.is_none() {
-                    let (rx, tx) = transport.open_stream().await?.into_inner();
-                    let (wtx, wrx) = mpsc::channel(1);
-                    let worker_path = source.source_path.clone();
+                    let (rx, tx) = transport.open_stream_with_priority(0).await?.into_inner();
+                    let (wtx, wrx) = mpsc::channel(MAX_LANE_PIPELINE_DEPTH);
+                    let worker_file = source_file.clone();
                     let worker_hashes = chunk_hashes.clone();
                     let worker_budget = self.budget.clone();
                     let worker_done = done_tx.clone();
@@ -1291,8 +1490,7 @@ impl MultistreamSender {
                             transfer_id,
                             source.attempt,
                             lane as u8,
-                            worker_path,
-                            source_id,
+                            worker_file,
                             source.offer.size,
                             worker_hashes,
                             worker_budget,
@@ -1313,7 +1511,28 @@ impl MultistreamSender {
                 }
                 if let Some(wtx) = slot.as_ref() {
                     wtx.send(chunk).await.map_err(|_| ErrorCode::NotFound)?;
+                    lane_in_flight[lane].push_back(chunk);
                     in_flight += 1;
+                }
+            }
+            // Top up already-proven active lanes when pipelining is enabled.
+            if allow_pipeline {
+                for lane in 0..usize::from(agreed_lanes) {
+                    if lane_acked[lane] >= 1 {
+                        while next_missing < missing_chunks.len()
+                            && lane_in_flight[lane].len() < MAX_LANE_PIPELINE_DEPTH
+                        {
+                            let chunk = missing_chunks[next_missing];
+                            if let Some(wtx) = &lane_senders[lane] {
+                                wtx.send(chunk).await.map_err(|_| ErrorCode::NotFound)?;
+                                lane_in_flight[lane].push_back(chunk);
+                                next_missing += 1;
+                                in_flight += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1361,7 +1580,11 @@ impl MultistreamSender {
                                 return Err(err);
                             }
                         };
-                        map.acknowledge(usize::from(lane), chunk)?;
+                        if lane_in_flight[usize::from(lane)].pop_front() != Some(chunk) {
+                            return Err(ErrorCode::InvalidFrame);
+                        }
+                        lane_acked[usize::from(lane)] =
+                            lane_acked[usize::from(lane)].saturating_add(1);
                         in_flight -= 1;
                         stats.transferred = stats.transferred.saturating_add(bytes);
                         if let Some(counter) = &self.progress_bytes {
@@ -1371,11 +1594,24 @@ impl MultistreamSender {
                             );
                         }
                         watchdog.record_progress(Instant::now());
-                        if let Some(next_chunk) = map.assign(usize::from(lane))?
-                            && let Some(wtx) = &lane_senders[usize::from(lane)]
+                        let lane_idx = usize::from(lane);
+                        let max_depth = if allow_pipeline && lane_acked[lane_idx] >= 1 {
+                            MAX_LANE_PIPELINE_DEPTH
+                        } else {
+                            1
+                        };
+                        while next_missing < missing_chunks.len()
+                            && lane_in_flight[lane_idx].len() < max_depth
                         {
-                            wtx.send(next_chunk).await.map_err(|_| ErrorCode::NotFound)?;
-                            in_flight += 1;
+                            let next_chunk = missing_chunks[next_missing];
+                            if let Some(wtx) = &lane_senders[lane_idx] {
+                                wtx.send(next_chunk).await.map_err(|_| ErrorCode::NotFound)?;
+                                lane_in_flight[lane_idx].push_back(next_chunk);
+                                next_missing += 1;
+                                in_flight += 1;
+                            } else {
+                                break;
+                            }
                         }
                     }
                     joined = workers.join_next(), if !workers.is_empty() => {
@@ -1407,7 +1643,7 @@ impl MultistreamSender {
                                     if let Some(h) = &self.remote_pause_hook {
                                         h(pause_state.is_paused());
                                     }
-                                    watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
+                                    watchdog.set_remote_paused(true, pause_state.is_paused(), Instant::now());
                                 }
                                 CoordV2Action::Resume => {
                                     pause_state.apply_remote_resume();
@@ -1415,14 +1651,14 @@ impl MultistreamSender {
                                     if let Some(h) = &self.remote_pause_hook {
                                         h(pause_state.is_paused());
                                     }
-                                    watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
+                                    watchdog.set_remote_paused(false, pause_state.is_paused(), Instant::now());
                                 }
                                 _ => return Err(ErrorCode::InvalidFrame),
                             },
                             _ => return Err(ErrorCode::InvalidFrame),
                         }
                     }
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                    _ = sleep_until_opt(deadline) => {
                         if watchdog.is_expired(Instant::now()) {
                             return Err(ErrorCode::Expired);
                         }
@@ -1457,7 +1693,7 @@ impl MultistreamSender {
                     }
                     _ => {}
                 },
-                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                _ = sleep_until_opt(deadline) => {
                     if watchdog.is_expired(Instant::now()) {
                         return Err(ErrorCode::Expired);
                     }
@@ -1538,7 +1774,7 @@ impl MultistreamSender {
                     Some(ControlSignal::Cancel) => return Err(ErrorCode::Unspecified),
                     _ => {}
                 },
-                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                _ = sleep_until_opt(deadline) => {
                     if watchdog.is_expired(Instant::now()) {
                         return Err(ErrorCode::Expired);
                     }
@@ -1569,14 +1805,14 @@ impl MultistreamSender {
                                 if let Some(h) = &self.remote_pause_hook {
                                     h(pause_state.is_paused());
                                 }
-                                watchdog.set_task_paused(true, Instant::now());
+                                watchdog.set_remote_paused(true, pause_state.is_paused(), Instant::now());
                             }
                             CoordV2Action::Resume => {
                                 pause_state.apply_remote_resume();
                                 if let Some(h) = &self.remote_pause_hook {
                                     h(pause_state.is_paused());
                                 }
-                                watchdog.set_task_paused(false, Instant::now());
+                                watchdog.set_remote_paused(false, pause_state.is_paused(), Instant::now());
                             }
                             CoordV2Action::VerifyExistingProgress => {
                                 return Err(ErrorCode::InvalidFrame);
@@ -1623,6 +1859,10 @@ async fn recv_ctrl_or_closed(
 struct SharedPageState {
     store: Option<ReceiverTaskStore>,
     bitmap: Option<PageBitmap>,
+    staging_writer: Option<StagingWriter>,
+    dirty_bytes: u64,
+    dirty_chunks: usize,
+    last_checkpoint: Instant,
     missing: std::collections::HashSet<u64>,
     in_flight_chunks: usize,
     page_done_notify: Arc<tokio::sync::Notify>,
@@ -1631,6 +1871,39 @@ struct SharedPageState {
     transferred: u64,
     progress_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
     progress_base: u64,
+}
+
+async fn checkpoint_if_dirty(
+    shared: &Arc<Mutex<SharedPageState>>,
+    disk_gate: &Arc<tokio::sync::Mutex<()>>,
+) -> Result<(), ErrorCode> {
+    let _guard = disk_gate.lock().await;
+    let (store, mut bmp_snapshot, snap_chunks, snap_bytes) = {
+        let mut st = shared.lock().map_err(|_| ErrorCode::Busy)?;
+        if st.dirty_chunks == 0 {
+            return Ok(());
+        }
+        let bmp_snapshot = st.bitmap.as_ref().ok_or(ErrorCode::InvalidFrame)?.clone();
+        let store = st.store.take().ok_or(ErrorCode::InvalidFrame)?;
+        (store, bmp_snapshot, st.dirty_chunks, st.dirty_bytes)
+    };
+    let (store, bmp_snapshot, res) = tokio::task::spawn_blocking(move || {
+        let mut store = store;
+        let res = store.checkpoint_page(&mut bmp_snapshot);
+        (store, bmp_snapshot, res)
+    })
+    .await
+    .map_err(|_| ErrorCode::Unspecified)?;
+    let mut st = shared.lock().map_err(|_| ErrorCode::Busy)?;
+    st.store = Some(store);
+    if let Some(bmp) = st.bitmap.as_mut() {
+        bmp.commit_seq = bmp_snapshot.commit_seq;
+    }
+    res?;
+    st.dirty_chunks = st.dirty_chunks.saturating_sub(snap_chunks);
+    st.dirty_bytes = st.dirty_bytes.saturating_sub(snap_bytes);
+    st.last_checkpoint = Instant::now();
+    Ok(())
 }
 
 struct InFlightChunkGuard(Arc<Mutex<SharedPageState>>);
@@ -1680,9 +1953,12 @@ async fn receive_lane_worker(
     progress_notify: Arc<tokio::sync::Notify>,
     disk_gate: Arc<tokio::sync::Mutex<()>>,
     lane_credit_override: Option<Arc<watch::Receiver<bool>>>,
+    commit_policy: CommitPolicy,
 ) -> Result<(), ErrorCode> {
     let mut ledger = LaneCreditLedger::new(&budget)?;
     let mut lane_pending = BytesMut::new();
+    let mut lane_completed = 0u64;
+    let batched = commit_policy == CommitPolicy::BatchedCheckpoint;
     loop {
         let frame = tokio::select! {
             biased;
@@ -1797,12 +2073,11 @@ async fn receive_lane_worker(
         }
 
         let clen = chunk_len(expected_size, chunk).ok_or(ErrorCode::InvalidFrame)?;
-        let mut granted = 0usize;
         let mut written_offset = 0usize;
         let mut chunk_data = Vec::with_capacity(clen);
         let mut blocks_meta: Vec<(u32, usize)> = Vec::new();
 
-        // Pipeline full chunk credit in legal segments bounded by DeviceTransferBudget.
+        // Pipeline full chunk credit (plus bounded lookahead on proven batched lanes).
         while written_offset < clen {
             while *paused_rx.borrow_and_update() {
                 tokio::select! {
@@ -1821,17 +2096,27 @@ async fn receive_lane_worker(
                 }
             }
             // Request chunk credit through the device-wide two-level fair round-robin scheduler.
-            if granted <= written_offset {
+            let mut avail = ledger.high_water().saturating_sub(ledger.received()) as usize;
+            if avail == 0 {
+                let need = (clen - written_offset) as u64;
+                let lookahead = if batched
+                    && lane_completed >= 1
+                    && lane_credit_override.is_none()
+                    && written_offset == 0
+                {
+                    (3 * u64::from(CHUNK_SIZE)).min(expected_size)
+                } else {
+                    0
+                };
                 let mut ticket = budget.register_fair_waiter(
                     scheduler_task_id,
                     lane,
-                    (clen - granted) as u64,
+                    need.saturating_add(lookahead),
                 )?;
                 let ticket_notify = ticket.notify_handle();
                 loop {
                     let credited = ticket.claim_into(&mut ledger)?;
                     if credited > 0 {
-                        granted += credited as usize;
                         drop(ticket);
                         break;
                     }
@@ -1841,7 +2126,6 @@ async fn receive_lane_worker(
                     notified.as_mut().enable();
                     let recheck = ticket.claim_into(&mut ledger)?;
                     if recheck > 0 {
-                        granted += recheck as usize;
                         drop(ticket);
                         break;
                     }
@@ -1880,21 +2164,23 @@ async fn receive_lane_worker(
                         None => {}
                     }
                 }
-                if granted <= written_offset {
+                avail = ledger.high_water().saturating_sub(ledger.received()) as usize;
+                if avail == 0 {
                     continue;
                 }
+                authorize()?;
+                write_file_frame(
+                    &mut tx,
+                    &FileMessage {
+                        transfer_id,
+                        body: Some(File::FileCredit(ledger.high_water())),
+                    },
+                )
+                .await?;
             }
-            authorize()?;
-            write_file_frame(
-                &mut tx,
-                &FileMessage {
-                    transfer_id,
-                    body: Some(File::FileCredit(ledger.high_water())),
-                },
-            )
-            .await?;
 
-            while written_offset < granted {
+            let step_end = (written_offset + avail).min(clen);
+            while written_offset < step_end {
                 let expected_blen = block_len(expected_size, chunk, written_offset as u32)
                     .ok_or(ErrorCode::InvalidFrame)?;
                 let msg = tokio::select! {
@@ -1928,45 +2214,83 @@ async fn receive_lane_worker(
             }
         }
 
-        // Write, sync, verify, and atomically commit page bitmap off the async runtime thread.
+        // Write & verify chunk off the async runtime thread.
         authorize()?;
-        let _disk_guard = disk_gate.lock().await;
-        let (store, bitmap) = {
-            let mut st = shared.lock().map_err(|_| ErrorCode::Busy)?;
-            let store = st.store.take().ok_or(ErrorCode::InvalidFrame)?;
-            let bitmap = st.bitmap.take().ok_or(ErrorCode::InvalidFrame)?;
-            (store, bitmap)
-        };
-        let (store, bitmap, commit_res) = tokio::task::spawn_blocking(move || {
-            let mut store = store;
-            let mut bitmap = bitmap;
-            let mut refs = Vec::with_capacity(blocks_meta.len());
-            let mut pos = 0usize;
-            for (off, len) in blocks_meta {
-                refs.push((off, &chunk_data[pos..pos + len]));
-                pos += len;
-            }
-            let res = store.write_and_commit_chunk(&mut bitmap, chunk, &expected_hash, &refs);
-            (store, bitmap, res)
-        })
-        .await
-        .map_err(|_| ErrorCode::Unspecified)?;
-        let committed_len = {
-            let mut st = shared.lock().map_err(|_| ErrorCode::Busy)?;
-            st.store = Some(store);
-            st.bitmap = Some(bitmap);
-            let n = commit_res?;
-            st.transferred = st.transferred.saturating_add(n as u64);
-            if let Some(counter) = &st.progress_bytes {
-                counter.store(
-                    st.progress_base.saturating_add(st.transferred),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+        let committed_len = if batched {
+            let writer = {
+                let st = shared.lock().map_err(|_| ErrorCode::Busy)?;
+                st.staging_writer.clone().ok_or(ErrorCode::InvalidFrame)?
+            };
+            let n = tokio::task::spawn_blocking(move || {
+                write_chunk_positional(&writer, expected_size, chunk, &expected_hash, &chunk_data)
+            })
+            .await
+            .map_err(|_| ErrorCode::Unspecified)??;
+            let need_cp = {
+                let mut st = shared.lock().map_err(|_| ErrorCode::Busy)?;
+                let local_idx = chunk
+                    .checked_sub(st.first_chunk)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or(ErrorCode::InvalidFrame)?;
+                if let Some(bmp) = st.bitmap.as_mut() {
+                    bmp.set(local_idx, true)?;
+                }
+                st.dirty_bytes = st.dirty_bytes.saturating_add(n as u64);
+                st.dirty_chunks = st.dirty_chunks.saturating_add(1);
+                st.transferred = st.transferred.saturating_add(n as u64);
+                if let Some(counter) = &st.progress_bytes {
+                    counter.store(
+                        st.progress_base.saturating_add(st.transferred),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+                st.dirty_bytes >= BATCH_CHECKPOINT_BYTES
+            };
+            if need_cp {
+                checkpoint_if_dirty(&shared, &disk_gate).await?;
             }
             n
+        } else {
+            let _disk_guard = disk_gate.lock().await;
+            let (store, bitmap) = {
+                let mut st = shared.lock().map_err(|_| ErrorCode::Busy)?;
+                let store = st.store.take().ok_or(ErrorCode::InvalidFrame)?;
+                let bitmap = st.bitmap.take().ok_or(ErrorCode::InvalidFrame)?;
+                (store, bitmap)
+            };
+            let (store, bitmap, commit_res) = tokio::task::spawn_blocking(move || {
+                let mut store = store;
+                let mut bitmap = bitmap;
+                let mut refs = Vec::with_capacity(blocks_meta.len());
+                let mut pos = 0usize;
+                for (off, len) in blocks_meta {
+                    refs.push((off, &chunk_data[pos..pos + len]));
+                    pos += len;
+                }
+                let res = store.write_and_commit_chunk(&mut bitmap, chunk, &expected_hash, &refs);
+                (store, bitmap, res)
+            })
+            .await
+            .map_err(|_| ErrorCode::Unspecified)?;
+            let n = {
+                let mut st = shared.lock().map_err(|_| ErrorCode::Busy)?;
+                st.store = Some(store);
+                st.bitmap = Some(bitmap);
+                let n = commit_res?;
+                st.transferred = st.transferred.saturating_add(n as u64);
+                if let Some(counter) = &st.progress_bytes {
+                    counter.store(
+                        st.progress_base.saturating_add(st.transferred),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+                n
+            };
+            drop(_disk_guard);
+            n
         };
-        drop(_disk_guard);
         ledger.on_bytes_persisted_and_freed(committed_len as u64)?;
+        lane_completed = lane_completed.saturating_add(1);
         progress_notify.notify_waiters();
 
         write_file_frame(
@@ -2252,7 +2576,7 @@ impl MultistreamReceiver {
                         }
                         None => {}
                     },
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                    _ = sleep_until_opt(deadline) => {
                         if watchdog.is_expired(Instant::now()) {
                             let _ = cancel_tx.send(true);
                             while workers.join_next().await.is_some() {}
@@ -2289,7 +2613,7 @@ impl MultistreamReceiver {
                                     if let Some(h) = &self.remote_pause_hook {
                                         h(pause_state.is_paused());
                                     }
-                                    watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
+                                    watchdog.set_remote_paused(true, pause_state.is_paused(), Instant::now());
                                 }
                                 CoordV2Action::Resume => {
                                     pause_state.apply_remote_resume();
@@ -2297,7 +2621,7 @@ impl MultistreamReceiver {
                                     if let Some(h) = &self.remote_pause_hook {
                                         h(pause_state.is_paused());
                                     }
-                                    watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
+                                    watchdog.set_remote_paused(false, pause_state.is_paused(), Instant::now());
                                 }
                                 _ => return Err(ErrorCode::InvalidFrame),
                             },
@@ -2384,12 +2708,31 @@ impl MultistreamReceiver {
                 continue;
             }
 
+            // Pre-allocate staging and grab a shareable positional writer once for BatchedCheckpoint.
+            let mut store_local = store_local;
+            let staging_writer_new = if self.config.commit_policy == CommitPolicy::BatchedCheckpoint
+                && shared_opt
+                    .as_ref()
+                    .is_none_or(|s| s.lock().is_ok_and(|g| g.staging_writer.is_none()))
+            {
+                store_local.preallocate_staging()?;
+                Some(store_local.staging_writer()?)
+            } else {
+                None
+            };
+
             // Reuse one SharedPageState Arc across pages so persistent lane workers stay bound to the active page.
             let shared = match &shared_opt {
                 Some(existing) => {
                     let mut st = existing.lock().map_err(|_| ErrorCode::Busy)?;
                     st.store = Some(store_local);
                     st.bitmap = Some(bitmap);
+                    if st.staging_writer.is_none() {
+                        st.staging_writer = staging_writer_new;
+                    }
+                    st.dirty_bytes = 0;
+                    st.dirty_chunks = 0;
+                    st.last_checkpoint = Instant::now();
                     st.missing = missing_vec.into_iter().collect();
                     st.in_flight_chunks = 0;
                     st.hashes = page.hashes.to_vec();
@@ -2403,6 +2746,10 @@ impl MultistreamReceiver {
                     let arc = Arc::new(Mutex::new(SharedPageState {
                         store: Some(store_local),
                         bitmap: Some(bitmap),
+                        staging_writer: staging_writer_new,
+                        dirty_bytes: 0,
+                        dirty_chunks: 0,
+                        last_checkpoint: Instant::now(),
                         missing: missing_vec.into_iter().collect(),
                         in_flight_chunks: 0,
                         page_done_notify: page_done_notify.clone(),
@@ -2423,6 +2770,9 @@ impl MultistreamReceiver {
             let is_last_page = page_index + 1 == pages;
             let lanes_to_open = usize::from(agreed).min(missing_count);
             let mut open_count = seen_lanes.iter().filter(|&&x| x).count();
+            let mut cp_timer = tokio::time::interval(BATCH_CHECKPOINT_INTERVAL);
+            cp_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let commit_policy = self.config.commit_policy;
             loop {
                 // Register waiter BEFORE locking shared to eliminate lost wakeups.
                 let page_done_notified = page_done_notify.notified();
@@ -2435,6 +2785,9 @@ impl MultistreamReceiver {
                 let need_more_lanes = open_count < lanes_to_open;
                 if !need_more_lanes && page_done && (!is_last_page || workers.is_empty()) {
                     break;
+                }
+                if coord_fin && workers.is_empty() && !page_done {
+                    return Err(ErrorCode::NotFound);
                 }
                 let deadline = watchdog.next_deadline();
                 if need_more_lanes {
@@ -2469,10 +2822,13 @@ impl MultistreamReceiver {
                             }
                             None => {}
                         },
-                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                        _ = sleep_until_opt(deadline) => {
                             if watchdog.is_expired(Instant::now()) {
                                 return Err(ErrorCode::Expired);
                             }
+                        }
+                        _ = cp_timer.tick(), if commit_policy == CommitPolicy::BatchedCheckpoint => {
+                            checkpoint_if_dirty(&shared, &disk_gate).await?;
                         }
                         _ = progress_notify.notified() => {
                             watchdog.record_progress(Instant::now());
@@ -2504,7 +2860,7 @@ impl MultistreamReceiver {
                             let size = target.size;
                             let tid = hdr.transfer_id;
                             workers.spawn(async move {
-                                receive_lane_worker(lrx, ltx, tid, scheduler_task_id, attempt, dhdr.lane, size, sh, b, a, c, p, pn, dg, hold).await
+                                receive_lane_worker(lrx, ltx, tid, scheduler_task_id, attempt, dhdr.lane, size, sh, b, a, c, p, pn, dg, hold, commit_policy).await
                             });
                         }
                         frame = read_coord_frame(&mut coord_rx, &mut coord_pending, true), if !coord_fin => match frame? {
@@ -2523,7 +2879,7 @@ impl MultistreamReceiver {
                                     if let Some(h) = &self.remote_pause_hook {
                                         h(pause_state.is_paused());
                                     }
-                                    watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
+                                    watchdog.set_remote_paused(true, pause_state.is_paused(), Instant::now());
                                 }
                                 CoordV2Action::Resume => {
                                     pause_state.apply_remote_resume();
@@ -2531,7 +2887,7 @@ impl MultistreamReceiver {
                                     if let Some(h) = &self.remote_pause_hook {
                                         h(pause_state.is_paused());
                                     }
-                                    watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
+                                    watchdog.set_remote_paused(false, pause_state.is_paused(), Instant::now());
                                 }
                                 _ => return Err(ErrorCode::InvalidFrame),
                             },
@@ -2575,10 +2931,13 @@ impl MultistreamReceiver {
                             }
                             None => {}
                         },
-                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                        _ = sleep_until_opt(deadline) => {
                             if watchdog.is_expired(Instant::now()) {
                                 return Err(ErrorCode::Expired);
                             }
+                        }
+                        _ = cp_timer.tick(), if commit_policy == CommitPolicy::BatchedCheckpoint => {
+                            checkpoint_if_dirty(&shared, &disk_gate).await?;
                         }
                         _ = progress_notify.notified() => {
                             watchdog.record_progress(Instant::now());
@@ -2600,7 +2959,7 @@ impl MultistreamReceiver {
                                     if let Some(h) = &self.remote_pause_hook {
                                         h(pause_state.is_paused());
                                     }
-                                    watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
+                                    watchdog.set_remote_paused(true, pause_state.is_paused(), Instant::now());
                                 }
                                 CoordV2Action::Resume => {
                                     pause_state.apply_remote_resume();
@@ -2608,7 +2967,7 @@ impl MultistreamReceiver {
                                     if let Some(h) = &self.remote_pause_hook {
                                         h(pause_state.is_paused());
                                     }
-                                    watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
+                                    watchdog.set_remote_paused(false, pause_state.is_paused(), Instant::now());
                                 }
                                 _ => return Err(ErrorCode::InvalidFrame),
                             },
@@ -2628,6 +2987,9 @@ impl MultistreamReceiver {
                 while let Some(joined) = workers.join_next().await {
                     joined.map_err(|_| ErrorCode::Unspecified)??;
                 }
+            }
+            if commit_policy == CommitPolicy::BatchedCheckpoint {
+                checkpoint_if_dirty(&shared, &disk_gate).await?;
             }
             let (recovered_store, recovered_xfer) = {
                 let mut st = shared.lock().map_err(|_| ErrorCode::Busy)?;
@@ -2673,7 +3035,7 @@ impl MultistreamReceiver {
                     }
                     None => {}
                 },
-                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                _ = sleep_until_opt(deadline) => {
                     if watchdog.is_expired(Instant::now()) {
                         return Err(ErrorCode::Expired);
                     }
@@ -2693,7 +3055,7 @@ impl MultistreamReceiver {
                             if let Some(h) = &self.remote_pause_hook {
                                 h(pause_state.is_paused());
                             }
-                            watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
+                            watchdog.set_remote_paused(true, pause_state.is_paused(), Instant::now());
                         }
                         CoordV2Action::Resume => {
                             pause_state.apply_remote_resume();
@@ -2701,7 +3063,7 @@ impl MultistreamReceiver {
                             if let Some(h) = &self.remote_pause_hook {
                                 h(pause_state.is_paused());
                             }
-                            watchdog.set_task_paused(pause_state.is_paused(), Instant::now());
+                            watchdog.set_remote_paused(false, pause_state.is_paused(), Instant::now());
                         }
                         _ => return Err(ErrorCode::InvalidFrame),
                     },
@@ -2764,10 +3126,11 @@ impl MultistreamReceiver {
             }
         }
 
-        // Drain all remaining persistent lane workers before closing/publishing if any are still open.
+        // Drain all remaining persistent lane workers and drop all StagingWriter clones before publishing.
         while let Some(joined) = workers.join_next().await {
             joined.map_err(|_| ErrorCode::Unspecified)??;
         }
+        drop(shared_opt.take());
         let mut store = store_opt.ok_or(ErrorCode::InvalidFrame)?;
         let progress_interval = self.config.progress_interval;
         let dest_path = target.dest_path.clone();
@@ -2913,5 +3276,57 @@ mod tests {
         assert_eq!(matched_id, id_a);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn watchdog_paused_returns_none_and_caps_remote_pause() {
+        let t0 = Instant::now();
+        let mut wd = ProgressWatchdog::new(Duration::from_secs(30), None, t0);
+        assert_eq!(wd.next_deadline(), Some(t0 + Duration::from_secs(30)));
+        wd.set_task_paused(true, t0 + Duration::from_secs(5));
+        assert_eq!(wd.next_deadline(), None);
+        assert!(!wd.is_expired(t0 + Duration::from_secs(100)));
+        wd.set_task_paused(false, t0 + Duration::from_secs(20));
+        // Preserves 5s elapsed before pause => 25s remaining.
+        assert_eq!(wd.next_deadline(), Some(t0 + Duration::from_secs(45)));
+
+        wd.set_remote_paused(true, true, t0 + Duration::from_secs(20));
+        assert_eq!(
+            wd.next_deadline(),
+            Some(t0 + Duration::from_secs(20) + MAX_REMOTE_PAUSE)
+        );
+        assert!(wd.is_expired(t0 + Duration::from_secs(20) + MAX_REMOTE_PAUSE));
+        wd.set_remote_paused(false, false, t0 + Duration::from_secs(25));
+        assert!(!wd.is_expired(t0 + Duration::from_secs(25)));
+    }
+
+    #[test]
+    fn sanitize_display_name_blocks_traversal_ads_bidi_and_reserved() {
+        assert_eq!(
+            crate::sanitize_display_name("report-2026.pdf"),
+            Ok("report-2026.pdf".into())
+        );
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil",
+            "a/b",
+            "a\\b",
+            "foo:bar",
+            "NUL",
+            "con.txt",
+            "LPT1.exe",
+            "trail.",
+            "trail ",
+            "a\u{202E}txt.exe",
+            "a\0b",
+        ] {
+            assert_eq!(
+                crate::sanitize_display_name(bad),
+                Err(ErrorCode::InvalidFrame),
+                "expected reject for {bad:?}"
+            );
+        }
     }
 }

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::Language;
 use crate::model::{CloseBehavior, FileConflictPolicy, MAX_LOG_ENTRIES, ReceiveMode};
 use crate::win_platform::default_downloads_dir;
 
@@ -19,7 +20,8 @@ pub struct ServerBookmark {
 pub struct FavoriteRoom {
     pub name: String,
     pub code: String,
-    #[serde(default)]
+    // Never persist room passwords in plaintext JSON on disk.
+    #[serde(default, skip_serializing)]
     pub saved_password: String,
 }
 
@@ -43,6 +45,8 @@ pub struct UiPrefs {
     pub log_max_entries: usize,
     #[serde(default)]
     pub enable_tun: bool,
+    #[serde(default)]
+    pub language: Option<Language>,
 }
 
 impl Default for UiPrefs {
@@ -66,6 +70,7 @@ impl Default for UiPrefs {
             file_conflict_policy: FileConflictPolicy::AutoRename,
             log_max_entries: MAX_LOG_ENTRIES,
             enable_tun: false,
+            language: None,
         }
     }
 }
@@ -123,8 +128,12 @@ impl UiPrefs {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            if let Ok(json) = serde_json::to_string_pretty(self) {
-                let _ = std::fs::write(path, json);
+            if let Ok(json) = serde_json::to_string_pretty(self)
+                && let Some(parent) = path.parent()
+                && let Some(fname) = path.file_name().and_then(|n| n.to_str())
+            {
+                let _ =
+                    ara_client::ipc::service::atomic_write_verified(parent, fname, json.as_bytes());
             }
         }
     }
@@ -218,11 +227,9 @@ pub fn resolve_receive_path(
     };
     let _ = std::fs::create_dir_all(&dir);
 
-    let safe_name = Path::new(display_name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or("ara_received_file");
+    let safe_name = ara_transfer::sanitize_display_name(display_name)
+        .unwrap_or_else(|_| "ara_received_file".to_owned());
+    let safe_name = safe_name.as_str();
 
     let candidate = dir.join(safe_name);
     if policy == FileConflictPolicy::Overwrite || !candidate.exists() {

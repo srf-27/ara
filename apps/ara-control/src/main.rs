@@ -1,13 +1,18 @@
 mod prearranged;
 
 use std::{
+    collections::HashMap,
     env,
+    future::Future,
     io::{self, Read, Write},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
     time::Duration,
 };
+use zeroize::Zeroize;
 
 use ara_control::{
     ControlConfig, ControlState, MemStore, PgStore, Store, build_router,
@@ -94,6 +99,14 @@ struct Cli {
     #[arg(long)]
     bootstrap_passkey_file: Option<PathBuf>,
 
+    /// Restrict the temporary 30-minute bootstrap `.arakey` download link to a single download.
+    #[arg(long, requires = "bootstrap_passkey_file")]
+    bootstrap_passkey_download_once: bool,
+
+    /// Disable publishing the temporary 30-minute bootstrap `.arakey` download link.
+    #[arg(long, requires = "bootstrap_passkey_file")]
+    no_bootstrap_download_link: bool,
+
     /// Optional dynamic `ara-relayd` logical ID.
     #[arg(long)]
     relay_id: Option<String>,
@@ -142,6 +155,123 @@ enum Operator {
         #[command(subcommand)]
         action: UpdateAction,
     },
+    /// Mint server enrollment passkeys and optional 30-minute download links via `ara-control`.
+    Passkey {
+        #[command(subcommand)]
+        action: PasskeyOperatorAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum PasskeyOperatorAction {
+    /// Request a new enrollment passkey from a running `ara-control` instance.
+    Create {
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        control_url: String,
+        #[arg(long, default_value = "")]
+        label: String,
+        #[arg(long, conflicts_with = "permanent")]
+        ttl_secs: Option<u64>,
+        #[arg(long)]
+        permanent: bool,
+        #[arg(long, conflicts_with_all = ["once", "unlimited"])]
+        max_uses: Option<u32>,
+        #[arg(long, conflicts_with = "unlimited")]
+        once: bool,
+        #[arg(long)]
+        unlimited: bool,
+        /// Write the `.arakey` JSON document to a local file.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Also publish a 30-minute temporary download URL on `ara-control`.
+        #[arg(long)]
+        download_link: bool,
+        /// Make the 30-minute temporary download URL single-use.
+        #[arg(long, requires = "download_link")]
+        download_once: bool,
+    },
+}
+
+async fn run_passkey_operator_cli(
+    action: PasskeyOperatorAction,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        PasskeyOperatorAction::Create {
+            control_url,
+            label,
+            ttl_secs,
+            permanent,
+            max_uses,
+            once,
+            unlimited,
+            out,
+            download_link,
+            download_once,
+        } => {
+            let url = format!("{}/v1/passkeys", control_url.trim_end_matches('/'));
+            let body = CreatePasskeyRequest {
+                label,
+                ttl_secs: if permanent { None } else { ttl_secs },
+                max_uses: if once {
+                    Some(1)
+                } else if unlimited {
+                    None
+                } else {
+                    max_uses
+                },
+                create_download_link: download_link,
+                download_once,
+            };
+            let payload = serde_json::to_vec(&body)?;
+            let admin_token = env::var("ARA_CONTROL_ADMIN_TOKEN").ok();
+            let rest = url
+                .strip_prefix("http://")
+                .ok_or("operator CLI connects to local loopback http:// control URL (use SSH forward for remote TLS)")?;
+            let (host_port, path) = rest.split_once('/').unwrap_or((rest, ""));
+            let addr: SocketAddr = host_port.parse()?;
+            if !addr.ip().is_loopback() {
+                return Err("operator passkey CLI only permits loopback http:// addresses".into());
+            }
+            let mut stream = TcpStream::connect(addr).await?;
+            let mut req = format!(
+                "POST /{path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                payload.len()
+            );
+            if let Some(tok) = admin_token.as_deref().filter(|s| !s.is_empty()) {
+                req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+            }
+            req.push_str("\r\n");
+            tokio::io::AsyncWriteExt::write_all(&mut stream, req.as_bytes()).await?;
+            tokio::io::AsyncWriteExt::write_all(&mut stream, &payload).await?;
+            let mut resp_bytes = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp_bytes).await?;
+            let resp_text = String::from_utf8_lossy(&resp_bytes);
+            let (head, resp_body) = resp_text
+                .split_once("\r\n\r\n")
+                .ok_or("malformed HTTP response from ara-control")?;
+            let status_line = head.lines().next().unwrap_or("");
+            if !status_line.contains(" 201 ") {
+                return Err(
+                    format!("ara-control rejected request: {status_line} {resp_body}").into(),
+                );
+            }
+            let created: ara_control::model::CreatePasskeyResponse =
+                serde_json::from_str(resp_body)?;
+            if let Some(path) = out {
+                write_secret_file(&path, &created.arakey_document)?;
+                println!("key_id={} written={}", created.key_id, path.display());
+            } else {
+                println!("key_id={} token={}", created.key_id, created.passkey_token);
+            }
+            if let Some(dl) = created.download_url {
+                println!(
+                    "download_url={dl} expires_at_unix_secs={}",
+                    created.download_expires_at_unix_secs.unwrap_or(0)
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -300,10 +430,33 @@ fn opt_or_env(flag: Option<String>, key: &str) -> Option<String> {
 
 fn read_hex_key_file(path: &Path) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     const MAX_BYTES: u64 = 256;
-    let file = std::fs::File::open(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const O_NOFOLLOW: i32 = 0x20000;
+        #[cfg(not(target_os = "linux"))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err("relay admin key path must be a regular file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err("relay admin key file must not be accessible by group or others".into());
+        }
+    }
     let mut raw = String::new();
     file.take(MAX_BYTES + 1).read_to_string(&mut raw)?;
     if raw.len() as u64 > MAX_BYTES {
+        raw.zeroize();
         return Err("relay admin key file exceeds 256 bytes".into());
     }
     let key = parse_hex_fixed::<32>(
@@ -312,8 +465,9 @@ fn read_hex_key_file(path: &Path) -> Result<[u8; 32], Box<dyn std::error::Error>
             ErrorCode::InvalidLength,
             "relay admin key file must contain 64 hex characters",
         ),
-    )?;
-    Ok(key)
+    );
+    raw.zeroize();
+    Ok(key?)
 }
 
 fn write_secret_file(path: &Path, content: &str) -> io::Result<()> {
@@ -336,22 +490,223 @@ fn write_secret_file(path: &Path, content: &str) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     {
+        let mut user_spec = String::new();
+        if let Ok(domain) = env::var("USERDOMAIN")
+            && !domain.is_empty()
+        {
+            user_spec.push_str(&domain);
+            user_spec.push('\\');
+        }
+        if let Ok(user) = env::var("USERNAME")
+            && !user.is_empty()
+        {
+            user_spec.push_str(&user);
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot determine current Windows user for secret file ACL",
+            ));
+        }
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).map_err(|_| io::Error::other("OS secure random failed"))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tmp = parent.join(format!(
+            ".ara-secret-{:016x}.tmp",
+            u64::from_be_bytes(nonce)
+        ));
         let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .write(true)
-            .open(path)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()
+            .open(&tmp)?;
+        // Apply and verify owner-only ACL BEFORE writing any secret bytes.
+        let acl_out = std::process::Command::new("icacls")
+            .arg(&tmp)
+            .args(["/inheritance:r", "/grant:r", &format!("{user_spec}:(R,W)")])
+            .output();
+        let acl_ok = acl_out.is_ok_and(|o| o.status.success());
+        if !acl_ok {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "failed to restrict secret file ACL via icacls",
+            ));
+        }
+        if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        drop(f);
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+const MAX_TLS_ACTIVE_CONNS: usize = 512;
+const MAX_TLS_CONNS_PER_IP: usize = 32;
+const MAX_TRACKED_IPS: usize = 65_536;
+const TLS_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const TLS_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct IpConnGuard {
+    map: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl Drop for IpConnGuard {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = guard.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.remove(&self.ip);
+            }
+        }
+    }
+}
+
+fn try_reserve_ip_conn(
+    map: &Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+) -> Option<IpConnGuard> {
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let cur = guard.get(&ip).copied().unwrap_or(0);
+    if cur >= MAX_TLS_CONNS_PER_IP {
+        return None;
+    }
+    if cur == 0 && guard.len() >= MAX_TRACKED_IPS {
+        return None;
+    }
+    *guard.entry(ip).or_insert(0) += 1;
+    Some(IpConnGuard {
+        map: Arc::clone(map),
+        ip,
+    })
+}
+
+/// Wraps a TLS stream with active-connection permits and Slowloris header-read deadlines.
+struct GuardedTlsStream {
+    inner: TlsStream<TcpStream>,
+    _conn_permit: tokio::sync::OwnedSemaphorePermit,
+    _ip_guard: IpConnGuard,
+    in_header: bool,
+    header_tail: [u8; 3],
+    header_tail_len: usize,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl GuardedTlsStream {
+    fn new(
+        inner: TlsStream<TcpStream>,
+        conn_permit: tokio::sync::OwnedSemaphorePermit,
+        ip_guard: IpConnGuard,
+    ) -> Self {
+        Self {
+            inner,
+            _conn_permit: conn_permit,
+            _ip_guard: ip_guard,
+            in_header: true,
+            header_tail: [0u8; 3],
+            header_tail_len: 0,
+            deadline: Box::pin(tokio::time::sleep(TLS_HEADER_READ_TIMEOUT)),
+        }
+    }
+
+    fn scan_header_end(&mut self, bytes: &[u8]) {
+        if !self.in_header && !bytes.is_empty() {
+            self.in_header = true;
+            self.header_tail_len = 0;
+            self.deadline
+                .as_mut()
+                .reset(tokio::time::Instant::now() + TLS_HEADER_READ_TIMEOUT);
+        }
+        let mut combined = Vec::with_capacity(self.header_tail_len + bytes.len());
+        combined.extend_from_slice(&self.header_tail[..self.header_tail_len]);
+        combined.extend_from_slice(bytes);
+        if combined.windows(4).any(|w| w == b"\r\n\r\n") {
+            self.in_header = false;
+            self.header_tail_len = 0;
+            self.deadline
+                .as_mut()
+                .reset(tokio::time::Instant::now() + TLS_KEEPALIVE_TIMEOUT);
+        } else {
+            let take = combined.len().min(3);
+            self.header_tail[..take].copy_from_slice(&combined[combined.len() - take..]);
+            self.header_tail_len = take;
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for GuardedTlsStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                let filled = buf.filled();
+                if filled.len() > before {
+                    let newly_read = filled[before..].to_vec();
+                    self.scan_header_end(&newly_read);
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(err) => Poll::Ready(err),
+            Poll::Pending => {
+                if self.deadline.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "TLS HTTP header/idle read timed out",
+                    )));
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for GuardedTlsStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let res = Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(res, Poll::Ready(Ok(()))) {
+            self.deadline
+                .as_mut()
+                .reset(tokio::time::Instant::now() + TLS_KEEPALIVE_TIMEOUT);
+        }
+        res
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 struct TlsPeerAddr(SocketAddr);
 
 struct TlsAxumListener {
     local_addr: SocketAddr,
-    rx: mpsc::Receiver<(TlsStream<TcpStream>, TlsPeerAddr)>,
+    rx: mpsc::Receiver<(GuardedTlsStream, TlsPeerAddr)>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -359,7 +714,9 @@ impl TlsAxumListener {
     fn new(listener: TcpListener, acceptor: TlsAcceptor) -> io::Result<Self> {
         let local_addr = listener.local_addr()?;
         let (tx, rx) = mpsc::channel(64);
-        let permits = Arc::new(Semaphore::new(64));
+        let handshake_permits = Arc::new(Semaphore::new(64));
+        let active_permits = Arc::new(Semaphore::new(MAX_TLS_ACTIVE_CONNS));
+        let ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
         let task = tokio::spawn(async move {
             loop {
                 let (tcp, peer) = match listener.accept().await {
@@ -370,18 +727,31 @@ impl TlsAxumListener {
                         continue;
                     }
                 };
-                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                let Ok(hs_permit) = Arc::clone(&handshake_permits).try_acquire_owned() else {
+                    drop(tcp);
+                    continue;
+                };
+                let Ok(conn_permit) = Arc::clone(&active_permits).try_acquire_owned() else {
+                    drop(hs_permit);
+                    drop(tcp);
+                    continue;
+                };
+                let Some(ip_guard) = try_reserve_ip_conn(&ip_counts, peer.ip()) else {
+                    drop(conn_permit);
+                    drop(hs_permit);
                     drop(tcp);
                     continue;
                 };
                 let acceptor = acceptor.clone();
                 let tx = tx.clone();
                 tokio::spawn(async move {
-                    let _permit = permit;
+                    let _hs_permit = hs_permit;
                     if let Ok(Ok(tls)) =
                         tokio::time::timeout(Duration::from_secs(5), acceptor.accept(tcp)).await
                     {
-                        let _ = tx.send((tls, TlsPeerAddr(peer))).await;
+                        drop(_hs_permit);
+                        let guarded = GuardedTlsStream::new(tls, conn_permit, ip_guard);
+                        let _ = tx.send((guarded, TlsPeerAddr(peer))).await;
                     }
                 });
             }
@@ -401,7 +771,7 @@ impl Drop for TlsAxumListener {
 }
 
 impl axum::serve::Listener for TlsAxumListener {
-    type Io = TlsStream<TcpStream>;
+    type Io = GuardedTlsStream;
     type Addr = TlsPeerAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
@@ -463,7 +833,7 @@ fn build_tls_acceptor(
     #[expect(deprecated, reason = "workspace pins rustls to ring")]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
     tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -522,6 +892,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(Operator::Update { action }) => {
             return run_update_cli(action).await;
+        }
+        Some(Operator::Passkey { action }) => {
+            return run_passkey_operator_cli(action).await;
         }
         None => {}
     }
@@ -739,6 +1112,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     label: "bootstrap".to_owned(),
                     ttl_secs: None,
                     max_uses: None,
+                    create_download_link: false,
+                    download_once: false,
                 },
                 url,
                 state.authority_peer_id(),
@@ -747,11 +1122,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .await?;
         write_secret_file(passkey_path, &created.arakey_document)?;
-        info!(
-            key_id = %created.key_id,
-            path = %passkey_path.display(),
-            "bootstrap enrollment passkey written"
-        );
+        if !cli.no_bootstrap_download_link {
+            let (dl_url, exp) = state.register_passkey_download_link(
+                created.arakey_document.clone(),
+                cli.bootstrap_passkey_download_once,
+            )?;
+            info!(
+                key_id = %created.key_id,
+                path = %passkey_path.display(),
+                download_url = %dl_url,
+                expires_at_unix_secs = exp,
+                ttl_secs = ara_control::PASSKEY_DOWNLOAD_TTL_SECS,
+                one_time = cli.bootstrap_passkey_download_once,
+                "bootstrap enrollment passkey written with temporary 30m download link"
+            );
+        } else {
+            info!(
+                key_id = %created.key_id,
+                path = %passkey_path.display(),
+                "bootstrap enrollment passkey written"
+            );
+        }
     }
 
     let app = build_router(state.clone());

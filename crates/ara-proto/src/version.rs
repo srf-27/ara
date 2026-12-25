@@ -43,21 +43,19 @@ impl Component {
     }
 
     pub const fn tag_prefix(self) -> &'static str {
-        match self {
-            Self::Control => "control/v",
-            Self::Client => "client/v",
-            Self::Desktop => "desktop/v",
-        }
+        let _ = self;
+        "v"
     }
 
     pub const fn channel_tag(self) -> &'static str {
-        match self {
-            Self::Control => "latest-control",
-            Self::Client => "latest-client",
-            Self::Desktop => "latest-desktop",
-        }
+        let _ = self;
+        "latest"
     }
 }
+
+pub const UNIFIED_TAG_PREFIX: &str = "v";
+pub const LATEST_MANIFEST_URL: &str =
+    "https://github.com/srf-27/ara/releases/latest/download/manifest.json";
 
 impl fmt::Display for Component {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

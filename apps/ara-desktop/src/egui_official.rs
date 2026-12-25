@@ -97,6 +97,111 @@ pub fn status_dot(ui: &mut Ui, color: Color32, radius: f32) -> Response {
     response
 }
 
+/// Interactive click-to-copy monospace value with hover highlight, pointing hand cursor,
+/// and brief inline confirmation checkmark (replaces redundant adjacent Copy buttons).
+pub fn click_to_copy(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    display: &str,
+    copy_value: &str,
+    hover_tip: &str,
+    copied_label: &str,
+) -> bool {
+    let now = ui.input(|i| i.time);
+    let id = ui.scope_id().with(id_salt);
+    let copied_until: f64 = ui.ctx().data(|d| d.get_temp::<f64>(id).unwrap_or(-10.0));
+    let just_copied = now < copied_until;
+    if just_copied {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(120));
+    }
+
+    let text = if just_copied {
+        format!("✓ {copied_label}")
+    } else {
+        display.to_owned()
+    };
+    let fg = if just_copied {
+        if ui.visuals().dark_mode {
+            Color32::from_rgb(80, 220, 120)
+        } else {
+            Color32::from_rgb(20, 135, 55)
+        }
+    } else {
+        ui.visuals().text_color()
+    };
+    let font = egui::FontId::monospace(12.5);
+    let galley = ui.painter().layout_no_wrap(text, font, fg);
+    let pad = vec2(4.0, 1.5);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + pad * 2.0, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() || just_copied {
+            let fill = if just_copied {
+                fg.linear_multiply(0.14)
+            } else {
+                ui.visuals().widgets.hovered.bg_fill
+            };
+            ui.painter().rect_filled(rect, 3.0, fill);
+        }
+        ui.painter().galley(rect.min + pad, galley, fg);
+    }
+    let clicked = resp.clicked();
+    if clicked {
+        ui.ctx().copy_text(copy_value.to_owned());
+        ui.ctx().data_mut(|d| d.insert_temp(id, now + 1.2));
+    }
+    let _ = resp.on_hover_text(hover_tip);
+    clicked
+}
+
+/// Interactive strikethrough text masked by a clickable spoiler bar (hover peeks, click toggles).
+pub fn spoiler_strikethrough(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    text: &str,
+    font_size: f32,
+    reveal_tip: &str,
+) {
+    let id = ui.scope_id().with(id_salt);
+    let mut revealed = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let rich = egui::RichText::new(text)
+        .size(font_size)
+        .strong()
+        .strikethrough()
+        .color(ui.visuals().selection.stroke.color);
+    let galley = egui::WidgetText::from(rich).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    let pad = vec2(3.0, 1.0);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + pad * 2.0, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() {
+        revealed = !revealed;
+        ui.ctx().data_mut(|d| d.insert_temp(id, revealed));
+    }
+    let show_text = revealed || resp.hovered();
+    if ui.is_rect_visible(rect) {
+        if show_text {
+            ui.painter()
+                .rect_filled(rect, 3.0, ui.visuals().faint_bg_color);
+            ui.painter()
+                .galley(rect.min + pad, galley, ui.visuals().selection.stroke.color);
+        } else {
+            let spoiler_fill = if ui.visuals().dark_mode {
+                Color32::from_rgb(70, 74, 82)
+            } else {
+                Color32::from_rgb(48, 52, 60)
+            };
+            ui.painter().rect_filled(rect, 3.0, spoiler_fill);
+        }
+    }
+    let _ = resp.on_hover_text(reveal_tip);
+}
+
 pub fn p99_sparkline(ui: &mut Ui, samples: &VecDeque<Option<u32>>, height: f32) {
     let desired = vec2(ui.available_width().max(120.0), height);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::hover());

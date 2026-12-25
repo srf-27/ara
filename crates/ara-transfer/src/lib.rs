@@ -18,6 +18,7 @@ pub use resumable::{
     receive_resumable, send_resumable,
 };
 pub mod storage;
+pub use storage::CommitPolicy;
 
 use ara_core::{PeerSessionHandle, StreamPurpose};
 use ara_proto::{
@@ -51,12 +52,81 @@ pub struct TransferRequest {
     pub sha256: [u8; 32],
 }
 
-impl TransferRequest {
-    fn validate(&self) -> Result<(), ErrorCode> {
-        if self.display_name.is_empty() || self.display_name.contains('\0') {
+fn validate_display_label(raw: &str) -> Result<(), ErrorCode> {
+    if raw.is_empty() || raw == "." || raw == ".." {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    if raw.ends_with('.') || raw.ends_with(' ') {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '/' | '\\' | ':' | '\0' | '<' | '>' | '"' | '|' | '?' | '*'
+        ) || ch.is_control()
+            || matches!(
+                ch,
+                '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+            )
+        {
             return Err(ErrorCode::InvalidFrame);
         }
-        Ok(())
+    }
+    let stem = raw
+        .split('.')
+        .next()
+        .unwrap_or(raw)
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON"
+            | "CONIN$"
+            | "CONOUT$"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    Ok(())
+}
+
+/// Validate a peer-supplied display filename so it cannot escape directories, invoke NTFS ADS,
+/// spoof extensions with BiDi overrides, or collide with Windows reserved device names.
+pub fn sanitize_display_name(raw: &str) -> Result<String, ErrorCode> {
+    if raw.len() > 255 {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    validate_display_label(raw)?;
+    Ok(raw.to_owned())
+}
+
+impl TransferRequest {
+    fn validate(&self) -> Result<(), ErrorCode> {
+        // Legacy v1 wire contract permits up to FileMessage::MAX_LEN here (tested in
+        // tests/cancellation.rs); all receiver paths enforce <= 255 B via sanitize_display_name.
+        validate_display_label(&self.display_name)
     }
 }
 
@@ -128,6 +198,17 @@ async fn send_frame<W: AsyncWrite + Unpin>(
         .await
         .map_err(|_| ErrorCode::NotFound)?;
     writer.flush().await.map_err(|_| ErrorCode::NotFound)
+}
+
+pub(crate) async fn write_file_frame_no_flush<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    message: &FileMessage,
+) -> Result<(), ErrorCode> {
+    let mut bytes = encode_frame(message)?;
+    writer
+        .write_all_buf(&mut bytes)
+        .await
+        .map_err(|_| ErrorCode::NotFound)
 }
 
 /// Writes one C1 length-prefixed message. If cancelled, discard this one-shot stream;
@@ -583,5 +664,30 @@ impl TransferEngine {
         };
         let _ = self.events.send(event.clone());
         Ok(event)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_name_validation_rejects_oversize_and_windows_devices() {
+        assert!(sanitize_display_name(&"a".repeat(256)).is_err());
+        for bad in ["CON .txt", "COM0", "LPT0", "CONIN$", "CONOUT$", "NUL.bin"] {
+            assert_eq!(
+                sanitize_display_name(bad).unwrap_err(),
+                ErrorCode::InvalidFrame,
+                "expected rejection for {bad:?}"
+            );
+            let req = TransferRequest {
+                display_name: bad.to_owned(),
+                size: 1,
+                sha256: [0u8; 32],
+            };
+            assert_eq!(req.validate().unwrap_err(), ErrorCode::InvalidFrame);
+        }
+        assert!(sanitize_display_name(&"a".repeat(255)).is_ok());
+        assert_eq!(sanitize_display_name("report.pdf").unwrap(), "report.pdf");
     }
 }

@@ -160,6 +160,17 @@ fn validate_client_binary(candidate: &Path) -> io::Result<()> {
             "sibling ara-client must be a regular non-symlink file",
         ));
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "sibling ara-client must not be a reparse point",
+            ));
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -169,6 +180,15 @@ fn validate_client_binary(candidate: &Path) -> io::Result<()> {
                 io::ErrorKind::PermissionDenied,
                 "sibling ara-client must not be setuid/setgid or group/world writable",
             ));
+        }
+        if let Some(parent) = candidate.parent() {
+            let pmeta = fs::symlink_metadata(parent)?;
+            if pmeta.file_type().is_symlink() || !pmeta.is_dir() || (pmeta.mode() & 0o0022) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "parent directory of ara-client must not be group/world writable",
+                ));
+            }
         }
     }
     Ok(())
@@ -266,6 +286,51 @@ pub fn start_owned_daemon_with_opts(
     )
 }
 
+/// Probe whether a shared per-user `ara-client daemon` is already running and return its
+/// kernel-verified PID along with `LiveEndpoint::DefaultUser`.
+pub fn probe_running_shared_daemon() -> Option<(u64, LiveEndpoint)> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .ok()?;
+    let res = rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            ara_client::ipc::connect_default_daemon_stream(None),
+        )
+        .await
+    });
+    match res {
+        Ok(Ok((pid, _handle, _stream))) => Some((u64::from(pid), LiveEndpoint::DefaultUser)),
+        _ => None,
+    }
+}
+
+/// Launch the shared per-user `ara-client daemon` on the default IPC endpoint so both
+/// `ara-desktop` and `ara-client` CLI commands transparently share the same kernel instance.
+pub fn start_shared_daemon_with_opts(
+    state_dir: &Path,
+    control_url: Option<&str>,
+    authority_peer_id: Option<&str>,
+    display_name: Option<&str>,
+    auth_key_file: Option<&Path>,
+    enable_tun: bool,
+) -> io::Result<OwnedDaemon> {
+    let exe = std::env::current_exe()?;
+    let client_bin = resolve_sibling_client(&exe)?;
+    start_daemon_inner(
+        &client_bin,
+        state_dir,
+        control_url,
+        authority_peer_id,
+        display_name,
+        auth_key_file,
+        enable_tun,
+        true,
+    )
+}
+
 pub fn start_owned_daemon_with_bin_opts(
     client_bin: &Path,
     state_dir: &Path,
@@ -274,6 +339,29 @@ pub fn start_owned_daemon_with_bin_opts(
     display_name: Option<&str>,
     auth_key_file: Option<&Path>,
     enable_tun: bool,
+) -> io::Result<OwnedDaemon> {
+    start_daemon_inner(
+        client_bin,
+        state_dir,
+        control_url,
+        authority_peer_id,
+        display_name,
+        auth_key_file,
+        enable_tun,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_daemon_inner(
+    client_bin: &Path,
+    state_dir: &Path,
+    control_url: Option<&str>,
+    authority_peer_id: Option<&str>,
+    display_name: Option<&str>,
+    auth_key_file: Option<&Path>,
+    enable_tun: bool,
+    shared: bool,
 ) -> io::Result<OwnedDaemon> {
     validate_client_binary(client_bin)?;
     ensure_private_state_dir(state_dir)?;
@@ -291,17 +379,24 @@ pub fn start_owned_daemon_with_bin_opts(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    cmd.env_remove("LD_PRELOAD")
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("DYLD_INSERT_LIBRARIES")
+        .env_remove("DYLD_LIBRARY_PATH")
+        .env_remove("ARA_UPDATE_PUBLIC_KEY_HEX");
     cmd.arg("daemon")
         .arg("--state-dir")
         .arg(state_dir)
-        .arg("--parent-pid")
-        .arg(self_pid.to_string())
-        .arg("--allowed-client-pid")
-        .arg(self_pid.to_string())
         .arg("--signal-ready")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if !shared {
+        cmd.arg("--parent-pid")
+            .arg(self_pid.to_string())
+            .arg("--allowed-client-pid")
+            .arg(self_pid.to_string());
+    }
 
     if let Some(url) = control_url {
         cmd.arg("--control-url").arg(url);
@@ -322,7 +417,11 @@ pub fn start_owned_daemon_with_bin_opts(
     }
 
     #[cfg(target_os = "linux")]
-    let (endpoint, socket_path) = {
+    let (endpoint, socket_path) = if shared {
+        let sock = ara_client::ipc::default_shared_socket_path()?;
+        let _ = (seq, nanos);
+        (LiveEndpoint::DefaultUser, sock)
+    } else {
         let sock = state_dir.join(format!("desktop-{self_pid}-{seq}.sock"));
         if sock.symlink_metadata().is_ok() {
             return Err(io::Error::new(
@@ -336,16 +435,30 @@ pub fn start_owned_daemon_with_bin_opts(
     };
 
     #[cfg(windows)]
-    let endpoint = {
+    let endpoint = if shared {
+        let _ = (seq, nanos);
+        LiveEndpoint::DefaultUser
+    } else {
         let pipe = format!(r"\\.\pipe\ara-desktop-{self_pid}-{seq}-{nanos:x}");
         cmd.arg("--pipe-name").arg(&pipe);
         LiveEndpoint::NamedPipe(pipe)
     };
 
-    let mut child = cmd.spawn()?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            if let Some(key_file) = auth_key_file {
+                let _ = fs::remove_file(key_file);
+            }
+            return Err(err);
+        }
+    };
     if let Err(err) = wait_ready_byte(&mut child, READY_TIMEOUT) {
         let _ = child.kill();
         let _ = child.wait();
+        if let Some(key_file) = auth_key_file {
+            let _ = fs::remove_file(key_file);
+        }
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::FileTypeExt;

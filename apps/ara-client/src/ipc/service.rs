@@ -128,7 +128,6 @@ pub fn encode_c7_response(request_id: u64, response: Body) -> Result<Vec<u8>, Er
     if body.is_empty() || body.len() > MAX_RESPONSE_LEN {
         return Err(ErrorCode::InvalidLength);
     }
-    let _ = Envelope::decode_response(&body)?;
     Ok(body)
 }
 
@@ -164,7 +163,6 @@ pub fn encode_c7_v2_response(request_id: u64, response: BodyV2) -> Result<Vec<u8
     if body.is_empty() || body.len() > MAX_RESPONSE_LEN {
         return Err(ErrorCode::InvalidLength);
     }
-    let _ = EnvelopeV2::decode_response(&body)?;
     Ok(body)
 }
 
@@ -300,7 +298,7 @@ pub async fn read_c7_v2_response<R: AsyncRead + Unpin>(
 }
 
 /// Ensure `dir` exists as a non-symlink directory and on Unix is owner-only (`0700`-compatible).
-pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), ErrorCode> {
+pub fn ensure_private_dir(dir: &Path) -> Result<(), ErrorCode> {
     if fs::symlink_metadata(dir).is_err() {
         let mut builder = DirBuilder::new();
         builder.recursive(true);
@@ -1826,6 +1824,29 @@ impl<B: C7Backend> C7Service<B> {
         body
     }
 
+    /// Validate caller authorization, request-id validity, and replay bounds for async C7 v2 commands.
+    pub fn authorize_v2_command(
+        &self,
+        conn: &mut ConnectionState,
+        principal: [u8; 32],
+        request_id: u64,
+    ) -> Result<(), ErrorCode> {
+        if request_id == 0 {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        self.backend.authorize_user(principal)?;
+        if conn.reads.contains_key(&request_id)
+            || conn.acks.contains_key(&request_id)
+            || conn.ctrl_cache.contains_key(&request_id)
+            || conn.v2_ctrl_cache.contains_key(&request_id)
+            || self.writes.contains_key(principal, request_id)
+            || request_id <= conn.max_evicted_watermark()
+        {
+            return Err(ErrorCode::Replay);
+        }
+        Ok(())
+    }
+
     pub fn dispatch_v2(
         &mut self,
         conn: &mut ConnectionState,
@@ -2052,9 +2073,6 @@ impl<B: C7Backend> C7Service<B> {
                     }
                     CommandV2::SetPeerFileGrant(_)
                     | CommandV2::RedeemPasskey(_)
-                    | CommandV2::CreateRoomPasskey(_)
-                    | CommandV2::ListRoomPasskeys(())
-                    | CommandV2::RevokeRoomPasskey(_)
                     | CommandV2::PingPeer(_)
                     | CommandV2::GetNetStatus(()) => BodyV2::Error(ErrorCode::NotFound as i32),
                     CommandV2::SetPolicyCas(_) => unreachable!(),

@@ -1,12 +1,12 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     num::NonZeroU32,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use ara_identity::DeviceKey;
+use ara_identity::{DeviceKey, verify_peer_signature};
 use ara_proto::{
     ErrorCode, PeerId,
     passkey::{PASSKEY_KEY_ID_LEN, PASSKEY_SECRET_LEN},
@@ -14,8 +14,9 @@ use ara_proto::{
 };
 use axum::{
     Json, Router,
+    body::{Body, Bytes},
     extract::{
-        ConnectInfo, DefaultBodyLimit, FromRequestParts, MatchedPath, Path, Request, State,
+        ConnectInfo, DefaultBodyLimit, FromRequestParts, MatchedPath, Path, Query, Request, State,
         rejection::JsonRejection,
     },
     http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
@@ -24,10 +25,13 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter, clock::Clock as _};
+use ipnet::IpNet;
 use metrics::{counter, histogram};
 use metrics_exporter_prometheus::PrometheusHandle;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use tracing::{info, warn};
+use zeroize::Zeroize;
 
 use crate::{
     idempotency::{HEADER_IDEMPOTENCY_REPLAYED, extract_idempotency_key},
@@ -40,7 +44,7 @@ use crate::{
         UpsertCandidatesRequest, UpsertRelayAllocationRequest, parse_hex_fixed, parse_network_id,
         parse_peer_id,
     },
-    relay_broker::RelayBroker,
+    relay_broker::{AllocationProof, RelayBroker},
     store::{Clock, Store, system_clock},
     transport::Connection,
 };
@@ -49,6 +53,11 @@ pub const HEADER_PEER_ID: &str = "x-ara-peer-id";
 pub const HEADER_API_RANGE: &str = "x-ara-api-range";
 pub const HEADER_COMPONENT: &str = "x-ara-component";
 pub const HEADER_VERSION: &str = "x-ara-version";
+pub const HEADER_POP_TS: &str = "x-ara-pop-ts";
+pub const HEADER_POP_SIG: &str = "x-ara-pop-sig";
+pub const CONTROL_POP_DOMAIN: &[u8] = b"Ara-Control-Pop-v1\0";
+pub const CONTROL_NETCHECK_DOMAIN: &[u8] = b"Ara-Control-Netcheck-v1\0";
+const MAX_POP_SKEW_SECS: u64 = 300;
 const VERSION_PATH: &str = "/v1/version";
 const MAX_CONTROL_BODY_BYTES: usize = 64 * 1024;
 const LIMITER_HOUSEKEEPING_INTERVAL: u64 = 1_024;
@@ -114,6 +123,80 @@ impl ControlConfig {
     }
 }
 
+pub const PASSKEY_DOWNLOAD_TTL_SECS: u64 = 1_800;
+const MAX_PASSKEY_DOWNLOADS: usize = 256;
+
+struct PasskeyDownloadEntry {
+    file_document: String,
+    expires_at_unix_secs: u64,
+    one_time: bool,
+}
+
+#[derive(Default)]
+struct PasskeyDownloadStore {
+    entries: HashMap<[u8; 32], PasskeyDownloadEntry>,
+}
+
+impl PasskeyDownloadStore {
+    fn prune(&mut self, now: u64) {
+        self.entries.retain(|_, e| e.expires_at_unix_secs > now);
+    }
+
+    fn insert(
+        &mut self,
+        file_document: String,
+        ttl_secs: u64,
+        one_time: bool,
+        now: u64,
+    ) -> Result<(String, u64), ControlError> {
+        use sha2::{Digest, Sha256};
+        self.prune(now);
+        if self.entries.len() >= MAX_PASSKEY_DOWNLOADS {
+            return Err(ControlError::busy(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many active passkey download links",
+            ));
+        }
+        let raw_token = ara_control_random_token()?;
+        let token_b64 = ara_proto::passkey::base64url_encode(&raw_token);
+        let digest: [u8; 32] = Sha256::digest(token_b64.as_bytes()).into();
+        let expires_at = now
+            .checked_add(ttl_secs.clamp(1, PASSKEY_DOWNLOAD_TTL_SECS))
+            .ok_or_else(|| ControlError::internal("timestamp overflow"))?;
+        self.entries.insert(
+            digest,
+            PasskeyDownloadEntry {
+                file_document,
+                expires_at_unix_secs: expires_at,
+                one_time,
+            },
+        );
+        Ok((token_b64, expires_at))
+    }
+
+    fn fetch(&mut self, raw_token: &str, now: u64) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        self.prune(now);
+        let stripped = raw_token.strip_suffix(".arakey").unwrap_or(raw_token);
+        if stripped.len() < 32 || stripped.len() > 128 {
+            return None;
+        }
+        let digest: [u8; 32] = Sha256::digest(stripped.as_bytes()).into();
+        let one_time = self.entries.get(&digest)?.one_time;
+        if one_time {
+            self.entries.remove(&digest).map(|e| e.file_document)
+        } else {
+            self.entries.get(&digest).map(|e| e.file_document.clone())
+        }
+    }
+}
+
+fn ara_control_random_token() -> Result<[u8; 32], ControlError> {
+    let mut out = [0u8; 32];
+    getrandom::fill(&mut out).map_err(|_| ControlError::internal("rng unavailable"))?;
+    Ok(out)
+}
+
 #[derive(Clone)]
 pub struct ControlState {
     inner: Arc<ControlInner>,
@@ -134,6 +217,13 @@ struct ControlInner {
     relay_broker: Option<Arc<RelayBroker>>,
     prometheus: Option<PrometheusHandle>,
     available_update: std::sync::RwLock<Option<String>>,
+    passkey_downloads: Mutex<PasskeyDownloadStore>,
+}
+
+impl Drop for ControlInner {
+    fn drop(&mut self) {
+        self.hmac_secret.zeroize();
+    }
 }
 
 struct RateBuckets {
@@ -196,8 +286,29 @@ impl ControlState {
                 public_url: cfg.public_url,
                 relay_broker: cfg.relay_broker,
                 available_update: std::sync::RwLock::new(None),
+                passkey_downloads: Mutex::new(PasskeyDownloadStore::default()),
             }),
         }
+    }
+
+    /// Create a temporary (30-minute max) HTTP(S) download URL for a generated `.arakey` file.
+    pub fn register_passkey_download_link(
+        &self,
+        file_document: String,
+        one_time: bool,
+    ) -> Result<(String, u64), ControlError> {
+        let now = self.now();
+        let (token, expires_at) = self
+            .inner
+            .passkey_downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(file_document, PASSKEY_DOWNLOAD_TTL_SECS, one_time, now)?;
+        let base = self.control_url().trim_end_matches('/').to_owned();
+        Ok((
+            format!("{base}/v1/passkeys/download/{token}.arakey"),
+            expires_at,
+        ))
     }
 
     fn trust_direct_http(&self) -> bool {
@@ -272,6 +383,7 @@ pub fn build_router(state: ControlState) -> Router {
     let join_routes = Router::new()
         .route("/v1/rooms/join", post(join_room))
         .route("/v1/passkeys/redeem", post(redeem_passkey))
+        .route("/v1/passkeys/download/{token}", get(download_passkey_file))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             join_rate_limit_middleware,
@@ -286,14 +398,6 @@ pub fn build_router(state: ControlState) -> Router {
         )
         .route("/v1/passkeys/{key_id}", delete(revoke_enrollment_passkey))
         .route("/v1/rooms", post(create_room).get(list_rooms))
-        .route(
-            "/v1/rooms/{network_id}/passkeys",
-            post(create_room_passkey).get(list_room_passkeys),
-        )
-        .route(
-            "/v1/rooms/{network_id}/passkeys/{key_id}",
-            delete(revoke_room_passkey),
-        )
         .route(
             "/v1/rooms/{network_id}/relay-allocation",
             put(upsert_relay_allocation),
@@ -354,11 +458,18 @@ pub fn build_router(state: ControlState) -> Router {
             metrics_rate_limit_middleware,
         ));
 
+    let public_limited_routes = Router::new()
+        .route(VERSION_PATH, get(version_info))
+        .route("/v1/netcheck", get(netcheck))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            public_rate_limit_middleware,
+        ));
+
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .route(VERSION_PATH, get(version_info))
-        .route("/v1/netcheck", get(netcheck))
+        .merge(public_limited_routes)
         .merge(metrics_route)
         .merge(v1_routes)
         .layer(DefaultBodyLimit::max(MAX_CONTROL_BODY_BYTES))
@@ -455,10 +566,9 @@ async fn join_rate_limit_returns_429_without_tcp_reset_on_split_writes() {
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    let ha = blake3::hash(a);
+    let hb = blake3::hash(b);
+    bool::from(ha.as_bytes().ct_eq(hb.as_bytes()))
 }
 
 fn admin_token_matches(headers: &HeaderMap, env_key: &str) -> bool {
@@ -484,24 +594,62 @@ fn admin_token_matches(headers: &HeaderMap, env_key: &str) -> bool {
     ct_eq(token.trim().as_bytes(), expected.as_bytes())
 }
 
-fn rate_limit_socket_key(req: &Request) -> String {
-    if let Some(ConnectInfo(connection)) = req.extensions().get::<ConnectInfo<Connection>>() {
-        return format!("conn:{}", hex::encode(connection.peer_id().0));
-    }
-    if std::env::var("ARA_CONTROL_TRUST_PROXY").as_deref() == Ok("1")
+fn trusted_proxy_cidrs() -> Vec<IpNet> {
+    std::env::var("ARA_CONTROL_TRUSTED_PROXY_CIDRS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|s| s.trim().parse::<IpNet>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn resolved_client_ip(req: &Request) -> Option<std::net::IpAddr> {
+    let peer_ip = req.extensions().get::<ConnectInfo<SocketAddr>>()?.0.ip();
+    let cidrs = trusted_proxy_cidrs();
+    if !cidrs.is_empty()
+        && cidrs.iter().any(|c| c.contains(&peer_ip))
         && let Some(xff) = req
             .headers()
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
-        && let Some(first) = xff.split(',').next()
-        && let Ok(ip) = first.trim().parse::<std::net::IpAddr>()
     {
-        return format!("ip:{ip}");
+        let mut last_valid = None;
+        for part in xff.split(',').rev() {
+            if let Ok(ip) = part.trim().parse::<std::net::IpAddr>() {
+                last_valid = Some(ip);
+                if !cidrs.iter().any(|c| c.contains(&ip)) {
+                    return Some(ip);
+                }
+            }
+        }
+        if let Some(ip) = last_valid {
+            return Some(ip);
+        }
     }
-    req.extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| format!("ip:{}", ci.0.ip()))
+    Some(peer_ip)
+}
+
+fn rate_limit_socket_key(req: &Request) -> String {
+    if let Some(ConnectInfo(connection)) = req.extensions().get::<ConnectInfo<Connection>>() {
+        return format!("conn:{}", hex::encode(connection.peer_id().0));
+    }
+    resolved_client_ip(req)
+        .map(|ip| format!("ip:{ip}"))
         .unwrap_or_else(|| "ip:local".to_owned())
+}
+
+async fn public_rate_limit_middleware(
+    State(state): State<ControlState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let key = rate_limit_socket_key(&req);
+    if let Err(resp) = state.check_rate_limit(&key, false) {
+        return resp;
+    }
+    next.run(req).await
 }
 
 async fn metrics_rate_limit_middleware(
@@ -513,12 +661,16 @@ async fn metrics_rate_limit_middleware(
     if let Err(resp) = state.check_rate_limit(&key, false) {
         return resp;
     }
-    if std::env::var("ARA_CONTROL_METRICS_TOKEN")
+    let token_configured = std::env::var("ARA_CONTROL_METRICS_TOKEN")
         .ok()
-        .is_some_and(|v| !v.trim().is_empty())
-        && !admin_token_matches(req.headers(), "ARA_CONTROL_METRICS_TOKEN")
-    {
-        return ControlError::unauthenticated("metrics bearer token required").into_response();
+        .is_some_and(|v| !v.trim().is_empty());
+    if token_configured {
+        if !admin_token_matches(req.headers(), "ARA_CONTROL_METRICS_TOKEN") {
+            return ControlError::unauthenticated("metrics bearer token required").into_response();
+        }
+    } else if !resolved_client_ip(&req).is_some_and(|ip| ip.is_loopback()) {
+        return ControlError::unauthenticated("metrics restricted to loopback without token")
+            .into_response();
     }
     next.run(req).await
 }
@@ -851,13 +1003,70 @@ fn with_replay_header(mut resp: Response, replayed: bool) -> Response {
     resp
 }
 
+fn verify_pop_headers(
+    state: &ControlState,
+    headers: &HeaderMap,
+    peer_id: PeerId,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    now: u64,
+) -> Result<(), ControlError> {
+    let ts_hdr = headers.get(HEADER_POP_TS);
+    let sig_hdr = headers.get(HEADER_POP_SIG);
+    if ts_hdr.is_none() && sig_hdr.is_none() {
+        if state.inner.public_https {
+            return Err(ControlError::unauthenticated(
+                "Ed25519 proof-of-possession headers required",
+            ));
+        }
+        return Ok(());
+    }
+    let ts_raw = ts_hdr
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ControlError::unauthenticated("missing x-ara-pop-ts header"))?;
+    let ts: u64 = ts_raw
+        .trim()
+        .parse()
+        .map_err(|_| ControlError::unauthenticated("invalid x-ara-pop-ts header"))?;
+    if now.abs_diff(ts) > MAX_POP_SKEW_SECS {
+        return Err(ControlError::expired(
+            "proof-of-possession timestamp expired",
+        ));
+    }
+    let sig_raw = sig_hdr
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ControlError::unauthenticated("missing x-ara-pop-sig header"))?;
+    let sig = parse_hex_fixed::<64>(
+        sig_raw,
+        ControlError::unauthenticated("x-ara-pop-sig must be 64-byte hex"),
+    )?;
+    let body_hash = blake3::hash(body);
+    let msg = format!("{method}\n{path}\n{ts}\n{}", body_hash.to_hex());
+    verify_peer_signature(peer_id, CONTROL_POP_DOMAIN, msg.as_bytes(), &sig)
+        .map_err(|_| ControlError::unauthenticated("invalid Ed25519 proof-of-possession signature"))
+}
+
 async fn register_device(
     State(state): State<ControlState>,
     credentials: Credentials,
-    Json(req): Json<RegisterDeviceRequest>,
+    body_bytes: Bytes,
 ) -> Result<Response, ControlError> {
+    let req: RegisterDeviceRequest = serde_json::from_slice(&body_bytes).map_err(|_| {
+        ControlError::bad_request(ErrorCode::InvalidFrame, "invalid register device request")
+    })?;
     let idem_key = extract_idempotency_key(&credentials.headers)?;
     let peer_id = parse_peer_id(&req.peer_id)?;
+    let now = state.now();
+    verify_pop_headers(
+        &state,
+        &credentials.headers,
+        peer_id,
+        "POST",
+        "/v1/devices",
+        &body_bytes,
+        now,
+    )?;
     if let Some(connection) = &credentials.connection {
         connection
             .registration(peer_id)
@@ -878,7 +1087,6 @@ async fn register_device(
             )
         })
         .transpose()?;
-    let now = state.now();
     let outcome = state
         .inner
         .store
@@ -1099,8 +1307,17 @@ async fn set_acl_rule(
     let outcome = state
         .inner
         .store
-        .set_acl_rule_idempotent(caller, network_id, rule, now, idem_key.as_ref())
+        .set_acl_rule_idempotent(caller, network_id, rule.clone(), now, idem_key.as_ref())
         .await?;
+    if !rule.allow_network
+        && let Some(broker) = &state.inner.relay_broker
+        && let (Ok(src), Ok(dst)) = (
+            parse_peer_id(&rule.src_peer_id),
+            parse_peer_id(&rule.dst_peer_id),
+        )
+    {
+        broker.revoke_pair_route(network_id, src, dst).await;
+    }
     Ok(with_replay_header(
         replay_status(StatusCode::NO_CONTENT, outcome.status_code).into_response(),
         outcome.replayed,
@@ -1177,6 +1394,9 @@ async fn revoke_member(
         .await?;
     if !outcome.replayed {
         counter!("ara_control_snapshots_published_total").increment(1);
+    }
+    if let Some(broker) = &state.inner.relay_broker {
+        broker.revoke_peer_routes(network_id, target).await;
     }
     Ok(with_replay_header(
         (
@@ -1264,6 +1484,9 @@ async fn revoke_device(
     }
     let now = state.now();
     state.inner.store.revoke_device(target, now).await?;
+    if let Some(broker) = &state.inner.relay_broker {
+        broker.revoke_device_routes(target).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1284,12 +1507,15 @@ async fn leave_room(
     let caller = authenticate_caller(&state, &credentials).await?;
     let network_id = parse_network_id(&network_id_hex)?;
     let now = state.now();
-    match state
+    let resp = state
         .inner
         .store
         .leave_room(caller, network_id, &state.inner.authority_key, now)
-        .await?
-    {
+        .await?;
+    if let Some(broker) = &state.inner.relay_broker {
+        broker.revoke_peer_routes(network_id, caller).await;
+    }
+    match resp {
         Some(dto) => {
             counter!("ara_control_snapshots_published_total").increment(1);
             Ok(Json(dto).into_response())
@@ -1306,6 +1532,9 @@ async fn delete_room(
     let caller = authenticate_caller(&state, &credentials).await?;
     let network_id = parse_network_id(&network_id_hex)?;
     state.inner.store.delete_room(caller, network_id).await?;
+    if let Some(broker) = &state.inner.relay_broker {
+        broker.revoke_room_routes(network_id).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1391,13 +1620,37 @@ fn parse_passkey_id(raw: &str) -> Result<[u8; PASSKEY_KEY_ID_LEN], ControlError>
     )
 }
 
-async fn netcheck(State(state): State<ControlState>, req: Request) -> impl IntoResponse {
-    let observed_ip = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip().to_string())
+#[derive(Deserialize)]
+struct NetcheckQuery {
+    challenge: Option<String>,
+}
+
+async fn netcheck(
+    State(state): State<ControlState>,
+    Query(query): Query<NetcheckQuery>,
+    req: Request,
+) -> Result<Json<NetcheckResponse>, ControlError> {
+    let observed_ip = resolved_client_ip(&req)
+        .map(|ip| ip.to_string())
         .unwrap_or_else(|| "127.0.0.1".to_owned());
-    Json(NetcheckResponse {
+    let (challenge, challenge_sig_hex) = match query.challenge.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            let bytes = parse_hex_fixed::<16>(
+                raw,
+                ControlError::bad_request(
+                    ErrorCode::InvalidLength,
+                    "challenge must be 16-byte hex (32 hex chars)",
+                ),
+            )?;
+            let sig = state
+                .inner
+                .authority_key
+                .sign_domain_message(CONTROL_NETCHECK_DOMAIN, &bytes);
+            (Some(hex::encode(bytes)), Some(hex::encode(sig)))
+        }
+        _ => (None, None),
+    };
+    Ok(Json(NetcheckResponse {
         region: state.inner.region.clone(),
         authority_peer_id: hex::encode(state.authority_peer_id().0),
         observed_ip,
@@ -1408,7 +1661,9 @@ async fn netcheck(State(state): State<ControlState>, req: Request) -> impl IntoR
             .as_ref()
             .map(|b| b.relay_udp_endpoint().to_string()),
         server_time_unix_secs: state.now(),
-    })
+        challenge,
+        challenge_sig_hex,
+    }))
 }
 
 async fn create_enrollment_passkey(
@@ -1417,7 +1672,9 @@ async fn create_enrollment_passkey(
     Json(req): Json<CreatePasskeyRequest>,
 ) -> Result<impl IntoResponse, ControlError> {
     require_admin(&state, &credentials.headers)?;
-    let created = state
+    let create_link = req.create_download_link;
+    let download_once = req.download_once;
+    let mut created = state
         .inner
         .store
         .create_passkey(
@@ -1430,8 +1687,43 @@ async fn create_enrollment_passkey(
             state.now(),
         )
         .await?;
-    info!(key_id = %created.key_id, kind = "enrollment", "passkey created");
+    if create_link {
+        let (url, expires_at) =
+            state.register_passkey_download_link(created.arakey_document.clone(), download_once)?;
+        created.download_url = Some(url);
+        created.download_expires_at_unix_secs = Some(expires_at);
+    }
+    info!(
+        key_id = %created.key_id,
+        kind = "enrollment",
+        has_download_link = create_link,
+        "passkey created"
+    );
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn download_passkey_file(
+    State(state): State<ControlState>,
+    Path(token): Path<String>,
+) -> Result<Response, ControlError> {
+    let doc = state
+        .inner
+        .passkey_downloads
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .fetch(&token, state.now())
+        .ok_or_else(|| ControlError::not_found("passkey download link invalid or expired"))?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"ara-server.arakey\"",
+        )
+        .header(header::CACHE_CONTROL, "no-store, private")
+        .header("x-content-type-options", "nosniff")
+        .body(Body::from(doc))
+        .map_err(|_| ControlError::internal("failed to build download response"))
 }
 
 async fn list_enrollment_passkeys(
@@ -1457,81 +1749,25 @@ async fn revoke_enrollment_passkey(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn create_room_passkey(
-    State(state): State<ControlState>,
-    credentials: Credentials,
-    Path(network_id_hex): Path<String>,
-    Json(req): Json<CreatePasskeyRequest>,
-) -> Result<impl IntoResponse, ControlError> {
-    let caller = authenticate_caller(&state, &credentials).await?;
-    let network_id = parse_network_id(&network_id_hex)?;
-    let created = state
-        .inner
-        .store
-        .create_passkey(
-            Some(caller),
-            Some(network_id),
-            req,
-            &state.control_url(),
-            state.authority_peer_id(),
-            &state.inner.hmac_secret,
-            state.now(),
-        )
-        .await?;
-    info!(
-        key_id = %created.key_id,
-        network_id = %network_id_hex,
-        kind = "room",
-        "passkey created"
-    );
-    Ok((StatusCode::CREATED, Json(created)))
-}
-
-async fn list_room_passkeys(
-    State(state): State<ControlState>,
-    credentials: Credentials,
-    Path(network_id_hex): Path<String>,
-) -> Result<Json<Vec<crate::model::PasskeySummaryDto>>, ControlError> {
-    let caller = authenticate_caller(&state, &credentials).await?;
-    let network_id = parse_network_id(&network_id_hex)?;
-    Ok(Json(
-        state
-            .inner
-            .store
-            .list_passkeys(Some(caller), Some(network_id))
-            .await?,
-    ))
-}
-
-async fn revoke_room_passkey(
-    State(state): State<ControlState>,
-    credentials: Credentials,
-    Path((network_id_hex, key_id_hex)): Path<(String, String)>,
-) -> Result<StatusCode, ControlError> {
-    let caller = authenticate_caller(&state, &credentials).await?;
-    let network_id = parse_network_id(&network_id_hex)?;
-    let key_id = parse_passkey_id(&key_id_hex)?;
-    state
-        .inner
-        .store
-        .revoke_passkey(Some(caller), Some(network_id), key_id, state.now())
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 async fn redeem_passkey(
     State(state): State<ControlState>,
     credentials: Credentials,
-    body: Result<Json<RedeemPasskeyRequest>, JsonRejection>,
+    body_bytes: Bytes,
 ) -> Result<Response, ControlError> {
-    let Json(req) = body.map_err(|err| {
-        ControlError::new(
-            ErrorCode::InvalidFrame,
-            err.status(),
-            "invalid passkey redeem request",
-        )
+    let req: RedeemPasskeyRequest = serde_json::from_slice(&body_bytes).map_err(|_| {
+        ControlError::bad_request(ErrorCode::InvalidFrame, "invalid passkey redeem request")
     })?;
     let peer_id = parse_peer_id(&req.peer_id)?;
+    let now = state.now();
+    verify_pop_headers(
+        &state,
+        &credentials.headers,
+        peer_id,
+        "POST",
+        "/v1/passkeys/redeem",
+        &body_bytes,
+        now,
+    )?;
     if let Some(connection) = &credentials.connection {
         connection
             .registration(peer_id)
@@ -1546,17 +1782,19 @@ async fn redeem_passkey(
         ),
     )?;
     let presented = extract_optional_bearer(&credentials.headers)?;
+    let restrict_new = state.inner.require_passkey;
     let resp = state
         .inner
         .store
-        .redeem_passkey(
+        .redeem_passkey_with_policy(
             peer_id,
             &req.display_name,
             presented.as_ref().map(|t| &t[..]),
             &secret,
             &state.inner.authority_key,
             &state.inner.hmac_secret,
-            state.now(),
+            restrict_new,
+            now,
         )
         .await?;
     if resp.room.is_some() {
@@ -1588,11 +1826,47 @@ async fn upsert_relay_allocation(
         .relay_broker
         .as_ref()
         .ok_or_else(|| ControlError::not_found("relay broker not configured"))?;
+    let proof = match (
+        req.proof_boot_id_hex.as_deref(),
+        req.proof_ttl_ms,
+        req.proof_mac_hex.as_deref(),
+    ) {
+        (Some(boot_hex), Some(ttl_ms), Some(mac_hex)) => Some(AllocationProof {
+            boot_id: parse_hex_fixed::<16>(
+                boot_hex,
+                ControlError::bad_request(
+                    ErrorCode::InvalidLength,
+                    "proof_boot_id_hex must be 16-byte hex",
+                ),
+            )?,
+            ttl_ms,
+            mac: parse_hex_fixed::<16>(
+                mac_hex,
+                ControlError::bad_request(
+                    ErrorCode::InvalidLength,
+                    "proof_mac_hex must be 16-byte hex",
+                ),
+            )?,
+        }),
+        (None, None, None) => None,
+        _ => {
+            return Err(ControlError::bad_request(
+                ErrorCode::InvalidFrame,
+                "incomplete relay allocation proof fields",
+            ));
+        }
+    };
+    if let Some(ref p) = proof {
+        broker.verify_allocation_proof_mac(caller, req.allocation_id, p)?;
+        broker.sync_boot_id_if_needed(&p.boot_id).await?;
+    }
     let expires = broker.upsert_allocation(
         network_id,
         caller,
         req.allocation_id,
         req.ttl_secs,
+        proof,
+        !state.inner.isolated_development,
         state.now(),
     )?;
     Ok(Json(serde_json::json!({
