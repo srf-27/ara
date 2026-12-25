@@ -27,7 +27,12 @@ jobs:
       - name: Install CJK font and fontTools for minimal WASM subset
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fonts-noto-cjk python3-fonttools
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk python3-fonttools fonttools
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
 
       - name: Setup Rust 1.95.0 with wasm32-unknown-unknown
         uses: dtolnay/rust-toolchain@master
@@ -45,9 +50,12 @@ jobs:
 
       - name: Build WASM site with Trunk
         working-directory: apps/ara-web
+        env:
+          ARA_REQUIRE_CJK_FONT: "1"
         run: |
-          python3 scripts/subset_cjk_font.py
           trunk build --release --public-url /ara/
+          test -s dist/assets/ara-cjk-subset.ttf
+          ls -lh dist/*.wasm dist/assets/ara-cjk-subset.ttf
 
       - uses: actions/upload-pages-artifact@v3
         with:

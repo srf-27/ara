@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Ara — Pure Rust Overlay Networking &amp; P2P File Transfer</title>
   <meta name="description" content="Ara is a pure Rust overlay networking and multi-stream P2P file transfer suite built for weak networks. Interactive showcase powered by eframe + egui (WebAssembly)." />
-  <link data-trunk rel="rust" data-bin="ara-web" />
+  <link data-trunk rel="rust" data-bin="ara-web" data-wasm-opt="s" data-wasm-opt-params="--enable-bulk-memory --enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext --enable-multivalue" />
   <link data-trunk rel="copy-dir" href="assets" />
   <style>
     html, body {

@@ -305,7 +305,27 @@ jobs:
             exit 1
           fi
 
-          FLAGS="--generate-notes"
+          cat > dist/RELEASE_NOTES.md <<EOF
+          ## Ara ${TAG}
+
+          统一发行版（\`${TAG}\`），包含原生桌面客户端、共享内核 CLI 与服务端组件。
+
+          - 在线交互演示页：https://srf-27.github.io/ara/
+          - 使用与部署指南：https://github.com/srf-27/ara/blob/${TAG}/docs/guide.md
+
+          ### 下载文件
+
+          | 平台 | 文件 | 说明 |
+          | --- | --- | --- |
+          | Windows x86_64 | \`ara-${TAG}-windows-x86_64-setup.exe\` | 安装器（默认当前用户免 UAC，支持加入 \`PATH\` 与关联 \`.arakey\`） |
+          | Windows x86_64 | \`ara-${TAG}-windows-x86_64-portable.zip\` | 绿色便携包（\`ara-desktop.exe\` + \`ara-client.exe\`） |
+          | Linux x86_64 | \`ara-${TAG}-linux-x86_64.tar.gz\` | 客户端包（\`ara-desktop\` + \`ara-client\`） |
+          | Linux x86_64 | \`ara-${TAG}-server-linux-x86_64.tar.gz\` | 服务端包（\`ara-control\` + \`ara-relayd\` + \`ara-tcp-bridge\`） |
+          | Checksums | \`SHA256SUMS.txt\` | 所有发行包与清单的 SHA-256 校验值 |
+          | Updater | \`manifest.json\` | Ed25519 签名统一更新清单 |
+          EOF
+
+          FLAGS="--notes-file dist/RELEASE_NOTES.md --generate-notes"
           if [ "$PRERELEASE" = "true" ]; then
             FLAGS="$FLAGS --prerelease"
           else

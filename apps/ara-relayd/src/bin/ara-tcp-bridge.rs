@@ -5,8 +5,8 @@
 
 use ara_relay::tcp_bridge::{
     DEFAULT_BUFFER_BYTES, DEFAULT_MAX_BRIDGES, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNS,
-    DEFAULT_MAX_HANDSHAKES, DEFAULT_MAX_TOMBSTONES, PairedTcpBridgeConfig, PairedTcpBridgeServer,
-    TcpBridgeConfig, TcpBridgeServer,
+    DEFAULT_MAX_HANDSHAKES, DEFAULT_MAX_TOMBSTONES, DEFAULT_PAIRED_CONNECTS_PER_SEC_PER_IP,
+    PairedTcpBridgeConfig, PairedTcpBridgeServer, TcpBridgeConfig, TcpBridgeServer,
 };
 use clap::Parser;
 use metrics_exporter_prometheus::PrometheusBuilder;
@@ -21,7 +21,10 @@ use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(about = "Transparent TCP 443 byte bridge without TLS termination")]
+#[command(
+    version,
+    about = "Transparent TCP 443 byte bridge without TLS termination"
+)]
 struct Args {
     #[arg(long, default_value = "127.0.0.1:443")]
     bind: SocketAddr,
@@ -41,7 +44,7 @@ struct Args {
     connect_timeout_secs: u64,
     #[arg(long, conflicts_with = "paired")]
     max_connections: Option<usize>,
-    #[arg(long, conflicts_with = "paired")]
+    #[arg(long)]
     connects_per_sec_per_ip: Option<NonZeroU32>,
     #[arg(long, requires = "paired")]
     max_handshakes: Option<usize>,
@@ -97,6 +100,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_control_conns: args.max_control_conns.unwrap_or(DEFAULT_MAX_CONTROL_CONNS),
             max_bridges: args.max_bridges.unwrap_or(DEFAULT_MAX_BRIDGES),
             max_tombstones: DEFAULT_MAX_TOMBSTONES,
+            connects_per_sec_per_ip: args.connects_per_sec_per_ip.unwrap_or_else(|| {
+                NonZeroU32::new(DEFAULT_PAIRED_CONNECTS_PER_SEC_PER_IP).expect("non-zero")
+            }),
             ticket_secret,
             boot_id: None,
         };
