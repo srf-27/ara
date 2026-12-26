@@ -36,7 +36,7 @@ fn hex_32(bytes: &[u8]) -> Result<([u8; 32], String), &'static str> {
     Ok((arr, hex))
 }
 
-fn map_path_kind(raw: i32) -> Result<PathKind, &'static str> {
+pub(crate) fn map_path_kind(raw: i32) -> Result<PathKind, &'static str> {
     match ProtoPathKind::try_from(raw).map_err(|_| "invalid path kind")? {
         ProtoPathKind::Offline => Ok(PathKind::Offline),
         ProtoPathKind::Direct => Ok(PathKind::Direct),

@@ -17,6 +17,7 @@ ara-proto = { workspace = true }
 ara-transfer = { workspace = true }
 ara-update = { workspace = true }
 bytes = { workspace = true }
+chrono = { workspace = true }
 clap = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
@@ -26,6 +27,7 @@ rfd = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+url = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = { workspace = true }
