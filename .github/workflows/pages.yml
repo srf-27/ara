@@ -30,7 +30,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk python3-fonttools fonttools pkg-config
 
       - name: Setup Pages
-        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886f43607 # v5
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
         with:
           enablement: true
 
@@ -41,7 +41,9 @@ jobs:
           targets: wasm32-unknown-unknown
 
       - name: Install Trunk
-        uses: taiki-e/install-action@8d80b0b1d164c16213306206f9079b5f23d81d3c # trunk
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: trunk
 
       - name: Cache Cargo (ara-web)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
