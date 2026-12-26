@@ -3,7 +3,24 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'apps/ara-web/**'
+      - 'docs/**'
+      - '*.md'
+      - '**/*.md'
+      - '.gitignore'
+      - 'LICENSE*'
   pull_request:
+    paths-ignore:
+      - 'apps/ara-web/**'
+      - 'docs/**'
+      - '*.md'
+      - '**/*.md'
+      - '.gitignore'
+      - 'LICENSE*'
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -14,20 +31,110 @@ env:
   GIT_DEFAULT_HASH: sha256
 
 jobs:
-  linux-workspace:
-    name: Linux x86_64 Workspace & Harness Dry-Run
+  changes:
+    name: Detect Affected Targets
+    runs-on: ubuntu-latest
+    outputs:
+      full_workspace: ${{ steps.detect.outputs.full_workspace }}
+      run_linux_rust: ${{ steps.detect.outputs.run_linux_rust }}
+      run_windows: ${{ steps.detect.outputs.run_windows }}
+      run_python: ${{ steps.detect.outputs.run_python }}
+      run_rust_compat: ${{ steps.detect.outputs.run_rust_compat }}
+      rust_desktop: ${{ steps.detect.outputs.rust_desktop }}
+      rust_control: ${{ steps.detect.outputs.rust_control }}
+      rust_relay: ${{ steps.detect.outputs.rust_relay }}
+      rust_client: ${{ steps.detect.outputs.rust_client }}
+      rust_proxy: ${{ steps.detect.outputs.rust_proxy }}
+      rust_transfer: ${{ steps.detect.outputs.rust_transfer }}
+      client_control_tests: ${{ steps.detect.outputs.client_control_tests }}
+      client_relay_tests: ${{ steps.detect.outputs.client_relay_tests }}
+      control_transfer_tests: ${{ steps.detect.outputs.control_transfer_tests }}
+      linux_snapshot: ${{ steps.detect.outputs.linux_snapshot }}
+      s8_stress: ${{ steps.detect.outputs.s8_stress }}
+      py_mixed: ${{ steps.detect.outputs.py_mixed }}
+      py_control: ${{ steps.detect.outputs.py_control }}
+      py_release: ${{ steps.detect.outputs.py_release }}
+      py_harness: ${{ steps.detect.outputs.py_harness }}
+      py_transport: ${{ steps.detect.outputs.py_transport }}
+      py_proxy: ${{ steps.detect.outputs.py_proxy }}
+      py_relay: ${{ steps.detect.outputs.py_relay }}
+      py_desktop: ${{ steps.detect.outputs.py_desktop }}
+      py_installer: ${{ steps.detect.outputs.py_installer }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - id: detect
+        name: Classify changed paths via git diff
+        run: |
+          python3 .github/scripts/ci_changes.py \
+            --event "${{ github.event_name }}" \
+            --before "${{ github.event.before }}" \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.sha }}" \
+            --github-output "$GITHUB_OUTPUT"
+
+  python-checks:
+    name: Python Unit Tests & Script Checks
+    needs: changes
+    if: needs.changes.outputs.run_python == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Check CI path classifier unit tests
+        if: needs.changes.outputs.full_workspace == 'true'
+        run: python3 -m unittest discover -s .github/scripts -p "test_*.py" -v
+
       - name: Check mixed-workload reporting and isolation guards
+        if: needs.changes.outputs.py_mixed == 'true'
         run: python3 -m unittest discover -s bench/mixed -p "test_*.py" -v
 
       - name: Check control-plane continuity and failover safeguards offline
+        if: needs.changes.outputs.py_control == 'true'
         run: python3 -m unittest discover -s deploy/control -p "test_*.py" -v
 
       - name: Check independent release version detector
+        if: needs.changes.outputs.py_release == 'true'
         run: python3 -m unittest discover -s deploy/release -p "test_*.py" -v
+
+      - name: Run weak-network harness checks and dry-run
+        if: needs.changes.outputs.py_harness == 'true'
+        run: |
+          bash -n bench/harness/netem_apply.sh
+          python3 -m unittest discover -s bench/harness -p "test_*.py" -v
+          python3 bench/harness/run_matrix.py --dry-run --out-dir "${RUNNER_TEMP}/ara-bench-dryrun"
+
+      - name: Run S2-1 evaluator counterexample tests
+        if: needs.changes.outputs.py_transport == 'true'
+        run: python3 -m unittest discover -s bench/transport -p "test_*.py" -v
+
+      - name: Run S2-2 evaluator counterexample tests
+        if: needs.changes.outputs.py_proxy == 'true'
+        run: python3 -m unittest discover -s bench/proxy -p "test_*.py" -v
+
+      - name: Run S2-3A evaluator counterexample tests
+        if: needs.changes.outputs.py_relay == 'true'
+        run: python3 -m unittest discover -s bench/relay -p "test_*.py" -v
+
+      - name: Run desktop install/rollback tests and check build_deb.sh syntax
+        if: needs.changes.outputs.py_desktop == 'true'
+        run: |
+          python3 -m unittest discover -s deploy/desktop -p "test_*.py" -v
+          bash -n deploy/desktop/build_deb.sh
+
+      - name: Syntax-check Windows icon generator
+        if: needs.changes.outputs.py_installer == 'true'
+        run: python3 -m py_compile deploy/installer/generate_icon.py
+
+  linux-workspace:
+    name: Linux x86_64 Workspace & Affected Crates
+    needs: changes
+    if: needs.changes.outputs.run_linux_rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Linux build dependencies
         run: |
@@ -49,29 +156,107 @@ jobs:
         run: cargo +1.95.0 fmt --all -- --check
 
       - name: Lint workspace and desktop test-harness
+        if: needs.changes.outputs.full_workspace == 'true'
         run: |
           cargo +1.95.0 clippy --workspace --all-targets --target x86_64-unknown-linux-gnu --locked -- -D warnings
           cargo +1.95.0 clippy -p ara-desktop --features test-harness --all-targets --target x86_64-unknown-linux-gnu --locked -- -D warnings
 
       - name: Build clean production workspace (x86_64-unknown-linux-gnu)
+        if: needs.changes.outputs.full_workspace == 'true'
         run: cargo +1.95.0 build --workspace --target x86_64-unknown-linux-gnu --locked
 
       - name: Build desktop test-harness binary (isolated target-dir)
+        if: needs.changes.outputs.full_workspace == 'true'
         run: cargo +1.95.0 build -p ara-desktop --features test-harness --target x86_64-unknown-linux-gnu --target-dir target-harness --locked
 
       - name: Inspect native dependencies and start command-line binaries
+        if: needs.changes.outputs.full_workspace == 'true'
         run: python3 -B bench/harness/check_workspace.py target/x86_64-unknown-linux-gnu/debug
 
       - name: Test workspace (x86_64-unknown-linux-gnu)
+        if: needs.changes.outputs.full_workspace == 'true'
         run: cargo +1.95.0 test --workspace --features ara-desktop/test-harness --target x86_64-unknown-linux-gnu --target-dir target-harness --locked
 
       - name: Smoke-test native egui desktop offscreen rendering
+        if: needs.changes.outputs.full_workspace == 'true'
         run: target-harness/x86_64-unknown-linux-gnu/debug/ara-desktop --offscreen-smoke
 
       - name: Verify isolated install/rollback lifecycle
+        if: needs.changes.outputs.full_workspace == 'true'
         run: python3 -B deploy/desktop/verify_install_rollback.py --desktop-bin target-harness/x86_64-unknown-linux-gnu/debug/ara-desktop --client-bin target/x86_64-unknown-linux-gnu/debug/ara-client
 
+      - name: Check build_deb.sh syntax and verify isolated .deb packaging
+        if: needs.changes.outputs.full_workspace == 'true'
+        run: |
+          bash -n deploy/desktop/build_deb.sh
+          bash deploy/desktop/build_deb.sh target/x86_64-unknown-linux-gnu/debug "${RUNNER_TEMP}/ara-ci.deb"
+          mkdir -p "${RUNNER_TEMP}/harness-linux"
+          cp target/x86_64-unknown-linux-gnu/debug/{ara-client,ara-control,ara-relayd,ara-tcp-bridge} "${RUNNER_TEMP}/harness-linux/"
+          cp target-harness/x86_64-unknown-linux-gnu/debug/ara-desktop "${RUNNER_TEMP}/harness-linux/"
+          bash deploy/desktop/build_deb.sh --verify-harness "${RUNNER_TEMP}/harness-linux" "${RUNNER_TEMP}/ara-ci-harness.deb"
+
+      - name: Run S8 software loopback concurrency stress verifier
+        if: needs.changes.outputs.s8_stress == 'true'
+        run: python3 deploy/verify_s8_software_stress.py --release-dir target/x86_64-unknown-linux-gnu/debug
+
+      - name: Run S7-2 fault injection and S8-1 security/interop verifier
+        if: needs.changes.outputs.s8_stress == 'true'
+        run: python3 deploy/verify_s7_2_s8_1_fault_security.py --release-dir target/x86_64-unknown-linux-gnu/debug --desktop-bin target-harness/x86_64-unknown-linux-gnu/debug/ara-desktop
+
+      - name: Lint, build, and test ara-control (scoped)
+        if: needs.changes.outputs.full_workspace != 'true' && needs.changes.outputs.rust_control == 'true'
+        run: |
+          cargo +1.95.0 clippy -p ara-control --all-targets --target x86_64-unknown-linux-gnu --locked -- -D warnings
+          cargo +1.95.0 build -p ara-control --target x86_64-unknown-linux-gnu --locked
+          cargo +1.95.0 test -p ara-control --target x86_64-unknown-linux-gnu --locked
+
+      - name: Test ara-client control integration tests (scoped)
+        if: needs.changes.outputs.full_workspace != 'true' && needs.changes.outputs.client_control_tests == 'true'
+        run: |
+          cargo +1.95.0 test -p ara-client --test control_daemon_e2e --test fallback_paths_e2e --target x86_64-unknown-linux-gnu --locked
+
+      - name: Test ara-control transfer continuity (scoped)
+        if: needs.changes.outputs.full_workspace != 'true' && needs.changes.outputs.control_transfer_tests == 'true' && needs.changes.outputs.rust_control != 'true'
+        run: cargo +1.95.0 test -p ara-control --test continuity --target x86_64-unknown-linux-gnu --locked
+
+      - name: Lint, build, and test ara-relay and ara-relayd (scoped)
+        if: needs.changes.outputs.full_workspace != 'true' && needs.changes.outputs.rust_relay == 'true'
+        run: |
+          cargo +1.95.0 clippy -p ara-relay -p ara-relayd --all-targets --target x86_64-unknown-linux-gnu --locked -- -D warnings
+          cargo +1.95.0 build -p ara-relay -p ara-relayd --target x86_64-unknown-linux-gnu --locked
+          cargo +1.95.0 test -p ara-relay -p ara-relayd --target x86_64-unknown-linux-gnu --locked
+
+      - name: Test ara-client relay fallback integration tests (scoped)
+        if: needs.changes.outputs.full_workspace != 'true' && needs.changes.outputs.client_relay_tests == 'true' && needs.changes.outputs.client_control_tests != 'true' && needs.changes.outputs.rust_client != 'true'
+        run: cargo +1.95.0 test -p ara-client --test fallback_paths_e2e --target x86_64-unknown-linux-gnu --locked
+
+      - name: Lint, build, and test ara-client / proxy / transfer (scoped)
+        if: needs.changes.outputs.full_workspace != 'true' && needs.changes.outputs.rust_client == 'true'
+        run: |
+          PKGS="-p ara-client"
+          if [ "${{ needs.changes.outputs.rust_proxy }}" = "true" ]; then
+            PKGS="$PKGS -p ara-proxy"
+          fi
+          if [ "${{ needs.changes.outputs.rust_transfer }}" = "true" ]; then
+            PKGS="$PKGS -p ara-transfer"
+          fi
+          cargo +1.95.0 clippy $PKGS --all-targets --target x86_64-unknown-linux-gnu --locked -- -D warnings
+          cargo +1.95.0 build $PKGS --target x86_64-unknown-linux-gnu --locked
+          cargo +1.95.0 test $PKGS --target x86_64-unknown-linux-gnu --locked
+
+      - name: Lint, build, test, and smoke-check ara-desktop (scoped)
+        if: needs.changes.outputs.full_workspace != 'true' && needs.changes.outputs.rust_desktop == 'true'
+        run: |
+          cargo +1.95.0 clippy -p ara-desktop --all-targets --target x86_64-unknown-linux-gnu --locked -- -D warnings
+          cargo +1.95.0 clippy -p ara-desktop --features test-harness --all-targets --target x86_64-unknown-linux-gnu --locked -- -D warnings
+          cargo +1.95.0 build -p ara-desktop -p ara-client --target x86_64-unknown-linux-gnu --locked
+          cargo +1.95.0 build -p ara-desktop --features test-harness --target x86_64-unknown-linux-gnu --target-dir target-harness --locked
+          cargo +1.95.0 test -p ara-desktop --features test-harness --target x86_64-unknown-linux-gnu --target-dir target-harness --locked
+          target-harness/x86_64-unknown-linux-gnu/debug/ara-desktop --offscreen-smoke
+          python3 -B deploy/desktop/verify_install_rollback.py --desktop-bin target-harness/x86_64-unknown-linux-gnu/debug/ara-desktop --client-bin target/x86_64-unknown-linux-gnu/debug/ara-client
+
       - name: Exercise Linux C7 CLI and service in private namespaces
+        if: needs.changes.outputs.linux_snapshot == 'true'
         run: |
           cargo +1.95.0 test --locked --target x86_64-unknown-linux-gnu -p ara-client \
             --test linux_snapshot --test linux_snapshot_service --no-run \
@@ -87,44 +272,10 @@ jobs:
               bash bench/harness/linux_snapshot.sh "$3"
           ' _ "$(id -u)" "$(id -g)" "$RUNNER_TEMP/snapshot-build.json"
 
-      - name: Check netem_apply.sh syntax
-        run: bash -n bench/harness/netem_apply.sh
-
-      - name: Run weak-network harness regression tests
-        run: python3 -m unittest discover -s bench/harness -p "test_*.py" -v
-
-      - name: Run S2-1 evaluator counterexample tests
-        run: python3 -m unittest discover -s bench/transport -p "test_*.py" -v
-
-      - name: Run S2-2 evaluator counterexample tests
-        run: python3 -m unittest discover -s bench/proxy -p "test_*.py" -v
-
-      - name: Run S2-3A evaluator counterexample tests
-        run: python3 -m unittest discover -s bench/relay -p "test_*.py" -v
-
-      - name: Run desktop install/rollback guard unit tests
-        run: python3 -m unittest discover -s deploy/desktop -p "test_*.py" -v
-
-      - name: Check build_deb.sh syntax and verify isolated .deb packaging
-        run: |
-          bash -n deploy/desktop/build_deb.sh
-          bash deploy/desktop/build_deb.sh target/x86_64-unknown-linux-gnu/debug "${RUNNER_TEMP}/ara-ci.deb"
-          mkdir -p "${RUNNER_TEMP}/harness-linux"
-          cp target/x86_64-unknown-linux-gnu/debug/{ara-client,ara-control,ara-relayd,ara-tcp-bridge} "${RUNNER_TEMP}/harness-linux/"
-          cp target-harness/x86_64-unknown-linux-gnu/debug/ara-desktop "${RUNNER_TEMP}/harness-linux/"
-          bash deploy/desktop/build_deb.sh --verify-harness "${RUNNER_TEMP}/harness-linux" "${RUNNER_TEMP}/ara-ci-harness.deb"
-
-      - name: Run S8 software loopback concurrency stress verifier
-        run: python3 deploy/verify_s8_software_stress.py --release-dir target/x86_64-unknown-linux-gnu/debug
-
-      - name: Run S7-2 fault injection and S8-1 security/interop verifier
-        run: python3 deploy/verify_s7_2_s8_1_fault_security.py --release-dir target/x86_64-unknown-linux-gnu/debug --desktop-bin target-harness/x86_64-unknown-linux-gnu/debug/ara-desktop
-
-      - name: Verify weak-network harness dry-run
-        run: python3 bench/harness/run_matrix.py --dry-run --out-dir "${RUNNER_TEMP}/ara-bench-dryrun"
-
   linux-rust-1-100-compat:
     name: Linux x86_64 Rust 1.100.0 Forward Compatibility
+    needs: changes
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.run_rust_compat == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -153,6 +304,8 @@ jobs:
 
   windows-client-desktop:
     name: Windows Client & Desktop Build
+    needs: changes
+    if: needs.changes.outputs.run_windows == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -167,20 +320,44 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build clean production Windows workspace
+        if: needs.changes.outputs.full_workspace == 'true'
         shell: pwsh
         run: cargo +1.95.0 build --workspace --locked
+
+      - name: Build affected Windows crates (scoped)
+        if: needs.changes.outputs.full_workspace != 'true'
+        shell: pwsh
+        run: |
+          $pkgs = @("-p", "ara-desktop", "-p", "ara-client")
+          if ("${{ needs.changes.outputs.rust_proxy }}" -eq "true") { $pkgs += @("-p", "ara-proxy") }
+          if ("${{ needs.changes.outputs.rust_transfer }}" -eq "true") { $pkgs += @("-p", "ara-transfer") }
+          cargo +1.95.0 build @pkgs --locked
 
       - name: Build Windows desktop test-harness binary (isolated target-dir)
         shell: pwsh
         run: cargo +1.95.0 build -p ara-desktop --features test-harness --target-dir target-harness --locked
 
       - name: Inspect native dependencies and start command-line binaries
+        if: needs.changes.outputs.full_workspace == 'true'
         shell: pwsh
         run: python -B bench/harness/check_workspace.py target/debug
 
       - name: Test workspace crates on Windows
+        if: needs.changes.outputs.full_workspace == 'true'
         shell: pwsh
         run: cargo +1.95.0 test --workspace --features ara-desktop/test-harness --target-dir target-harness --locked
+
+      - name: Test affected Windows crates (scoped)
+        if: needs.changes.outputs.full_workspace != 'true'
+        shell: pwsh
+        run: |
+          cargo +1.95.0 test -p ara-desktop --features test-harness --target-dir target-harness --locked
+          if ("${{ needs.changes.outputs.rust_client }}" -eq "true") {
+            $pkgs = @("-p", "ara-client")
+            if ("${{ needs.changes.outputs.rust_proxy }}" -eq "true") { $pkgs += @("-p", "ara-proxy") }
+            if ("${{ needs.changes.outputs.rust_transfer }}" -eq "true") { $pkgs += @("-p", "ara-transfer") }
+            cargo +1.95.0 test @pkgs --locked
+          }
 
       - name: Smoke-test native egui desktop offscreen rendering (Windows)
         shell: pwsh
@@ -190,19 +367,12 @@ jobs:
         shell: pwsh
         run: python -B deploy/desktop/verify_install_rollback.py --desktop-bin target-harness/debug/ara-desktop.exe --client-bin target/debug/ara-client.exe
 
-      - name: Check control-plane continuity and failover safeguards offline (Windows)
-        shell: pwsh
-        run: python -m unittest discover -s deploy/control -p "test_*.py" -v
-
-      - name: Run weak-network harness regression tests (Windows)
-        shell: pwsh
-        run: python -m unittest discover -s bench/harness -p "test_*.py" -v
-
       - name: Run desktop install/rollback guard unit tests (Windows)
         shell: pwsh
         run: python -m unittest discover -s deploy/desktop -p "test_*.py" -v
 
-      - name: Verify isolated Windows portable bundle packaging
+      - name: Verify isolated Windows portable bundle packaging (full)
+        if: needs.changes.outputs.full_workspace == 'true'
         shell: pwsh
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File deploy/desktop/build_windows_bundle.ps1 -ReleaseDir target/debug -OutZip "$env:RUNNER_TEMP/ara-ci.zip"
@@ -214,14 +384,23 @@ jobs:
           Copy-Item -LiteralPath "target-harness/debug/ara-desktop.exe" -Destination (Join-Path $harnessDir "ara-desktop.exe") -Force
           powershell -NoProfile -ExecutionPolicy Bypass -File deploy/desktop/build_windows_bundle.ps1 -ReleaseDir $harnessDir -OutZip "$env:RUNNER_TEMP/ara-ci-harness.zip" -VerifyHarness
 
+      - name: Verify isolated Windows client portable bundle packaging (scoped)
+        if: needs.changes.outputs.full_workspace != 'true'
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File deploy/desktop/build_windows_bundle.ps1 -ReleaseDir target/debug -OutZip "$env:RUNNER_TEMP/ara-ci-client.zip" -ClientOnly
+          $harnessDir = Join-Path $env:RUNNER_TEMP "harness-win-client"
+          New-Item -ItemType Directory -Path $harnessDir -Force | Out-Null
+          Copy-Item -LiteralPath "target/debug/ara-client.exe" -Destination (Join-Path $harnessDir "ara-client.exe") -Force
+          Copy-Item -LiteralPath "target-harness/debug/ara-desktop.exe" -Destination (Join-Path $harnessDir "ara-desktop.exe") -Force
+          powershell -NoProfile -ExecutionPolicy Bypass -File deploy/desktop/build_windows_bundle.ps1 -ReleaseDir $harnessDir -OutZip "$env:RUNNER_TEMP/ara-ci-client-harness.zip" -ClientOnly -VerifyHarness
+
       - name: Run S8 software loopback concurrency stress verifier (Windows)
+        if: needs.changes.outputs.s8_stress == 'true'
         shell: pwsh
         run: python deploy/verify_s8_software_stress.py --release-dir target/debug
 
       - name: Run S7-2 fault injection and S8-1 security/interop verifier (Windows)
+        if: needs.changes.outputs.s8_stress == 'true'
         shell: pwsh
         run: python deploy/verify_s7_2_s8_1_fault_security.py --release-dir target/debug --desktop-bin target-harness/debug/ara-desktop.exe
-
-      - name: Verify weak-network harness dry-run (Windows)
-        shell: pwsh
-        run: python bench/harness/run_matrix.py --dry-run --out-dir "$env:RUNNER_TEMP/ara-bench-dryrun"
