@@ -203,8 +203,8 @@ fn render_chapter(ui: &mut Ui, chapter: &mut DocChapter, lang: Lang, inner_w: f3
             doc_p(
                 ui,
                 lang.tr(
-                    "面向 Ubuntu 22.04 LTS / 24.04 LTS（官方 Linux 包要求 glibc >= 2.35）：安装客户端、导入 .arakey 并启动桌面端或无头守护进程。",
-                    "For Ubuntu 22.04 / 24.04 LTS (official Linux archives require glibc >= 2.35): install binaries, enroll with .arakey, and launch desktop or headless daemon.",
+                    "面向 Ubuntu 22.04 LTS / 24.04 LTS（官方 Linux 包要求 glibc >= 2.35）：安装客户端、粘贴单行 arakey1_... 通行密钥并启动桌面端或无头守护进程。",
+                    "For Ubuntu 22.04 / 24.04 LTS (official Linux archives require glibc >= 2.35): install binaries, enroll with a single-line arakey1_... token, and launch desktop or headless daemon.",
                 ),
             );
             doc_h2(ui, lang.tr("1. 安装依赖与客户端包", "1. Install Packages"));
@@ -222,13 +222,13 @@ ara-client --version"
             );
             doc_h2(
                 ui,
-                lang.tr("2. 导入 .arakey 并接入", "2. Enroll with .arakey"),
+                lang.tr("2. 粘贴单行 arakey1_... 并接入", "2. Enroll with arakey1_..."),
             );
             doc_p(
                 ui,
                 lang.tr(
-                    "桌面用户启动 ara-desktop 后直接拖入 .arakey 即可；Ubuntu 无桌面服务器可直接使用 ara-client up 接入。",
-                    "Desktop users can launch ara-desktop and drag-drop .arakey; headless Ubuntu hosts can connect with ara-client up.",
+                    "桌面用户启动 ara-desktop 后直接粘贴单行 arakey1_... 即可；Ubuntu 无桌面服务器通过标准输入管道接入，零密钥文件落盘。",
+                    "Desktop users launch ara-desktop and paste the single-line arakey1_... token; headless Ubuntu hosts pipe it via stdin with zero key files written to disk.",
                 ),
             );
             code_block_copy(
@@ -237,8 +237,8 @@ ara-client --version"
                 "# 桌面端（自动挂载当前用户的共享 ara-client daemon）\n\
 ara-desktop\n\
 \n\
-# Ubuntu 无桌面 CLI 接入\n\
-ara-client up --auth-key-file ./bootstrap.arakey",
+# Ubuntu 无桌面 CLI 接入（推荐 --auth-key-stdin）\n\
+printf '%s\\n' \"$ARA_PASSKEY\" | ara-client up --auth-key-stdin",
                 lang,
                 inner_w,
             );
@@ -357,7 +357,7 @@ ara-control \\\n\
   --bind 0.0.0.0:8443 \\\n\
   --tls-san ctrl.example.com \\\n\
   --public-url https://ctrl.example.com:8443 \\\n\
-  --bootstrap-passkey-file /etc/ara/bootstrap.arakey \\\n\
+  --bootstrap-passkey-file /etc/ara/bootstrap.key \\\n\
   --relay-udp-endpoint <PUBLIC_IP>:51820 \\\n\
   --relay-control-addr 127.0.0.1:19001 \\\n\
   --relay-admin-key-file /etc/ara/admin.key",
@@ -367,8 +367,8 @@ ara-control \\\n\
             doc_p(
                 ui,
                 lang.tr(
-                    "引导密钥默认 24 小时有效、单次使用且不写入日志。如需 30 分钟限时下载链接，追加 --bootstrap-download-link-file /etc/ara/link.url（多次下载再加 --bootstrap-download-multi）。",
-                    "Bootstrap keys default to 24h single-use and are never logged. Add --bootstrap-download-link-file /etc/ara/link.url for a 30m URL (plus --bootstrap-download-multi if needed).",
+                    "引导密钥默认 24 小时有效、单次使用，仅向属主只读文件写入纯单行 arakey1_... 字符串，且不写入日志。",
+                    "Bootstrap keys default to 24h single-use, write a pure single-line arakey1_... token to an owner-only file, and are never logged.",
                 ),
             );
             doc_h2(
@@ -383,10 +383,7 @@ ara-control \\\n\
   --authority-peer-id <AUTHORITY_PEER_ID_HEX> \\\n\
   --label ubuntu-peer \\\n\
   --ttl-secs 86400 \\\n\
-  --once \\\n\
-  --out peer.arakey \\\n\
-  --download-link \\\n\
-  --download-link-out peer.url",
+  --once",
                 lang,
                 inner_w,
             );

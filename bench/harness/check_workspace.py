@@ -12,7 +12,7 @@ import subprocess
 LIBS = {"ara-proto", "ara-identity", "ara-transport", "ara-core", "ara-platform",
         "ara-proxy", "ara-transfer", "ara-relay", "ara-update"}
 APPS = {"ara-client", "ara-control", "ara-desktop", "ara-relayd"}
-FORBIDDEN_TRACKED = ("*.arakey", "*.key", "*.pem",
+FORBIDDEN_TRACKED = ("*.key", "*.pem",
                      "tmp-bench-data/*")
 GLIBC_RE = re.compile(r"GLIBC_(\d+)\.(\d+)")
 

@@ -1,4 +1,4 @@
-//! Tailscale-style passkey (`arakey1_...`) and `.arakey` document codec.
+//! Tailscale-style single-line passkey (`arakey1_...`) codec.
 //! Zero extra dependencies: uses canonical Prost encoding + strict RFC 4648 base64url (no padding).
 
 use std::fmt;
@@ -10,7 +10,6 @@ use crate::{ErrorCode, PeerId};
 
 pub const PASSKEY_VERSION: u32 = 1;
 pub const PASSKEY_PREFIX: &str = "arakey1_";
-pub const PASSKEY_FILE_FORMAT: &str = "ara-passkey-v1";
 pub const MAX_PASSKEY_INPUT_BYTES: usize = 16 * 1024;
 pub const MAX_PASSKEY_URL_LEN: usize = 256;
 pub const MAX_PASSKEY_LABEL_LEN: usize = 128;
@@ -217,65 +216,6 @@ pub fn base64url_decode(input: &str) -> Result<Vec<u8>, ErrorCode> {
     Ok(out)
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write;
-                let _ = write!(&mut out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// Minimal strict JSON string field extractor for `.arakey` documents (`"token": "..."`).
-fn extract_json_token(raw: &str) -> Result<String, ErrorCode> {
-    let Some(format_pos) = raw.find("\"format\"") else {
-        return Err(ErrorCode::InvalidFrame);
-    };
-    let fmt_val = extract_json_string_after(&raw[format_pos + 8..])?;
-    if fmt_val != PASSKEY_FILE_FORMAT {
-        return Err(ErrorCode::UnsupportedVersion);
-    }
-    let Some(tok_pos) = raw.find("\"token\"") else {
-        return Err(ErrorCode::InvalidFrame);
-    };
-    extract_json_string_after(&raw[tok_pos + 7..])
-}
-
-fn extract_json_string_after(slice: &str) -> Result<String, ErrorCode> {
-    let rest = slice.trim_start();
-    let rest = rest
-        .strip_prefix(':')
-        .ok_or(ErrorCode::InvalidFrame)?
-        .trim_start();
-    let rest = rest.strip_prefix('"').ok_or(ErrorCode::InvalidFrame)?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => return Ok(out),
-            '\\' => match chars.next() {
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('/') => out.push('/'),
-                _ => return Err(ErrorCode::InvalidFrame),
-            },
-            c if (c as u32) < 0x20 => return Err(ErrorCode::InvalidFrame),
-            c => out.push(c),
-        }
-    }
-    Err(ErrorCode::InvalidFrame)
-}
-
 impl PasskeyToken {
     pub fn validate(&self) -> Result<(), ErrorCode> {
         if self.version != PASSKEY_VERSION {
@@ -369,31 +309,9 @@ impl PasskeyToken {
         token.validate()?;
         Ok(token)
     }
-
-    pub fn encode_file_document(&self) -> Result<String, ErrorCode> {
-        let token = self.encode_token()?;
-        let kind_str = match self.kind {
-            PasskeyKind::Enrollment => "enrollment",
-            PasskeyKind::Unspecified => return Err(ErrorCode::InvalidFrame),
-        };
-        let exp = match self.expires_at_unix_secs {
-            Some(v) => v.to_string(),
-            None => "null".to_owned(),
-        };
-        let max_u = match self.max_uses {
-            Some(v) => v.to_string(),
-            None => "null".to_owned(),
-        };
-        Ok(format!(
-            "{{\n  \"format\": \"{PASSKEY_FILE_FORMAT}\",\n  \"kind\": \"{kind_str}\",\n  \"key_id\": \"{}\",\n  \"label\": \"{}\",\n  \"control_url\": \"{}\",\n  \"expires_at_unix_secs\": {exp},\n  \"max_uses\": {max_u},\n  \"token\": \"{token}\"\n}}\n",
-            self.key_id_hex(),
-            json_escape(&self.label),
-            json_escape(&self.control_url),
-        ))
-    }
 }
 
-/// Accept either a bare/commented `arakey1_...` token string or an `.arakey` JSON document.
+/// Accept a single-line `arakey1_...` token string (ignoring optional whitespace, BOM, or `#` comments).
 pub fn parse_passkey_input(raw: &str) -> Result<PasskeyToken, ErrorCode> {
     if raw.len() > MAX_PASSKEY_INPUT_BYTES {
         return Err(ErrorCode::InvalidLength);
@@ -401,10 +319,6 @@ pub fn parse_passkey_input(raw: &str) -> Result<PasskeyToken, ErrorCode> {
     let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err(ErrorCode::InvalidFrame);
-    }
-    if trimmed.starts_with('{') {
-        let tok_str = extract_json_token(trimmed)?;
-        return PasskeyToken::decode_token(&tok_str);
     }
     let mut found: Option<&str> = None;
     for line in trimmed.lines() {
@@ -439,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn passkey_token_and_arakey_file_roundtrip_and_redaction() {
+    fn passkey_token_roundtrip_and_redaction() {
         for (kind, exp, uses) in [
             (PasskeyKind::Enrollment, Some(1_800_000_000), Some(1)),
             (PasskeyKind::Enrollment, None, None),
@@ -452,15 +366,8 @@ mod tests {
             assert_eq!(PasskeyToken::decode_token(&encoded), Ok(tok.clone()));
             assert_eq!(parse_passkey_input(&encoded), Ok(tok.clone()));
 
-            let commented = format!("# Ara passkey export\n\n  {encoded}  \n# end\n");
+            let commented = format!("\u{feff}# Ara passkey export\n\n  {encoded}  \n# end\n");
             assert_eq!(parse_passkey_input(&commented), Ok(tok.clone()));
-
-            let doc = tok.encode_file_document().unwrap();
-            assert_eq!(parse_passkey_input(&doc), Ok(tok.clone()));
-            assert_eq!(
-                parse_passkey_input(&format!("\u{feff}{doc}")),
-                Ok(tok.clone())
-            );
 
             let dbg = format!("{tok:?}");
             let disp = format!("{tok}");
@@ -498,6 +405,11 @@ mod tests {
             .encode_token()
             .unwrap();
         assert!(parse_passkey_input(&format!("{good}\n{good}")).is_err());
-        assert!(parse_passkey_input("{\"format\":\"wrong\",\"token\":\"x\"}").is_err());
+        assert!(
+            parse_passkey_input(&format!(
+                "{{\"format\":\"ara-passkey-v1\",\"token\":\"{good}\"}}"
+            ))
+            .is_err()
+        );
     }
 }

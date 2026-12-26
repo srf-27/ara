@@ -42,7 +42,6 @@ WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
 ChangesEnvironment=yes
-ChangesAssociations=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -52,18 +51,15 @@ Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.i
 
 [CustomMessages]
 english.TaskAddToPath=Add ara-client CLI to PATH (recommended)
-english.TaskAssocArakey=Associate .arakey passkey files with Ara
 english.RemoveDataPrompt=Do you also want to remove Ara settings and local device identity (%LOCALAPPDATA%\Ara)?%n%nChoose No to keep your configuration for future reinstalls.
 #if FileExists(AddBackslash(CompilerPath) + "Languages\ChineseSimplified.isl")
 chinesesimplified.TaskAddToPath=将 ara-client 命令行工具加入 PATH（推荐）
-chinesesimplified.TaskAssocArakey=关联 .arakey 通行密钥文件（双击自动导入连接）
 chinesesimplified.RemoveDataPrompt=是否同时删除 Ara 的本地配置与设备密钥（%LOCALAPPDATA%\Ara）？%n%n选择“否”可保留配置以便日后重装。
 #endif
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "addtopath"; Description: "{cm:TaskAddToPath}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "assocarakey"; Description: "{cm:TaskAssocArakey}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
 Source: "{#ReleaseDir}\ara-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -74,12 +70,6 @@ Source: "..\..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
-
-[Registry]
-Root: HKA; Subkey: "Software\Classes\.arakey"; ValueType: string; ValueName: ""; ValueData: "AraPasskeyFile"; Flags: uninsdeletevalue; Tasks: assocarakey
-Root: HKA; Subkey: "Software\Classes\AraPasskeyFile"; ValueType: string; ValueName: ""; ValueData: "Ara Passkey File"; Flags: uninsdeletekey; Tasks: assocarakey
-Root: HKA; Subkey: "Software\Classes\AraPasskeyFile\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Tasks: assocarakey
-Root: HKA; Subkey: "Software\Classes\AraPasskeyFile\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: assocarakey
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

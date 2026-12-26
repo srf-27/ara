@@ -49,8 +49,10 @@ pub struct BenchArgs {
     pub control_url: String,
     #[arg(long)]
     pub authority_peer_id: Option<String>,
+    #[arg(long, conflicts_with = "auth_key_stdin")]
+    pub auth_key: Option<String>,
     #[arg(long)]
-    pub auth_key_file: Option<PathBuf>,
+    pub auth_key_stdin: bool,
     #[arg(long)]
     pub state_dir: PathBuf,
     #[arg(long, default_value = "ara-bench")]
@@ -181,13 +183,44 @@ async fn run_async(args: BenchArgs) -> io::Result<()> {
             )
         })?;
 
-    let passkey_tok = match args.auth_key_file.as_deref() {
-        Some(p) => {
-            let raw = ara_client::daemon::read_passkey_file_bounded(p)?;
-            Some(
-                ara_proto::passkey::parse_passkey_input(&raw)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
-            )
+    let raw_key = if args.auth_key_stdin {
+        use std::io::Read;
+        let max = ara_proto::passkey::MAX_PASSKEY_INPUT_BYTES;
+        let mut s = String::new();
+        io::stdin()
+            .lock()
+            .take((max + 1) as u64)
+            .read_to_string(&mut s)?;
+        if s.len() > max {
+            zeroize::Zeroize::zeroize(&mut s);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stdin auth key exceeds 16 KiB",
+            ));
+        }
+        Some(s)
+    } else if let Some(k) = args.auth_key {
+        eprintln!(
+            "warning: --auth-key exposes the passkey in process arguments; prefer --auth-key-stdin"
+        );
+        Some(k)
+    } else if let Some(k) = std::env::var("ARA_AUTH_KEY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        eprintln!(
+            "warning: ARA_AUTH_KEY exposes the passkey in environment variables; prefer --auth-key-stdin"
+        );
+        Some(k)
+    } else {
+        None
+    };
+    let passkey_tok = match raw_key {
+        Some(mut raw) => {
+            let parsed = ara_proto::passkey::parse_passkey_input(&raw)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
+            zeroize::Zeroize::zeroize(&mut raw);
+            Some(parsed?)
         }
         None => None,
     };

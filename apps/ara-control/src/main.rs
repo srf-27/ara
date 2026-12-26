@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     env,
     future::Future,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, Read, Write},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
@@ -87,7 +87,7 @@ struct Cli {
     #[arg(long = "tls-san")]
     tls_sans: Vec<String>,
 
-    /// Public HTTPS base URL embedded in minted `.arakey` passkeys.
+    /// Public HTTPS base URL embedded in minted `arakey1_...` passkeys.
     #[arg(long)]
     public_url: Option<String>,
 
@@ -95,41 +95,9 @@ struct Cli {
     #[arg(long)]
     open_enrollment: bool,
 
-    /// Write a bootstrap enrollment `.arakey` document at startup (never logged).
+    /// Write a bootstrap single-line `arakey1_...` enrollment passkey at startup (never logged).
     #[arg(long)]
     bootstrap_passkey_file: Option<PathBuf>,
-
-    /// Restrict the temporary 30-minute bootstrap `.arakey` download link to a single download (default).
-    #[arg(
-        long,
-        requires = "bootstrap_passkey_file",
-        conflicts_with = "bootstrap_download_multi"
-    )]
-    bootstrap_passkey_download_once: bool,
-
-    /// Allow multiple downloads of the temporary bootstrap `.arakey` download link.
-    #[arg(long, requires = "bootstrap_passkey_file")]
-    bootstrap_download_multi: bool,
-
-    /// Publish a temporary 30-minute bootstrap `.arakey` download link (disabled by default).
-    #[arg(
-        long,
-        requires = "bootstrap_passkey_file",
-        conflicts_with = "no_bootstrap_download_link"
-    )]
-    bootstrap_download_link: bool,
-
-    /// Write the temporary bootstrap `.arakey` download URL to an owner-only file (implies `--bootstrap-download-link`).
-    #[arg(
-        long,
-        requires = "bootstrap_passkey_file",
-        conflicts_with = "no_bootstrap_download_link"
-    )]
-    bootstrap_download_link_file: Option<PathBuf>,
-
-    /// Disable publishing the temporary 30-minute bootstrap `.arakey` download link (default; accepted as no-op).
-    #[arg(long, requires = "bootstrap_passkey_file")]
-    no_bootstrap_download_link: bool,
 
     /// Bootstrap passkey expiry in seconds (default: 86400).
     #[arg(
@@ -241,7 +209,7 @@ enum Operator {
         #[command(subcommand)]
         action: UpdateAction,
     },
-    /// Mint server enrollment passkeys and optional 30-minute download links via `ara-control`.
+    /// Mint server enrollment passkeys (`arakey1_...`) via `ara-control`.
     Passkey {
         #[command(subcommand)]
         action: PasskeyOperatorAction,
@@ -250,7 +218,7 @@ enum Operator {
 
 #[derive(Subcommand)]
 enum PasskeyOperatorAction {
-    /// Request a new enrollment passkey from a running `ara-control` instance.
+    /// Request a new enrollment passkey from a running `ara-control` instance and print `arakey1_...`.
     Create {
         #[arg(long, default_value = "http://127.0.0.1:8080")]
         control_url: String,
@@ -269,18 +237,6 @@ enum PasskeyOperatorAction {
         once: bool,
         #[arg(long)]
         unlimited: bool,
-        /// Write the `.arakey` JSON document to a local file.
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Also publish a 30-minute temporary download URL on `ara-control`.
-        #[arg(long)]
-        download_link: bool,
-        /// Write the temporary download URL to an owner-only local file.
-        #[arg(long, requires = "download_link")]
-        download_link_out: Option<PathBuf>,
-        /// Make the 30-minute temporary download URL single-use.
-        #[arg(long, requires = "download_link")]
-        download_once: bool,
     },
 }
 
@@ -405,10 +361,6 @@ async fn run_passkey_operator_cli(
             max_uses,
             once,
             unlimited,
-            out,
-            download_link,
-            download_link_out,
-            download_once,
         } => {
             let (is_tls, host, port, path) = parse_loopback_operator_url(&control_url)?;
             let pinned_authority = authority_peer_id
@@ -425,8 +377,6 @@ async fn run_passkey_operator_cli(
                 } else {
                     max_uses
                 },
-                create_download_link: download_link,
-                download_once,
             };
             let payload = serde_json::to_vec(&body)?;
             let admin_token = env::var("ARA_CONTROL_ADMIN_TOKEN").ok();
@@ -512,28 +462,7 @@ async fn run_passkey_operator_cli(
             }
             let created: ara_control::model::CreatePasskeyResponse =
                 serde_json::from_str(resp_body)?;
-            if let Some(path) = out {
-                write_secret_file(&path, &created.arakey_document)?;
-                println!("key_id={} written={}", created.key_id, path.display());
-            } else {
-                eprintln!("warning: passkey token printed to stdout; prefer --out <file>");
-                println!("key_id={} token={}", created.key_id, created.passkey_token);
-            }
-            if let Some(dl) = created.download_url {
-                let exp = created.download_expires_at_unix_secs.unwrap_or(0);
-                if let Some(dl_path) = download_link_out {
-                    write_secret_file(&dl_path, &format!("{dl}\n"))?;
-                    println!(
-                        "download_link_written={} expires_at_unix_secs={exp}",
-                        dl_path.display()
-                    );
-                } else {
-                    eprintln!(
-                        "warning: download URL printed to stdout; prefer --download-link-out <file>"
-                    );
-                    println!("download_url={dl} expires_at_unix_secs={exp}");
-                }
-            }
+            println!("{}", created.passkey_token);
         }
     }
     Ok(())
@@ -1523,8 +1452,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     label: "bootstrap".to_owned(),
                     ttl_secs,
                     max_uses,
-                    create_download_link: false,
-                    download_once: false,
                 },
                 url,
                 state.authority_peer_id(),
@@ -1532,53 +1459,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state.now(),
             )
             .await?;
-        write_secret_file(passkey_path, &created.arakey_document)?;
-        let emit_link = !cli.no_bootstrap_download_link
-            && (cli.bootstrap_download_link || cli.bootstrap_download_link_file.is_some());
-        if emit_link {
-            let download_once = !cli.bootstrap_download_multi;
-            let (dl_url, exp) = state
-                .register_passkey_download_link(created.arakey_document.clone(), download_once)?;
-            if let Some(dl_file) = &cli.bootstrap_download_link_file {
-                write_secret_file(dl_file, &format!("{dl_url}\n"))?;
-                info!(
-                    key_id = %created.key_id,
-                    path = %passkey_path.display(),
-                    download_link_file = %dl_file.display(),
-                    expires_at_unix_secs = exp,
-                    ttl_secs = ?ttl_secs,
-                    max_uses = ?max_uses,
-                    one_time = download_once,
-                    "bootstrap enrollment passkey and download link written"
-                );
-            } else if io::stdout().is_terminal() {
-                eprintln!(
-                    "bootstrap_download_url={dl_url} expires_at_unix_secs={exp} one_time={download_once}"
-                );
-                info!(
-                    key_id = %created.key_id,
-                    path = %passkey_path.display(),
-                    expires_at_unix_secs = exp,
-                    ttl_secs = ?ttl_secs,
-                    max_uses = ?max_uses,
-                    one_time = download_once,
-                    "bootstrap enrollment passkey written with temporary download link on stderr"
-                );
-            } else {
-                return Err(
-                    "--bootstrap-download-link requires --bootstrap-download-link-file when stdout is not a terminal"
-                        .into(),
-                );
-            }
-        } else {
-            info!(
-                key_id = %created.key_id,
-                path = %passkey_path.display(),
-                ttl_secs = ?ttl_secs,
-                max_uses = ?max_uses,
-                "bootstrap enrollment passkey written"
-            );
-        }
+        write_secret_file(passkey_path, &format!("{}\n", created.passkey_token))?;
+        info!(
+            key_id = %created.key_id,
+            path = %passkey_path.display(),
+            ttl_secs = ?ttl_secs,
+            max_uses = ?max_uses,
+            "bootstrap enrollment passkey written"
+        );
     }
 
     let app = build_router(state.clone());
@@ -1769,7 +1657,7 @@ fn write_secret_file_enforces_atomic_owner_only_and_rejects_symlinks_and_dirs() 
     let base = env::temp_dir().join(format!("ara-secret-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
-    let target = base.join("secret.arakey");
+    let target = base.join("secret.key");
     write_secret_file(&target, "first").unwrap();
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "first");
     #[cfg(unix)]
@@ -1781,7 +1669,7 @@ fn write_secret_file_enforces_atomic_owner_only_and_rejects_symlinks_and_dirs() 
             std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let link = base.join("link.arakey");
+        let link = base.join("link.key");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(write_secret_file(&link, "bad").is_err());
     }

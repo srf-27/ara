@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     net::SocketAddr,
     num::NonZeroU32,
     sync::{Arc, Mutex},
@@ -14,7 +14,7 @@ use ara_proto::{
 };
 use axum::{
     Json, Router,
-    body::{Body, Bytes},
+    body::Bytes,
     extract::{
         ConnectInfo, DefaultBodyLimit, FromRequestParts, MatchedPath, Path, Query, Request, State,
         rejection::JsonRejection,
@@ -99,7 +99,7 @@ pub struct ControlConfig {
     pub public_https: bool,
     /// When true, registering a brand-new device requires an enrollment passkey.
     pub require_passkey: bool,
-    /// Public base URL embedded in minted `.arakey` passkey tokens.
+    /// Public base URL embedded in minted `arakey1_...` passkey tokens.
     pub public_url: Option<String>,
     /// Optional dynamic `ara-relayd` control broker.
     pub relay_broker: Option<Arc<RelayBroker>>,
@@ -126,80 +126,6 @@ impl ControlConfig {
     }
 }
 
-pub const PASSKEY_DOWNLOAD_TTL_SECS: u64 = 1_800;
-const MAX_PASSKEY_DOWNLOADS: usize = 256;
-
-struct PasskeyDownloadEntry {
-    file_document: String,
-    expires_at_unix_secs: u64,
-    one_time: bool,
-}
-
-#[derive(Default)]
-struct PasskeyDownloadStore {
-    entries: HashMap<[u8; 32], PasskeyDownloadEntry>,
-}
-
-impl PasskeyDownloadStore {
-    fn prune(&mut self, now: u64) {
-        self.entries.retain(|_, e| e.expires_at_unix_secs > now);
-    }
-
-    fn insert(
-        &mut self,
-        file_document: String,
-        ttl_secs: u64,
-        one_time: bool,
-        now: u64,
-    ) -> Result<(String, u64), ControlError> {
-        use sha2::{Digest, Sha256};
-        self.prune(now);
-        if self.entries.len() >= MAX_PASSKEY_DOWNLOADS {
-            return Err(ControlError::busy(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too many active passkey download links",
-            ));
-        }
-        let raw_token = ara_control_random_token()?;
-        let token_b64 = ara_proto::passkey::base64url_encode(&raw_token);
-        let digest: [u8; 32] = Sha256::digest(token_b64.as_bytes()).into();
-        let expires_at = now
-            .checked_add(ttl_secs.clamp(1, PASSKEY_DOWNLOAD_TTL_SECS))
-            .ok_or_else(|| ControlError::internal("timestamp overflow"))?;
-        self.entries.insert(
-            digest,
-            PasskeyDownloadEntry {
-                file_document,
-                expires_at_unix_secs: expires_at,
-                one_time,
-            },
-        );
-        Ok((token_b64, expires_at))
-    }
-
-    fn fetch(&mut self, raw_token: &str, now: u64) -> Option<String> {
-        use sha2::{Digest, Sha256};
-        self.prune(now);
-        let stripped = raw_token.strip_suffix(".arakey").unwrap_or(raw_token);
-        if stripped.len() < 32 || stripped.len() > 128 {
-            return None;
-        }
-        let digest: [u8; 32] = Sha256::digest(stripped.as_bytes()).into();
-        let one_time = self.entries.get(&digest)?.one_time;
-        if one_time {
-            self.entries.remove(&digest).map(|e| e.file_document)
-        } else {
-            self.entries.get(&digest).map(|e| e.file_document.clone())
-        }
-    }
-}
-
-fn ara_control_random_token() -> Result<[u8; 32], ControlError> {
-    let mut out = [0u8; 32];
-    getrandom::fill(&mut out).map_err(|_| ControlError::internal("rng unavailable"))?;
-    Ok(out)
-}
-
 #[derive(Clone)]
 pub struct ControlState {
     inner: Arc<ControlInner>,
@@ -221,7 +147,6 @@ struct ControlInner {
     tcp_bridge_broker: Option<Arc<crate::relay_broker::TcpBridgeBroker>>,
     prometheus: Option<PrometheusHandle>,
     available_update: std::sync::RwLock<Option<String>>,
-    passkey_downloads: Mutex<PasskeyDownloadStore>,
 }
 
 impl Drop for ControlInner {
@@ -291,29 +216,8 @@ impl ControlState {
                 relay_broker: cfg.relay_broker,
                 tcp_bridge_broker: cfg.tcp_bridge_broker,
                 available_update: std::sync::RwLock::new(None),
-                passkey_downloads: Mutex::new(PasskeyDownloadStore::default()),
             }),
         }
-    }
-
-    /// Create a temporary (30-minute max) HTTP(S) download URL for a generated `.arakey` file.
-    pub fn register_passkey_download_link(
-        &self,
-        file_document: String,
-        one_time: bool,
-    ) -> Result<(String, u64), ControlError> {
-        let now = self.now();
-        let (token, expires_at) = self
-            .inner
-            .passkey_downloads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(file_document, PASSKEY_DOWNLOAD_TTL_SECS, one_time, now)?;
-        let base = self.control_url().trim_end_matches('/').to_owned();
-        Ok((
-            format!("{base}/v1/passkeys/download/{token}.arakey"),
-            expires_at,
-        ))
     }
 
     fn trust_direct_http(&self) -> bool {
@@ -388,7 +292,6 @@ pub fn build_router(state: ControlState) -> Router {
     let join_routes = Router::new()
         .route("/v1/rooms/join", post(join_room))
         .route("/v1/passkeys/redeem", post(redeem_passkey))
-        .route("/v1/passkeys/download/{token}", get(download_passkey_file))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             join_rate_limit_middleware,
@@ -1692,9 +1595,7 @@ async fn create_enrollment_passkey(
     Json(req): Json<CreatePasskeyRequest>,
 ) -> Result<impl IntoResponse, ControlError> {
     require_admin(&state, &credentials.headers)?;
-    let create_link = req.create_download_link;
-    let download_once = req.download_once;
-    let mut created = state
+    let created = state
         .inner
         .store
         .create_passkey(
@@ -1707,43 +1608,12 @@ async fn create_enrollment_passkey(
             state.now(),
         )
         .await?;
-    if create_link {
-        let (url, expires_at) =
-            state.register_passkey_download_link(created.arakey_document.clone(), download_once)?;
-        created.download_url = Some(url);
-        created.download_expires_at_unix_secs = Some(expires_at);
-    }
     info!(
         key_id = %created.key_id,
         kind = "enrollment",
-        has_download_link = create_link,
         "passkey created"
     );
     Ok((StatusCode::CREATED, Json(created)))
-}
-
-async fn download_passkey_file(
-    State(state): State<ControlState>,
-    Path(token): Path<String>,
-) -> Result<Response, ControlError> {
-    let doc = state
-        .inner
-        .passkey_downloads
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .fetch(&token, state.now())
-        .ok_or_else(|| ControlError::not_found("passkey download link invalid or expired"))?;
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
-        .header(
-            header::CONTENT_DISPOSITION,
-            "attachment; filename=\"ara-server.arakey\"",
-        )
-        .header(header::CACHE_CONTROL, "no-store, private")
-        .header("x-content-type-options", "nosniff")
-        .body(Body::from(doc))
-        .map_err(|_| ControlError::internal("failed to build download response"))
 }
 
 async fn list_enrollment_passkeys(

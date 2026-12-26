@@ -917,10 +917,6 @@ pub struct CreatePasskeyRequest {
     pub ttl_secs: Option<u64>,
     #[serde(default)]
     pub max_uses: Option<u32>,
-    #[serde(default)]
-    pub create_download_link: bool,
-    #[serde(default)]
-    pub download_once: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -930,14 +926,9 @@ pub struct CreatePasskeyResponse {
     pub network_id: Option<String>,
     pub label: String,
     pub passkey_token: String,
-    pub arakey_document: String,
     pub expires_at_unix_secs: Option<u64>,
     pub max_uses: Option<u32>,
     pub created_at_unix_secs: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub download_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub download_expires_at_unix_secs: Option<u64>,
 }
 
 impl fmt::Debug for CreatePasskeyResponse {

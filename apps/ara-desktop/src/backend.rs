@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use ara_proto::{
     ipc::v2::NetStatus,
-    passkey::{MAX_PASSKEY_INPUT_BYTES, PasskeyToken, parse_passkey_input},
+    passkey::{PasskeyToken, parse_passkey_input},
     version::{Component, ProtocolRange, ProtocolSet, SemVer},
 };
 
@@ -20,7 +20,7 @@ use crate::i18n::{Language, detect_system_language};
 #[cfg(any(target_os = "linux", windows))]
 use crate::launcher::{
     OwnedDaemon, default_state_dir, probe_running_shared_daemon, start_owned_daemon_with_opts,
-    start_shared_daemon_with_opts, write_pending_passkey_file,
+    start_shared_daemon_with_opts,
 };
 #[cfg(any(target_os = "linux", windows))]
 use crate::live_driver::{LiveC7Driver, LiveCommand, LiveEndpoint};
@@ -1541,62 +1541,9 @@ impl AppBackend {
             }
             Err(_) => {
                 self.passkey_preview = None;
-                self.passkey_error =
-                    Some("通行密钥格式无效（需 arakey1_... 或 .arakey JSON）".to_owned());
+                self.passkey_error = Some("通行密钥格式无效（需单行 arakey1_...）".to_owned());
             }
         }
-    }
-
-    pub fn import_passkey_bytes(&mut self, bytes: &[u8], now: f64) {
-        if bytes.len() > MAX_PASSKEY_INPUT_BYTES {
-            self.passkey_error = Some("通行密钥文件超过 16 KiB 上限".to_owned());
-            self.notify("通行密钥文件过大", now);
-            return;
-        }
-        let Ok(text) = std::str::from_utf8(bytes) else {
-            self.passkey_error = Some("通行密钥文件不是有效的 UTF-8 文本".to_owned());
-            self.notify("文件编码无效", now);
-            return;
-        };
-        match parse_passkey_input(text) {
-            Ok(tok) => {
-                self.passkey_input = text.to_owned();
-                self.passkey_preview = Some(PasskeyPreview::from(&tok));
-                self.passkey_error = None;
-                self.notify("已解析 .arakey 通行密钥，正在连接…", now);
-                self.connect_with_passkey(now);
-            }
-            Err(_) => {
-                self.passkey_error = Some("无法识别的 .arakey 通行密钥文件".to_owned());
-                self.notify("无效的通行密钥文件", now);
-            }
-        }
-    }
-
-    pub fn import_dropped_file(&mut self, path: &std::path::Path, now: f64) {
-        use std::io::Read;
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            self.passkey_error = Some("无法读取拖入的文件".to_owned());
-            return;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            self.passkey_error = Some("仅支持拖入普通 .arakey 文件".to_owned());
-            return;
-        }
-        let mut buf = Vec::new();
-        let Ok(file) = std::fs::File::open(path) else {
-            self.passkey_error = Some("打开通行密钥文件失败".to_owned());
-            return;
-        };
-        if file
-            .take((MAX_PASSKEY_INPUT_BYTES + 1) as u64)
-            .read_to_end(&mut buf)
-            .is_err()
-        {
-            self.passkey_error = Some("读取通行密钥文件失败".to_owned());
-            return;
-        }
-        self.import_passkey_bytes(&buf, now);
     }
 
     pub fn connect_with_passkey(&mut self, now: f64) {
@@ -1640,13 +1587,6 @@ impl AppBackend {
                     }
                 },
             };
-            let staged_path = match write_pending_passkey_file(&dir, &raw) {
-                Ok(p) => p,
-                Err(e) => {
-                    self.passkey_error = Some(format!("写入临时密钥失败：{e}"));
-                    return;
-                }
-            };
             let display_name = self.local_username.trim().to_owned();
             let enable_tun = self.prefs.enable_tun;
             let (tx, rx) = std::sync::mpsc::channel();
@@ -1667,7 +1607,7 @@ impl AppBackend {
                             Some(target_url.as_str()),
                             Some(target_pin.as_str()),
                             (!display_name.is_empty()).then_some(display_name.as_str()),
-                            Some(&staged_path),
+                            Some(raw.as_str()),
                             enable_tun,
                         )
                     } else {
@@ -1676,7 +1616,7 @@ impl AppBackend {
                             Some(target_url.as_str()),
                             Some(target_pin.as_str()),
                             (!display_name.is_empty()).then_some(display_name.as_str()),
-                            Some(&staged_path),
+                            Some(raw.as_str()),
                             enable_tun,
                         )
                     }
@@ -2751,12 +2691,10 @@ mod tests {
         );
         assert!(backend.passkey_error.is_none());
 
-        let doc = tok.encode_file_document().unwrap();
-        let parsed = parse_passkey_input(&doc).unwrap();
-        assert_eq!(parsed, tok);
-
-        let oversized = vec![b'a'; MAX_PASSKEY_INPUT_BYTES + 1];
-        backend.import_passkey_bytes(&oversized, 1.0);
+        backend.passkey_input =
+            format!("{{\"format\":\"ara-passkey-v1\",\"token\":\"{encoded}\"}}");
+        backend.preview_passkey_input();
+        assert!(backend.passkey_preview.is_none());
         assert!(backend.passkey_error.is_some());
 
         let prefs_json = serde_json::to_string(&backend.prefs).unwrap();

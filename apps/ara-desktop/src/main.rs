@@ -82,9 +82,6 @@ pub(crate) struct Cli {
     #[cfg(any(target_os = "linux", windows))]
     #[arg(long, requires = "control_url")]
     authority_peer_id: Option<String>,
-    /// Optional `.arakey` passkey file to import and connect immediately on launch.
-    #[arg(value_name = "PASSKEY_FILE")]
-    passkey_file: Option<std::path::PathBuf>,
 }
 
 #[cfg(windows)]
@@ -253,8 +250,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             live_driver::LiveEndpoint::NamedPipe,
         );
         backend.attach_live_daemon(pid, ep);
-    } else if let Some(passkey_path) = cli.passkey_file.as_deref() {
-        backend.import_dropped_file(passkey_path, 0.0);
     } else if !backend.is_demo_mode()
         && let Some((pid, ep)) = launcher::probe_running_shared_daemon()
     {

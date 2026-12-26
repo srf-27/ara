@@ -1,6 +1,6 @@
 # Ara 完整使用、部署与测试指南
 
-本指南承接主 `README.md` 中的详细流程，涵盖桌面端与共享 `ara-client` 内核协同、公网 HTTPS 控制面与 30 分钟通行密钥下载链接、UDP 中继与 TCP 443 桥接部署、打包与验证脚本。
+本指南承接主 `README.md` 中的详细流程，涵盖桌面端与共享 `ara-client` 内核协同、公网 HTTPS 控制面与单行 `arakey1_...` 通行密钥、UDP 中继与 TCP 443 桥接部署、打包与验证脚本。
 
 ---
 
@@ -8,9 +8,9 @@
 
 | 二进制 | 角色 | 运行方式 |
 | --- | --- | --- |
-| `ara-desktop` | 原生 `eframe + egui` 桌面客户端 | 双击/命令行启动，自动发现并连接同用户的共享 `ara-client daemon`；支持拖入或双击 `.arakey` 文件连接 |
+| `ara-desktop` | 原生 `eframe + egui` 桌面客户端 | 双击/命令行启动，自动发现并连接同用户的共享 `ara-client daemon`；粘贴单行 `arakey1_...` 通行密钥即可接入 |
 | `ara-client` | 本机共享守护进程 + CLI 工具 | `daemon`、`up`、`status`、`ping`、`netcheck`、`send`、`file send/receive`、`snapshot`、`update` |
-| `ara-control` | 控制面服务 | 设备注册、6 位房间码、Ed25519 签名快照、文件 ACL、**通行密钥签发与 30 分钟限时下载链接** |
+| `ara-control` | 控制面服务 | 设备注册、6 位房间码、Ed25519 签名快照、文件 ACL、**单行 `arakey1_...` 通行密钥签发** |
 | `ara-relayd` | UDP 加密中继 | `--dynamic` 动态分配模式（支持 `--region` / `--peer-region` 跨区双跳） |
 | `ara-tcp-bridge` | TCP 443 透明字节桥 | `--paired` 一次性配对票据模式（不终止业务 TLS） |
 
@@ -44,9 +44,9 @@ ara-client transfers
 
 ---
 
-## 3. 服务端部署与通行密钥（30 分钟限时下载链接）
+## 3. 服务端部署与通行密钥（单行 `arakey1_...`）
 
-通行密钥仅由 `ara-control` 生成，用于设备接入控制面服务器；客户端与桌面端不再提供房间通行密钥创建/管理界面。
+通行密钥仅由 `ara-control` 生成，用于设备接入控制面服务器；客户端与桌面端不再提供房间通行密钥创建/管理界面，且不再落盘密钥文件。
 
 ### 3.1 启动公网 HTTPS `ara-control`
 
@@ -61,19 +61,18 @@ export ARA_CONTROL_HMAC_SECRET_HEX="<64-hex>"
   --bind 0.0.0.0:8443 \
   --tls-san ctrl.example.com \
   --public-url https://ctrl.example.com:8443 \
-  --bootstrap-passkey-file bootstrap.arakey \
+  --bootstrap-passkey-file /etc/ara/bootstrap.key \
   --relay-udp-endpoint <PUBLIC_IP>:51820 \
   --relay-control-addr 127.0.0.1:19001 \
   --relay-admin-key-file /path/to/admin.key
 ```
 
 - 启动引导密钥默认 **24 小时有效、单次使用**（可用 `--bootstrap-passkey-ttl-secs` / `--bootstrap-passkey-permanent`、`--bootstrap-passkey-max-uses` / `--bootstrap-passkey-unlimited` 覆盖）。
-- **默认不发布临时下载链接**，且**永远不会将下载 URL 或密钥写入日志**。如需发布 30 分钟一次性下载链接：追加 `--bootstrap-download-link-file /path/to/link.url`（非 TTY 下禁止仅传 `--bootstrap-download-link`）；如需允许多次下载：再追加 `--bootstrap-download-multi`。
-- 下载接口返回 `Content-Disposition: attachment`、`Cache-Control: no-store, private`、`X-Content-Type-Options: nosniff`，且受限流保护；过期或无效令牌返回 `404`。
+- `--bootstrap-passkey-file` 仅向属主只读文件写入纯单行 `arakey1_...` 字符串，且**永远不会将密钥写入日志**。
 
-### 3.2 按需签发新通行密钥与下载链接
+### 3.2 按需签发新通行密钥
 
-在服务器本机回环（或经 SSH 隧道转发）执行，直接对接 3.1 启动的 HTTPS 控制面：
+在服务器本机回环（或经 SSH 隧道转发）执行，直接输出单行 `arakey1_...` 字符串：
 
 ```bash
 ./ara-control passkey create \
@@ -81,13 +80,16 @@ export ARA_CONTROL_HMAC_SECRET_HEX="<64-hex>"
   --authority-peer-id <AUTHORITY_PEER_ID_HEX> \
   --label friend-pc \
   --ttl-secs 86400 \
-  --once \
-  --out friend.arakey \
-  --download-link \
-  --download-link-out friend.url
+  --once
 ```
 
-将 `friend.url` 中的链接发给对方，对方下载后直接拖入 `ara-desktop` 启动页（或 Windows 下双击 `.arakey` 文件）即可自动解析并连接。
+将输出的单行 `arakey1_...` 发给对方：桌面端直接粘贴到启动页输入框连接；无头 CLI 通过标准输入管道传入（客户端与桌面端零密钥文件落盘）：
+
+```bash
+printf '%s\n' "$ARA_PASSKEY" | ara-client up --auth-key-stdin
+```
+
+亦支持环境变量 `ARA_AUTH_KEY` 或参数 `--auth-key <arakey1_...>`（但会提示优先使用 `--auth-key-stdin`）。
 
 ### 3.3 启动 `ara-relayd` 与 `ara-tcp-bridge`
 
@@ -189,7 +191,7 @@ ara/
 ├── apps/
 │   ├── ara-desktop/        # 原生 eframe+egui 桌面客户端
 │   ├── ara-client/         # 共享本机守护进程 (daemon) 与 CLI 工具
-│   ├── ara-control/        # 控制面、签名快照与 30m 通行密钥下载服务
+│   ├── ara-control/        # 控制面、签名快照与单行通行密钥签发服务
 │   ├── ara-relayd/         # UDP 加密中继与 TCP 443 透明桥
 │   └── ara-web/            # eframe+egui WASM GitHub Pages 官网介绍页
 ├── crates/                 # ara-proto / identity / transport / core / platform / proxy / transfer / relay / update

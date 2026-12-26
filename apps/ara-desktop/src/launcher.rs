@@ -238,18 +238,6 @@ fn wait_ready_byte(child: &mut Child, timeout: Duration) -> io::Result<()> {
     }
 }
 
-pub fn write_pending_passkey_file(state_dir: &Path, raw_passkey: &str) -> io::Result<PathBuf> {
-    use std::hash::BuildHasher;
-    ensure_private_state_dir(state_dir)?;
-    let seq = LAUNCH_SEQ.fetch_add(1, Ordering::Relaxed);
-    let rand_u32 =
-        std::collections::hash_map::RandomState::new().hash_one((seq, std::process::id())) as u32;
-    let fname = format!("pending-passkey-{}-{rand_u32:08x}.tmp", std::process::id());
-    ara_client::ipc::service::atomic_write_verified(state_dir, &fname, raw_passkey.as_bytes())
-        .map_err(|e| io::Error::other(format!("failed to stage passkey file: {e}")))?;
-    Ok(state_dir.join(fname))
-}
-
 pub fn start_owned_daemon(
     state_dir: &Path,
     control_url: Option<&str>,
@@ -271,7 +259,7 @@ pub fn start_owned_daemon_with_opts(
     control_url: Option<&str>,
     authority_peer_id: Option<&str>,
     display_name: Option<&str>,
-    auth_key_file: Option<&Path>,
+    auth_key: Option<&str>,
     enable_tun: bool,
 ) -> io::Result<OwnedDaemon> {
     let exe = std::env::current_exe()?;
@@ -282,7 +270,7 @@ pub fn start_owned_daemon_with_opts(
         control_url,
         authority_peer_id,
         display_name,
-        auth_key_file,
+        auth_key,
         enable_tun,
     )
 }
@@ -315,7 +303,7 @@ pub fn start_shared_daemon_with_opts(
     control_url: Option<&str>,
     authority_peer_id: Option<&str>,
     display_name: Option<&str>,
-    auth_key_file: Option<&Path>,
+    auth_key: Option<&str>,
     enable_tun: bool,
 ) -> io::Result<OwnedDaemon> {
     let exe = std::env::current_exe()?;
@@ -326,7 +314,7 @@ pub fn start_shared_daemon_with_opts(
         control_url,
         authority_peer_id,
         display_name,
-        auth_key_file,
+        auth_key,
         enable_tun,
         true,
     )
@@ -338,7 +326,7 @@ pub fn start_owned_daemon_with_bin_opts(
     control_url: Option<&str>,
     authority_peer_id: Option<&str>,
     display_name: Option<&str>,
-    auth_key_file: Option<&Path>,
+    auth_key: Option<&str>,
     enable_tun: bool,
 ) -> io::Result<OwnedDaemon> {
     start_daemon_inner(
@@ -347,7 +335,7 @@ pub fn start_owned_daemon_with_bin_opts(
         control_url,
         authority_peer_id,
         display_name,
-        auth_key_file,
+        auth_key,
         enable_tun,
         false,
     )
@@ -360,7 +348,7 @@ fn start_daemon_inner(
     control_url: Option<&str>,
     authority_peer_id: Option<&str>,
     display_name: Option<&str>,
-    auth_key_file: Option<&Path>,
+    auth_key: Option<&str>,
     enable_tun: bool,
     shared: bool,
 ) -> io::Result<OwnedDaemon> {
@@ -389,7 +377,11 @@ fn start_daemon_inner(
         .arg("--state-dir")
         .arg(state_dir)
         .arg("--signal-ready")
-        .stdin(Stdio::null())
+        .stdin(if auth_key.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     if !shared {
@@ -408,10 +400,8 @@ fn start_daemon_inner(
     if let Some(name) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.arg("--display-name").arg(name);
     }
-    if let Some(key_file) = auth_key_file {
-        cmd.arg("--auth-key-file")
-            .arg(key_file)
-            .arg("--delete-auth-key-file");
+    if auth_key.is_some() {
+        cmd.arg("--auth-key-stdin");
     }
     if enable_tun {
         cmd.arg("--enable-tun");
@@ -445,27 +435,25 @@ fn start_daemon_inner(
         LiveEndpoint::NamedPipe(pipe)
     };
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(err) => {
-            if let Some(key_file) = auth_key_file
-                && let Err(rm_err) = fs::remove_file(key_file)
-                && rm_err.kind() != io::ErrorKind::NotFound
-            {
-                eprintln!("warning: failed to remove {}: {rm_err}", key_file.display());
-            }
+    let mut child = cmd.spawn()?;
+    if let Some(raw_key) = auth_key
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        use io::Write;
+        let write_res = stdin
+            .write_all(raw_key.as_bytes())
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush());
+        drop(stdin);
+        if let Err(err) = write_res {
+            let _ = child.kill();
+            let _ = child.wait();
             return Err(err);
         }
-    };
+    }
     if let Err(err) = wait_ready_byte(&mut child, READY_TIMEOUT) {
         let _ = child.kill();
         let _ = child.wait();
-        if let Some(key_file) = auth_key_file
-            && let Err(rm_err) = fs::remove_file(key_file)
-            && rm_err.kind() != io::ErrorKind::NotFound
-        {
-            eprintln!("warning: failed to remove {}: {rm_err}", key_file.display());
-        }
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::FileTypeExt;

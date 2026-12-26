@@ -307,7 +307,7 @@ jobs:
 
           | 平台 | 文件 | 说明 |
           | --- | --- | --- |
-          | Windows x86_64 | \`ara-${TAG}-windows-x86_64-setup.exe\` | 安装器（默认当前用户免 UAC，支持加入 \`PATH\` 与关联 \`.arakey\`） |
+          | Windows x86_64 | \`ara-${TAG}-windows-x86_64-setup.exe\` | 安装器（默认当前用户免 UAC，支持加入 \`PATH\`） |
           | Windows x86_64 | \`ara-${TAG}-windows-x86_64-portable.zip\` | 绿色便携包（\`ara-desktop.exe\` + \`ara-client.exe\`） |
           | Linux x86_64 | \`ara-${TAG}-linux-x86_64.tar.gz\` | 客户端包（\`ara-desktop\` + \`ara-client\`） |
           | Linux x86_64 | \`ara-${TAG}-server-linux-x86_64.tar.gz\` | 服务端包（\`ara-control\` + \`ara-relayd\` + \`ara-tcp-bridge\`） |
