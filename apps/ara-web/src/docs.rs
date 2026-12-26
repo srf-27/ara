@@ -1,4 +1,4 @@
-//! Ubuntu-focused tutorial docs page and desktop-parity About page for `ara-web`.
+//! Deployment & access guide and desktop-parity About page for `ara-web`.
 
 use egui::{Align, Align2, Color32, CursorIcon, Layout, RichText, Sense, Stroke, Ui, pos2, vec2};
 
@@ -27,16 +27,16 @@ impl DocChapter {
 
     pub(crate) const fn title(self, lang: Lang) -> &'static str {
         match (lang, self) {
-            (Lang::Zh, Self::QuickStart) => "1. Ubuntu 客户端快速上手",
+            (Lang::Zh, Self::QuickStart) => "1. 客户端快速上手",
             (Lang::Zh, Self::Cli) => "2. 共享 CLI 与多流传输",
-            (Lang::Zh, Self::Server) => "3. Ubuntu 服务端与通行密钥",
+            (Lang::Zh, Self::Server) => "3. 服务端与通行密钥",
             (Lang::Zh, Self::Relay) => "4. 中继、443 桥接与 systemd",
-            (Lang::Zh, Self::Build) => "5. Ubuntu 源码编译与排障",
-            (Lang::En, Self::QuickStart) => "1. Ubuntu Client Quick Start",
+            (Lang::Zh, Self::Build) => "5. 源码编译与排障",
+            (Lang::En, Self::QuickStart) => "1. Client Quick Start",
             (Lang::En, Self::Cli) => "2. Shared CLI & Transfers",
-            (Lang::En, Self::Server) => "3. Ubuntu Server & Passkeys",
+            (Lang::En, Self::Server) => "3. Server & Passkeys",
             (Lang::En, Self::Relay) => "4. Relay, 443 Bridge & systemd",
-            (Lang::En, Self::Build) => "5. Ubuntu Build & Diagnostics",
+            (Lang::En, Self::Build) => "5. Source Build & Diagnostics",
         }
     }
 
@@ -116,52 +116,54 @@ pub(crate) fn hover_easter_label(
 }
 
 pub(crate) fn docs_page(ui: &mut Ui, chapter: &mut DocChapter, lang: Lang, content_w: f32) {
-    let stroke_pad = ui.style().visuals.widgets.noninteractive.bg_stroke.width * 2.0;
-    if content_w >= 720.0 {
+    let avail = ui.available_width().floor().min(content_w).max(120.0);
+    if avail >= 720.0 {
         let nav_w = 216.0;
         let gap = 12.0;
-        let body_w = (content_w - nav_w - gap).max(200.0);
-        let nav_inner = (nav_w - 20.0 - stroke_pad).max(100.0);
-        let body_inner = (body_w - 28.0 - stroke_pad).max(140.0);
+        let nav_frame = egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(10));
+        let body_frame = egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(14));
+        let nav_inner = (nav_w - nav_frame.total_margin().sum().x)
+            .floor()
+            .max(100.0);
+        let body_inner = (avail - nav_w - gap - body_frame.total_margin().sum().x)
+            .floor()
+            .max(140.0);
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            egui::Frame::group(ui.style())
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(nav_inner);
-                        ui.set_max_width(nav_inner);
-                        ui.strong(lang.tr("Ubuntu 教程目录", "Ubuntu Tutorials"));
-                        ui.add_space(6.0);
-                        for ch in DocChapter::ALL {
-                            let selected = *chapter == ch;
-                            let btn = egui::Button::selectable(selected, ch.title(lang))
-                                .wrap()
-                                .min_size(vec2(nav_inner, 28.0));
-                            if ui.add(btn).clicked() {
-                                *chapter = ch;
-                            }
+            nav_frame.show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(nav_inner);
+                    ui.set_max_width(nav_inner);
+                    ui.strong(lang.tr("教程目录", "Guide Chapters"));
+                    ui.add_space(6.0);
+                    for ch in DocChapter::ALL {
+                        let selected = *chapter == ch;
+                        let btn = egui::Button::selectable(selected, ch.title(lang))
+                            .wrap()
+                            .min_size(vec2(nav_inner, 28.0));
+                        if ui.add(btn).clicked() {
+                            *chapter = ch;
                         }
-                    });
+                    }
                 });
-            egui::Frame::group(ui.style())
-                .inner_margin(egui::Margin::same(14))
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(body_inner);
-                        ui.set_max_width(body_inner);
-                        render_chapter(ui, chapter, lang, body_inner);
-                    });
+            });
+            body_frame.show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(body_inner);
+                    ui.set_max_width(body_inner);
+                    render_chapter(ui, chapter, lang, body_inner);
                 });
+            });
         });
     } else {
-        let inner_w = (content_w - 20.0 - stroke_pad).max(120.0);
         egui::Frame::group(ui.style())
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
-                ui.set_width(inner_w);
-                ui.strong(lang.tr("Ubuntu 教程目录", "Ubuntu Tutorials"));
+                let w = ui.available_width().floor().max(80.0);
+                ui.set_width(w);
+                ui.set_max_width(w);
+                ui.strong(lang.tr("教程目录", "Guide Chapters"));
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
@@ -182,10 +184,10 @@ pub(crate) fn docs_page(ui: &mut Ui, chapter: &mut DocChapter, lang: Lang, conte
         egui::Frame::group(ui.style())
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
-                let body_inner = (content_w - 24.0 - stroke_pad).max(120.0);
-                ui.set_width(body_inner);
-                ui.set_max_width(body_inner);
-                render_chapter(ui, chapter, lang, body_inner);
+                let w = ui.available_width().floor().max(80.0);
+                ui.set_width(w);
+                ui.set_max_width(w);
+                render_chapter(ui, chapter, lang, w);
             });
     }
 }
@@ -200,8 +202,8 @@ fn render_chapter(ui: &mut Ui, chapter: &mut DocChapter, lang: Lang, inner_w: f3
             doc_p(
                 ui,
                 lang.tr(
-                    "面向 Ubuntu 22.04 LTS / 24.04 LTS（官方 Linux 包要求 glibc >= 2.35）：安装客户端、粘贴单行 arakey1_... 通行密钥并启动桌面端或无头守护进程。",
-                    "For Ubuntu 22.04 / 24.04 LTS (official Linux archives require glibc >= 2.35): install binaries, enroll with a single-line arakey1_... token, and launch desktop or headless daemon.",
+                    "面向 Linux x86_64（官方 Linux 包要求 glibc >= 2.35）：安装客户端、粘贴单行 arakey1_... 通行密钥并启动桌面端或无头守护进程。",
+                    "For Linux x86_64 (official Linux archives require glibc >= 2.35): install binaries, enroll with a single-line arakey1_... token, and launch desktop or headless daemon.",
                 ),
             );
             doc_h2(ui, lang.tr("1. 安装依赖与客户端包", "1. Install Packages"));
@@ -227,8 +229,8 @@ ara-client --version"
             doc_p(
                 ui,
                 lang.tr(
-                    "桌面用户启动 ara-desktop 后直接粘贴单行 arakey1_... 即可；Ubuntu 无桌面服务器通过标准输入管道接入，零密钥文件落盘。",
-                    "Desktop users launch ara-desktop and paste the single-line arakey1_... token; headless Ubuntu hosts pipe it via stdin with zero key files written to disk.",
+                    "桌面用户启动 ara-desktop 后直接粘贴单行 arakey1_... 即可；无桌面 Linux 服务器通过标准输入管道接入，零密钥文件落盘。",
+                    "Desktop users launch ara-desktop and paste the single-line arakey1_... token; headless Linux hosts pipe it via stdin with zero key files written to disk.",
                 ),
             );
             code_block_copy(
@@ -237,7 +239,7 @@ ara-client --version"
                 "# 桌面端（自动挂载当前用户的共享 ara-client daemon）\n\
 ara-desktop\n\
 \n\
-# Ubuntu 无桌面 CLI 接入（推荐 --auth-key-stdin）\n\
+# 无桌面 CLI 接入（推荐 --auth-key-stdin）\n\
 printf '%s\\n' \"$ARA_PASSKEY\" | ara-client up --auth-key-stdin",
                 lang,
                 inner_w,
@@ -313,7 +315,7 @@ ara-client transfers",
                 ui,
                 lang.tr(
                     "同机隔离测试多个客户端实例时，可显式传入 --daemon-pid、--socket-path 或 --state-dir。",
-                    "For isolated multi-instance runs on Ubuntu, pass --daemon-pid, --socket-path, or --state-dir.",
+                    "For isolated multi-instance runs on Linux, pass --daemon-pid, --socket-path, or --state-dir.",
                 ),
             );
         }
@@ -321,8 +323,8 @@ ara-client transfers",
             doc_p(
                 ui,
                 lang.tr(
-                    "在 Ubuntu 服务器上部署 ara-control 控制面。通行密钥仅由 ara-control 签发，客户端不提供创建/管理通行密钥界面。",
-                    "Deploy ara-control on an Ubuntu server. Passkeys are minted solely by ara-control for server enrollment.",
+                    "在 Linux 服务器上部署 ara-control 控制面。通行密钥仅由 ara-control 签发，客户端不提供创建/管理通行密钥界面。",
+                    "Deploy ara-control on a Linux server. Passkeys are minted solely by ara-control for server enrollment.",
                 ),
             );
             doc_h2(
@@ -381,7 +383,7 @@ ara-control \\\n\
                 "ara-control passkey create \\\n\
   --control-url https://127.0.0.1:8443 \\\n\
   --authority-peer-id <AUTHORITY_PEER_ID_HEX> \\\n\
-  --label ubuntu-peer \\\n\
+  --label node-peer \\\n\
   --ttl-secs 86400 \\\n\
   --once",
                 lang,
@@ -463,8 +465,8 @@ journalctl -u ara-client -f",
             doc_p(
                 ui,
                 lang.tr(
-                    "在 Ubuntu 22.04/24.04 上使用 Rust 1.95.0（Edition 2024）从源码编译工作区与 .deb 包。",
-                    "Build the workspace and .deb archive from source on Ubuntu 22.04/24.04 using Rust 1.95.0.",
+                    "在 Linux 上使用 Rust 1.95.0（Edition 2024）从源码编译工作区与 .deb 包。",
+                    "Build the workspace and .deb archive from source on Linux using Rust 1.95.0.",
                 ),
             );
             doc_h2(
@@ -496,7 +498,7 @@ sudo apt install -y ./dist/ara-suite.deb",
                 lang,
                 inner_w,
             );
-            doc_h2(ui, lang.tr("3. 常用排障命令", "3. Ubuntu Diagnostics"));
+            doc_h2(ui, lang.tr("3. 常用排障命令", "3. Diagnostics"));
             code_block_copy(
                 ui,
                 "doc_bld_diag",
@@ -546,14 +548,12 @@ fn code_block_copy(
     id_salt: impl std::hash::Hash + std::fmt::Debug,
     code: &str,
     lang: Lang,
-    avail_w: f32,
+    _avail_w: f32,
 ) {
     let now = ui.input(|i| i.time);
     let id = ui.scope_id().with(id_salt);
     let until = ui.ctx().data(|d| d.get_temp::<f64>(id).unwrap_or(-10.0));
     let copied = now < until;
-    let stroke_pad = ui.style().visuals.widgets.noninteractive.bg_stroke.width * 2.0;
-    let inner_w = (avail_w - 20.0 - stroke_pad).max(80.0);
 
     egui::Frame::new()
         .fill(ui.visuals().extreme_bg_color)
@@ -561,8 +561,9 @@ fn code_block_copy(
         .corner_radius(6.0)
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
-            ui.set_width(inner_w);
-            ui.set_max_width(inner_w);
+            let w = ui.available_width().floor().max(80.0);
+            ui.set_width(w);
+            ui.set_max_width(w);
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let lbl = if copied {
@@ -595,16 +596,13 @@ fn code_block_copy(
     ui.add_space(4.0);
 }
 
-pub(crate) fn about_page(ui: &mut Ui, lang: Lang, content_w: f32, releases_url: &str) {
-    let stroke_pad = ui.style().visuals.widgets.noninteractive.bg_stroke.width * 2.0;
-    let card_w = (content_w - 24.0 - stroke_pad).max(120.0);
-
+pub(crate) fn about_page(ui: &mut Ui, lang: Lang, _content_w: f32, releases_url: &str) {
     // Header matching ara-desktop About window
     ui.horizontal(|ui| {
         paint_emblem(ui, 42.0);
         ui.add_space(8.0);
         ui.vertical(|ui| {
-            ui.set_max_width((content_w - 58.0).max(120.0));
+            ui.set_max_width(ui.available_width().floor().max(100.0));
             ui.heading("Ara");
             ui.add(
                 egui::Label::new(
@@ -624,9 +622,10 @@ pub(crate) fn about_page(ui: &mut Ui, lang: Lang, content_w: f32, releases_url: 
     egui::Frame::group(ui.style())
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
-            ui.set_width(card_w);
-            ui.set_max_width(card_w);
-            if card_w >= 460.0 {
+            let w = ui.available_width().floor().max(100.0);
+            ui.set_width(w);
+            ui.set_max_width(w);
+            if w >= 460.0 {
                 egui::Grid::new("ara_web_about_meta")
                     .num_columns(2)
                     .spacing([14.0, 6.0])
@@ -716,8 +715,9 @@ pub(crate) fn about_page(ui: &mut Ui, lang: Lang, content_w: f32, releases_url: 
     egui::Frame::group(ui.style())
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
-            ui.set_width(card_w);
-            ui.set_max_width(card_w);
+            let w = ui.available_width().floor().max(100.0);
+            ui.set_width(w);
+            ui.set_max_width(w);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let color = ui.visuals().selection.stroke.color;
@@ -738,12 +738,12 @@ pub(crate) fn about_page(ui: &mut Ui, lang: Lang, content_w: f32, releases_url: 
                     ui.separator();
                     ui.add_space(4.0);
                 }
-                if card_w >= 460.0 {
+                if w >= 460.0 {
                     ui.horizontal(|ui| {
                         paint_repo_icon(ui, icon_kind, 32.0);
                         ui.add_space(6.0);
                         let link_w = 94.0;
-                        let text_w = (card_w - 32.0 - link_w - 26.0).max(120.0);
+                        let text_w = (w - 32.0 - link_w - 26.0).floor().max(100.0);
                         ui.allocate_ui(vec2(text_w, 0.0), |ui| {
                             ui.vertical(|ui| {
                                 ui.strong(*name);
@@ -766,7 +766,7 @@ pub(crate) fn about_page(ui: &mut Ui, lang: Lang, content_w: f32, releases_url: 
                         paint_repo_icon(ui, icon_kind, 28.0);
                         ui.add_space(6.0);
                         ui.vertical(|ui| {
-                            ui.set_max_width((card_w - 40.0).max(100.0));
+                            ui.set_max_width((w - 40.0).floor().max(80.0));
                             ui.strong(*name);
                             ui.add(
                                 egui::Label::new(
@@ -897,8 +897,9 @@ pub(crate) fn about_page(ui: &mut Ui, lang: Lang, content_w: f32, releases_url: 
     egui::Frame::group(ui.style())
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
-            ui.set_width(card_w);
-            ui.set_max_width(card_w);
+            let w = ui.available_width().floor().max(100.0);
+            ui.set_width(w);
+            ui.set_max_width(w);
             egui::CollapsingHeader::new(
                 RichText::new(lang.tr("许可与版权声明", "Licenses & Attributions"))
                     .strong()
@@ -914,9 +915,9 @@ pub(crate) fn about_page(ui: &mut Ui, lang: Lang, content_w: f32, releases_url: 
                     if idx > 0 {
                         ui.separator();
                     }
-                    if card_w >= 560.0 {
+                    if w >= 560.0 {
                         let name_w = 210.0;
-                        let right_w = (card_w - name_w - 20.0).max(160.0);
+                        let right_w = (w - name_w - 20.0).floor().max(120.0);
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 12.0;
                             ui.allocate_ui(vec2(name_w, 0.0), |ui| {

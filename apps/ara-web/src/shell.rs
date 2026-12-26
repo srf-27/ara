@@ -1,9 +1,9 @@
-//! Realistic Ubuntu 24.04 LTS `T1` interactive bash shell for the Ara web Net Lab.
+//! Neutral interactive POSIX & Ara terminal shell for `ara-web`.
 
 use std::collections::{BTreeMap, VecDeque};
 
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Align, Color32, Layout, RichText, Sense, Ui, vec2};
+use egui::{Color32, Ui};
 
 use crate::app::{DataPreset, PeerRow};
 use crate::i18n::Lang;
@@ -15,7 +15,7 @@ const STREAM_INTERVAL_SECS: f64 = 0.34;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const HOME: &str = "/home/ara";
 const USER: &str = "ara";
-const HOST: &str = "ubuntu";
+const HOST: &str = "node";
 
 const BASH_CMDS: [&str; 27] = [
     "cd",
@@ -326,7 +326,7 @@ pub struct MockShell {
 
 impl Default for MockShell {
     fn default() -> Self {
-        let mut sh = Self {
+        Self {
             input: String::new(),
             cwd: HOME.to_owned(),
             prev_cwd: HOME.to_owned(),
@@ -339,35 +339,12 @@ impl Default for MockShell {
             passkey_counter: 0,
             ping_nonce: 0,
             active_transfer_file: None,
-        };
-        sh.seed_ubuntu_motd();
-        sh
+        }
     }
 }
 
 impl MockShell {
-    fn seed_ubuntu_motd(&mut self) {
-        self.push_line(
-            LineTone::Normal,
-            "Welcome to Ubuntu 24.04.1 LTS (GNU/Linux 6.8.0-49-generic x86_64)",
-        );
-        self.push_line(LineTone::Normal, "");
-        self.push_line(
-            LineTone::Muted,
-            " * Documentation:  https://help.ubuntu.com",
-        );
-        self.push_line(
-            LineTone::Muted,
-            " * Management:     https://landscape.canonical.com",
-        );
-        self.push_line(LineTone::Muted, " * Support:        https://ubuntu.com/pro");
-        self.push_line(LineTone::Normal, "");
-        self.push_line(
-            LineTone::Muted,
-            "Last login: Sat Dec 26 17:10:02 2026 from 192.0.2.15",
-        );
-    }
-
+    #[cfg(test)]
     pub fn is_streaming(&self) -> bool {
         self.active_stream.is_some()
     }
@@ -384,12 +361,6 @@ impl MockShell {
     pub fn clear(&mut self) {
         self.lines.clear();
         self.active_stream = None;
-    }
-
-    pub fn interrupt(&mut self, _lang: Lang) {
-        if self.active_stream.take().is_some() {
-            self.push_line(LineTone::Warn, "^C");
-        }
     }
 
     fn push_shell_line(&mut self, line: ShellLine) {
@@ -903,9 +874,9 @@ impl MockShell {
             )]),
             "uname" => {
                 let s = if args.contains(&"-a") {
-                    "Linux ubuntu 6.8.0-49-generic #49-Ubuntu SMP PREEMPT_DYNAMIC x86_64 GNU/Linux"
+                    "Linux node 6.8.0 #1 SMP PREEMPT_DYNAMIC x86_64 GNU/Linux"
                 } else if args.contains(&"-r") {
-                    "6.8.0-49-generic"
+                    "6.8.0"
                 } else if args.contains(&"-m") {
                     "x86_64"
                 } else {
@@ -1291,7 +1262,7 @@ impl MockShell {
                 return self.cmd_ara_control(&["passkey", "--help"]);
             }
             self.passkey_counter += 1;
-            let _label = flag_value(&args[2..], "--label").unwrap_or("ubuntu-peer");
+            let _label = flag_value(&args[2..], "--label").unwrap_or("node-peer");
             return CmdResult::ok(vec![ShellLine::plain(
                 LineTone::Success,
                 format!(
@@ -1309,14 +1280,7 @@ impl MockShell {
         )
     }
 
-    pub fn ui(
-        &mut self,
-        ui: &mut Ui,
-        env: ShellEnv<'_>,
-        avail_w: f32,
-        scroll_h: f32,
-        scroll_salt: &str,
-    ) {
+    pub fn ui(&mut self, ui: &mut Ui, env: ShellEnv<'_>, scroll_h: Option<f32>, scroll_salt: &str) {
         let ShellEnv {
             sim,
             peers,
@@ -1331,327 +1295,184 @@ impl MockShell {
         } else {
             Color32::from_rgb(244, 247, 251)
         };
-        let bar_bg = if dark {
-            Color32::from_rgb(21, 27, 38)
-        } else {
-            Color32::from_rgb(229, 235, 243)
-        };
         let border = ui.visuals().widgets.noninteractive.bg_stroke;
-        let path = sim.active_path();
-        let outer_w = avail_w.max(180.0);
+        let input_id = egui::Id::unique(("ara_tty_input", scroll_salt));
 
-        egui::Frame::new()
+        let mut frame = egui::Frame::new()
             .fill(tty_bg)
-            .stroke(border)
-            .corner_radius(7.0)
-            .inner_margin(egui::Margin::ZERO)
-            .show(ui, |ui| {
-                ui.set_width(outer_w);
-                ui.set_max_width(outer_w);
-                ui.spacing_mut().item_spacing.y = 0.0;
+            .corner_radius(4.0)
+            .inner_margin(egui::Margin::same(8));
+        if scroll_h.is_some() {
+            frame = frame.stroke(border);
+        }
 
-                // Minimal T1 titlebar: dots + user@ubuntu: cwd | live path pill (+ ^C only while streaming)
-                egui::Frame::new()
-                    .fill(bar_bg)
-                    .corner_radius(egui::CornerRadius {
-                        nw: 7,
-                        ne: 7,
-                        sw: 0,
-                        se: 0,
-                    })
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.set_width((outer_w - 20.0).max(120.0));
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let (dots_rect, _) =
-                                ui.allocate_exact_size(vec2(38.0, 12.0), Sense::hover());
-                            if ui.is_rect_visible(dots_rect) {
-                                let p = ui.painter();
-                                for (i, col) in [
-                                    Color32::from_rgb(248, 113, 113),
-                                    Color32::from_rgb(251, 191, 36),
-                                    Color32::from_rgb(52, 211, 153),
-                                ]
-                                .into_iter()
-                                .enumerate()
-                                {
-                                    p.circle_filled(
-                                        egui::pos2(
-                                            dots_rect.left() + 5.0 + (i as f32) * 13.0,
-                                            dots_rect.center().y,
-                                        ),
-                                        4.2,
-                                        col,
-                                    );
-                                }
-                            }
-                            let title = format!("{USER}@{HOST}: {}", display_cwd(&self.cwd));
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(title)
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(LineTone::Normal.color(dark)),
-                                )
-                                .truncate(),
+        let mut bg_clicked = false;
+        let mut submit = false;
+        frame.show(ui, |ui| {
+            let target_h = scroll_h.unwrap_or_else(|| ui.available_height().floor().max(80.0));
+            let scroll_out = egui::ScrollArea::vertical()
+                .id_salt(("ara_tty_scroll", scroll_salt))
+                .max_height(target_h)
+                .min_scrolled_height(target_h.min(80.0))
+                .stick_to_bottom(true)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let text_w = ui.available_width().floor().max(80.0);
+                    ui.set_max_width(text_w);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+
+                    for line in &self.lines {
+                        if line.spans.is_empty()
+                            || (line.spans.len() == 1 && line.spans[0].text.is_empty())
+                        {
+                            ui.add_space(6.0);
+                            continue;
+                        }
+                        let mut job = LayoutJob::default();
+                        job.wrap.max_width = text_w;
+                        for sp in &line.spans {
+                            job.append(
+                                &sp.text,
+                                0.0,
+                                TextFormat {
+                                    font_id: font_id.clone(),
+                                    color: sp.tone.color(dark),
+                                    ..Default::default()
+                                },
                             );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if self.is_streaming()
-                                    && ui
-                                        .small_button(
-                                            RichText::new("^C").color(LineTone::Warn.color(dark)),
-                                        )
-                                        .on_hover_text("Ctrl+C")
-                                        .clicked()
-                                {
-                                    self.interrupt(lang);
-                                }
-                                let pill = format!(
-                                    "● {} · {:.0}ms",
-                                    path_short(path),
-                                    sim.effective_rtt_ms()
-                                );
-                                egui::Frame::new()
-                                    .fill(tty_bg)
-                                    .stroke(border)
-                                    .corner_radius(10.0)
-                                    .inner_margin(egui::Margin::symmetric(7, 1))
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(pill)
-                                                    .monospace()
-                                                    .size(11.0)
-                                                    .color(path.color()),
-                                            )
-                                            .truncate(),
-                                        );
-                                    });
+                        }
+                        ui.add(egui::Label::new(job).selectable(true).wrap());
+                    }
+
+                    // Inline active prompt row.
+                    let compact = text_w < 320.0;
+                    let cwd_disp = display_cwd(&self.cwd);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let mut pjob = LayoutJob::default();
+                        let user_part = if compact {
+                            HOST.to_owned()
+                        } else {
+                            format!("{USER}@{HOST}")
+                        };
+                        pjob.append(
+                            &user_part,
+                            0.0,
+                            TextFormat {
+                                font_id: font_id.clone(),
+                                color: LineTone::Success.color(dark),
+                                ..Default::default()
+                            },
+                        );
+                        pjob.append(
+                            ":",
+                            0.0,
+                            TextFormat {
+                                font_id: font_id.clone(),
+                                color: LineTone::Normal.color(dark),
+                                ..Default::default()
+                            },
+                        );
+                        pjob.append(
+                            &cwd_disp,
+                            0.0,
+                            TextFormat {
+                                font_id: font_id.clone(),
+                                color: LineTone::Dir.color(dark),
+                                ..Default::default()
+                            },
+                        );
+                        pjob.append(
+                            "$ ",
+                            0.0,
+                            TextFormat {
+                                font_id: font_id.clone(),
+                                color: LineTone::Normal.color(dark),
+                                ..Default::default()
+                            },
+                        );
+                        ui.label(pjob);
+
+                        let edit_w = (ui.available_width() - 2.0).max(24.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.input)
+                                .id(input_id)
+                                .frame(egui::Frame::NONE)
+                                .font(egui::TextStyle::Monospace)
+                                .text_color(LineTone::Normal.color(dark))
+                                .desired_width(edit_w)
+                                .lock_focus(true),
+                        );
+                        if resp.has_focus() {
+                            let (up, down, tab, ctrl_c, ctrl_l, ctrl_u) = ui.ctx().input_mut(|i| {
+                                (
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
+                                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)
+                                        || i.consume_key(egui::Modifiers::CTRL, egui::Key::C),
+                                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::L)
+                                        || i.consume_key(egui::Modifiers::CTRL, egui::Key::L),
+                                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::U)
+                                        || i.consume_key(egui::Modifiers::CTRL, egui::Key::U),
+                                )
                             });
-                        });
-                    });
-
-                // Subtle separator line between bar and viewport.
-                let (sep_rect, _) = ui.allocate_exact_size(vec2(outer_w, 1.0), Sense::hover());
-                ui.painter().rect_filled(sep_rect, 0.0, border.color);
-
-                // Clickable terminal viewport with inline active prompt directly after output.
-                let input_id = egui::Id::unique(("ara_tty_input", scroll_salt));
-                let body_inner_w = (outer_w - 20.0).max(120.0);
-                let mut bg_clicked = false;
-                let mut submit = false;
-                egui::Frame::new()
-                    .fill(tty_bg)
-                    .corner_radius(egui::CornerRadius {
-                        nw: 0,
-                        ne: 0,
-                        sw: 7,
-                        se: 7,
-                    })
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_width(body_inner_w);
-                        ui.set_max_width(body_inner_w);
-                        let scroll_out = egui::ScrollArea::vertical()
-                            .id_salt(("ara_tty_scroll", scroll_salt))
-                            .max_height(scroll_h)
-                            .min_scrolled_height(scroll_h)
-                            .stick_to_bottom(true)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let text_w = (body_inner_w - 8.0).max(100.0);
-                                ui.set_width(text_w);
-                                ui.set_max_width(text_w);
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                let font_id = egui::TextStyle::Monospace.resolve(ui.style());
-
-                                for line in &self.lines {
-                                    if line.spans.is_empty()
-                                        || (line.spans.len() == 1 && line.spans[0].text.is_empty())
-                                    {
-                                        ui.add_space(6.0);
-                                        continue;
-                                    }
-                                    let mut job = LayoutJob::default();
-                                    job.wrap.max_width = text_w;
-                                    for sp in &line.spans {
-                                        job.append(
-                                            &sp.text,
-                                            0.0,
-                                            TextFormat {
-                                                font_id: font_id.clone(),
-                                                color: sp.tone.color(dark),
-                                                ..Default::default()
-                                            },
-                                        );
-                                    }
-                                    ui.add(egui::Label::new(job).selectable(true).wrap());
-                                }
-
-                                // Inline active prompt row.
-                                let compact = text_w < 320.0;
-                                let cwd_disp = display_cwd(&self.cwd);
-                                let prompt_text = if compact {
-                                    format!("{HOST}:{cwd_disp}$ ")
+                            if up {
+                                self.history_prev();
+                            }
+                            if down {
+                                self.history_next();
+                            }
+                            if tab {
+                                self.complete(sim, peers);
+                            }
+                            if ctrl_l {
+                                self.lines.clear();
+                            }
+                            if ctrl_u {
+                                self.input.clear();
+                            }
+                            if ctrl_c {
+                                if self.active_stream.take().is_some() {
+                                    self.push_line(LineTone::Warn, "^C");
                                 } else {
-                                    format!("{USER}@{HOST}:{cwd_disp}$ ")
-                                };
-                                let prompt_approx_w = (prompt_text.chars().count() as f32) * 7.4;
-                                let edit_w = (text_w - prompt_approx_w - 6.0).max(80.0);
-
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 0.0;
-                                    let mut pjob = LayoutJob::default();
-                                    let user_part = if compact {
-                                        HOST.to_owned()
-                                    } else {
-                                        format!("{USER}@{HOST}")
-                                    };
-                                    pjob.append(
-                                        &user_part,
-                                        0.0,
-                                        TextFormat {
-                                            font_id: font_id.clone(),
-                                            color: LineTone::Success.color(dark),
-                                            ..Default::default()
-                                        },
-                                    );
-                                    pjob.append(
-                                        ":",
-                                        0.0,
-                                        TextFormat {
-                                            font_id: font_id.clone(),
-                                            color: LineTone::Normal.color(dark),
-                                            ..Default::default()
-                                        },
-                                    );
-                                    pjob.append(
-                                        &cwd_disp,
-                                        0.0,
-                                        TextFormat {
-                                            font_id: font_id.clone(),
-                                            color: LineTone::Dir.color(dark),
-                                            ..Default::default()
-                                        },
-                                    );
-                                    pjob.append(
-                                        "$ ",
-                                        0.0,
-                                        TextFormat {
-                                            font_id: font_id.clone(),
-                                            color: LineTone::Normal.color(dark),
-                                            ..Default::default()
-                                        },
-                                    );
-                                    ui.label(pjob);
-
-                                    let resp = ui.add(
-                                        egui::TextEdit::singleline(&mut self.input)
-                                            .id(input_id)
-                                            .frame(egui::Frame::new())
-                                            .font(egui::TextStyle::Monospace)
-                                            .text_color(LineTone::Normal.color(dark))
-                                            .desired_width(edit_w)
-                                            .lock_focus(true),
-                                    );
-                                    if resp.has_focus() {
-                                        let (up, down, tab, ctrl_c, ctrl_l, ctrl_u) =
-                                            ui.ctx().input_mut(|i| {
-                                                (
-                                                    i.consume_key(
-                                                        egui::Modifiers::NONE,
-                                                        egui::Key::ArrowUp,
-                                                    ),
-                                                    i.consume_key(
-                                                        egui::Modifiers::NONE,
-                                                        egui::Key::ArrowDown,
-                                                    ),
-                                                    i.consume_key(
-                                                        egui::Modifiers::NONE,
-                                                        egui::Key::Tab,
-                                                    ),
-                                                    i.consume_key(
-                                                        egui::Modifiers::COMMAND,
-                                                        egui::Key::C,
-                                                    ) || i.consume_key(
-                                                        egui::Modifiers::CTRL,
-                                                        egui::Key::C,
-                                                    ),
-                                                    i.consume_key(
-                                                        egui::Modifiers::COMMAND,
-                                                        egui::Key::L,
-                                                    ) || i.consume_key(
-                                                        egui::Modifiers::CTRL,
-                                                        egui::Key::L,
-                                                    ),
-                                                    i.consume_key(
-                                                        egui::Modifiers::COMMAND,
-                                                        egui::Key::U,
-                                                    ) || i.consume_key(
-                                                        egui::Modifiers::CTRL,
-                                                        egui::Key::U,
-                                                    ),
-                                                )
-                                            });
-                                        if up {
-                                            self.history_prev();
-                                        }
-                                        if down {
-                                            self.history_next();
-                                        }
-                                        if tab {
-                                            self.complete(sim, peers);
-                                        }
-                                        if ctrl_l {
-                                            self.lines.clear();
-                                        }
-                                        if ctrl_u {
-                                            self.input.clear();
-                                        }
-                                        if ctrl_c {
-                                            if self.active_stream.take().is_some() {
-                                                self.push_line(LineTone::Warn, "^C");
-                                            } else {
-                                                let mut spans = self.prompt_spans(&self.input);
-                                                spans.push(Span {
-                                                    tone: LineTone::Warn,
-                                                    text: "^C".to_owned(),
-                                                });
-                                                self.push_shell_line(ShellLine { spans });
-                                            }
-                                            self.input.clear();
-                                        }
-                                    }
-                                    if resp.lost_focus()
-                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                    {
-                                        submit = true;
-                                        resp.request_focus();
-                                    }
-                                });
-                            });
-
-                        let click_hit = ui.input(|i| {
-                            i.pointer.primary_clicked()
-                                && i.pointer
-                                    .interact_pos()
-                                    .is_some_and(|p| scroll_out.inner_rect.contains(p))
-                        });
-                        if click_hit {
-                            bg_clicked = true;
+                                    let mut spans = self.prompt_spans(&self.input);
+                                    spans.push(Span {
+                                        tone: LineTone::Warn,
+                                        text: "^C".to_owned(),
+                                    });
+                                    self.push_shell_line(ShellLine { spans });
+                                }
+                                self.input.clear();
+                            }
+                        }
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit = true;
+                            resp.request_focus();
                         }
                     });
+                });
 
-                if bg_clicked {
-                    ui.ctx().memory_mut(|m| m.request_focus(input_id));
-                }
-                if submit {
-                    let cmd = std::mem::take(&mut self.input);
-                    self.execute(&cmd, now, sim, peers, preset, lang);
-                    ui.ctx().memory_mut(|m| m.request_focus(input_id));
-                }
+            let click_hit = ui.input(|i| {
+                i.pointer.primary_clicked()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|p| scroll_out.inner_rect.contains(p))
             });
+            if click_hit {
+                bg_clicked = true;
+            }
+        });
+
+        if bg_clicked {
+            ui.ctx().memory_mut(|m| m.request_focus(input_id));
+        }
+        if submit {
+            let cmd = std::mem::take(&mut self.input);
+            self.execute(&cmd, now, sim, peers, preset, lang);
+            ui.ctx().memory_mut(|m| m.request_focus(input_id));
+        }
     }
 }
 
@@ -2062,12 +1883,12 @@ fn cmd_netcheck(args: &[&str], sim: &NetSim) -> CmdResult {
 
 fn client_log_text(sim: &NetSim) -> String {
     format!(
-        "Dec 26 17:10:02 ubuntu ara-client[1428]: daemon ready ipc=/run/ara/1000/control.sock version={VERSION}\n\
-Dec 26 17:10:04 ubuntu ara-client[1428]: tun device ara0 up addr=10.100.0.1/16 mtu=1380\n\
-Dec 26 17:12:19 ubuntu ara-client[1428]: control snapshot verified seq=4821 sig=ed25519:ok peers=4\n\
-Dec 26 17:20:41 ubuntu ara-client[1428]: path_probe nat={} cross_region={} udp_blocked={}\n\
-Dec 26 17:25:03 ubuntu ara-client[1428]: active_path={} rtt_p99={:.0}ms loss={:.1}% redundancy={}\n\
-Dec 26 17:28:11 ubuntu ara-client[1428]: c6v2 engine lanes={} est_throughput={:.1}MiB/s",
+        "Dec 26 17:10:02 node ara-client[1428]: daemon ready ipc=/run/ara/1000/control.sock version={VERSION}\n\
+Dec 26 17:10:04 node ara-client[1428]: tun device ara0 up addr=10.100.0.1/16 mtu=1380\n\
+Dec 26 17:12:19 node ara-client[1428]: control snapshot verified seq=4821 sig=ed25519:ok peers=4\n\
+Dec 26 17:20:41 node ara-client[1428]: path_probe nat={} cross_region={} udp_blocked={}\n\
+Dec 26 17:25:03 node ara-client[1428]: active_path={} rtt_p99={:.0}ms loss={:.1}% redundancy={}\n\
+Dec 26 17:28:11 node ara-client[1428]: c6v2 engine lanes={} est_throughput={:.1}MiB/s",
         if sim.symmetric_nat {
             "symmetric"
         } else {
@@ -2122,7 +1943,7 @@ fn build_vfs(sim: &NetSim) -> BTreeMap<String, VfsEntry> {
             "ara",
             "Dec 26 14:00",
             false,
-            "Ara node workspace (Ubuntu 24.04.1 LTS)\n\
+            "Ara node workspace (Linux x86_64)\n\
 Check status:   ara-client status\n\
 Network check:  ara-client netcheck\n\
 Daemon logs:    journalctl -u ara-client\n\
@@ -2179,7 +2000,8 @@ CLI reference:  ara-client --help | ara-control --help"
             "root",
             "Aug 27 2024",
             false,
-            "PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nVERSION=\"24.04.1 LTS (Noble Numbat)\"\nID=ubuntu\nID_LIKE=debian\nHOME_URL=\"https://www.ubuntu.com/\"".to_owned(),
+            "PRETTY_NAME=\"Linux 6.8 (x86_64)\"\nNAME=\"Linux\"\nVERSION_ID=\"6.8\"\nID=linux"
+                .to_owned(),
         ),
     );
     m.insert(
@@ -2254,10 +2076,10 @@ CLI reference:  ara-client --help | ara-control --help"
             "Dec 26 17:28",
             false,
             if sim.block_udp {
-                "Dec 26 17:24:50 ubuntu ara-tcp-bridge[1602]: udp probe timed out on 51820, switching to tcp/443\nDec 26 17:24:51 ubuntu ara-tcp-bridge[1602]: tunnel established remote=bridge.example.com:443 tls_passthrough=true".to_owned()
+                "Dec 26 17:24:50 node ara-tcp-bridge[1602]: udp probe timed out on 51820, switching to tcp/443\nDec 26 17:24:51 node ara-tcp-bridge[1602]: tunnel established remote=bridge.example.com:443 tls_passthrough=true".to_owned()
             } else {
                 format!(
-                    "Dec 26 17:15:10 ubuntu ara-relayd[1510]: mode={} relay_udp=203.0.113.10:51820\nDec 26 17:18:44 ubuntu ara-relayd[1510]: keepalive ok r1->r2 static_route=approved",
+                    "Dec 26 17:15:10 node ara-relayd[1510]: mode={} relay_udp=203.0.113.10:51820\nDec 26 17:18:44 node ara-relayd[1510]: keepalive ok r1->r2 static_route=approved",
                     path_short(sim.active_path())
                 )
             },
@@ -2306,7 +2128,7 @@ CLI reference:  ara-client --help | ara-control --help"
             "root",
             "Dec 26 14:00",
             false,
-            "Linux version 6.8.0-49-generic (buildd@lcy02-amd64-080) (x86_64-linux-gnu-gcc-13) #49-Ubuntu SMP PREEMPT_DYNAMIC".to_owned(),
+            "Linux version 6.8.0 (gcc 13.2.0) #1 SMP PREEMPT_DYNAMIC x86_64".to_owned(),
         ),
     );
     m
@@ -3027,7 +2849,7 @@ fn cmd_systemctl(args: &[&str], sim: &NetSim) -> CmdResult {
             ),
             ShellLine::plain(
                 LineTone::Muted,
-                "Dec 26 17:25:03 ubuntu ara-client[1428]: snapshot verified seq=4821 peers=4",
+                "Dec 26 17:25:03 node ara-client[1428]: snapshot verified seq=4821 peers=4",
             ),
         ]);
     }
@@ -3260,12 +3082,21 @@ mod tests {
     }
 
     #[test]
-    fn motd_and_outputs_hide_simulation_labels() {
+    fn starts_empty_and_uses_neutral_linux_output() {
         let mut sh = MockShell::default();
+        assert!(sh.lines.is_empty(), "terminal should start with no MOTD");
         let mut sim = NetSim::default();
         let peers = demo_peers();
         sh.execute(
             "uname -a",
+            0.0,
+            &mut sim,
+            &peers,
+            DataPreset::Demo,
+            Lang::En,
+        );
+        sh.execute(
+            "cat /etc/os-release",
             0.0,
             &mut sim,
             &peers,
@@ -3297,7 +3128,11 @@ mod tests {
             Lang::En,
         );
         let out = joined(&sh).to_lowercase();
-        assert!(out.contains("ubuntu 24.04.1 lts"));
+        assert!(out.contains("ara@node:~$"));
+        assert!(out.contains("linux node 6.8.0"));
+        assert!(out.contains("linux 6.8 (x86_64)"));
+        assert!(!out.contains("ubuntu"));
+        assert!(!out.contains("canonical"));
         assert!(!out.contains("simulated"));
         assert!(!out.contains("sandbox"));
         assert!(!out.contains("view-only"));
@@ -3434,7 +3269,7 @@ mod tests {
             DataPreset::Demo,
             Lang::En,
         );
-        assert!(joined(&sh).contains("Ubuntu 24.04.1 LTS"));
+        assert!(joined(&sh).contains("Linux 6.8 (x86_64)"));
 
         sh.clear();
         sh.execute(
