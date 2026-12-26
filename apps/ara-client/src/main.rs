@@ -134,18 +134,12 @@ struct TransfersArgs {
 #[cfg(any(target_os = "linux", windows))]
 #[derive(Args)]
 struct UpArgs {
-    /// Passkey string (`arakey1_...`) or read from `ARA_AUTH_KEY`.
-    #[arg(long)]
+    /// Single-line passkey string (`arakey1_...`) or read from `ARA_AUTH_KEY`.
+    #[arg(long, conflicts_with = "auth_key_stdin")]
     auth_key: Option<String>,
-    /// Path to a `.arakey` file or text file containing `arakey1_...`.
-    #[arg(long)]
-    auth_key_file: Option<PathBuf>,
-    /// Read passkey (`arakey1_...` or `.arakey` JSON) from stdin without touching argv/env.
+    /// Read single-line passkey (`arakey1_...`) from stdin without touching argv/env.
     #[arg(long)]
     auth_key_stdin: bool,
-    /// Delete `--auth-key-file` only after passkey redemption succeeds.
-    #[arg(long)]
-    delete_auth_key_file: bool,
     #[arg(long)]
     control_url: Option<String>,
     #[arg(long)]
@@ -280,10 +274,12 @@ struct DaemonArgs {
     display_name: String,
     #[arg(long, default_value_t = 0)]
     listen_port: u16,
+    /// Single-line passkey string (`arakey1_...`) or read from `ARA_AUTH_KEY`.
+    #[arg(long, conflicts_with = "auth_key_stdin")]
+    auth_key: Option<String>,
+    /// Read single-line passkey (`arakey1_...`) from stdin without touching argv/env.
     #[arg(long)]
-    auth_key_file: Option<PathBuf>,
-    #[arg(long)]
-    delete_auth_key_file: bool,
+    auth_key_stdin: bool,
     #[arg(long)]
     relay_addr: Option<SocketAddr>,
     /// Optional paired `ara-tcp-bridge --paired` fallback endpoint.
@@ -591,26 +587,64 @@ fn resolve_peer_id(
 }
 
 #[cfg(any(target_os = "linux", windows))]
-fn read_text_bounded(path: &std::path::Path, max: usize) -> io::Result<String> {
-    use std::io::Read;
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "path must be a regular non-symlink file",
-        ));
+fn read_auth_key_input(
+    auth_key: Option<String>,
+    auth_key_stdin: bool,
+) -> io::Result<Option<String>> {
+    let argv_auth_key = auth_key.is_some();
+    let env_auth_key = if !auth_key_stdin && !argv_auth_key {
+        std::env::var("ARA_AUTH_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    } else {
+        None
+    };
+    if auth_key_stdin {
+        use std::io::Read;
+        let max = ara_proto::passkey::MAX_PASSKEY_INPUT_BYTES;
+        let mut s = String::new();
+        io::stdin()
+            .lock()
+            .take((max + 1) as u64)
+            .read_to_string(&mut s)?;
+        if s.len() > max {
+            zeroize::Zeroize::zeroize(&mut s);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stdin auth key exceeds 16 KiB",
+            ));
+        }
+        return Ok(Some(s));
     }
-    let mut s = String::new();
-    std::fs::File::open(path)?
-        .take((max + 1) as u64)
-        .read_to_string(&mut s)?;
-    if s.len() > max {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "file exceeds size limit",
-        ));
+    if let Some(k) = auth_key.or_else(|| env_auth_key.clone()) {
+        if argv_auth_key {
+            eprintln!(
+                "warning: --auth-key exposes the passkey in process arguments; prefer --auth-key-stdin"
+            );
+        } else if env_auth_key.is_some() {
+            eprintln!(
+                "warning: ARA_AUTH_KEY exposes the passkey in environment variables; prefer --auth-key-stdin"
+            );
+        }
+        return Ok(Some(k));
     }
-    Ok(s)
+    Ok(None)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn parse_auth_key_token(
+    raw: Option<String>,
+) -> io::Result<Option<ara_proto::passkey::PasskeyToken>> {
+    match raw {
+        Some(mut s) => {
+            let res = ara_proto::passkey::parse_passkey_input(&s).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("invalid passkey: {e}"))
+            });
+            zeroize::Zeroize::zeroize(&mut s);
+            res.map(Some)
+        }
+        None => Ok(None),
+    }
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -619,57 +653,7 @@ fn run_up(args: UpArgs) -> io::Result<()> {
         .enable_io()
         .enable_time()
         .build()?;
-    let argv_auth_key = args.auth_key.is_some();
-    let env_auth_key = if !args.auth_key_stdin && !argv_auth_key {
-        std::env::var("ARA_AUTH_KEY")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-    } else {
-        None
-    };
-    let mut from_auth_key_file = false;
-    let raw_key = match (
-        args.auth_key_stdin,
-        args.auth_key.or_else(|| env_auth_key.clone()),
-        &args.auth_key_file,
-    ) {
-        (true, _, _) => {
-            use std::io::Read;
-            let max = ara_proto::passkey::MAX_PASSKEY_INPUT_BYTES;
-            let mut s = String::new();
-            io::stdin()
-                .lock()
-                .take((max + 1) as u64)
-                .read_to_string(&mut s)?;
-            if s.len() > max {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "stdin auth key exceeds 16 KiB",
-                ));
-            }
-            Some(s)
-        }
-        (false, Some(k), _) => {
-            if argv_auth_key {
-                eprintln!(
-                    "warning: --auth-key exposes the passkey in process arguments; prefer --auth-key-file or --auth-key-stdin"
-                );
-            } else if env_auth_key.is_some() {
-                eprintln!(
-                    "warning: ARA_AUTH_KEY exposes the passkey in environment variables; prefer --auth-key-file or --auth-key-stdin"
-                );
-            }
-            Some(k)
-        }
-        (false, None, Some(p)) => {
-            from_auth_key_file = true;
-            Some(read_text_bounded(
-                p,
-                ara_proto::passkey::MAX_PASSKEY_INPUT_BYTES,
-            )?)
-        }
-        (false, None, None) => None,
-    };
+    let mut raw_key = read_auth_key_input(args.auth_key, args.auth_key_stdin)?;
     let try_shared_attach = args.daemon_pid.is_none()
         && args.control_url.is_none()
         && args.state_dir.is_none()
@@ -695,14 +679,6 @@ fn run_up(args: UpArgs) -> io::Result<()> {
                 req_id += 1;
                 if let ara_proto::ipc::v2::BodyV2::Error(code) = body {
                     return Err(io::Error::other(format!("RedeemPasskey failed: {code}")));
-                }
-                if from_auth_key_file
-                    && args.delete_auth_key_file
-                    && let Some(p) = args.auth_key_file.as_deref()
-                    && let Err(err) = std::fs::remove_file(p)
-                    && err.kind() != io::ErrorKind::NotFound
-                {
-                    eprintln!("warning: failed to delete {}: {err}", p.display());
                 }
             }
             if let Some(name) = args.create_room.clone() {
@@ -730,9 +706,15 @@ fn run_up(args: UpArgs) -> io::Result<()> {
             Ok(())
         });
         match attach_res {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                zeroize::Zeroize::zeroize(&mut raw_key);
+                return Ok(());
+            }
             Err(e) if try_shared_attach && e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Err(e) => {
+                zeroize::Zeroize::zeroize(&mut raw_key);
+                return Err(e);
+            }
         }
     }
     let state_dir = args.state_dir.unwrap_or_else(|| {
@@ -751,41 +733,9 @@ fn run_up(args: UpArgs) -> io::Result<()> {
         }
         std::env::temp_dir().join("ara-client-state")
     });
-    let mut temp_key_path = None;
-    let auth_key_file = if from_auth_key_file {
-        args.auth_key_file.clone()
-    } else if let Some(key) = raw_key {
-        ara_client::ipc::ensure_private_dir(&state_dir)
-            .map_err(|e| io::Error::other(format!("failed to prepare private state dir: {e:?}")))?;
-        let mut nonce = [0u8; 4];
-        ara_identity::fill_secure_random(&mut nonce)
-            .map_err(|_| io::Error::other("OS secure random failed"))?;
-        let fname = format!(
-            "cli-auth-key-{}-{:08x}.tmp",
-            std::process::id(),
-            u32::from_be_bytes(nonce)
-        );
-        let p = state_dir.join(&fname);
-        ara_client::ipc::atomic_write_verified(&state_dir, &fname, key.as_bytes())
-            .map_err(|e| io::Error::other(format!("failed to stage private auth key: {e:?}")))?;
-        temp_key_path = Some(p.clone());
-        Some(p)
-    } else {
-        None
-    };
-    let authority_peer_id = match parse_authority_arg(args.authority_peer_id.as_deref()) {
-        Ok(id) => id,
-        Err(err) => {
-            if let Some(p) = &temp_key_path
-                && let Err(rm_err) = std::fs::remove_file(p)
-                && rm_err.kind() != io::ErrorKind::NotFound
-            {
-                eprintln!("warning: failed to remove {}: {rm_err}", p.display());
-            }
-            return Err(err);
-        }
-    };
-    let run_res = ara_client::daemon::run(ara_client::daemon::DaemonConfig {
+    let auth_key = parse_auth_key_token(raw_key)?;
+    let authority_peer_id = parse_authority_arg(args.authority_peer_id.as_deref())?;
+    ara_client::daemon::run(ara_client::daemon::DaemonConfig {
         state_dir,
         #[cfg(target_os = "linux")]
         ipc_endpoint: args.socket_path.map_or(
@@ -804,8 +754,7 @@ fn run_up(args: UpArgs) -> io::Result<()> {
         authority_peer_id,
         display_name: args.display_name,
         listen_port: args.listen_port,
-        auth_key_file,
-        delete_auth_key_file: temp_key_path.is_some() || args.delete_auth_key_file,
+        auth_key,
         relay_addr: args.relay_addr,
         tcp_bridge_addr: args.tcp_bridge_addr,
         public_addr: args.public_addr,
@@ -816,14 +765,7 @@ fn run_up(args: UpArgs) -> io::Result<()> {
         initial_join_room_code: args.room_code,
         auto_update: false,
         update_check_interval_secs: 0,
-    });
-    if let Some(p) = &temp_key_path
-        && let Err(rm_err) = std::fs::remove_file(p)
-        && rm_err.kind() != io::ErrorKind::NotFound
-    {
-        eprintln!("warning: failed to remove {}: {rm_err}", p.display());
-    }
-    run_res
+    })
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -1398,42 +1340,45 @@ fn main() -> ExitCode {
             command: TunCommand::Observe(args),
         } => observe(args),
         #[cfg(any(target_os = "linux", windows))]
-        Command::Daemon(args) => {
-            parse_authority_arg(args.authority_peer_id.as_deref()).and_then(|authority_peer_id| {
-                ara_client::daemon::run(ara_client::daemon::DaemonConfig {
-                    state_dir: args.state_dir,
-                    #[cfg(target_os = "linux")]
-                    ipc_endpoint: args.socket_path.map_or(
-                        ara_client::daemon::IpcEndpoint::DefaultUser,
-                        ara_client::daemon::IpcEndpoint::UnixSocket,
-                    ),
-                    #[cfg(windows)]
-                    ipc_endpoint: args.pipe_name.map_or(
-                        ara_client::daemon::IpcEndpoint::DefaultUser,
-                        ara_client::daemon::IpcEndpoint::NamedPipe,
-                    ),
-                    allowed_client_pid: args.allowed_client_pid,
-                    parent_pid: args.parent_pid,
-                    signal_ready: args.signal_ready,
-                    control_url: args.control_url,
-                    authority_peer_id,
-                    display_name: args.display_name,
-                    listen_port: args.listen_port,
-                    auth_key_file: args.auth_key_file,
-                    delete_auth_key_file: args.delete_auth_key_file,
-                    relay_addr: args.relay_addr,
-                    tcp_bridge_addr: args.tcp_bridge_addr,
-                    public_addr: args.public_addr,
-                    enable_tun: args.enable_tun,
-                    force_relay: args.force_relay,
-                    force_tcp_relay: args.force_tcp_relay,
-                    initial_create_room: None,
-                    initial_join_room_code: None,
-                    auto_update: args.auto_update,
-                    update_check_interval_secs: args.update_check_interval_secs,
-                })
-            })
-        }
+        Command::Daemon(args) => read_auth_key_input(args.auth_key, args.auth_key_stdin)
+            .and_then(parse_auth_key_token)
+            .and_then(|auth_key| {
+                parse_authority_arg(args.authority_peer_id.as_deref()).and_then(
+                    |authority_peer_id| {
+                        ara_client::daemon::run(ara_client::daemon::DaemonConfig {
+                            state_dir: args.state_dir,
+                            #[cfg(target_os = "linux")]
+                            ipc_endpoint: args.socket_path.map_or(
+                                ara_client::daemon::IpcEndpoint::DefaultUser,
+                                ara_client::daemon::IpcEndpoint::UnixSocket,
+                            ),
+                            #[cfg(windows)]
+                            ipc_endpoint: args.pipe_name.map_or(
+                                ara_client::daemon::IpcEndpoint::DefaultUser,
+                                ara_client::daemon::IpcEndpoint::NamedPipe,
+                            ),
+                            allowed_client_pid: args.allowed_client_pid,
+                            parent_pid: args.parent_pid,
+                            signal_ready: args.signal_ready,
+                            control_url: args.control_url,
+                            authority_peer_id,
+                            display_name: args.display_name,
+                            listen_port: args.listen_port,
+                            auth_key,
+                            relay_addr: args.relay_addr,
+                            tcp_bridge_addr: args.tcp_bridge_addr,
+                            public_addr: args.public_addr,
+                            enable_tun: args.enable_tun,
+                            force_relay: args.force_relay,
+                            force_tcp_relay: args.force_tcp_relay,
+                            initial_create_room: None,
+                            initial_join_room_code: None,
+                            auto_update: args.auto_update,
+                            update_check_interval_secs: args.update_check_interval_secs,
+                        })
+                    },
+                )
+            }),
         #[cfg(any(target_os = "linux", windows))]
         Command::Up(args) => run_up(args),
         #[cfg(any(target_os = "linux", windows))]
@@ -1523,6 +1468,75 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn auth_key_cli_accepts_inline_and_stdin_and_rejects_file_flags() {
+        for sub in [
+            vec!["ara-client", "up", "--auth-key-file", "k.key"],
+            vec!["ara-client", "up", "--delete-auth-key-file"],
+            vec![
+                "ara-client",
+                "daemon",
+                "--state-dir",
+                "s",
+                "--auth-key-file",
+                "k.key",
+            ],
+            vec![
+                "ara-client",
+                "daemon",
+                "--state-dir",
+                "s",
+                "--delete-auth-key-file",
+            ],
+            vec![
+                "ara-client",
+                "bench",
+                "--control-url",
+                "http://127.0.0.1:8080",
+                "--state-dir",
+                "s",
+                "--auth-key-file",
+                "k.key",
+            ],
+            vec![
+                "ara-client",
+                "up",
+                "--auth-key",
+                "arakey1_abc",
+                "--auth-key-stdin",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(&sub).is_err(),
+                "expected error: {sub:?}"
+            );
+        }
+        assert!(Cli::try_parse_from(["ara-client", "up", "--auth-key", "arakey1_abc"]).is_ok());
+        assert!(Cli::try_parse_from(["ara-client", "up", "--auth-key-stdin"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "ara-client",
+                "daemon",
+                "--state-dir",
+                "s",
+                "--auth-key-stdin"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "ara-client",
+                "bench",
+                "--control-url",
+                "http://127.0.0.1:8080",
+                "--state-dir",
+                "s",
+                "--auth-key-stdin"
+            ])
+            .is_ok()
         );
     }
 }

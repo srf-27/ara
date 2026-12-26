@@ -822,9 +822,6 @@ pub(crate) fn build_created_passkey_response(
     let passkey_token = tok
         .encode_token()
         .map_err(|_| ControlError::bad_request(ErrorCode::InvalidFrame, "invalid passkey url"))?;
-    let arakey_document = tok
-        .encode_file_document()
-        .map_err(|_| ControlError::bad_request(ErrorCode::InvalidFrame, "invalid passkey file"))?;
     let kind_str = match kind {
         PasskeyKind::Enrollment => "enrollment",
         PasskeyKind::Unspecified => {
@@ -837,12 +834,9 @@ pub(crate) fn build_created_passkey_response(
         network_id: network_id.map(hex::encode),
         label,
         passkey_token,
-        arakey_document,
         expires_at_unix_secs,
         max_uses,
         created_at_unix_secs,
-        download_url: None,
-        download_expires_at_unix_secs: None,
     })
 }
 
@@ -3154,8 +3148,6 @@ fn mem_store_capacity_guards_reject_before_mutation() {
                 label: "cap-key".into(),
                 ttl_secs: Some(3600),
                 max_uses: Some(1),
-                create_download_link: false,
-                download_once: false,
             },
             "https://127.0.0.1:443",
             auth.peer_id(),

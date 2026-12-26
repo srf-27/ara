@@ -2313,11 +2313,11 @@ async fn memstore_idempotency_evicts_instead_of_wedging() {
 }
 
 #[tokio::test]
-async fn passkey_lifecycle_enrollment_limits_expiry_revoke_download_link_and_hijack_guard() {
+async fn passkey_lifecycle_enrollment_limits_expiry_revoke_and_hijack_guard() {
     use ara_control::model::{
         CreatePasskeyRequest, CreatePasskeyResponse, PasskeySummaryDto, RedeemPasskeyResponse,
     };
-    use ara_proto::passkey::{encode_hex, parse_passkey_input};
+    use ara_proto::passkey::{PasskeyToken, encode_hex, parse_passkey_input};
 
     let authority_key = DeviceKey::from_seed(&[0xB1; 32]);
     let authority_id = authority_key.peer_id();
@@ -2423,7 +2423,7 @@ async fn passkey_lifecycle_enrollment_limits_expiry_revoke_download_link_and_hij
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-    // 2. Single-use enrollment passkey + redacted Debug + token/file roundtrip.
+    // 2. Single-use enrollment passkey + redacted Debug + single-line token roundtrip.
     let enroll1 = state
         .store()
         .create_passkey(
@@ -2433,8 +2433,6 @@ async fn passkey_lifecycle_enrollment_limits_expiry_revoke_download_link_and_hij
                 label: "enroll-once".to_owned(),
                 ttl_secs: Some(300),
                 max_uses: Some(1),
-                create_download_link: false,
-                download_once: false,
             },
             "https://ctrl.example.com:8443",
             authority_id,
@@ -2445,9 +2443,11 @@ async fn passkey_lifecycle_enrollment_limits_expiry_revoke_download_link_and_hij
         .unwrap();
     let dbg = format!("{enroll1:?}");
     assert!(!dbg.contains(&enroll1.passkey_token));
-    let parsed_tok = parse_passkey_input(&enroll1.passkey_token).unwrap();
-    let parsed_doc = parse_passkey_input(&enroll1.arakey_document).unwrap();
-    assert_eq!(parsed_tok, parsed_doc);
+    let parsed_tok = PasskeyToken::decode_token(&enroll1.passkey_token).unwrap();
+    assert_eq!(
+        parse_passkey_input(&enroll1.passkey_token).unwrap(),
+        parsed_tok
+    );
 
     let (st, bytes) = call(
         Method::POST,
@@ -2495,8 +2495,6 @@ async fn passkey_lifecycle_enrollment_limits_expiry_revoke_download_link_and_hij
                 label: "enroll-second".to_owned(),
                 ttl_secs: Some(300),
                 max_uses: Some(2),
-                create_download_link: false,
-                download_once: false,
             },
             "https://ctrl.example.com:8443",
             authority_id,
@@ -2522,7 +2520,7 @@ async fn passkey_lifecycle_enrollment_limits_expiry_revoke_download_link_and_hij
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    // 4. Enrollment passkey with 30-minute temporary download link (multi-use within 30m).
+    // 4. Enrollment passkey with 2 uses; download route is completely removed.
     let (st, pk_bytes) = call(
         Method::POST,
         "/v1/passkeys".to_owned(),
@@ -2532,8 +2530,6 @@ async fn passkey_lifecycle_enrollment_limits_expiry_revoke_download_link_and_hij
                 label: "friends".to_owned(),
                 ttl_secs: Some(300),
                 max_uses: Some(2),
-                create_download_link: true,
-                download_once: false,
             })
             .unwrap(),
         ),
@@ -2541,78 +2537,10 @@ async fn passkey_lifecycle_enrollment_limits_expiry_revoke_download_link_and_hij
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let enroll_pk: CreatePasskeyResponse = decode_json(&pk_bytes);
-    let enroll_tok = parse_passkey_input(&enroll_pk.passkey_token).unwrap();
-    let dl_url = enroll_pk.download_url.clone().expect("download_url");
-    assert_eq!(
-        enroll_pk.download_expires_at_unix_secs,
-        Some(now.load(Ordering::SeqCst) + ara_control::PASSKEY_DOWNLOAD_TTL_SECS)
-    );
-    let dl_path = dl_url
-        .strip_prefix("https://ctrl.example.com:8443")
-        .unwrap()
-        .to_owned();
-    let resp1 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(&dl_path)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp1.status(), StatusCode::OK);
-    assert_eq!(
-        resp1
-            .headers()
-            .get(header::CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok()),
-        Some("no-store, private")
-    );
-    let body1 = to_bytes(resp1.into_body(), 1024 * 1024).await.unwrap();
-    assert_eq!(
-        parse_passkey_input(std::str::from_utf8(&body1).unwrap()).unwrap(),
-        enroll_tok
-    );
-    // Second download within 30m still succeeds when download_once = false.
-    let (st, _) = call(Method::GET, dl_path.clone(), None, None).await;
-    assert_eq!(st, StatusCode::OK);
-
-    // One-time download link fails on second download.
-    let (st, once_bytes) = call(
-        Method::POST,
-        "/v1/passkeys".to_owned(),
-        None,
-        Some(
-            serde_json::to_vec(&CreatePasskeyRequest {
-                label: "once-dl".to_owned(),
-                ttl_secs: Some(600),
-                max_uses: Some(1),
-                create_download_link: true,
-                download_once: true,
-            })
-            .unwrap(),
-        ),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
-    let once_pk: CreatePasskeyResponse = decode_json(&once_bytes);
-    let once_path = once_pk
-        .download_url
-        .unwrap()
-        .strip_prefix("https://ctrl.example.com:8443")
-        .unwrap()
-        .to_owned();
-    let (st, _) = call(Method::GET, once_path.clone(), None, None).await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, _) = call(Method::GET, once_path, None, None).await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
-
-    // Invalid token always 404.
+    let enroll_tok = PasskeyToken::decode_token(&enroll_pk.passkey_token).unwrap();
     let (st, _) = call(
         Method::GET,
-        "/v1/passkeys/download/nonexistent-token.arakey".to_owned(),
+        "/v1/passkeys/download/nonexistent-token".to_owned(),
         None,
         None,
     )
@@ -2693,7 +2621,7 @@ async fn passkey_lifecycle_enrollment_limits_expiry_revoke_download_link_and_hij
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
-    // 5. Expiring passkey rejects after TTL elapses; download link expires after 30m.
+    // 5. Expiring passkey rejects after TTL elapses.
     let (st, exp_bytes) = call(
         Method::POST,
         "/v1/passkeys".to_owned(),
@@ -2703,8 +2631,6 @@ async fn passkey_lifecycle_enrollment_limits_expiry_revoke_download_link_and_hij
                 label: "short".to_owned(),
                 ttl_secs: Some(60),
                 max_uses: None,
-                create_download_link: false,
-                download_once: false,
             })
             .unwrap(),
         ),
@@ -2712,7 +2638,7 @@ async fn passkey_lifecycle_enrollment_limits_expiry_revoke_download_link_and_hij
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let exp_pk: CreatePasskeyResponse = decode_json(&exp_bytes);
-    let exp_tok = parse_passkey_input(&exp_pk.passkey_token).unwrap();
+    let exp_tok = PasskeyToken::decode_token(&exp_pk.passkey_token).unwrap();
 
     // 6. Permanent unlimited passkey survives long clock jump until explicitly revoked.
     let (st, perm_bytes) = call(
@@ -2724,8 +2650,6 @@ async fn passkey_lifecycle_enrollment_limits_expiry_revoke_download_link_and_hij
                 label: "perm".to_owned(),
                 ttl_secs: None,
                 max_uses: None,
-                create_download_link: false,
-                download_once: false,
             })
             .unwrap(),
         ),
@@ -2733,7 +2657,7 @@ async fn passkey_lifecycle_enrollment_limits_expiry_revoke_download_link_and_hij
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let perm_pk: CreatePasskeyResponse = decode_json(&perm_bytes);
-    let perm_tok = parse_passkey_input(&perm_pk.passkey_token).unwrap();
+    let perm_tok = PasskeyToken::decode_token(&perm_pk.passkey_token).unwrap();
 
     now.fetch_add(61, Ordering::SeqCst);
     let (st, err_bytes) = call(
@@ -2755,10 +2679,6 @@ async fn passkey_lifecycle_enrollment_limits_expiry_revoke_download_link_and_hij
         decode_json::<ErrorBody>(&err_bytes).error_code,
         ErrorCode::Expired as i32
     );
-
-    now.fetch_add(ara_control::PASSKEY_DOWNLOAD_TTL_SECS, Ordering::SeqCst);
-    let (st, _) = call(Method::GET, dl_path, None, None).await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
 
     now.fetch_add(100_000, Ordering::SeqCst);
     let (st, d_bytes) = call(
@@ -2869,16 +2789,14 @@ async fn public_https_readiness_gate() {
 #[tokio::test]
 async fn bootstrap_passkey_cli_defaults_and_no_secret_in_logs() {
     use std::process::{Command, Stdio};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let dir = std::env::temp_dir().join(format!("ara-ctl-boot-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let pk_path = dir.join("boot.arakey");
-    let dl_path = dir.join("boot.url");
+    let pk_path = dir.join("boot.key");
     let bin = env!("CARGO_BIN_EXE_ara-control");
 
-    // Non-TTY --bootstrap-download-link without --bootstrap-download-link-file must fail.
+    // Removed download-link flag must fail CLI parsing.
     let bad = Command::new(bin)
         .args([
             "--bind",
@@ -2903,8 +2821,6 @@ async fn bootstrap_passkey_cli_defaults_and_no_secret_in_logs() {
             "127.0.0.1:0",
             "--bootstrap-passkey-file",
             pk_path.to_str().unwrap(),
-            "--bootstrap-download-link-file",
-            dl_path.to_str().unwrap(),
             "--update-check-interval-secs",
             "0",
         ])
@@ -2915,7 +2831,7 @@ async fn bootstrap_passkey_cli_defaults_and_no_secret_in_logs() {
         .spawn()
         .unwrap();
 
-    let (bind, _auth) = {
+    let (_bind, _auth) = {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut logs = String::new();
         let stdout = child.stdout.take().unwrap();
@@ -2961,45 +2877,21 @@ async fn bootstrap_passkey_cli_defaults_and_no_secret_in_logs() {
             }
         }
         assert!(
-            !logs.contains("/v1/passkeys/download/") && !logs.contains("arakey1_"),
-            "bootstrap logs leaked secret or download link: {logs}"
+            !logs.contains("arakey1_"),
+            "bootstrap logs leaked passkey token: {logs}"
         );
         found.expect("ara-control listening log")
     };
 
     let raw_pk = std::fs::read_to_string(&pk_path).unwrap();
-    let tok = ara_proto::passkey::parse_passkey_input(&raw_pk).unwrap();
+    assert_eq!(
+        raw_pk.lines().count(),
+        1,
+        "bootstrap file must be a single line"
+    );
+    let tok = ara_proto::passkey::PasskeyToken::decode_token(raw_pk.trim()).unwrap();
     assert!(tok.expires_at_unix_secs.is_some());
     assert_eq!(tok.max_uses, Some(1));
-
-    let dl_url = std::fs::read_to_string(&dl_path).unwrap().trim().to_owned();
-    let dl_path_uri = dl_url
-        .split_once("http://")
-        .and_then(|(_, r)| r.split_once('/'))
-        .map(|(_, p)| format!("/{p}"))
-        .expect("download URL path");
-
-    // First download succeeds with no-store; default single-download rejects second with 404.
-    for (expected_status, expect_no_store) in [("200", true), ("404", false)] {
-        let mut tcp = tokio::net::TcpStream::connect(&bind).await.unwrap();
-        let req =
-            format!("GET {dl_path_uri} HTTP/1.1\r\nHost: {bind}\r\nConnection: close\r\n\r\n");
-        tcp.write_all(req.as_bytes()).await.unwrap();
-        let mut buf = Vec::new();
-        tcp.read_to_end(&mut buf).await.unwrap();
-        let text = String::from_utf8_lossy(&buf);
-        let status_line = text.lines().next().unwrap_or("");
-        assert!(
-            status_line.contains(&format!(" {expected_status} ")),
-            "expected {expected_status}, got {status_line}"
-        );
-        if expect_no_store {
-            assert!(
-                text.to_ascii_lowercase()
-                    .contains("cache-control: no-store")
-            );
-        }
-    }
 
     let _ = child.kill();
     let _ = child.wait();
@@ -3010,10 +2902,6 @@ async fn bootstrap_passkey_cli_defaults_and_no_secret_in_logs() {
 async fn operator_passkey_create_loopback_https_pin_enforcement() {
     use std::process::{Command, Stdio};
 
-    let dir = std::env::temp_dir().join(format!("ara-ctl-op-tls-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let out_path = dir.join("op.arakey");
     let bin = env!("CARGO_BIN_EXE_ara-control");
     let admin_tok = "0123456789abcdef0123456789abcdef";
 
@@ -3077,23 +2965,23 @@ async fn operator_passkey_create_loopback_https_pin_enforcement() {
     // Missing or wrong pin must fail.
     for extra in [None, Some("00".repeat(32))] {
         let mut cmd = Command::new(bin);
-        cmd.args([
-            "passkey",
-            "create",
-            "--control-url",
-            &url,
-            "--once",
-            "--out",
-            out_path.to_str().unwrap(),
-        ])
-        .env("ARA_CONTROL_ADMIN_TOKEN", admin_tok);
+        cmd.args(["passkey", "create", "--control-url", &url, "--once"])
+            .env("ARA_CONTROL_ADMIN_TOKEN", admin_tok);
         if let Some(pin) = extra {
             cmd.args(["--authority-peer-id", &pin]);
         }
         assert!(!cmd.output().unwrap().status.success());
     }
 
-    // Correct pin succeeds and writes owner-only .arakey file.
+    // Removed --out / --download-link flags must fail CLI parsing.
+    for removed in ["--out", "--download-link"] {
+        let mut cmd = Command::new(bin);
+        cmd.args(["passkey", "create", "--control-url", &url, removed])
+            .env("ARA_CONTROL_ADMIN_TOKEN", admin_tok);
+        assert!(!cmd.output().unwrap().status.success());
+    }
+
+    // Correct pin succeeds and outputs a single-line `arakey1_...` token directly.
     let ok = Command::new(bin)
         .args([
             "passkey",
@@ -3103,8 +2991,6 @@ async fn operator_passkey_create_loopback_https_pin_enforcement() {
             "--authority-peer-id",
             &auth,
             "--once",
-            "--out",
-            out_path.to_str().unwrap(),
         ])
         .env("ARA_CONTROL_ADMIN_TOKEN", admin_tok)
         .output()
@@ -3114,10 +3000,16 @@ async fn operator_passkey_create_loopback_https_pin_enforcement() {
         "stderr: {}",
         String::from_utf8_lossy(&ok.stderr)
     );
-    let doc = std::fs::read_to_string(&out_path).unwrap();
-    assert!(ara_proto::passkey::parse_passkey_input(&doc).is_ok());
+    let stdout = String::from_utf8(ok.stdout).unwrap();
+    assert_eq!(
+        stdout.lines().count(),
+        1,
+        "expected single-line token, got: {stdout:?}"
+    );
+    let tok_str = stdout.trim();
+    assert!(tok_str.starts_with(ara_proto::passkey::PASSKEY_PREFIX));
+    assert!(ara_proto::passkey::PasskeyToken::decode_token(tok_str).is_ok());
 
     let _ = child.kill();
     let _ = child.wait();
-    let _ = std::fs::remove_dir_all(&dir);
 }

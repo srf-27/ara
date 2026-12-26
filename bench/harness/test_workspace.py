@@ -60,7 +60,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(parse_max_glibc("foo@GLIBC_2.17 bar@GLIBC_2.35"), (2, 35))
         self.assertIsNone(parse_max_glibc("no glibc tags"))
         check_no_tracked_secrets(["README.md", "apps/ara-client/src/main.rs"])
-        for bad in ("server.arakey", "dir/admin.key", "cert.pem", "tmp-bench-data/a.json",
+        for bad in ("dir/admin.key", "cert.pem", "tmp-bench-data/a.json",
                     "ara-vs-tailscale-bench-1.zip"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 check_no_tracked_secrets([bad])

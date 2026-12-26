@@ -21,6 +21,7 @@ use egui::{
 use crate::ara_logo::{paint_ara_logo, paint_ara_wordmark};
 use crate::backend::{AppBackend, AppScene, ControlProbeState, UpdateUiState};
 use crate::egui_official::{click_to_copy, hover_easter_label};
+#[cfg(all(test, feature = "test-harness"))]
 use crate::i18n::Language;
 use crate::model::{
     CloseBehavior, FileConflictPolicy, LogLevel, PathKind, ReceiveMode, format_rate,
@@ -134,21 +135,6 @@ impl AraWorkbenchApp {
         // Poll backend (live C7 IPC or demo tick)
         self.backend.poll(&ctx, now);
 
-        // Window-wide `.arakey` file drag-and-drop handler
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        for file in dropped {
-            let path = file.path();
-            if !path.as_os_str().is_empty() && path.is_file() {
-                self.backend.import_dropped_file(path, now);
-                break;
-            }
-            if let Ok(bytes) = file.bytes() {
-                self.backend.import_passkey_bytes(&bytes, now);
-                break;
-            }
-        }
-        let hovering_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
-
         // Trigger one silent background update check after startup.
         if !self.backend.auto_update_checked {
             self.backend.auto_update_checked = true;
@@ -231,9 +217,6 @@ impl AraWorkbenchApp {
             egui::CentralPanel::default().show(ui, |ui| {
                 self.mini_bar_ui(ui, now);
             });
-            if hovering_file {
-                paint_drop_overlay(&ctx, screen_rect, self.backend.language());
-            }
             let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
             ctx.debug_painter()
                 .rect_stroke(screen_rect, 0.0, stroke, egui::StrokeKind::Inside);
@@ -257,9 +240,6 @@ impl AraWorkbenchApp {
             shared_modals_ui(&ctx, &mut self.backend, &mut self.create_room_open);
             if self.close_prompt_open {
                 self.close_prompt_modal_ui(&ctx, now);
-            }
-            if hovering_file {
-                paint_drop_overlay(&ctx, screen_rect, self.backend.language());
             }
             if !is_maximized {
                 let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
@@ -473,10 +453,6 @@ impl AraWorkbenchApp {
         }
 
         shared_modals_ui(&ctx, &mut self.backend, &mut self.create_room_open);
-
-        if hovering_file {
-            paint_drop_overlay(&ctx, screen_rect, lang);
-        }
 
         if !is_maximized {
             let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
@@ -1019,30 +995,16 @@ impl AraWorkbenchApp {
         ui.horizontal(|ui| {
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.backend.passkey_input)
-                    .desired_width(184.0)
+                    .desired_width(250.0)
                     .password(true)
                     .hint_text(lang.tr(
-                        "🔑 粘贴通行密钥或拖入 .arakey",
-                        "🔑 Paste passkey or drop .arakey",
+                        "🔑 粘贴单行通行密钥 (arakey1_...)",
+                        "🔑 Paste passkey (arakey1_...)",
                     ))
                     .font(egui::TextStyle::Monospace),
             );
             if resp.changed() {
                 self.backend.preview_passkey_input();
-            }
-            if ui
-                .small_button(lang.tr("导入 .arakey…", "Import .arakey…"))
-                .on_hover_text(lang.tr(
-                    "选择 .arakey 通行密钥文件并自动连接",
-                    "Pick an .arakey passkey file to connect",
-                ))
-                .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title(lang.tr("选择 .arakey 通行密钥文件", "Select .arakey passkey file"))
-                    .add_filter("Ara Passkey", &["arakey", "json", "txt"])
-                    .pick_file()
-            {
-                self.backend.import_dropped_file(&path, now);
             }
             let can_connect = !self.backend.passkey_input.trim().is_empty();
             ui.add_enabled_ui(can_connect, |ui| {
@@ -3406,34 +3368,6 @@ fn handle_border_resize(ctx: &egui::Context, rect: Rect, margin: f32) {
     {
         ctx.send_viewport_cmd(ViewportCommand::BeginResize(d));
     }
-}
-
-fn paint_drop_overlay(ctx: &egui::Context, screen_rect: Rect, lang: Language) {
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::unique("ara_drop_overlay"),
-    ));
-    painter.rect_filled(
-        screen_rect,
-        0.0,
-        egui::Color32::from_rgba_unmultiplied(18, 48, 88, 175),
-    );
-    painter.rect_stroke(
-        screen_rect.shrink(12.0),
-        10.0,
-        egui::Stroke::new(2.0, egui::Color32::from_rgb(110, 190, 255)),
-        egui::StrokeKind::Inside,
-    );
-    painter.text(
-        screen_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        lang.tr(
-            "释放 .arakey 通行密钥文件以自动连接",
-            "Drop .arakey passkey file to connect",
-        ),
-        egui::FontId::proportional(18.0),
-        egui::Color32::WHITE,
-    );
 }
 
 fn mode_target_size(mode: WindowMode) -> (f32, f32) {

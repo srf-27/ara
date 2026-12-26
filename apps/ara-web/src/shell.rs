@@ -1186,7 +1186,7 @@ impl MockShell {
                 ShellLine::plain(LineTone::Info, "Usage: ara-control [OPTIONS] [COMMAND]"),
                 ShellLine::plain(LineTone::Normal, ""),
                 ShellLine::plain(LineTone::Info, "Commands:"),
-                ShellLine::plain(LineTone::Normal, "  passkey   Manage server enrollment passkeys (.arakey)"),
+                ShellLine::plain(LineTone::Normal, "  passkey   Manage server enrollment passkeys (arakey1_...)"),
                 ShellLine::plain(LineTone::Normal, "  help      Print this message or the help of the given subcommand(s)"),
                 ShellLine::plain(LineTone::Normal, ""),
                 ShellLine::plain(LineTone::Info, "Options:"),
@@ -1194,8 +1194,7 @@ impl MockShell {
                 ShellLine::plain(LineTone::Normal, "      --tls-self-signed                    Use self-signed TLS 1.3 cert"),
                 ShellLine::plain(LineTone::Normal, "      --tls-san <DNS_OR_IP>                Additional TLS SAN entry"),
                 ShellLine::plain(LineTone::Normal, "      --public-url <URL>                   Public HTTPS base URL"),
-                ShellLine::plain(LineTone::Normal, "      --bootstrap-passkey-file <PATH>      Write bootstrap .arakey at startup"),
-                ShellLine::plain(LineTone::Normal, "      --bootstrap-download-link-file <P>   Write 30m download link URL to file"),
+                ShellLine::plain(LineTone::Normal, "      --bootstrap-passkey-file <PATH>      Write single-line arakey1_... at startup"),
                 ShellLine::plain(LineTone::Normal, "      --relay-udp-endpoint <IP:PORT>       Public UDP relay endpoint"),
                 ShellLine::plain(LineTone::Normal, "  -h, --help                               Print help"),
                 ShellLine::plain(LineTone::Normal, "  -V, --version                            Print version"),
@@ -1215,8 +1214,6 @@ impl MockShell {
                 ShellLine::plain(LineTone::Normal, "      --label <NAME>"),
                 ShellLine::plain(LineTone::Normal, "      --ttl-secs <SECS>"),
                 ShellLine::plain(LineTone::Normal, "      --once"),
-                ShellLine::plain(LineTone::Normal, "      --download-link"),
-                ShellLine::plain(LineTone::Normal, "      --out <PATH>"),
             ]);
         }
         if args.len() >= 2 && args[0] == "passkey" && args[1] == "create" {
@@ -1224,27 +1221,11 @@ impl MockShell {
                 return self.cmd_ara_control(&["passkey", "--help"]);
             }
             self.passkey_counter += 1;
-            let label = flag_value(&args[2..], "--label").unwrap_or("ubuntu-peer");
-            let ttl = flag_value(&args[2..], "--ttl-secs").unwrap_or("1800");
-            let once = args[2..].contains(&"--once");
-            let want_link = args[2..].contains(&"--download-link");
-            let mut out = vec![ShellLine::plain(
+            let _label = flag_value(&args[2..], "--label").unwrap_or("ubuntu-peer");
+            return CmdResult::ok(vec![ShellLine::plain(
                 LineTone::Success,
-                format!(
-                    "passkey_id=pk_{:02} label={label} ttl_secs={ttl} once={once}",
-                    self.passkey_counter
-                ),
-            )];
-            if want_link {
-                out.push(ShellLine::plain(
-                    LineTone::Info,
-                    format!(
-                        "download_url=https://ctrl.example.com:8443/v1/passkeys/download/tok_{:02}.arakey",
-                        self.passkey_counter
-                    ),
-                ));
-            }
-            return CmdResult::ok(out);
+                format!("arakey1_EXAMPLE_PASSKEY_{:04}_SINGLELINE", self.passkey_counter),
+            )]);
         }
         CmdResult::err(
             2,
@@ -1711,9 +1692,10 @@ fn cmd_ara_client_help(sub: Option<&str>) -> CmdResult {
             "Usage: ara-client up [OPTIONS]",
             "",
             "Options:",
-            "      --auth-key-file <PATH>  Path to .arakey passkey file",
-            "      --room-code <CODE>      6-digit room code",
-            "  -h, --help                  Print help",
+            "      --auth-key <TOKEN>    Single-line arakey1_... passkey",
+            "      --auth-key-stdin      Read single-line arakey1_... from stdin",
+            "      --room-code <CODE>    6-digit room code",
+            "  -h, --help                Print help",
         ],
         _ => vec![
             "Ara client tools",
@@ -1814,7 +1796,7 @@ fn cmd_ara_desktop(args: &[&str]) -> CmdResult {
             [
                 "Ara native eframe + egui desktop client",
                 "",
-                "Usage: ara-desktop [OPTIONS] [ARAKEY_FILE]",
+                "Usage: ara-desktop [OPTIONS]",
                 "",
                 "Options:",
                 "      --daemon-pid <PID>       Attach to an explicit ara-client daemon PID",
@@ -2055,14 +2037,14 @@ CLI reference:  ara-client --help | ara-control --help".to_owned(),
         ),
     );
     m.insert(
-        "/home/ara/bootstrap.arakey".to_owned(),
+        "/home/ara/bootstrap.key".to_owned(),
         file(
             "-rw-------",
             "ara",
             "ara",
             "Dec 26 14:02",
             false,
-            "{\n  \"control_url\": \"https://ctrl.example.com:8443\",\n  \"passkey\": \"arakey1_BOOTSTRAP_EXAMPLE_TOKEN\",\n  \"expires_in_secs\": 1800\n}".to_owned(),
+            "arakey1_BOOTSTRAP_EXAMPLE_TOKEN".to_owned(),
         ),
     );
     m.insert(
@@ -2126,7 +2108,7 @@ CLI reference:  ara-client --help | ara-control --help".to_owned(),
             "ara",
             "Dec 26 16:40",
             false,
-            "[server]\nbind = \"0.0.0.0:8443\"\ntls_self_signed = true\n\n[passkeys]\ndefault_ttl_secs = 1800\ndownload_link_enabled = true".to_owned(),
+            "[server]\nbind = \"0.0.0.0:8443\"\ntls_self_signed = true\n\n[passkeys]\ndefault_ttl_secs = 86400".to_owned(),
         ),
     );
     m.insert(
@@ -2276,7 +2258,7 @@ fn entry_span(name: &str, entry: &VfsEntry) -> Span {
             tone: LineTone::Exec,
             text: name.to_owned(),
         }
-    } else if name.ends_with(".arakey") {
+    } else if name.ends_with(".key") {
         Span {
             tone: LineTone::Key,
             text: name.to_owned(),
@@ -3175,6 +3157,13 @@ mod tests {
         sh.clear();
         sh.execute("ara-desktop -help", 0.0, &mut sim, &[], DataPreset::Demo, Lang::En);
         assert!(joined(&sh).contains("Usage: ara-desktop [OPTIONS]"));
+
+        sh.clear();
+        sh.execute("ara-control passkey create --once", 0.0, &mut sim, &[], DataPreset::Demo, Lang::En);
+        let pk_out = joined(&sh);
+        assert!(pk_out.contains("arakey1_"));
+        assert!(!pk_out.contains("download_url"));
+        assert!(!pk_out.contains(".arakey"));
     }
 
     #[test]

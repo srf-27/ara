@@ -88,8 +88,7 @@ pub struct DaemonConfig {
     pub authority_peer_id: Option<PeerId>,
     pub display_name: String,
     pub listen_port: u16,
-    pub auth_key_file: Option<PathBuf>,
-    pub delete_auth_key_file: bool,
+    pub auth_key: Option<ara_proto::passkey::PasskeyToken>,
     pub relay_addr: Option<SocketAddr>,
     pub tcp_bridge_addr: Option<SocketAddr>,
     pub public_addr: Option<SocketAddr>,
@@ -2973,29 +2972,6 @@ pub async fn run_control_sync_loop(
     }
 }
 
-pub fn read_passkey_file_bounded(path: &Path) -> io::Result<String> {
-    use std::io::Read;
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "auth key file must be a regular non-symlink file",
-        ));
-    }
-    let max = ara_proto::passkey::MAX_PASSKEY_INPUT_BYTES;
-    let mut buf = String::new();
-    std::fs::File::open(path)?
-        .take((max + 1) as u64)
-        .read_to_string(&mut buf)?;
-    if buf.len() > max {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "auth key file exceeds 16 KiB limit",
-        ));
-    }
-    Ok(buf)
-}
-
 async fn init_control_bridge(
     config: &DaemonConfig,
 ) -> io::Result<(
@@ -3004,19 +2980,10 @@ async fn init_control_bridge(
     Option<SocketAddr>,
     Option<SocketAddr>,
 )> {
-    let passkey_tok = match config.auth_key_file.as_deref() {
-        Some(path) => {
-            let raw = read_passkey_file_bounded(path)?;
-            let tok = ara_proto::passkey::parse_passkey_input(&raw).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidInput, format!("invalid passkey: {e}"))
-            })?;
-            Some(tok)
-        }
-        None => None,
-    };
+    let passkey_tok = config.auth_key.as_ref();
     let effective_url = match (
         config.control_url.as_deref(),
-        passkey_tok.as_ref().map(|t| t.control_url.as_str()),
+        passkey_tok.map(|t| t.control_url.as_str()),
     ) {
         (Some(a), Some(b)) if a.trim_end_matches('/') != b.trim_end_matches('/') => {
             return Err(io::Error::new(
@@ -3030,7 +2997,7 @@ async fn init_control_bridge(
     };
     let effective_pin = match (
         config.authority_peer_id,
-        passkey_tok.as_ref().map(|t| t.authority_peer_id),
+        passkey_tok.map(|t| t.authority_peer_id),
     ) {
         (Some(a), Some(b)) if a != b => {
             return Err(io::Error::new(
@@ -3049,17 +3016,10 @@ async fn init_control_bridge(
         endpoint.clone(),
         &config.display_name,
         effective_pin,
-        passkey_tok.as_ref(),
+        passkey_tok,
     )
     .await
     .map_err(|e| io::Error::other(format!("control registration failed: {e}")))?;
-    if config.delete_auth_key_file
-        && let Some(path) = config.auth_key_file.as_deref()
-        && let Err(err) = std::fs::remove_file(path)
-        && err.kind() != io::ErrorKind::NotFound
-    {
-        tracing::warn!(path = %path.display(), error = %err, "failed to delete passkey file after redemption");
-    }
     let (relay_addr, tcp_bridge_addr) =
         if config.relay_addr.is_some() && config.tcp_bridge_addr.is_some() {
             (config.relay_addr, config.tcp_bridge_addr)
@@ -3795,23 +3755,5 @@ mod tests {
             encode_tun_datagrams(&[0x45u8; 5000], 1162, &mut seq),
             Err(ErrorCode::InvalidLength)
         );
-    }
-
-    #[test]
-    fn read_passkey_file_bounded_preserves_file_on_invalid_or_valid_read() {
-        let dir = std::env::temp_dir().join(format!("ara-pk-read-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("key.arakey");
-        std::fs::write(&p, "not-a-valid-passkey").unwrap();
-        assert_eq!(
-            read_passkey_file_bounded(&p).unwrap(),
-            "not-a-valid-passkey"
-        );
-        assert!(
-            p.exists(),
-            "passkey file must not be deleted during bounded read"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
