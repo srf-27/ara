@@ -6,6 +6,7 @@ use egui::{
 
 use crate::i18n::{Lang, detect_initial_lang};
 use crate::logo::{paint_emblem, paint_wordmark};
+use crate::shell::{MockShell, ShellEnv};
 use crate::sim::{ActivePath, NetSim};
 
 const GITHUB_URL: &str = "https://github.com/srf-27/ara";
@@ -80,11 +81,11 @@ impl DataPreset {
     }
 }
 
-struct PeerRow {
-    name: String,
-    ip: String,
-    path: ActivePath,
-    rtt_ms: Option<u32>,
+pub(crate) struct PeerRow {
+    pub(crate) name: String,
+    pub(crate) ip: String,
+    pub(crate) path: ActivePath,
+    pub(crate) rtt_ms: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -304,7 +305,9 @@ pub struct AraWebApp {
     preset: DataPreset,
     break_ui_enabled: bool,
     peers: Vec<PeerRow>,
+    shell: MockShell,
     win_lab: bool,
+    win_shell: bool,
     win_peers: bool,
     win_transfer: bool,
     win_quality: bool,
@@ -327,7 +330,9 @@ impl AraWebApp {
             preset,
             break_ui_enabled: initial_break_ui.is_some(),
             peers: Vec::new(),
+            shell: MockShell::default(),
             win_lab: false,
+            win_shell: false,
             win_peers: false,
             win_transfer: false,
             win_quality: false,
@@ -345,6 +350,7 @@ impl AraWebApp {
     #[cfg(test)]
     fn any_floating_window_open(&self) -> bool {
         self.win_lab
+            || self.win_shell
             || self.win_peers
             || self.win_transfer
             || self.win_quality
@@ -356,6 +362,7 @@ impl AraWebApp {
     fn apply_preset(&mut self, preset: DataPreset) {
         self.preset = preset;
         self.peers = peers_for_preset(preset);
+        self.shell.reset_transfer_override();
         match preset {
             DataPreset::WorstCase => {
                 self.sim.packet_loss_pct = 30.0;
@@ -381,7 +388,10 @@ impl AraWebApp {
         }
     }
 
-    fn active_filename(&self) -> &'static str {
+    fn active_filename(&self) -> &str {
+        if let Some(f) = self.shell.active_transfer_file() {
+            return f;
+        }
         match self.preset {
             DataPreset::WorstCase => {
                 "2026-12-26-prod-backup-cluster-east-asia-非常长的备份文件名-no-spaces-anywhere-v0.2.6-final-FINAL.tar.zst.enc"
@@ -403,11 +413,13 @@ impl AraWebApp {
         if self.preset != DataPreset::Empty {
             self.sim.step(now, dt);
         }
+        let shell_streaming = self.shell.tick(now, &mut self.sim, self.lang);
 
         let screen = ui.max_rect();
         let show_dock = screen.width() >= DOCK_BREAKPOINT;
         if show_dock && (self.win_lab || self.win_quality || self.win_transfer)
             || self.tab == ActiveTab::Lab
+            || shell_streaming
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(40));
         }
@@ -576,6 +588,7 @@ impl AraWebApp {
             &mut self.win_lab,
             lang.tr("📡 弱网拓扑实验室", "📡 Weak-Net Lab"),
         );
+        ui.toggle_value(&mut self.win_shell, lang.tr("💻 模拟终端", "💻 Mock Shell"));
         ui.toggle_value(
             &mut self.win_peers,
             lang.tr("👥 房间成员表", "👥 Room Peers"),
@@ -617,6 +630,7 @@ impl AraWebApp {
             .clicked()
         {
             self.win_lab = false;
+            self.win_shell = false;
             self.win_peers = false;
             self.win_transfer = false;
             self.win_quality = false;
@@ -820,6 +834,29 @@ impl AraWebApp {
         ui.add_space(10.0);
 
         let stroke_pad = ui.style().visuals.widgets.noninteractive.bg_stroke.width * 2.0;
+        let shell_inner_w = (content_w - 20.0 - stroke_pad).max(120.0);
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(shell_inner_w);
+                    ui.set_max_width(shell_inner_w);
+                    self.shell.ui(
+                        ui,
+                        ShellEnv {
+                            sim: &mut self.sim,
+                            peers: &self.peers,
+                            preset: self.preset,
+                            lang: self.lang,
+                        },
+                        shell_inner_w,
+                        190.0,
+                        "shell_inline",
+                    );
+                });
+            });
+        ui.add_space(10.0);
+
         let gap = 10.0;
         if content_w >= LAB_TWO_COL_BREAKPOINT {
             let col_w = ((content_w - gap) * 0.5).floor();
@@ -1407,6 +1444,35 @@ impl AraWebApp {
             self.win_lab = open;
         }
 
+        if self.win_shell {
+            let mut open = self.win_shell;
+            let mut win = egui::Window::new(lang.tr("💻 模拟终端", "💻 Mock Shell"))
+                .id(egui::Id::unique("web_win_shell"))
+                .open(&mut open)
+                .constrain_to(workspace)
+                .default_size(clamp_size(560.0, 340.0))
+                .min_size(clamp_min(320.0, 220.0));
+            if let Some(p) = next_pos() {
+                win = win.current_pos(p);
+            }
+            win.show(ctx, |ui| {
+                let w = ui.available_width();
+                self.shell.ui(
+                    ui,
+                    ShellEnv {
+                        sim: &mut self.sim,
+                        peers: &self.peers,
+                        preset: self.preset,
+                        lang,
+                    },
+                    w,
+                    210.0,
+                    "shell_win",
+                );
+            });
+            self.win_shell = open;
+        }
+
         if self.win_peers {
             let mut open = self.win_peers;
             let mut win = egui::Window::new(lang.tr("👥 房间成员表", "👥 Room Peers"))
@@ -1937,6 +2003,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = AraWebApp::new(&ctx);
         app.win_lab = true;
+        app.win_shell = true;
         app.win_peers = true;
         app.win_transfer = true;
         app.win_quality = true;
@@ -1954,5 +2021,71 @@ mod tests {
         );
         out.textures_delta.clear();
         assert!(!app.last_topbar_overlap);
+    }
+
+    #[test]
+    fn shell_worst_case_no_overflow_across_viewports() {
+        for (w, h) in [
+            (320.0_f32, 568.0_f32),
+            (375.0, 812.0),
+            (768.0, 1024.0),
+            (1280.0, 800.0),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = AraWebApp::new(&ctx);
+            app.tab = ActiveTab::Lab;
+            app.apply_preset(DataPreset::WorstCase);
+            app.shell.execute(
+                "ara-client status",
+                0.0,
+                &mut app.sim,
+                &app.peers,
+                app.preset,
+                Lang::Zh,
+            );
+            app.shell
+                .execute("help", 0.1, &mut app.sim, &app.peers, app.preset, Lang::Zh);
+            app.shell.execute(
+                "cat bootstrap.arakey",
+                0.2,
+                &mut app.sim,
+                &app.peers,
+                app.preset,
+                Lang::Zh,
+            );
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+            let mut t = 0.2;
+            for lang in [Lang::Zh, Lang::En] {
+                app.lang = lang;
+                for dark in [true, false] {
+                    ctx.set_theme(if dark {
+                        egui::Theme::Dark
+                    } else {
+                        egui::Theme::Light
+                    });
+                    t += 0.05;
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            time: Some(t),
+                            ..Default::default()
+                        },
+                        |ui| app.draw_ui(ui),
+                    );
+                    out.textures_delta.clear();
+                    assert!(
+                        !app.last_topbar_overlap,
+                        "topbar overlap with shell at {w}x{h} lang={lang:?} dark={dark}"
+                    );
+                    let used = ctx.globally_used_rect();
+                    assert!(
+                        used.right() <= screen.right() + 2.0,
+                        "shell horizontal overflow at {w}x{h} lang={lang:?} dark={dark}: used={} screen={}",
+                        used.right(),
+                        screen.right()
+                    );
+                }
+            }
+        }
     }
 }
