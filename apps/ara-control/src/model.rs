@@ -1015,6 +1015,10 @@ impl fmt::Debug for RedeemPasskeyResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpsertRelayAllocationRequest {
     pub allocation_id: u64,
+    #[serde(default)]
+    pub relay_id: Option<String>,
+    #[serde(default)]
+    pub relay_udp_endpoint: Option<SocketAddr>,
     #[serde(default = "default_relay_alloc_ttl")]
     pub ttl_secs: u64,
     #[serde(default)]
@@ -1027,6 +1031,10 @@ pub struct UpsertRelayAllocationRequest {
 
 const fn default_relay_alloc_ttl() -> u64 {
     120
+}
+
+const fn default_relay_hops() -> u8 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1045,6 +1053,8 @@ pub struct RelayRouteLeaseDto {
     pub rx_handle: u64,
     pub rx_key_hex: String,
     pub expires_at_unix_secs: u64,
+    #[serde(default = "default_relay_hops")]
+    pub relay_hops: u8,
 }
 
 impl fmt::Debug for RelayRouteLeaseDto {
@@ -1056,7 +1066,34 @@ impl fmt::Debug for RelayRouteLeaseDto {
             .field("peer_id", &self.peer_id)
             .field("tx_handle", &self.tx_handle)
             .field("rx_handle", &self.rx_handle)
+            .field("relay_hops", &self.relay_hops)
             .field("keys", &"[REDACTED]")
+            .field("expires_at_unix_secs", &self.expires_at_unix_secs)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestTcpBridgeTicketRequest {
+    pub target_peer_id: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TcpBridgeTicketDto {
+    pub pair_id_hex: String,
+    pub peer_id: String,
+    pub bridge_addr: SocketAddr,
+    pub ticket_hex: String,
+    pub expires_at_unix_secs: u64,
+}
+
+impl fmt::Debug for TcpBridgeTicketDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TcpBridgeTicketDto")
+            .field("pair_id_hex", &self.pair_id_hex)
+            .field("peer_id", &self.peer_id)
+            .field("bridge_addr", &self.bridge_addr)
+            .field("ticket", &"[REDACTED]")
             .field("expires_at_unix_secs", &self.expires_at_unix_secs)
             .finish()
     }
@@ -1069,6 +1106,10 @@ pub struct NetcheckResponse {
     pub observed_ip: String,
     pub public_https: bool,
     pub relay_udp_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_relay_udp_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_bridge_addr: Option<String>,
     pub server_time_unix_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub challenge: Option<String>,

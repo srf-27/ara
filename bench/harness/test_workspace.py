@@ -3,7 +3,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from check_workspace import check_help, check_tree, digest
+from check_workspace import (
+    check_help,
+    check_no_tracked_secrets,
+    check_tree,
+    check_version,
+    digest,
+    parse_max_glibc,
+)
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -42,3 +49,18 @@ class WorkspaceTests(unittest.TestCase):
                     run.return_value = output
                     with self.assertRaises(ValueError):
                         check_help(Path(name))
+
+    def test_version_glibc_and_tracked_secret_guards(self):
+        with patch("check_workspace.subprocess.check_output") as run:
+            run.return_value = "ara-tcp-bridge 0.2.6\n"
+            check_version(Path("ara-tcp-bridge"))
+            run.return_value = "ara-relayd 0.2.6\n"
+            with self.assertRaises(ValueError):
+                check_version(Path("ara-tcp-bridge"))
+        self.assertEqual(parse_max_glibc("foo@GLIBC_2.17 bar@GLIBC_2.35"), (2, 35))
+        self.assertIsNone(parse_max_glibc("no glibc tags"))
+        check_no_tracked_secrets(["README.md", "apps/ara-client/src/main.rs"])
+        for bad in ("server.arakey", "dir/admin.key", "cert.pem", "tmp-bench-data/a.json",
+                    "ara-vs-tailscale-bench-1.zip"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check_no_tracked_secrets([bad])

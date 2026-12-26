@@ -137,7 +137,7 @@ Section: net
 Priority: optional
 Architecture: amd64
 Maintainer: Ara Engineering <noreply@localhost>
-Depends: libc6 (>= 2.31), libgl1, libx11-6, libwayland-client0, libfontconfig1, libgtk-3-0 | zenity
+Depends: libc6 (>= 2.35), libgl1, libx11-6, libwayland-client0, libfontconfig1, libgtk-3-0 | zenity
 Description: Ara overlay networking client, egui desktop, control plane, relay, and TCP bridge
  Installs ara-client, ara-desktop, ara-control, ara-relayd, and ara-tcp-bridge
  under /opt/ara/bin with SHA256SUMS verification metadata.

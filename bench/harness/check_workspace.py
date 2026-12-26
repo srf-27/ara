@@ -1,15 +1,20 @@
 """S0 native build checks. Desktop window probes run separately."""
 
 import argparse
+import fnmatch
 import hashlib
 import os
 from pathlib import Path
+import re
 import subprocess
 
 
 LIBS = {"ara-proto", "ara-identity", "ara-transport", "ara-core", "ara-platform",
         "ara-proxy", "ara-transfer", "ara-relay", "ara-update"}
 APPS = {"ara-client", "ara-control", "ara-desktop", "ara-relayd"}
+FORBIDDEN_TRACKED = ("*.arakey", "*.key", "*.pem", "vps-login.txt",
+                     "tmp-bench-data/*", "ara-vs-tailscale-bench-*.zip")
+GLIBC_RE = re.compile(r"GLIBC_(\d+)\.(\d+)")
 
 
 def check_tree(lines):
@@ -47,7 +52,53 @@ def check_help(binary):
         raise ValueError(f"missing command usage for {binary.name}")
 
 
-def check_native(directory):
+def check_version(binary):
+    out = subprocess.check_output([binary, "--version"], stdin=subprocess.DEVNULL,
+                                  timeout=15, encoding="utf-8").strip()
+    if not out.startswith(f"{binary.stem} "):
+        raise ValueError(f"unexpected --version output for {binary.name}: {out!r}")
+
+
+def parse_max_glibc(symbol_text):
+    versions = [(int(a), int(b)) for a, b in GLIBC_RE.findall(symbol_text)]
+    return max(versions) if versions else None
+
+
+def check_linux_glibc(binary, max_glibc):
+    limit = tuple(int(p) for p in max_glibc.split(".", 1))
+    last_err = None
+    for cmd in (["readelf", "-Ws", str(binary)], ["objdump", "-T", str(binary)]):
+        try:
+            text = subprocess.check_output(cmd, stdin=subprocess.DEVNULL, timeout=30,
+                                           encoding="utf-8", errors="replace")
+            found = parse_max_glibc(text)
+            if found is not None and found > limit:
+                raise ValueError(
+                    f"{binary.name} requires GLIBC_{found[0]}.{found[1]} > {limit[0]}.{limit[1]}"
+                )
+            return found
+        except FileNotFoundError as exc:
+            last_err = exc
+    raise ValueError(f"neither readelf nor objdump available to check glibc: {last_err}")
+
+
+def check_no_tracked_secrets(tracked_files=None):
+    if tracked_files is None:
+        tracked_files = subprocess.check_output(
+            ["git", "ls-files"], stdin=subprocess.DEVNULL, timeout=15, encoding="utf-8"
+        ).splitlines()
+    bad = [
+        path for path in tracked_files
+        if any(fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(Path(path).name, pat)
+               for pat in FORBIDDEN_TRACKED)
+    ]
+    if bad:
+        raise ValueError(f"forbidden tracked secret/scratch files: {sorted(bad)}")
+
+
+def check_native(directory, max_glibc=None):
+    if Path(".git").exists():
+        check_no_tracked_secrets()
     version = subprocess.check_output(["rustc", "+1.95.0", "-vV"], timeout=15, encoding="utf-8")
     target, = [line.removeprefix("host: ") for line in version.splitlines() if line.startswith("host: ")]
     tree = subprocess.check_output([
@@ -64,11 +115,16 @@ def check_native(directory):
         binary = directory / (name + ".exe" if os.name == "nt" else name)
         print(name, digest(binary))
         check_help(binary)
-        print(binary.name, "--help OK")
+        check_version(binary)
+        if max_glibc is not None:
+            found = check_linux_glibc(binary, max_glibc)
+            print(binary.name, f"max_glibc={found}")
+        print(binary.name, "--help/--version OK")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--max-glibc", default=None, help="Fail if any Linux binary requires GLIBC > X.Y")
     args = parser.parse_args()
-    check_native(args.directory.resolve(strict=True))
+    check_native(args.directory.resolve(strict=True), max_glibc=args.max_glibc)

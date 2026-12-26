@@ -233,14 +233,18 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 name = "ara-client"
 version = "0.2.6"
 dependencies = [
+ "ara-control",
  "ara-core",
  "ara-identity",
  "ara-platform",
  "ara-proto",
  "ara-proxy",
+ "ara-relay",
+ "ara-relayd",
  "ara-transfer",
  "ara-transport",
  "ara-update",
+ "axum",
  "blake3",
  "bytes",
  "clap",
@@ -274,6 +278,7 @@ dependencies = [
  "ara-identity",
  "ara-platform",
  "ara-proto",
+ "ara-relay",
  "ara-transfer",
  "ara-transport",
  "ara-update",
@@ -301,6 +306,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots",
  "zeroize",
 ]
 
@@ -506,6 +512,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]

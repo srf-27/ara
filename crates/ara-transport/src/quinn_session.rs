@@ -859,6 +859,10 @@ impl BoundQuinnSession {
         self.connection.max_datagram_size()
     }
 
+    pub fn datagram_send_buffer_space(&self) -> usize {
+        self.connection.datagram_send_buffer_space()
+    }
+
     pub fn alpn(&self) -> Option<Vec<u8>> {
         self.connection
             .handshake_data()?

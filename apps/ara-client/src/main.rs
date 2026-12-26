@@ -61,7 +61,10 @@ enum Command {
     Up(UpArgs),
     /// Show live daemon status, room, virtual IPs, peers, and network path info.
     #[cfg(any(target_os = "linux", windows))]
-    Status(DaemonAttachArgs),
+    Status(StatusArgs),
+    /// List queued, active, and completed file transfers from the running daemon.
+    #[cfg(any(target_os = "linux", windows))]
+    Transfers(TransfersArgs),
     /// Measure real end-to-end RTT to a peer over the live QUIC mesh.
     #[cfg(any(target_os = "linux", windows))]
     Ping(PingArgs),
@@ -107,6 +110,29 @@ struct DaemonAttachArgs {
 
 #[cfg(any(target_os = "linux", windows))]
 #[derive(Args)]
+struct StatusArgs {
+    #[command(flatten)]
+    attach: DaemonAttachArgs,
+    /// Reveal the plaintext room code (redacted by default).
+    #[arg(long, conflicts_with = "redacted")]
+    reveal: bool,
+    /// Redact room name/code, truncate peer IDs, and omit IP/relay addresses for sharing.
+    #[arg(long)]
+    redacted: bool,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[derive(Args)]
+struct TransfersArgs {
+    /// Optional transfer ID filter.
+    #[arg(long)]
+    id: Option<u64>,
+    #[command(flatten)]
+    attach: DaemonAttachArgs,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[derive(Args)]
 struct UpArgs {
     /// Passkey string (`arakey1_...`) or read from `ARA_AUTH_KEY`.
     #[arg(long)]
@@ -117,7 +143,7 @@ struct UpArgs {
     /// Read passkey (`arakey1_...` or `.arakey` JSON) from stdin without touching argv/env.
     #[arg(long)]
     auth_key_stdin: bool,
-    /// Delete `--auth-key-file` immediately after reading.
+    /// Delete `--auth-key-file` only after passkey redemption succeeds.
     #[arg(long)]
     delete_auth_key_file: bool,
     #[arg(long)]
@@ -126,7 +152,7 @@ struct UpArgs {
     authority_peer_id: Option<String>,
     #[arg(long)]
     room_code: Option<String>,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "room_code")]
     create_room: Option<String>,
     #[arg(long)]
     state_dir: Option<PathBuf>,
@@ -136,12 +162,18 @@ struct UpArgs {
     listen_port: u16,
     #[arg(long)]
     relay_addr: Option<SocketAddr>,
+    /// Optional paired `ara-tcp-bridge --paired` fallback endpoint.
+    #[arg(long)]
+    tcp_bridge_addr: Option<SocketAddr>,
     #[arg(long)]
     public_addr: Option<SocketAddr>,
     #[arg(long)]
     enable_tun: bool,
     #[arg(long)]
     force_relay: bool,
+    /// Force fallback over the paired TCP 443 bridge instead of Direct/UDP relay.
+    #[arg(long)]
+    force_tcp_relay: bool,
     #[cfg(target_os = "linux")]
     #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
     daemon_pid: Option<i32>,
@@ -176,6 +208,9 @@ struct NetcheckArgs {
     authority_peer_id: Option<String>,
     #[arg(long)]
     relay_addr: Option<SocketAddr>,
+    /// Redact observed, reflexive, LAN, relay, and local addresses for sharing.
+    #[arg(long)]
+    redacted: bool,
     #[cfg(target_os = "linux")]
     #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
     daemon_pid: Option<i32>,
@@ -197,6 +232,12 @@ struct SendArgs {
     peer: String,
     /// Local file path to send.
     file: PathBuf,
+    /// Wait until the transfer reaches a terminal state (exit 0 only on Complete).
+    #[arg(long)]
+    wait: bool,
+    /// Maximum seconds to wait when `--wait` is set.
+    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    timeout_secs: u64,
     #[command(flatten)]
     attach: DaemonAttachArgs,
 }
@@ -245,12 +286,18 @@ struct DaemonArgs {
     delete_auth_key_file: bool,
     #[arg(long)]
     relay_addr: Option<SocketAddr>,
+    /// Optional paired `ara-tcp-bridge --paired` fallback endpoint.
+    #[arg(long)]
+    tcp_bridge_addr: Option<SocketAddr>,
     #[arg(long)]
     public_addr: Option<SocketAddr>,
     #[arg(long)]
     enable_tun: bool,
     #[arg(long)]
     force_relay: bool,
+    /// Force fallback over the paired TCP 443 bridge instead of Direct/UDP relay.
+    #[arg(long)]
+    force_tcp_relay: bool,
     #[arg(long)]
     auto_update: bool,
     #[arg(long, default_value_t = 3600)]
@@ -500,26 +547,47 @@ fn resolve_peer_id(
     ident: &ara_proto::ipc::v2::IdentityInfo,
 ) -> io::Result<[u8; 32]> {
     let t = target.trim().to_ascii_lowercase();
+    if t.is_empty() || t.chars().any(char::is_whitespace) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid peer selector: {target:?}"),
+        ));
+    }
     for pm in &ident.peer_meta {
         if let Some(vip) = pm.virtual_ip.as_deref()
-            && vip == t
+            && vip.eq_ignore_ascii_case(&t)
             && let Ok(arr) = <[u8; 32]>::try_from(pm.peer_id.as_ref())
         {
             return Ok(arr);
         }
     }
+    let mut matches: Vec<[u8; 32]> = Vec::new();
     for p in &snap.peers {
-        let hex_id = hex::encode(&p.peer_id);
-        if hex_id.starts_with(&t)
-            && let Ok(arr) = <[u8; 32]>::try_from(p.peer_id.as_ref())
-        {
+        let Ok(arr) = <[u8; 32]>::try_from(p.peer_id.as_ref()) else {
+            continue;
+        };
+        let hex_id = hex::encode(arr);
+        if hex_id == t {
             return Ok(arr);
         }
+        if hex_id.starts_with(&t) && !matches.contains(&arr) {
+            matches.push(arr);
+        }
     }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!("peer not found: {target}"),
-    ))
+    match matches.as_slice() {
+        [] => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("peer not found: {target}"),
+        )),
+        [only] => Ok(*only),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "ambiguous peer prefix {target:?} matched {} peers",
+                matches.len()
+            ),
+        )),
+    }
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -552,13 +620,17 @@ fn run_up(args: UpArgs) -> io::Result<()> {
         .enable_time()
         .build()?;
     let argv_auth_key = args.auth_key.is_some();
+    let env_auth_key = if !args.auth_key_stdin && !argv_auth_key {
+        std::env::var("ARA_AUTH_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    } else {
+        None
+    };
+    let mut from_auth_key_file = false;
     let raw_key = match (
         args.auth_key_stdin,
-        args.auth_key.or_else(|| {
-            std::env::var("ARA_AUTH_KEY")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        }),
+        args.auth_key.or_else(|| env_auth_key.clone()),
         &args.auth_key_file,
     ) {
         (true, _, _) => {
@@ -582,15 +654,19 @@ fn run_up(args: UpArgs) -> io::Result<()> {
                 eprintln!(
                     "warning: --auth-key exposes the passkey in process arguments; prefer --auth-key-file or --auth-key-stdin"
                 );
+            } else if env_auth_key.is_some() {
+                eprintln!(
+                    "warning: ARA_AUTH_KEY exposes the passkey in environment variables; prefer --auth-key-file or --auth-key-stdin"
+                );
             }
-            Some(k.clone())
+            Some(k)
         }
         (false, None, Some(p)) => {
-            let text = read_text_bounded(p, ara_proto::passkey::MAX_PASSKEY_INPUT_BYTES)?;
-            if args.delete_auth_key_file {
-                let _ = std::fs::remove_file(p);
-            }
-            Some(text)
+            from_auth_key_file = true;
+            Some(read_text_bounded(
+                p,
+                ara_proto::passkey::MAX_PASSKEY_INPUT_BYTES,
+            )?)
         }
         (false, None, None) => None,
     };
@@ -619,6 +695,14 @@ fn run_up(args: UpArgs) -> io::Result<()> {
                 req_id += 1;
                 if let ara_proto::ipc::v2::BodyV2::Error(code) = body {
                     return Err(io::Error::other(format!("RedeemPasskey failed: {code}")));
+                }
+                if from_auth_key_file
+                    && args.delete_auth_key_file
+                    && let Some(p) = args.auth_key_file.as_deref()
+                    && let Err(err) = std::fs::remove_file(p)
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    eprintln!("warning: failed to delete {}: {err}", p.display());
                 }
             }
             if let Some(name) = args.create_room.clone() {
@@ -668,11 +752,21 @@ fn run_up(args: UpArgs) -> io::Result<()> {
         std::env::temp_dir().join("ara-client-state")
     });
     let mut temp_key_path = None;
-    let auth_key_file = if let Some(key) = raw_key {
+    let auth_key_file = if from_auth_key_file {
+        args.auth_key_file.clone()
+    } else if let Some(key) = raw_key {
         ara_client::ipc::ensure_private_dir(&state_dir)
             .map_err(|e| io::Error::other(format!("failed to prepare private state dir: {e:?}")))?;
-        let p = state_dir.join("cli-auth-key.tmp");
-        ara_client::ipc::atomic_write_verified(&state_dir, "cli-auth-key.tmp", key.as_bytes())
+        let mut nonce = [0u8; 4];
+        ara_identity::fill_secure_random(&mut nonce)
+            .map_err(|_| io::Error::other("OS secure random failed"))?;
+        let fname = format!(
+            "cli-auth-key-{}-{:08x}.tmp",
+            std::process::id(),
+            u32::from_be_bytes(nonce)
+        );
+        let p = state_dir.join(&fname);
+        ara_client::ipc::atomic_write_verified(&state_dir, &fname, key.as_bytes())
             .map_err(|e| io::Error::other(format!("failed to stage private auth key: {e:?}")))?;
         temp_key_path = Some(p.clone());
         Some(p)
@@ -682,8 +776,11 @@ fn run_up(args: UpArgs) -> io::Result<()> {
     let authority_peer_id = match parse_authority_arg(args.authority_peer_id.as_deref()) {
         Ok(id) => id,
         Err(err) => {
-            if let Some(p) = &temp_key_path {
-                let _ = std::fs::remove_file(p);
+            if let Some(p) = &temp_key_path
+                && let Err(rm_err) = std::fs::remove_file(p)
+                && rm_err.kind() != io::ErrorKind::NotFound
+            {
+                eprintln!("warning: failed to remove {}: {rm_err}", p.display());
             }
             return Err(err);
         }
@@ -710,14 +807,21 @@ fn run_up(args: UpArgs) -> io::Result<()> {
         auth_key_file,
         delete_auth_key_file: temp_key_path.is_some() || args.delete_auth_key_file,
         relay_addr: args.relay_addr,
+        tcp_bridge_addr: args.tcp_bridge_addr,
         public_addr: args.public_addr,
         enable_tun: args.enable_tun,
         force_relay: args.force_relay,
+        force_tcp_relay: args.force_tcp_relay,
+        initial_create_room: args.create_room,
+        initial_join_room_code: args.room_code,
         auto_update: false,
         update_check_interval_secs: 0,
     });
-    if let Some(p) = &temp_key_path {
-        let _ = std::fs::remove_file(p);
+    if let Some(p) = &temp_key_path
+        && let Err(rm_err) = std::fs::remove_file(p)
+        && rm_err.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!("warning: failed to remove {}: {rm_err}", p.display());
     }
     run_res
 }
@@ -732,13 +836,33 @@ fn fresh_cli_req_id() -> io::Result<u64> {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-fn run_status(attach: DaemonAttachArgs) -> io::Result<()> {
+fn format_transfer_json(t: &ara_proto::ipc::TransferStatus, redacted: bool) -> serde_json::Value {
+    let mut peer_hex = hex::encode(&t.peer_id);
+    if redacted && peer_hex.len() > 8 {
+        peer_hex.truncate(8);
+    }
+    let state = ara_proto::ipc::TransferState::try_from(t.state)
+        .unwrap_or(ara_proto::ipc::TransferState::Offered);
+    serde_json::json!({
+        "transfer_id": t.transfer_id,
+        "peer_id": peer_hex,
+        "display_name": t.display_name,
+        "size": t.size,
+        "persisted": t.persisted,
+        "bytes_per_sec": t.bytes_per_sec,
+        "incoming": t.incoming,
+        "state": format!("{state:?}"),
+    })
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn run_status(args: StatusArgs) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()?;
     runtime.block_on(async move {
-        let mut stream = connect_attach(&attach).await?;
+        let mut stream = connect_attach(&args.attach).await?;
         let base = fresh_cli_req_id()?;
         let snap = match c7_v1_call(&mut stream, base, ara_proto::ipc::Command::GetSnapshot(())).await?
         {
@@ -770,32 +894,105 @@ fn run_status(attach: DaemonAttachArgs) -> io::Result<()> {
             .iter()
             .map(|p| {
                 let meta = ident.peer_meta.iter().find(|m| m.peer_id == p.peer_id);
-                serde_json::json!({
-                    "peer_id": hex::encode(&p.peer_id),
-                    "virtual_ip": meta.and_then(|m| m.virtual_ip.as_deref()),
+                let mut peer_hex = hex::encode(&p.peer_id);
+                if args.redacted && peer_hex.len() > 8 {
+                    peer_hex.truncate(8);
+                }
+                let mut obj = serde_json::json!({
+                    "peer_id": peer_hex,
                     "allow_files": meta.is_some_and(|m| m.allow_files),
                     "path": format!("{:?}", ara_proto::ipc::PathKind::try_from(p.path).unwrap_or(ara_proto::ipc::PathKind::Offline)),
                     "rtt_ms": p.rtt_ms,
-                })
+                });
+                if !args.redacted {
+                    obj["virtual_ip"] =
+                        serde_json::json!(meta.and_then(|m| m.virtual_ip.as_deref()));
+                }
+                obj
             })
             .collect();
-        let out = serde_json::json!({
-            "local_peer_id": hex::encode(&ident.local_peer_id),
-            "local_virtual_ip": ident.local_virtual_ip,
-            "room_name": snap.room_name,
-            "room_code": ident.room_code,
-            "peers": peers,
-            "transfers": snap.transfers.len(),
-            "net": net.map(|n| serde_json::json!({
+        let transfers: Vec<serde_json::Value> = snap
+            .transfers
+            .iter()
+            .map(|t| format_transfer_json(t, args.redacted))
+            .collect();
+        let mut local_hex = hex::encode(&ident.local_peer_id);
+        if args.redacted && local_hex.len() > 8 {
+            local_hex.truncate(8);
+        }
+        let room_code = if args.reveal {
+            ident.room_code
+        } else {
+            ident.room_code.map(|_| "[redacted]".to_owned())
+        };
+        let room_name = if args.redacted {
+            snap.room_name.map(|_| "[redacted]".to_owned())
+        } else {
+            snap.room_name
+        };
+        let net_json = net.map(|n| {
+            let mut obj = serde_json::json!({
                 "tun_active": n.tun_active,
                 "tun_status": n.tun_status,
                 "relay_connected": n.relay_connected,
-                "relay_addr": n.relay_addr,
-                "public_addr": n.public_addr,
-                "local_addrs": n.local_addrs,
-            })),
+            });
+            if !args.redacted {
+                obj["relay_addr"] = serde_json::json!(n.relay_addr);
+                obj["public_addr"] = serde_json::json!(n.public_addr);
+                obj["local_addrs"] = serde_json::json!(n.local_addrs);
+            }
+            obj
         });
+        let mut out = serde_json::json!({
+            "local_peer_id": local_hex,
+            "room_name": room_name,
+            "room_code": room_code,
+            "peers": peers,
+            "transfers": snap.transfers.len(),
+            "transfer_list": transfers,
+            "net": net_json,
+        });
+        if !args.redacted {
+            out["local_virtual_ip"] = serde_json::json!(ident.local_virtual_ip);
+        }
         println!("{}", serde_json::to_string_pretty(&out)?);
+        Ok(())
+    })
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn run_transfers(args: TransfersArgs) -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
+    runtime.block_on(async move {
+        let mut stream = connect_attach(&args.attach).await?;
+        let snap = match c7_v1_call(
+            &mut stream,
+            fresh_cli_req_id()?,
+            ara_proto::ipc::Command::GetSnapshot(()),
+        )
+        .await?
+        {
+            ara_proto::ipc::Body::Snapshot(s) => s,
+            other => return Err(io::Error::other(format!("unexpected snapshot: {other:?}"))),
+        };
+        let list: Vec<serde_json::Value> = snap
+            .transfers
+            .iter()
+            .filter(|t| args.id.is_none_or(|id| t.transfer_id == id))
+            .map(|t| format_transfer_json(t, false))
+            .collect();
+        if let Some(id) = args.id
+            && list.is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("transfer not found: {id}"),
+            ));
+        }
+        println!("{}", serde_json::to_string_pretty(&list)?);
         Ok(())
     })
 }
@@ -864,25 +1061,35 @@ fn run_netcheck(args: NetcheckArgs) -> io::Result<()> {
         .build()?;
     let pin = parse_authority_arg(args.authority_peer_id.as_deref())?;
     runtime.block_on(async move {
-        let mut report = serde_json::json!({
-            "lan_ips": ara_client::relay_socket::discover_local_lan_ips()
-                .into_iter()
-                .map(|ip| ip.to_string())
-                .collect::<Vec<_>>(),
-        });
+        let mut report = serde_json::json!({});
+        if !args.redacted {
+            report["lan_ips"] = serde_json::json!(
+                ara_client::relay_socket::discover_local_lan_ips()
+                    .into_iter()
+                    .map(|ip| ip.to_string())
+                    .collect::<Vec<_>>()
+            );
+        }
         if let Some(url) = args.control_url.as_deref() {
             let ep = ara_client::control_client::ControlEndpoint::parse(url)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
             let nc = ara_client::control_client::ControlBridge::netcheck_control(&ep, pin)
                 .await
                 .map_err(|e| io::Error::other(format!("control netcheck failed: {e}")))?;
-            report["control"] = serde_json::json!({
+            let mut ctl = serde_json::json!({
                 "region": nc.region,
-                "authority_peer_id": nc.authority_peer_id,
-                "observed_ip": nc.observed_ip,
+                "authority_peer_id": if args.redacted && nc.authority_peer_id.len() > 8 {
+                    nc.authority_peer_id[..8].to_owned()
+                } else {
+                    nc.authority_peer_id
+                },
                 "public_https": nc.public_https,
-                "relay_udp_endpoint": nc.relay_udp_endpoint,
             });
+            if !args.redacted {
+                ctl["observed_ip"] = serde_json::json!(nc.observed_ip);
+                ctl["relay_udp_endpoint"] = serde_json::json!(nc.relay_udp_endpoint);
+            }
+            report["control"] = ctl;
         }
         if let Some(relay_addr) = args.relay_addr {
             let udp = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
@@ -908,7 +1115,11 @@ fn run_netcheck(args: NetcheckArgs) -> io::Result<()> {
                     )),
                 };
                 let port = u16::from_be_bytes(buf[34..36].try_into().unwrap());
-                report["relay_reflexive"] = serde_json::json!(format!("{ip}:{port}"));
+                if args.redacted {
+                    report["relay_reflexive"] = serde_json::json!("[redacted]");
+                } else {
+                    report["relay_reflexive"] = serde_json::json!(format!("{ip}:{port}"));
+                }
             }
         }
         let attach = DaemonAttachArgs {
@@ -927,14 +1138,17 @@ fn run_netcheck(args: NetcheckArgs) -> io::Result<()> {
                 )
                 .await?
                 {
-                    report["daemon"] = serde_json::json!({
+                    let mut d = serde_json::json!({
                         "tun_active": n.tun_active,
                         "tun_status": n.tun_status,
                         "relay_connected": n.relay_connected,
-                        "relay_addr": n.relay_addr,
-                        "public_addr": n.public_addr,
-                        "local_addrs": n.local_addrs,
                     });
+                    if !args.redacted {
+                        d["relay_addr"] = serde_json::json!(n.relay_addr);
+                        d["public_addr"] = serde_json::json!(n.public_addr);
+                        d["local_addrs"] = serde_json::json!(n.local_addrs);
+                    }
+                    report["daemon"] = d;
                 }
             }
             Err(e) if args.daemon_pid.is_none() && e.kind() == io::ErrorKind::NotFound => {}
@@ -988,7 +1202,7 @@ fn run_send(args: SendArgs) -> io::Result<()> {
                 )));
             }
         };
-        match c7_v1_call(
+        let tid = match c7_v1_call(
             &mut stream,
             base + 3,
             ara_proto::ipc::Command::SendFile(ara_proto::ipc::SendFile {
@@ -998,11 +1212,56 @@ fn run_send(args: SendArgs) -> io::Result<()> {
         )
         .await?
         {
-            ara_proto::ipc::Body::TransferId(tid) => {
-                println!("transfer_id={tid}");
-                Ok(())
+            ara_proto::ipc::Body::TransferId(tid) => tid,
+            other => return Err(io::Error::other(format!("SendFile failed: {other:?}"))),
+        };
+        if !args.wait {
+            println!("transfer_id={tid} state=Queued");
+            return Ok(());
+        }
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(args.timeout_secs);
+        let mut req_id = base + 4;
+        loop {
+            let snap = match c7_v1_call(
+                &mut stream,
+                req_id,
+                ara_proto::ipc::Command::GetSnapshot(()),
+            )
+            .await?
+            {
+                ara_proto::ipc::Body::Snapshot(s) => s,
+                other => return Err(io::Error::other(format!("unexpected snapshot: {other:?}"))),
+            };
+            req_id += 1;
+            let Some(t) = snap.transfers.iter().find(|t| t.transfer_id == tid) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("transfer {tid} disappeared before completion"),
+                ));
+            };
+            match ara_proto::ipc::TransferState::try_from(t.state) {
+                Ok(ara_proto::ipc::TransferState::Complete) => {
+                    println!("transfer_id={tid} state=Complete persisted={}", t.persisted);
+                    return Ok(());
+                }
+                Ok(ara_proto::ipc::TransferState::Failed) => {
+                    return Err(io::Error::other(format!("transfer_id={tid} state=Failed")));
+                }
+                Ok(ara_proto::ipc::TransferState::Cancelled) => {
+                    return Err(io::Error::other(format!(
+                        "transfer_id={tid} state=Cancelled"
+                    )));
+                }
+                _ => {}
             }
-            other => Err(io::Error::other(format!("SendFile failed: {other:?}"))),
+            if tokio::time::Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("timed out waiting for transfer {tid}"),
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         }
     })
 }
@@ -1163,9 +1422,13 @@ fn main() -> ExitCode {
                     auth_key_file: args.auth_key_file,
                     delete_auth_key_file: args.delete_auth_key_file,
                     relay_addr: args.relay_addr,
+                    tcp_bridge_addr: args.tcp_bridge_addr,
                     public_addr: args.public_addr,
                     enable_tun: args.enable_tun,
                     force_relay: args.force_relay,
+                    force_tcp_relay: args.force_tcp_relay,
+                    initial_create_room: None,
+                    initial_join_room_code: None,
                     auto_update: args.auto_update,
                     update_check_interval_secs: args.update_check_interval_secs,
                 })
@@ -1174,7 +1437,9 @@ fn main() -> ExitCode {
         #[cfg(any(target_os = "linux", windows))]
         Command::Up(args) => run_up(args),
         #[cfg(any(target_os = "linux", windows))]
-        Command::Status(attach) => run_status(attach),
+        Command::Status(args) => run_status(args),
+        #[cfg(any(target_os = "linux", windows))]
+        Command::Transfers(args) => run_transfers(args),
         #[cfg(any(target_os = "linux", windows))]
         Command::Ping(args) => run_ping(args),
         #[cfg(any(target_os = "linux", windows))]
@@ -1194,5 +1459,70 @@ fn main() -> ExitCode {
             eprintln!("ara-client: {:?}: {e}", e.kind());
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod tests {
+    use super::*;
+    use ara_proto::ipc::{
+        PeerStatus, Snapshot,
+        v2::{IdentityInfo, PeerMeta},
+    };
+    use bytes::Bytes;
+
+    #[test]
+    fn resolve_peer_id_validates_blank_exact_prefix_and_ambiguity() {
+        let p1 = [0xaa; 32];
+        let mut p2 = [0xaa; 32];
+        p2[31] = 0xab;
+        let snap = Snapshot {
+            peers: vec![
+                PeerStatus {
+                    peer_id: Bytes::copy_from_slice(&p1),
+                    ..Default::default()
+                },
+                PeerStatus {
+                    peer_id: Bytes::copy_from_slice(&p2),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let ident = IdentityInfo {
+            peer_meta: vec![PeerMeta {
+                peer_id: Bytes::copy_from_slice(&p1),
+                virtual_ip: Some("100.64.0.10".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_peer_id("", &snap, &ident).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            resolve_peer_id("  \t ", &snap, &ident).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(resolve_peer_id("100.64.0.10", &snap, &ident).unwrap(), p1);
+        assert_eq!(
+            resolve_peer_id(&hex::encode(p2), &snap, &ident).unwrap(),
+            p2
+        );
+        assert_eq!(
+            resolve_peer_id(&hex::encode(p2)[..63], &snap, &ident)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let p3_hex = format!("{}ab", &hex::encode(p1)[..62]);
+        assert_eq!(resolve_peer_id(&p3_hex, &snap, &ident).unwrap(), p2);
+        assert_eq!(
+            resolve_peer_id("deadbeef", &snap, &ident)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
     }
 }

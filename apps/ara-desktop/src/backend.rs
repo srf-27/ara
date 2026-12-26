@@ -1963,17 +1963,75 @@ impl AppBackend {
         });
     }
 
+    pub fn sanitize_shareable_text(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut i = 0usize;
+        let bytes = input.as_bytes();
+        while i < bytes.len() {
+            let rest = &input[i..];
+            if rest.starts_with("arakey1_") {
+                out.push_str("arakey1_[redacted]");
+                i += "arakey1_".len();
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-'))
+                {
+                    i += 1;
+                }
+                continue;
+            }
+            if rest.starts_with("https://") || rest.starts_with("http://") {
+                out.push_str("[url-redacted]");
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                continue;
+            }
+            if rest.starts_with("room_code=")
+                && rest.len() >= 16
+                && rest.as_bytes()[10..16].iter().all(u8::is_ascii_digit)
+            {
+                out.push_str("room_code=[redacted]");
+                i += 16;
+                continue;
+            }
+            if bytes.len() - i >= 9 && bytes[i..i + 9].eq_ignore_ascii_case(b"c:\\users\\") {
+                out.push_str(&input[i..i + 9]);
+                out.push_str("[user]");
+                i += 9;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'\\' | b'/')
+                {
+                    i += 1;
+                }
+                continue;
+            }
+            if rest.starts_with("/home/") {
+                out.push_str("/home/[user]");
+                i += 6;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+                    i += 1;
+                }
+                continue;
+            }
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
     pub fn format_diagnostics_report(&self) -> String {
         let probe = match self.diagnostics.probe_state() {
             ControlProbeState::Idle => "未检测".to_owned(),
             ControlProbeState::Checking => "检测中…".to_owned(),
-            ControlProbeState::Reachable { rtt_ms, addr } => {
-                format!("可达（{addr}，TCP 建连 {rtt_ms} ms）")
+            ControlProbeState::Reachable { rtt_ms, .. } => {
+                format!("可达（[redacted]，TCP 建连 {rtt_ms} ms）")
             }
-            ControlProbeState::Unreachable(err) => format!("不可达（{err}）"),
+            ControlProbeState::Unreachable(_) => "不可达（details redacted）".to_owned(),
         };
         let (nat_text, _) = self.nat_path_summary();
-        format!(
+        let report = format!(
             "=== Ara 网络诊断报告 ===\n\
              版本: v{}\n\
              运行模式: {}\n\
@@ -1995,12 +2053,15 @@ impl AppBackend {
                 "实机 C7 IPC"
             },
             self.scene.label(),
-            self.daemon_pid
-                .map_or_else(|| "未启动".to_owned(), |p| p.to_string()),
+            if self.daemon_pid.is_some() {
+                "[redacted]"
+            } else {
+                "未启动"
+            },
             if self.control_url.trim().is_empty() {
                 "未配置（单机模式）"
             } else {
-                &self.control_url
+                "[redacted]"
             },
             probe,
             if self.diagnostics.tun_elevated {
@@ -2008,13 +2069,18 @@ impl AppBackend {
             } else {
                 "缺少管理员权限（建议提权重启）"
             },
-            self.room_name.as_deref().unwrap_or("未加入"),
+            if self.room_name.is_some() {
+                "已加入（名称已脱敏）"
+            } else {
+                "未加入"
+            },
             self.peers.len(),
             nat_text,
             self.game_p99_ms,
             format_rate(self.tx_bytes_per_sec),
             self.diagnostics.last_checked_label,
-        )
+        );
+        Self::sanitize_shareable_text(&report)
     }
 
     #[cfg(windows)]
@@ -2073,7 +2139,7 @@ impl AppBackend {
                 e.message
             );
         }
-        out
+        Self::sanitize_shareable_text(&out)
     }
 
     pub fn path_counts(&self) -> [usize; 5] {
@@ -2696,5 +2762,34 @@ mod tests {
         let prefs_json = serde_json::to_string(&backend.prefs).unwrap();
         assert!(!prefs_json.contains(&tok.secret_hex()));
         assert!(!prefs_json.contains(&encoded));
+    }
+
+    #[test]
+    fn shareable_diagnostics_and_logs_redact_secrets_urls_and_user_paths() {
+        let mut backend = AppBackend::new(false);
+        backend.daemon_pid = Some(4242);
+        backend.control_url = "https://secret.example.com:8443".to_owned();
+        backend.room_name = Some("PrivateTeam".to_owned());
+        backend.push_log(
+            LogLevel::Info,
+            "ara::test",
+            "passkey=arakey1_ABCDEF123456 url=https://ctrl.example.com/a room_code=123456 win=C:\\Users\\Alice\\state nix=/home/bob/.local",
+            1.0,
+        );
+        let diag = backend.format_diagnostics_report();
+        assert!(!diag.contains("4242"));
+        assert!(!diag.contains("secret.example.com"));
+        assert!(!diag.contains("PrivateTeam"));
+
+        let logs = backend.export_logs_text();
+        assert!(!logs.contains("arakey1_ABCDEF123456"));
+        assert!(!logs.contains("ctrl.example.com"));
+        assert!(!logs.contains("123456"));
+        assert!(!logs.contains("Alice"));
+        assert!(!logs.contains("/home/bob"));
+        assert!(logs.contains("arakey1_[redacted]"));
+        assert!(logs.contains("room_code=[redacted]"));
+        assert!(logs.contains("C:\\Users\\[user]"));
+        assert!(logs.contains("/home/[user]"));
     }
 }

@@ -7,7 +7,7 @@
 //! `ARACTRL1` and `ARAPUNCH` packets are intercepted without spawning a second socket.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     io::{self, IoSliceMut},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -16,7 +16,7 @@ use std::{
         Arc, Mutex, RwLock,
         atomic::{AtomicU32, Ordering},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 
@@ -27,7 +27,13 @@ use quinn::{
     udp::{RecvMeta, Transmit},
 };
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::{io::ReadBuf, net::UdpSocket as TokioUdpSocket, sync::oneshot, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, ReadBuf},
+    net::{TcpStream, UdpSocket as TokioUdpSocket},
+    sync::{mpsc, oneshot},
+    task::AbortHandle,
+    time::timeout,
+};
 
 const UDP_CTRL_MAGIC: &[u8; 8] = b"ARACTRL1";
 const UDP_PUNCH_MAGIC: &[u8; 8] = b"ARAPUNCH";
@@ -61,10 +67,26 @@ pub struct RelayAllocationLease {
 struct RelayRouteEntry {
     _peer_id: PeerId,
     relay_udp: SocketAddr,
+    relay_hops: u8,
     signer: RelaySigner,
     tx_counter: AtomicU32,
     rx_handle: u64,
     rx_window: Mutex<ReplayWindow>,
+}
+
+struct TcpBridgeRouteEntry {
+    pair_id: [u8; 16],
+    tx: mpsc::Sender<Vec<u8>>,
+    rx_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    reader_abort: AbortHandle,
+    writer_abort: AbortHandle,
+}
+
+impl Drop for TcpBridgeRouteEntry {
+    fn drop(&mut self) {
+        self.reader_abort.abort();
+        self.writer_abort.abort();
+    }
 }
 
 #[derive(Default)]
@@ -72,8 +94,11 @@ struct Routes {
     by_rx_handle: HashMap<u64, SocketAddr>,
     synth_by_peer: HashMap<PeerId, SocketAddr>,
     entries: HashMap<SocketAddr, Arc<RelayRouteEntry>>,
+    tcp_synth_by_peer: HashMap<PeerId, SocketAddr>,
+    tcp_entries: HashMap<SocketAddr, Arc<TcpBridgeRouteEntry>>,
     known_relays: HashMap<SocketAddr, usize>,
     next_synth_id: u32,
+    next_tcp_id: u32,
 }
 
 impl Routes {
@@ -115,6 +140,8 @@ pub struct RelayMuxUdpSocket {
     routes: RwLock<Routes>,
     pending: Mutex<PendingCtrl>,
     known_ctrl_relay: Mutex<Option<SocketAddr>>,
+    tcp_rx_waker: Arc<Mutex<Option<Waker>>>,
+    may_fragment: bool,
 }
 
 impl fmt::Debug for RelayMuxUdpSocket {
@@ -130,6 +157,16 @@ pub fn is_synthetic_relay_addr(addr: SocketAddr) -> bool {
         IpAddr::V4(v4) => {
             let o = v4.octets();
             o[0] == 198 && (o[1] == 18 || o[1] == 19)
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+pub fn is_tcp_bridge_synth_addr(addr: SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 198 && o[1] == 19
         }
         IpAddr::V6(_) => false,
     }
@@ -179,7 +216,7 @@ fn next_tx_counter(counter: &AtomicU32) -> io::Result<u32> {
 fn mask_long_header_if_wan(
     dest: SocketAddr,
     chunk: &[u8],
-    stack: &mut [u8; 1600],
+    stack: &mut [u8; 2048],
 ) -> Option<usize> {
     // Only mask non-loopback QUIC v1 Long-Header packets; 1-RTT Short Headers pass zero-copy.
     if dest.ip().is_loopback()
@@ -205,6 +242,90 @@ fn unmask_long_header_if_wan(from: SocketAddr, payload: &mut [u8]) {
     }
 }
 
+/// Enable IP Don't-Fragment so Quinn enables DPLPMTUD instead of freezing MTU at 1200.
+/// Do not wrap with `quinn::udp::UdpSocketState`, which turns on Linux `UDP_GRO`.
+#[cfg(target_os = "linux")]
+fn configure_dont_fragment(sock: &Socket, is_ipv4: bool) -> bool {
+    use std::os::fd::AsRawFd;
+    let fd = sock.as_raw_fd();
+    let set_i32 = |level: libc::c_int, opt: libc::c_int, val: libc::c_int| unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            opt,
+            (&raw const val).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        ) == 0
+    };
+    if is_ipv4 {
+        set_i32(
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            libc::IP_PMTUDISC_PROBE,
+        ) || set_i32(
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            libc::IP_PMTUDISC_DO,
+        )
+    } else {
+        let v6_ok = (set_i32(
+            libc::IPPROTO_IPV6,
+            libc::IPV6_MTU_DISCOVER,
+            libc::IPV6_PMTUDISC_PROBE,
+        ) || set_i32(
+            libc::IPPROTO_IPV6,
+            libc::IPV6_MTU_DISCOVER,
+            libc::IPV6_PMTUDISC_DO,
+        )) && set_i32(libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, 1);
+        let _ = set_i32(
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            libc::IP_PMTUDISC_PROBE,
+        ) || set_i32(
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            libc::IP_PMTUDISC_DO,
+        );
+        v6_ok
+    }
+}
+
+#[cfg(windows)]
+fn configure_dont_fragment(sock: &Socket, is_ipv4: bool) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+    }
+    const IPPROTO_IP: i32 = 0;
+    const IPPROTO_IPV6: i32 = 41;
+    const IP_DONTFRAGMENT: i32 = 14;
+    const IPV6_DONTFRAG: i32 = 14;
+    let raw = sock.as_raw_socket() as usize;
+    let val: i32 = 1;
+    let set = |level: i32, opt: i32| unsafe {
+        setsockopt(
+            raw,
+            level,
+            opt,
+            (&raw const val).cast::<u8>(),
+            std::mem::size_of::<i32>() as i32,
+        ) == 0
+    };
+    if is_ipv4 {
+        set(IPPROTO_IP, IP_DONTFRAGMENT)
+    } else {
+        let v6_ok = set(IPPROTO_IPV6, IPV6_DONTFRAG);
+        let _ = set(IPPROTO_IP, IP_DONTFRAGMENT);
+        v6_ok
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn configure_dont_fragment(_sock: &Socket, _is_ipv4: bool) -> bool {
+    false
+}
+
 impl RelayMuxUdpSocket {
     pub fn bind(bind_addr: SocketAddr) -> io::Result<Arc<Self>> {
         let sock = Socket::new(
@@ -213,6 +334,7 @@ impl RelayMuxUdpSocket {
             Some(Protocol::UDP),
         )?;
         sock.set_nonblocking(true)?;
+        let df_ok = configure_dont_fragment(&sock, bind_addr.is_ipv4());
         for size in [
             8 * 1024 * 1024,
             4 * 1024 * 1024,
@@ -243,6 +365,8 @@ impl RelayMuxUdpSocket {
             routes: RwLock::new(Routes::default()),
             pending: Mutex::new(PendingCtrl::default()),
             known_ctrl_relay: Mutex::new(None),
+            tcp_rx_waker: Arc::new(Mutex::new(None)),
+            may_fragment: !df_ok,
         }))
     }
 
@@ -270,12 +394,29 @@ impl RelayMuxUdpSocket {
         rx_handle: u64,
         rx_key: [u8; 32],
     ) -> Result<SocketAddr, ErrorCode> {
+        self.install_relay_route_with_hops(
+            peer_id, relay_udp, tx_handle, tx_key, rx_handle, rx_key, 1,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn install_relay_route_with_hops(
+        &self,
+        peer_id: PeerId,
+        relay_udp: SocketAddr,
+        tx_handle: u64,
+        tx_key: [u8; 32],
+        rx_handle: u64,
+        rx_key: [u8; 32],
+        relay_hops: u8,
+    ) -> Result<SocketAddr, ErrorCode> {
         let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
         if let Some(prev_synth) = guard.synth_by_peer.get(&peer_id).copied()
             && let Some(prev) = guard.entries.get(&prev_synth)
             && prev.signer.handle() == tx_handle
             && prev.rx_handle == rx_handle
             && prev.relay_udp == relay_udp
+            && prev.relay_hops == relay_hops
         {
             return Ok(prev_synth);
         }
@@ -301,12 +442,145 @@ impl RelayMuxUdpSocket {
             Arc::new(RelayRouteEntry {
                 _peer_id: peer_id,
                 relay_udp,
+                relay_hops,
                 signer: RelaySigner::new(tx_handle, tx_key),
                 tx_counter: AtomicU32::new(0),
                 rx_handle,
                 rx_window: Mutex::new(ReplayWindow::new(rx_handle, rx_key)),
             }),
         );
+        Ok(synth)
+    }
+
+    pub fn relay_hops_for_addr(&self, addr: SocketAddr) -> Option<u8> {
+        self.routes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .get(&addr)
+            .map(|e| e.relay_hops)
+    }
+
+    pub fn tcp_bridge_synth_addr_for(&self, peer_id: PeerId) -> Option<SocketAddr> {
+        self.routes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .tcp_synth_by_peer
+            .get(&peer_id)
+            .copied()
+    }
+
+    /// Connect to `ara-tcp-bridge --paired`, present a 51-byte ticket, verify the 0x00 ack,
+    /// and mount length-prefixed framing behind a synthetic `198.19.x.y:<port>` address.
+    pub async fn install_tcp_bridge_route(
+        &self,
+        peer_id: PeerId,
+        bridge_addr: SocketAddr,
+        pair_id: [u8; 16],
+        ticket: &[u8],
+    ) -> Result<SocketAddr, ErrorCode> {
+        if ticket.len() != 51 {
+            return Err(ErrorCode::InvalidLength);
+        }
+        {
+            let guard = self.routes.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(synth) = guard.tcp_synth_by_peer.get(&peer_id).copied()
+                && let Some(entry) = guard.tcp_entries.get(&synth)
+                && entry.pair_id == pair_id
+                && !entry.tx.is_closed()
+            {
+                return Ok(synth);
+            }
+        }
+        let mut tcp = timeout(Duration::from_secs(5), TcpStream::connect(bridge_addr))
+            .await
+            .map_err(|_| ErrorCode::Expired)?
+            .map_err(|_| ErrorCode::NotFound)?;
+        let _ = tcp.set_nodelay(true);
+        timeout(Duration::from_secs(5), tcp.write_all(ticket))
+            .await
+            .map_err(|_| ErrorCode::Expired)?
+            .map_err(|_| ErrorCode::NotFound)?;
+        let _ = timeout(Duration::from_secs(5), tcp.flush()).await;
+        let mut ack = [0u8; 1];
+        timeout(Duration::from_secs(12), tcp.read_exact(&mut ack))
+            .await
+            .map_err(|_| ErrorCode::Expired)?
+            .map_err(|_| ErrorCode::NotFound)?;
+        if ack[0] != 0x00 {
+            return Err(ErrorCode::Forbidden);
+        }
+
+        let (mut rd, mut wr) = tcp.into_split();
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
+        let rx_queue = Arc::new(Mutex::new(VecDeque::<Vec<u8>>::with_capacity(64)));
+        let rx_queue_r = rx_queue.clone();
+        let waker_r = self.tcp_rx_waker.clone();
+
+        let writer = tokio::spawn(async move {
+            while let Some(pkt) = rx.recv().await {
+                if pkt.is_empty() || pkt.len() > 2048 {
+                    continue;
+                }
+                let len_be = (pkt.len() as u16).to_be_bytes();
+                if wr.write_all(&len_be).await.is_err()
+                    || wr.write_all(&pkt).await.is_err()
+                    || wr.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let reader = tokio::spawn(async move {
+            let mut len_buf = [0u8; 2];
+            loop {
+                if rd.read_exact(&mut len_buf).await.is_err() {
+                    break;
+                }
+                let n = usize::from(u16::from_be_bytes(len_buf));
+                if n == 0 || n > 2048 {
+                    break;
+                }
+                let mut pkt = vec![0u8; n];
+                if rd.read_exact(&mut pkt).await.is_err() {
+                    break;
+                }
+                {
+                    let mut q = rx_queue_r.lock().unwrap_or_else(|e| e.into_inner());
+                    if q.len() >= 512 {
+                        q.pop_front();
+                    }
+                    q.push_back(pkt);
+                }
+                if let Some(w) = waker_r.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    w.wake();
+                }
+            }
+        });
+
+        let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev_synth) = guard.tcp_synth_by_peer.remove(&peer_id) {
+            guard.tcp_entries.remove(&prev_synth);
+        }
+        if guard.tcp_entries.len() >= MAX_RELAY_ROUTES {
+            reader.abort();
+            writer.abort();
+            return Err(ErrorCode::Busy);
+        }
+        let id = guard.next_tcp_id.wrapping_add(1).max(1);
+        guard.next_tcp_id = id;
+        let synth_ip = Ipv4Addr::new(198, 19, ((id >> 8) & 0xff) as u8, (id & 0xff) as u8);
+        let synth_port = 40_000u16.wrapping_add((id % 20_000) as u16);
+        let synth = SocketAddr::new(IpAddr::V4(synth_ip), synth_port);
+        let entry = Arc::new(TcpBridgeRouteEntry {
+            pair_id,
+            tx,
+            rx_queue,
+            reader_abort: reader.abort_handle(),
+            writer_abort: writer.abort_handle(),
+        });
+        guard.tcp_synth_by_peer.insert(peer_id, synth);
+        guard.tcp_entries.insert(synth, entry);
         Ok(synth)
     }
 
@@ -317,6 +591,9 @@ impl RelayMuxUdpSocket {
         {
             guard.by_rx_handle.remove(&old.rx_handle);
             guard.remove_relay_addr(old.relay_udp);
+        }
+        if let Some(synth) = guard.tcp_synth_by_peer.remove(&peer_id) {
+            guard.tcp_entries.remove(&synth);
         }
     }
 
@@ -336,6 +613,17 @@ impl RelayMuxUdpSocket {
                 guard.remove_relay_addr(old.relay_udp);
             }
         }
+        let departed_tcp: Vec<PeerId> = guard
+            .tcp_synth_by_peer
+            .keys()
+            .copied()
+            .filter(|peer_id| !keep.contains(peer_id))
+            .collect();
+        for peer_id in departed_tcp {
+            if let Some(synth) = guard.tcp_synth_by_peer.remove(&peer_id) {
+                guard.tcp_entries.remove(&synth);
+            }
+        }
     }
 
     pub fn synthetic_addr_for(&self, peer_id: PeerId) -> Option<SocketAddr> {
@@ -352,6 +640,8 @@ impl RelayMuxUdpSocket {
         guard.by_rx_handle.clear();
         guard.synth_by_peer.clear();
         guard.entries.clear();
+        guard.tcp_synth_by_peer.clear();
+        guard.tcp_entries.clear();
         guard.known_relays.clear();
     }
 
@@ -678,11 +968,31 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
             .segment_size
             .unwrap_or(transmit.contents.len())
             .max(1);
-        let route = {
+        let (route, tcp_route) = {
             let guard = self.routes.read().unwrap_or_else(|e| e.into_inner());
-            guard.entries.get(&transmit.destination).cloned()
+            (
+                guard.entries.get(&transmit.destination).cloned(),
+                guard.tcp_entries.get(&transmit.destination).cloned(),
+            )
         };
-        let mut stack = [0u8; 1600];
+        if let Some(entry) = tcp_route {
+            for chunk in transmit.contents.chunks(seg_size) {
+                match entry.tx.try_send(chunk.to_vec()) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotConnected,
+                            "tcp bridge route closed",
+                        ));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let mut stack = [0u8; 2048];
         if let Some(entry) = route {
             for chunk in transmit.contents.chunks(seg_size) {
                 let frame_len = RelayHeader::LEN + chunk.len();
@@ -732,6 +1042,34 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
         }
         let mut scratch = [0u8; 2048];
         let mut count = 0usize;
+        *self.tcp_rx_waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
+        {
+            let guard = self.routes.read().unwrap_or_else(|e| e.into_inner());
+            for (&synth, entry) in &guard.tcp_entries {
+                if count >= cap {
+                    break;
+                }
+                let mut q = entry.rx_queue.lock().unwrap_or_else(|e| e.into_inner());
+                while count < cap {
+                    let Some(pkt) = q.pop_front() else {
+                        break;
+                    };
+                    let take = pkt.len().min(bufs[count].len());
+                    bufs[count][..take].copy_from_slice(&pkt[..take]);
+                    meta[count] = RecvMeta {
+                        addr: synth,
+                        len: take,
+                        stride: take,
+                        ecn: None,
+                        dst_ip: None,
+                    };
+                    count += 1;
+                }
+            }
+        }
+        if count >= cap {
+            return Poll::Ready(Ok(count));
+        }
         loop {
             while count < cap {
                 let (len, from) = if count == 0 {
@@ -776,6 +1114,10 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.local_addr)
     }
+
+    fn may_fragment(&self) -> bool {
+        self.may_fragment
+    }
 }
 
 #[cfg(test)]
@@ -786,7 +1128,7 @@ mod tests {
     fn wan_dpi_mask_roundtrips_long_header_and_skips_short_header() {
         let wan: SocketAddr = "114.55.224.84:51820".parse().unwrap();
         let lo: SocketAddr = "127.0.0.1:51820".parse().unwrap();
-        let mut stack = [0u8; 1600];
+        let mut stack = [0u8; 2048];
 
         let mut initial = vec![0xc3, 0x00, 0x00, 0x00, 0x01, 0x08, 0xaa, 0xbb];
         let masked_len = mask_long_header_if_wan(wan, &initial, &mut stack).expect("masked");
@@ -814,5 +1156,75 @@ mod tests {
             sock.process_incoming_packet(spoof, &[0x40; 64], &mut slice)
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn relay_socket_enables_dont_fragment_and_pmtud_grows_above_tun_mtu() {
+        use ara_identity::DeviceKey;
+        use ara_proto::mux::ALPN_PEER_V2;
+        use ara_transport::{PeerAllowlist, quinn_mesh_configs};
+
+        let a_key = DeviceKey::generate().unwrap();
+        let b_key = DeviceKey::generate().unwrap();
+        let allow_a: PeerAllowlist = Arc::new(RwLock::new(std::collections::HashSet::from([
+            b_key.peer_id(),
+        ])));
+        let allow_b: PeerAllowlist = Arc::new(RwLock::new(std::collections::HashSet::from([
+            a_key.peer_id(),
+        ])));
+        let (srv_a, cli_a) = quinn_mesh_configs(&a_key, allow_a, ALPN_PEER_V2).unwrap();
+        let (srv_b, _cli_b) = quinn_mesh_configs(&b_key, allow_b, ALPN_PEER_V2).unwrap();
+
+        let sock_a = RelayMuxUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let sock_b = RelayMuxUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert!(
+            !sock_a.may_fragment(),
+            "DF must be enabled so Quinn runs DPLPMTUD"
+        );
+        assert!(
+            !sock_b.may_fragment(),
+            "DF must be enabled so Quinn runs DPLPMTUD"
+        );
+
+        let runtime = quinn::default_runtime().unwrap();
+        let mut ep_a = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(srv_a),
+            sock_a,
+            runtime.clone(),
+        )
+        .unwrap();
+        ep_a.set_default_client_config(cli_a);
+        let ep_b = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(srv_b),
+            sock_b,
+            runtime,
+        )
+        .unwrap();
+        let b_addr = ep_b.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let inc = ep_b.accept().await.unwrap();
+            inc.await.unwrap()
+        });
+        let conn_a = ep_a.connect(b_addr, "peer.ara").unwrap().await.unwrap();
+        let conn_b = accept_task.await.unwrap();
+        let target = usize::from(crate::peer_tun::TUN_MTU) + 1;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            if conn_a.max_datagram_size().is_some_and(|m| m >= target) {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "DPLPMTUD did not grow max_datagram_size to >= {target}; got {:?}",
+                    conn_a.max_datagram_size()
+                );
+            }
+            let _ = conn_a.send_datagram(bytes::Bytes::from_static(b"probe"));
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        conn_a.close(0u32.into(), b"done");
+        conn_b.close(0u32.into(), b"done");
     }
 }

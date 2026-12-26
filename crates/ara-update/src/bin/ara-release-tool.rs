@@ -14,6 +14,7 @@ use ara_update::{
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 #[derive(Parser)]
 #[command(
@@ -27,8 +28,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Generate a fresh Ed25519 release signing keypair (printed as JSON).
-    Keygen,
+    /// Generate a fresh Ed25519 release signing keypair.
+    Keygen {
+        /// Write the private seed hex to an owner-only file instead of printing it to stdout.
+        #[arg(long)]
+        private_out: Option<PathBuf>,
+    },
     /// Derive the 64-hex Ed25519 public key from a private seed environment variable.
     Pubkey {
         #[arg(long)]
@@ -128,14 +133,134 @@ fn parse_asset(spec: &str, tag: &str) -> Result<ReleaseAsset, Box<dyn std::error
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().command {
-        Command::Keygen => {
+        Command::Keygen { private_out } => {
             let mut seed = [0u8; 32];
             getrandom::fill(&mut seed).map_err(|e| format!("OS RNG failed: {e}"))?;
             let signing_key = SigningKey::from_bytes(&seed);
-            let out = serde_json::json!({
-                "private_seed_hex": hex::encode(seed),
-                "public_key_hex": hex::encode(signing_key.verifying_key().to_bytes()),
-            });
+            let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
+            let mut seed_hex = hex::encode(seed);
+            seed.zeroize();
+            let out = if let Some(path) = private_out {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                #[cfg(unix)]
+                {
+                    use std::io::Write;
+                    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                    let mut f = fs::OpenOptions::new()
+                        .create(true)
+                        .truncate(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(&path)?;
+                    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+                    f.write_all(seed_hex.as_bytes())?;
+                    f.sync_all()?;
+                }
+                #[cfg(not(unix))]
+                {
+                    use std::io::Write;
+                    use std::os::windows::ffi::OsStrExt;
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+                    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+                    #[link(name = "kernel32")]
+                    unsafe extern "system" {
+                        fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+                    }
+                    match fs::symlink_metadata(&path) {
+                        Ok(meta)
+                            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                                || !meta.file_type().is_file() =>
+                        {
+                            return Err(
+                                "private_out must not be a symlink, reparse point, or non-regular file"
+                                    .into(),
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    let mut user_spec = String::new();
+                    if let Ok(domain) = std::env::var("USERDOMAIN")
+                        && !domain.is_empty()
+                    {
+                        user_spec.push_str(&domain);
+                        user_spec.push('\\');
+                    }
+                    if let Ok(user) = std::env::var("USERNAME")
+                        && !user.is_empty()
+                    {
+                        user_spec.push_str(&user);
+                    } else {
+                        return Err(
+                            "cannot determine current Windows user for private key ACL".into()
+                        );
+                    }
+                    let mut nonce = [0u8; 8];
+                    getrandom::fill(&mut nonce).map_err(|e| format!("OS RNG failed: {e}"))?;
+                    let parent = path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| std::path::Path::new("."));
+                    let tmp = parent.join(format!(
+                        ".ara-release-key-{:016x}.tmp",
+                        u64::from_be_bytes(nonce)
+                    ));
+                    let mut f = fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .open(&tmp)?;
+                    let acl_ok = std::process::Command::new("icacls")
+                        .arg(&tmp)
+                        .args(["/inheritance:r", "/grant:r", &format!("{user_spec}:(R,W)")])
+                        .output()
+                        .is_ok_and(|o| o.status.success());
+                    if !acl_ok {
+                        drop(f);
+                        let _ = fs::remove_file(&tmp);
+                        return Err("failed to restrict private key ACL via icacls".into());
+                    }
+                    if let Err(e) = f.write_all(seed_hex.as_bytes()).and_then(|()| f.sync_all()) {
+                        drop(f);
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e.into());
+                    }
+                    drop(f);
+                    let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+                    let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+                    let moved = unsafe {
+                        MoveFileExW(
+                            src_w.as_ptr(),
+                            dst_w.as_ptr(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                        )
+                    };
+                    if moved == 0 {
+                        let err = std::io::Error::last_os_error();
+                        let _ = fs::remove_file(&tmp);
+                        return Err(err.into());
+                    }
+                }
+                serde_json::json!({
+                    "private_key_file": path.display().to_string(),
+                    "public_key_hex": pub_hex,
+                })
+            } else {
+                eprintln!(
+                    "warning: private_seed_hex printed to stdout; prefer --private-out <file>"
+                );
+                serde_json::json!({
+                    "private_seed_hex": seed_hex,
+                    "public_key_hex": pub_hex,
+                })
+            };
+            seed_hex.zeroize();
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         Command::Pubkey { signing_key_env } => {

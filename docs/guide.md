@@ -24,17 +24,20 @@
 - Linux：优先 `/run/ara/<uid>/control.sock`（若存在且为 `0700`），否则 `$XDG_STATE_HOME/ara/control.sock`（或 `~/.local/state/ara/control.sock`）
 
 ```bash
-# 查看实时房间、节点、虚拟 IP 与网络状态（免填 --daemon-pid）
+# 查看实时房间、节点、虚拟 IP 与网络状态（默认脱敏房间码；分享前可加 --redacted）
 ara-client status
+ara-client status --reveal
+ara-client status --redacted
 
 # 对指定节点发起真实端到端 RTT 探测
 ara-client ping <PEER_ID_OR_VIP> --count 3
 
-# 检测本机网卡、控制面 HTTPS 与中继反射地址
+# 检测本机网卡、控制面 HTTPS 与中继反射地址（分享前可加 --redacted）
 ara-client netcheck --control-url https://ctrl.example.com:8443
 
-# 通过当前运行中的内核发送文件
-ara-client send <PEER_ID_OR_VIP> ./archive.zip
+# 通过当前运行中的内核发送文件（可加 --wait 等待完成并检查退出码）
+ara-client send <PEER_ID_OR_VIP> ./archive.zip --wait --timeout-secs 300
+ara-client transfers
 ```
 
 如需隔离多实例测试，仍可显式传入 `--daemon-pid`、`--pipe-name`、`--socket-path` 或 `--state-dir`。
@@ -48,6 +51,11 @@ ara-client send <PEER_ID_OR_VIP> ./archive.zip
 ### 3.1 启动公网 HTTPS `ara-control`
 
 ```bash
+# 生产环境请设置持久化环境变量（未设置时使用临时内存态并打印警告）
+export DATABASE_URL="postgres://..."
+export ARA_CONTROL_AUTHORITY_SEED_HEX="<64-hex>"
+export ARA_CONTROL_HMAC_SECRET_HEX="<64-hex>"
+
 ./ara-control \
   --tls-self-signed \
   --bind 0.0.0.0:8443 \
@@ -59,28 +67,32 @@ ara-client send <PEER_ID_OR_VIP> ./archive.zip
   --relay-admin-key-file /path/to/admin.key
 ```
 
-- 启动日志会输出临时下载链接：`download_url=https://ctrl.example.com:8443/v1/passkeys/download/<token>.arakey`（默认 **30 分钟内可多机下载**）。
-- 如需单次下载即焚：追加 `--bootstrap-passkey-download-once`。
-- 如需关闭临时下载链接：追加 `--no-bootstrap-download-link`。
+- 启动引导密钥默认 **24 小时有效、单次使用**（可用 `--bootstrap-passkey-ttl-secs` / `--bootstrap-passkey-permanent`、`--bootstrap-passkey-max-uses` / `--bootstrap-passkey-unlimited` 覆盖）。
+- **默认不发布临时下载链接**，且**永远不会将下载 URL 或密钥写入日志**。如需发布 30 分钟一次性下载链接：追加 `--bootstrap-download-link-file /path/to/link.url`（非 TTY 下禁止仅传 `--bootstrap-download-link`）；如需允许多次下载：再追加 `--bootstrap-download-multi`。
 - 下载接口返回 `Content-Disposition: attachment`、`Cache-Control: no-store, private`、`X-Content-Type-Options: nosniff`，且受限流保护；过期或无效令牌返回 `404`。
 
 ### 3.2 按需签发新通行密钥与下载链接
 
-在服务器本机回环（或经 SSH 隧道转发）执行：
+在服务器本机回环（或经 SSH 隧道转发）执行，直接对接 3.1 启动的 HTTPS 控制面：
 
 ```bash
 ./ara-control passkey create \
-  --control-url http://127.0.0.1:8080 \
+  --control-url https://127.0.0.1:8443 \
+  --authority-peer-id <AUTHORITY_PEER_ID_HEX> \
   --label friend-pc \
   --ttl-secs 86400 \
   --once \
   --out friend.arakey \
-  --download-link
+  --download-link \
+  --download-link-out friend.url
 ```
 
-将输出的 `download_url` 发给对方，对方下载后直接拖入 `ara-desktop` 启动页（或 Windows 下双击 `.arakey` 文件）即可自动解析并连接。
+将 `friend.url` 中的链接发给对方，对方下载后直接拖入 `ara-desktop` 启动页（或 Windows 下双击 `.arakey` 文件）即可自动解析并连接。
 
 ### 3.3 启动 `ara-relayd` 与 `ara-tcp-bridge`
+
+- 若启用 `--metrics-bind`，请优先绑定回环地址并通过 SSH 隧道访问（非回环地址会输出未鉴权警告）。
+- `ara-control` 支持通过 `--relay-region` + `--peer-relay-{id,region,udp-endpoint,control-addr,admin-key-file}` 配置跨区双跳中继，并通过 `--tcp-bridge-{addr,ticket-key-file,boot-id}` 配置配对 TCP 443 降级桥接；客户端支持 `--tcp-bridge-addr` 与 `--force-tcp-relay`。
 
 ```bash
 # 单节点动态 UDP 中继
@@ -123,6 +135,8 @@ ara-client send <PEER_ID_OR_VIP> ./archive.zip
 - `ara-vX.Y.Z-linux-x86_64.tar.gz`（Linux 客户端包）
 - `ara-vX.Y.Z-server-linux-x86_64.tar.gz`（Linux 服务端包）
 - `SHA256SUMS.txt` 与统一 Ed25519 签名清单 `manifest.json`（自更新直接读取 `releases/latest/download/manifest.json`）
+- Linux 发行包在 Ubuntu 22.04 上构建，最低运行库要求为 **`glibc >= 2.35`**（Ubuntu 22.04+ / Debian 12+ / RHEL 9+ / Alibaba Cloud Linux 3）。
+- Release CI 密钥隔离：构建任务仅读取公开仓库变量 `vars.ARA_UPDATE_PUBLIC_KEY_HEX`，签名私钥 `secrets.ARA_RELEASE_SIGNING_KEY_HEX` 仅在最终 `publish` 的独立签名步骤中读取并校验公钥一致性。
 
 ### 本地打包命令
 
