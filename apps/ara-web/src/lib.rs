@@ -4,6 +4,7 @@ mod app;
 mod fonts;
 mod i18n;
 mod logo;
+mod shell;
 mod sim;
 
 pub use app::AraWebApp;
