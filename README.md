@@ -1,37 +1,101 @@
-# Ara
+<p align="right">
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-纯 Rust 覆盖网络（Overlay Networking）与点对点多流文件传输套件。
+<p align="center">
+  <img src="docs/assets/ara-emblem.svg" width="76" height="76" alt="Ara">
+</p>
 
-[![Rust 1.95.0](https://img.shields.io/badge/Rust-1.95.0%20%28Edition%202024%29-dea584?logo=rust)](rust-toolchain.toml)
-[![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-4c8bf5)](#安装与下载)
-[![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-006e61)](LICENSE-MIT)
+<h1 align="center">Ara</h1>
 
-[在线演示页](https://srf-27.github.io/ara/) · [下载发行版](https://github.com/srf-27/ara/releases/latest) · [完整使用指南](docs/guide.md)
+<p align="center">
+  Pure-Rust overlay networking and multi-stream peer-to-peer file transfer built for weak networks.
+</p>
 
-## 特性
+<p align="center">
+  <a href="https://github.com/srf-27/ara/actions/workflows/ci.yml"><img src="https://github.com/srf-27/ara/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/srf-27/ara/releases/latest"><img src="https://img.shields.io/github/v/release/srf-27/ara" alt="Release"></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-006e61" alt="License"></a>
+  <a href="https://srf-27.github.io/ara/"><img src="https://img.shields.io/badge/Live%20Demo-WebAssembly-38bdf8" alt="Live Demo"></a>
+</p>
 
-- **原生零 WebView 桌面**：基于 `eframe` + `egui`，低权限窗口运行，内置中/英热切换、浅/深主题、点击即复制、1,024+ 成员虚拟化列表。
-- **桌面与 CLI 共享内核**：`ara-client daemon` 作为统一本机内核，桌面端与命令行免填 `--daemon-pid` 自动连接同一实例并实时同步。
-- **弱网多路径与降级**：mTLS 1.3 QUIC 直连 → `ara-relayd` UDP 加密中继 → 跨区双中继 `R1 → R2` → `ara-tcp-bridge` TCP 443 透明桥接。
-- **多流持久化文件传输（C6 v2）**：4–8 条 QUIC 并发流、断点续传、SHA-256 校验、默认拒绝（Fail-Closed）授权模型。
-- **控制面集中通行密钥**：通行密钥仅由 `ara-control` 签发，支持生成 30 分钟限时 `.arakey` 下载链接，桌面端拖入即可连接。
+---
 
-## 安装与下载
+## Architecture & Live Demo
 
-从 [GitHub Releases](https://github.com/srf-27/ara/releases/latest) 下载对应平台包（统一版本号 `vX.Y.Z`）：
+Explore the interactive `eframe + egui` workbench directly in your browser: **[https://srf-27.github.io/ara/](https://srf-27.github.io/ara/)**
 
-| 平台 | 文件 | 说明 |
+```text
+  +-------------+      +------------+
+  | ara-desktop |      | ara-client |
+  | (egui GUI)  |      |   (CLI)    |
+  +------+------+      +-----+------+
+         |    local IPC      |
+         +--------+----------+
+                  v
+         +-----------------+          +------------------+
+         |   ara-client    +--------->|   ara-control    |
+         |  shared daemon  |  HTTPS   | snapshots & keys |
+         +--------+--------+          +------------------+
+                  |
+                  +--> 1. Direct mTLS 1.3 QUIC
+                  +--> 2. Encrypted UDP Relay (ara-relayd)
+                  +--> 3. Cross-Region Dual Relay (R1 -> R2)
+                  +--> 4. TCP 443 Transparent Bridge (ara-tcp-bridge)
+```
+
+---
+
+## 30-Second Quick Start
+
+### 1. Download
+
+Grab the latest binaries from [GitHub Releases](https://github.com/srf-27/ara/releases/latest):
+
+| Platform | Package | Contents |
 | --- | --- | --- |
-| Windows x86_64 | `ara-vX.Y.Z-windows-x86_64-setup.exe` | 安装器（默认当前用户免 UAC，支持加 `PATH` 与关联 `.arakey`） |
-| Windows x86_64 | `ara-vX.Y.Z-windows-x86_64-portable.zip` | 绿色便携包（`ara-desktop.exe` + `ara-client.exe`） |
-| Linux x86_64 | `ara-vX.Y.Z-linux-x86_64.tar.gz` | 客户端包（`ara-desktop` + `ara-client`） |
-| Linux x86_64 | `ara-vX.Y.Z-server-linux-x86_64.tar.gz` | 服务端包（`ara-control` + `ara-relayd` + `ara-tcp-bridge`） |
+| Windows x86_64 | `ara-vX.Y.Z-windows-x86_64-setup.exe` | Per-user installer (no UAC by default, optional `PATH` setup) |
+| Windows x86_64 | `ara-vX.Y.Z-windows-x86_64-portable.zip` | Portable client (`ara-desktop.exe` + `ara-client.exe`) |
+| Linux x86_64 | `ara-vX.Y.Z-linux-x86_64.tar.gz` | Client archive (`ara-desktop` + `ara-client`, `glibc >= 2.35`) |
+| Linux x86_64 | `ara-vX.Y.Z-server-linux-x86_64.tar.gz` | Server archive (`ara-control` + `ara-relayd` + `ara-tcp-bridge`) |
 
-- **Linux 运行基线**：官方 Linux 包最低要求 `glibc >= 2.35`（Ubuntu 22.04+ / Debian 12+ / RHEL 9+ / Alibaba Cloud Linux 3）。
+### 2. Connect with a Single-Line Passkey (`arakey1_...`)
 
-## 快速开始
+Ask your server operator for a single-line `arakey1_...` enrollment passkey. Neither the desktop app nor the CLI writes passkey files to disk.
 
-### 启动控制面（并生成引导通行密钥）
+**Desktop**
+
+Launch `ara-desktop`, paste the single-line `arakey1_...` token into the launcher box, and click **Connect**.
+
+**CLI (headless or alongside the desktop app)**
+
+```bash
+# Enroll via stdin so secrets stay out of argv and disk
+printf '%s\n' "$ARA_PASSKEY" | ara-client up --auth-key-stdin
+
+# Inspect the shared daemon (auto-discovered, no PID flag needed)
+ara-client status
+ara-client ping <PEER_ID_OR_VIP>
+ara-client send <PEER_ID_OR_VIP> ./file.bin --wait
+```
+
+---
+
+## Components & Capabilities
+
+| Binary | Role | Highlights |
+| --- | --- | --- |
+| `ara-desktop` | Native desktop UI | Zero-WebView `eframe + egui`, live ZH/EN switch, light/dark themes, click-to-copy, 1,024+ peer virtualized table |
+| `ara-client` | Shared daemon & CLI | Auto-discovered local IPC kernel for desktop + CLI, `status`, `ping`, `netcheck`, resumable multi-stream SHA-256 transfers |
+| `ara-control` | Control plane | Device enrollment, 6-digit room codes, Ed25519-signed snapshots, file ACLs, single-line `arakey1_...` passkey issuance |
+| `ara-relayd` | UDP relay | Dynamic encrypted UDP forwarding with optional cross-region dual-hop (`R1 -> R2`) |
+| `ara-tcp-bridge` | TCP 443 bridge | Paired transparent byte bridge for networks that block UDP/QUIC (does not terminate business TLS) |
+
+---
+
+## Self-Hosting (Brief Entry)
+
+Start an HTTPS control plane and mint a single-line bootstrap passkey into an owner-only file:
 
 ```bash
 ./ara-control \
@@ -39,44 +103,31 @@
   --bind 0.0.0.0:8443 \
   --tls-san ctrl.example.com \
   --public-url https://ctrl.example.com:8443 \
-  --bootstrap-passkey-file bootstrap.arakey
+  --bootstrap-passkey-file /etc/ara/bootstrap.key
 ```
 
-默认仅写入本机 `bootstrap.arakey`（24 小时有效、单次使用，不输出下载链接或密钥到日志）。如需一次性 30 分钟下载链接，请追加 `--bootstrap-download-link-file bootstrap.url`。
-
-### 使用桌面端与共享 CLI
+Issue additional single-line `arakey1_...` tokens on demand over loopback or an SSH tunnel, and start a dynamic UDP relay:
 
 ```bash
-# 打开原生桌面（会自动发现已在运行的 ara-client daemon）
-ara-desktop
+./ara-control passkey create \
+  --control-url https://127.0.0.1:8443 \
+  --authority-peer-id <AUTHORITY_PEER_ID_HEX> \
+  --once
 
-# 命令行与桌面端共享同一内核，免填 --daemon-pid
-ara-client status
-ara-client ping <PEER_ID_OR_VIP>
-ara-client netcheck
-ara-client send <PEER_ID_OR_VIP> ./file.bin --wait
-ara-client transfers
+./ara-relayd --dynamic \
+  --bind 0.0.0.0:51820 \
+  --control-bind 127.0.0.1:19001 \
+  --admin-key-file /etc/ara/admin.key
 ```
 
-## 源码构建
+For PostgreSQL persistence, cross-region dual-hop relays, TCP 443 bridging, packaging, and building from source (`Rust 1.95.0`), see **[docs/guide.md](docs/guide.md)**.
 
-需要 Rust `1.95.0`（见 [`rust-toolchain.toml`](rust-toolchain.toml)），Linux 需安装 `pkg-config`。
+---
 
-```bash
-cargo +1.95.0 build --workspace --release --locked
-cargo +1.95.0 test --workspace --locked
-```
+## Acknowledgements
 
-更多部署、中继、TCP 443 桥接、隔离打包与回归验证说明请参阅 [完整使用指南（docs/guide.md）](docs/guide.md)。
+Built with and inspired by [egui / eframe](https://github.com/emilk/egui), [Quinn](https://github.com/quinn-rs/quinn), [Rustls](https://github.com/rustls/rustls), [Tokio](https://tokio.rs/), [smoltcp](https://github.com/smoltcp-rs/smoltcp), [tun-rs](https://github.com/tun-rs/tun-rs), [tray-icon](https://github.com/tauri-apps/tray-icon), and [Tailscale](https://github.com/tailscale/tailscale).
 
-## 文档
+## License
 
-- [完整使用与部署指南](docs/guide.md)
-
-## 致谢
-
-感谢 [egui / eframe](https://github.com/emilk/egui)、[Quinn](https://github.com/quinn-rs/quinn)、[Rustls](https://github.com/rustls/rustls)、[Tokio](https://tokio.rs/)、[smoltcp](https://github.com/smoltcp-rs/smoltcp)、[tun-rs](https://github.com/tun-rs/tun-rs)、[tray-icon](https://github.com/tauri-apps/tray-icon) 以及 [Tailscale](https://github.com/tailscale/tailscale) 等优秀开源项目带来的启发与底座支持。
-
-## 许可证
-
-本项目采用双许可证发布：[MIT License](LICENSE-MIT) / [Apache License 2.0](LICENSE-APACHE)。
+Dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE).
