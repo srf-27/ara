@@ -1,9 +1,10 @@
-//! `egui.rs`-style full-viewport workbench showcasing Ara in WebAssembly and native preview.
+//! `L1-A` 6-tab Ara web showcase (`eframe + egui` WebAssembly & native preview).
 
 use egui::{
     Align, Color32, CursorIcon, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
 
+use crate::docs::{DocChapter, about_page, docs_page, hover_easter_label};
 use crate::i18n::{Lang, detect_initial_lang};
 use crate::logo::{paint_emblem, paint_wordmark};
 use crate::shell::{MockShell, ShellEnv};
@@ -11,19 +12,47 @@ use crate::sim::{ActivePath, NetSim};
 
 const GITHUB_URL: &str = "https://github.com/srf-27/ara";
 const RELEASES_URL: &str = "https://github.com/srf-27/ara/releases/latest";
-const DOCK_BREAKPOINT: f32 = 900.0;
-const TOPBAR_BREAKPOINT: f32 = 820.0;
-const CARD_TWO_COL_BREAKPOINT: f32 = 560.0;
-const LAB_TWO_COL_BREAKPOINT: f32 = 720.0;
-const HERO_ROW_BREAKPOINT: f32 = 500.0;
-const DOCK_WIDTH: f32 = 204.0;
+const TOPBAR_BREAKPOINT: f32 = 1040.0;
+const SPLIT_BREAKPOINT: f32 = 820.0;
+const CARD_TWO_COL_BREAKPOINT: f32 = 520.0;
+const CARD_FOUR_COL_BREAKPOINT: f32 = 860.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Overview,
     Lab,
+    Docs,
     Architecture,
     Download,
+    About,
+}
+
+impl ActiveTab {
+    const ALL: [Self; 6] = [
+        Self::Overview,
+        Self::Lab,
+        Self::Docs,
+        Self::Architecture,
+        Self::Download,
+        Self::About,
+    ];
+
+    const fn label(self, lang: Lang) -> &'static str {
+        match (lang, self) {
+            (Lang::Zh, Self::Overview) => "概览",
+            (Lang::Zh, Self::Lab) => "弱网实验室",
+            (Lang::Zh, Self::Docs) => "文档",
+            (Lang::Zh, Self::Architecture) => "系统架构",
+            (Lang::Zh, Self::Download) => "下载",
+            (Lang::Zh, Self::About) => "关于",
+            (Lang::En, Self::Overview) => "Overview",
+            (Lang::En, Self::Lab) => "Net Lab",
+            (Lang::En, Self::Docs) => "Docs",
+            (Lang::En, Self::Architecture) => "Architecture",
+            (Lang::En, Self::Download) => "Download",
+            (Lang::En, Self::About) => "About",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -301,20 +330,12 @@ fn peers_for_preset(preset: DataPreset) -> Vec<PeerRow> {
 pub struct AraWebApp {
     lang: Lang,
     tab: ActiveTab,
+    doc_chapter: DocChapter,
     sim: NetSim,
     preset: DataPreset,
     break_ui_enabled: bool,
     peers: Vec<PeerRow>,
     shell: MockShell,
-    win_lab: bool,
-    win_shell: bool,
-    win_peers: bool,
-    win_transfer: bool,
-    win_quality: bool,
-    win_passkey: bool,
-    win_download: bool,
-    win_about: bool,
-    organize_pending: bool,
     last_time: f64,
     last_topbar_overlap: bool,
 }
@@ -326,37 +347,17 @@ impl AraWebApp {
         let mut app = Self {
             lang: detect_initial_lang(),
             tab: ActiveTab::Overview,
+            doc_chapter: DocChapter::QuickStart,
             sim: NetSim::default(),
             preset,
             break_ui_enabled: initial_break_ui.is_some(),
             peers: Vec::new(),
             shell: MockShell::default(),
-            win_lab: false,
-            win_shell: false,
-            win_peers: false,
-            win_transfer: false,
-            win_quality: false,
-            win_passkey: false,
-            win_download: false,
-            win_about: false,
-            organize_pending: false,
             last_time: 0.0,
             last_topbar_overlap: false,
         };
         app.apply_preset(preset);
         app
-    }
-
-    #[cfg(test)]
-    fn any_floating_window_open(&self) -> bool {
-        self.win_lab
-            || self.win_shell
-            || self.win_peers
-            || self.win_transfer
-            || self.win_quality
-            || self.win_passkey
-            || self.win_download
-            || self.win_about
     }
 
     fn apply_preset(&mut self, preset: DataPreset) {
@@ -415,43 +416,39 @@ impl AraWebApp {
         }
         let shell_streaming = self.shell.tick(now, &mut self.sim, self.lang);
 
-        let screen = ui.max_rect();
-        let show_dock = screen.width() >= DOCK_BREAKPOINT;
-        if show_dock && (self.win_lab || self.win_quality || self.win_transfer)
-            || self.tab == ActiveTab::Lab
-            || shell_streaming
+        if matches!(
+            self.tab,
+            ActiveTab::Overview | ActiveTab::Lab | ActiveTab::Architecture
+        ) || shell_streaming
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(40));
         }
 
-        let top_resp = egui::Panel::top("ara_web_topbar").show(ui, |ui| self.top_bar(ui));
-
-        if show_dock {
-            egui::Panel::right("ara_web_dock")
-                .resizable(false)
-                .exact_size(DOCK_WIDTH)
-                .show(ui, |ui| self.right_dock(ui, &ctx));
-        }
+        let screen = ui.max_rect();
+        egui::Panel::top("ara_web_topbar").show(ui, |ui| self.top_bar(ui));
 
         egui::CentralPanel::default().show(ui, |ui| {
             let avail_w = ui.available_width();
-            // CentralPanel already provides ~8px horizontal margin on each side.
             let pad_x = if avail_w < 520.0 { 4.0 } else { 16.0 };
-            let content_w = (avail_w - pad_x * 2.0).clamp(200.0, 980.0);
+            let content_w = (avail_w - pad_x * 2.0).clamp(200.0, 1160.0);
             egui::ScrollArea::vertical()
                 .id_salt("ara_web_center_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     egui::Frame::new()
-                        .inner_margin(egui::Margin::symmetric(pad_x as i8, 8))
+                        .inner_margin(egui::Margin::symmetric(pad_x as i8, 10))
                         .show(ui, |ui| {
                             ui.set_width(content_w);
                             ui.set_max_width(content_w);
                             match self.tab {
-                                ActiveTab::Overview => self.overview_page(ui, content_w, show_dock),
+                                ActiveTab::Overview => self.overview_page(ui, content_w),
                                 ActiveTab::Lab => self.lab_full_page(ui, content_w),
+                                ActiveTab::Docs => {
+                                    docs_page(ui, &mut self.doc_chapter, self.lang, content_w)
+                                }
                                 ActiveTab::Architecture => self.architecture_page(ui, content_w),
                                 ActiveTab::Download => self.download_page(ui, content_w),
+                                ActiveTab::About => about_page(ui, self.lang, content_w, RELEASES_URL),
                             }
                             if self.break_ui_enabled {
                                 ui.add_space(44.0);
@@ -459,16 +456,6 @@ impl AraWebApp {
                         });
                 });
         });
-
-        if show_dock {
-            let top_bottom = top_resp.response.rect.bottom().min(screen.bottom());
-            let right_edge = (screen.right() - DOCK_WIDTH).max(screen.left() + 260.0);
-            let workspace = Rect::from_min_max(
-                pos2(screen.left(), top_bottom),
-                pos2(right_edge, screen.bottom()),
-            );
-            self.floating_windows(&ctx, workspace);
-        }
 
         if self.break_ui_enabled {
             self.break_ui_pill(&ctx, screen);
@@ -479,23 +466,26 @@ impl AraWebApp {
         let lang = self.lang;
         let panel_rect = ui.max_rect();
         let mut overlap = false;
-        let tabs = [
-            (ActiveTab::Overview, lang.tr("概览", "Overview")),
-            (ActiveTab::Lab, lang.tr("弱网实验室", "Net Lab")),
-            (ActiveTab::Architecture, lang.tr("架构", "Architecture")),
-            (ActiveTab::Download, lang.tr("下载", "Download")),
-        ];
+        let path = self.sim.active_path();
+        let path_pill = format!(
+            "● {} · {:.0}ms",
+            path_short(path),
+            self.sim.effective_rtt_ms()
+        );
 
         if ui.available_width() >= TOPBAR_BREAKPOINT {
             let mut left_max_x = panel_rect.left();
             let mut right_min_x = panel_rect.right();
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                left_max_x = left_max_x.max(paint_wordmark(ui, 92.0).rect.right());
+                left_max_x = left_max_x.max(paint_wordmark(ui, 88.0).rect.right());
                 left_max_x = left_max_x.max(ui.separator().rect.right());
-                for (tab, label) in tabs {
-                    left_max_x =
-                        left_max_x.max(ui.selectable_value(&mut self.tab, tab, label).rect.right());
+                for tab in ActiveTab::ALL {
+                    left_max_x = left_max_x.max(
+                        ui.selectable_value(&mut self.tab, tab, tab.label(lang))
+                            .rect
+                            .right(),
+                    );
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     right_min_x = right_min_x.min(
@@ -515,6 +505,13 @@ impl AraWebApp {
                     egui::widgets::global_theme_preference_buttons(ui);
                     let theme_after = ui.min_rect().left();
                     right_min_x = right_min_x.min(theme_before.min(theme_after));
+                    let pill_resp = ui
+                        .small_button(RichText::new(path_pill).monospace().color(path.color()))
+                        .on_hover_text(lang.tr("前往弱网实验室", "Open Net Lab"));
+                    right_min_x = right_min_x.min(pill_resp.rect.left());
+                    if pill_resp.clicked() {
+                        self.tab = ActiveTab::Lab;
+                    }
                 });
             });
             overlap =
@@ -553,11 +550,11 @@ impl AraWebApp {
                 });
                 let row2_resp = ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                    for (tab, label) in tabs {
+                    for tab in ActiveTab::ALL {
                         if ui
                             .add(
-                                egui::Button::selectable(self.tab == tab, label)
-                                    .min_size(vec2(0.0, 28.0)),
+                                egui::Button::selectable(self.tab == tab, tab.label(lang))
+                                    .min_size(vec2(0.0, 26.0)),
                             )
                             .clicked()
                         {
@@ -576,146 +573,63 @@ impl AraWebApp {
         self.last_topbar_overlap = overlap;
     }
 
-    fn right_dock(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+    fn overview_page(&mut self, ui: &mut Ui, content_w: f32) {
         let lang = self.lang;
-        ui.add_space(6.0);
-        ui.vertical_centered(|ui| {
-            ui.strong(lang.tr("交互窗口", "Interactive Windows"));
-        });
-        ui.separator();
+        let stroke_pad = ui.style().visuals.widgets.noninteractive.bg_stroke.width * 2.0;
 
-        ui.toggle_value(
-            &mut self.win_lab,
-            lang.tr("📡 弱网拓扑实验室", "📡 Weak-Net Lab"),
-        );
-        ui.toggle_value(&mut self.win_shell, lang.tr("💻 模拟终端", "💻 Mock Shell"));
-        ui.toggle_value(
-            &mut self.win_peers,
-            lang.tr("👥 房间成员表", "👥 Room Peers"),
-        );
-        ui.toggle_value(
-            &mut self.win_transfer,
-            lang.tr("📦 多流文件传输", "📦 Multi-Stream File"),
-        );
-        ui.toggle_value(
-            &mut self.win_quality,
-            lang.tr("📈 链路质量 P99", "📈 Link Quality P99"),
-        );
-        ui.toggle_value(
-            &mut self.win_passkey,
-            lang.tr("🔑 30m 通行密钥", "🔑 30m Passkey"),
-        );
-        ui.toggle_value(
-            &mut self.win_download,
-            lang.tr("⬇ 快速下载", "⬇ Quick Download"),
-        );
-        ui.toggle_value(&mut self.win_about, lang.tr("ℹ 关于 Ara", "ℹ About Ara"));
-
-        ui.separator();
-        if ui
-            .add_sized(
-                [ui.available_width(), 24.0],
-                egui::Button::new(lang.tr("整理窗口", "Organize")),
-            )
-            .clicked()
-        {
-            ctx.memory_mut(|m| m.reset_areas());
-            self.organize_pending = true;
-        }
-        if ui
-            .add_sized(
-                [ui.available_width(), 24.0],
-                egui::Button::new(lang.tr("全部关闭", "Close all")),
-            )
-            .clicked()
-        {
-            self.win_lab = false;
-            self.win_shell = false;
-            self.win_peers = false;
-            self.win_transfer = false;
-            self.win_quality = false;
-            self.win_passkey = false;
-            self.win_download = false;
-            self.win_about = false;
-        }
-        ui.add_space(10.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(lang.tr(
-                    "本页面由 Rust + eframe + egui 编译为 WebAssembly 直接运行于浏览器。",
-                    "This entire site runs in WebAssembly, built with Rust + eframe + egui.",
-                ))
-                .weak(),
-            )
-            .wrap(),
-        );
-    }
-
-    fn overview_page(&mut self, ui: &mut Ui, content_w: f32, show_dock: bool) {
-        let lang = self.lang;
-        let version = env!("CARGO_PKG_VERSION");
-
-        if content_w < HERO_ROW_BREAKPOINT {
-            ui.horizontal(|ui| {
-                paint_emblem(ui, 40.0);
-                ui.add_space(8.0);
-                ui.heading(RichText::new("Ara").size(26.0));
-                ui.monospace(
-                    RichText::new(format!("v{version}")).color(Color32::from_rgb(56, 189, 248)),
-                );
-            });
-            ui.add_space(6.0);
-            ui.add(
-                egui::Label::new(lang.tr(
-                    "面向弱网环境的纯 Rust 覆盖网络与点对点多流文件传输套件",
-                    "Pure Rust overlay networking & multi-stream P2P file transfer for weak networks",
-                ))
-                .wrap(),
-            );
-            ui.add_space(6.0);
-            self.hero_ctas(ui);
-        } else {
-            ui.horizontal(|ui| {
-                paint_emblem(ui, 56.0);
-                ui.add_space(12.0);
+        // L1 Split Hero: left brand + single Download CTA; right live topology preview.
+        if content_w >= SPLIT_BREAKPOINT {
+            let gap = 16.0;
+            let left_w = ((content_w - gap) * 0.41).floor();
+            let right_w = content_w - gap - left_w;
+            let right_inner = (right_w - 24.0 - stroke_pad).max(160.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
                 ui.vertical(|ui| {
-                    ui.set_max_width((content_w - 72.0).max(160.0));
-                    ui.horizontal(|ui| {
-                        ui.heading(RichText::new("Ara").size(28.0));
-                        ui.monospace(
-                            RichText::new(format!("v{version}"))
-                                .color(Color32::from_rgb(56, 189, 248)),
-                        );
-                    });
-                    ui.add(
-                        egui::Label::new(lang.tr(
-                            "面向弱网环境的纯 Rust 覆盖网络与点对点多流文件传输套件",
-                            "Pure Rust overlay networking & multi-stream P2P file transfer for weak networks",
-                        ))
-                        .wrap(),
-                    );
-                    ui.add_space(4.0);
-                    self.hero_ctas(ui);
+                    ui.set_width(left_w);
+                    ui.set_max_width(left_w);
+                    ui.add_space(28.0);
+                    self.overview_hero_left(ui, left_w);
                 });
+                egui::Frame::group(ui.style())
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(right_inner);
+                            ui.set_max_width(right_inner);
+                            self.overview_topology_preview(ui, right_inner);
+                        });
+                    });
             });
+        } else {
+            self.overview_hero_left(ui, content_w);
+            ui.add_space(10.0);
+            let inner_w = (content_w - 24.0 - stroke_pad).max(120.0);
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    self.overview_topology_preview(ui, inner_w);
+                });
         }
 
-        ui.add_space(12.0);
-        ui.separator();
+        ui.add_space(14.0);
 
+        // 4-column feature strip (4 cols >= 860, 2x2 >= 520, stacked < 520)
         let cards = [
             (
                 lang.tr("零 WebView 原生桌面", "Zero-WebView Native UI"),
                 lang.tr(
                     "与本页同款 eframe + egui 打造，低权限窗口、中英热切换、点击即复制与 1,024+ 节点虚拟表。",
-                    "Same eframe + egui engine as this site: low-privilege UI, live ZH/EN switch, click-to-copy, 1,024+ peer table.",
+                    "Same eframe + egui engine: low-privilege UI, live ZH/EN switch, click-to-copy, 1,024+ peer table.",
                 ),
             ),
             (
                 lang.tr("Desktop ↔ CLI 共享内核", "Shared Kernel & CLI"),
                 lang.tr(
                     "ara-client daemon 作为单一共享内核，桌面与命令行免填 PID 自动连接并实时同步。",
-                    "ara-client daemon serves both GUI and CLI over one user-scoped pipe/socket with auto-discovery.",
+                    "ara-client daemon serves both GUI and CLI over one user-scoped socket with auto-discovery.",
                 ),
             ),
             (
@@ -735,17 +649,34 @@ impl AraWebApp {
         ];
 
         let gap = 10.0;
-        let frame_margin = 12i8;
-        let stroke_pad = ui.style().visuals.widgets.noninteractive.bg_stroke.width * 2.0;
-        if content_w >= CARD_TWO_COL_BREAKPOINT {
-            let col_w = ((content_w - gap) * 0.5).floor();
-            let inner_w = (col_w - (frame_margin as f32) * 2.0 - stroke_pad).max(80.0);
-            for pair in cards.chunks(2) {
-                ui.horizontal(|ui| {
+        let cols = if content_w >= CARD_FOUR_COL_BREAKPOINT {
+            4
+        } else if content_w >= CARD_TWO_COL_BREAKPOINT {
+            2
+        } else {
+            1
+        };
+        let col_w = ((content_w - gap * (cols - 1) as f32) / cols as f32).floor();
+        let inner_w = (col_w - 24.0 - stroke_pad).max(80.0);
+        for chunk in cards.chunks(cols) {
+            if cols == 1 {
+                for (title, body) in chunk {
+                    egui::Frame::group(ui.style())
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(inner_w);
+                            ui.strong(*title);
+                            ui.add_space(4.0);
+                            ui.add(egui::Label::new(*body).wrap());
+                        });
+                    ui.add_space(6.0);
+                }
+            } else {
+                ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    for (title, body) in pair {
+                    for (title, body) in chunk {
                         egui::Frame::group(ui.style())
-                            .inner_margin(egui::Margin::same(frame_margin))
+                            .inner_margin(egui::Margin::same(12))
                             .show(ui, |ui| {
                                 ui.vertical(|ui| {
                                     ui.set_width(inner_w);
@@ -759,88 +690,312 @@ impl AraWebApp {
                 });
                 ui.add_space(6.0);
             }
-        } else {
-            let inner_w = (content_w - (frame_margin as f32) * 2.0 - stroke_pad).max(80.0);
-            for (title, body) in cards {
-                egui::Frame::group(ui.style())
-                    .inner_margin(egui::Margin::same(frame_margin))
-                    .show(ui, |ui| {
-                        ui.set_width(inner_w);
-                        ui.strong(title);
-                        ui.add_space(4.0);
-                        ui.add(egui::Label::new(body).wrap());
-                    });
-                ui.add_space(6.0);
-            }
         }
 
-        ui.add_space(6.0);
-        let tip = if show_dock {
-            lang.tr(
-                "提示：可在右侧「交互窗口」开启浮窗，或点击「弱网实验室」调整丢包 / NAT / UDP 封锁查看实时路径切换。",
-                "Tip: Open floating windows from the right dock, or switch to Net Lab to tweak loss / NAT / UDP blocking.",
-            )
-        } else {
-            lang.tr(
-                "提示：切换到顶部「弱网实验室」即可调整丢包 / NAT / UDP 封锁，查看实时路径切换、多流传输与节点表。",
-                "Tip: Switch to Net Lab above to tweak loss / NAT / UDP blocking and inspect live transfer and peers.",
-            )
-        };
-        ui.add(egui::Label::new(RichText::new(tip).weak()).wrap());
+        ui.add_space(8.0);
 
-        ui.add_space(10.0);
-        let inner_w = (content_w - 24.0 - stroke_pad).max(80.0);
+        // Compact About strip with hover "抄(" easter egg above "借鉴"
+        let strip_w = (content_w - 24.0 - stroke_pad).max(100.0);
         egui::Frame::group(ui.style())
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
-                ui.set_width(inner_w);
-                self.about_contents(ui, "overview_spoiler");
+                ui.set_width(strip_w);
+                ui.set_max_width(strip_w);
+                if strip_w >= 540.0 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        paint_emblem(ui, 28.0);
+                        ui.strong(format!("Ara v{}", env!("CARGO_PKG_VERSION")));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Rust 1.95.0 · eframe + egui 0.38.1 · MIT / Apache-2.0")
+                                    .weak(),
+                            )
+                            .wrap(),
+                        );
+                        ui.separator();
+                        let color = ui.visuals().selection.stroke.color;
+                        if lang.is_en() {
+                            ui.label(RichText::new("Repos we ").strong().color(color));
+                            hover_easter_label(ui, "ov_hover_chao", "learned from", "stole(", color);
+                        } else {
+                            hover_easter_label(ui, "ov_hover_chao", "借鉴", "抄(", color);
+                            ui.label(RichText::new("的仓库").strong().color(color));
+                        }
+                        ui.hyperlink_to("egui", "https://github.com/emilk/egui");
+                        ui.hyperlink_to("Tailscale", "https://github.com/tailscale/tailscale");
+                        ui.hyperlink_to("Quinn", "https://github.com/quinn-rs/quinn");
+                        ui.hyperlink_to("smoltcp", "https://github.com/smoltcp-rs/smoltcp");
+                        if ui
+                            .small_button(lang.tr("关于 Ara →", "About Ara →"))
+                            .clicked()
+                        {
+                            self.tab = ActiveTab::About;
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        paint_emblem(ui, 24.0);
+                        ui.strong(format!("Ara v{}", env!("CARGO_PKG_VERSION")));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .small_button(lang.tr("关于 Ara →", "About Ara →"))
+                                .clicked()
+                            {
+                                self.tab = ActiveTab::About;
+                            }
+                        });
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Rust 1.95.0 · eframe + egui 0.38.1 · MIT / Apache-2.0")
+                                .weak(),
+                        )
+                        .wrap(),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                        let color = ui.visuals().selection.stroke.color;
+                        if lang.is_en() {
+                            ui.label(RichText::new("Repos we ").strong().color(color));
+                            hover_easter_label(ui, "ov_hover_chao", "learned from", "stole(", color);
+                        } else {
+                            hover_easter_label(ui, "ov_hover_chao", "借鉴", "抄(", color);
+                            ui.label(RichText::new("的仓库").strong().color(color));
+                        }
+                        ui.hyperlink_to("egui", "https://github.com/emilk/egui");
+                        ui.hyperlink_to("Tailscale", "https://github.com/tailscale/tailscale");
+                        ui.hyperlink_to("Quinn", "https://github.com/quinn-rs/quinn");
+                        ui.hyperlink_to("smoltcp", "https://github.com/smoltcp-rs/smoltcp");
+                    });
+                }
             });
     }
 
-    fn hero_ctas(&mut self, ui: &mut Ui) {
+    fn overview_hero_left(&mut self, ui: &mut Ui, avail_w: f32) {
+        let lang = self.lang;
+        let version = env!("CARGO_PKG_VERSION");
+        let emblem_sz = if avail_w < 380.0 { 42.0 } else { 54.0 };
+        ui.horizontal_top(|ui| {
+            paint_emblem(ui, emblem_sz);
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                ui.set_max_width((avail_w - emblem_sz - 14.0).max(120.0));
+                ui.horizontal(|ui| {
+                    ui.heading(RichText::new("Ara").size(if avail_w < 380.0 { 26.0 } else { 30.0 }));
+                    ui.monospace(
+                        RichText::new(format!("v{version}")).color(Color32::from_rgb(56, 189, 248)),
+                    );
+                });
+                ui.add(
+                    egui::Label::new(lang.tr(
+                        "面向弱网环境的纯 Rust 覆盖网络与点对点多流文件传输套件",
+                        "Pure Rust overlay networking & multi-stream P2P file transfer for weak networks",
+                    ))
+                    .wrap(),
+                );
+            });
+        });
+        ui.add_space(10.0);
+        if ui
+            .add(
+                egui::Button::new(lang.tr("⬇ 下载最新版本", "⬇ Download latest"))
+                    .min_size(vec2(0.0, 30.0)),
+            )
+            .clicked()
+        {
+            self.tab = ActiveTab::Download;
+        }
+    }
+
+    fn overview_topology_preview(&mut self, ui: &mut Ui, inner_w: f32) {
         let lang = self.lang;
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            if ui
-                .add(
-                    egui::Button::new(lang.tr("⬇ 下载最新版本", "⬇ Download latest"))
-                        .min_size(vec2(0.0, 28.0)),
-                )
-                .clicked()
-            {
-                self.tab = ActiveTab::Download;
-            }
-            if ui
-                .add(
-                    egui::Button::new(lang.tr("📡 打开弱网实验室", "📡 Open Net Lab"))
-                        .min_size(vec2(0.0, 28.0)),
-                )
-                .clicked()
-            {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            ui.strong(lang.tr("实时弱网路径预览", "Live Weak-Net Path Preview"));
+            self.preset_chips(ui);
+        });
+        ui.add_space(4.0);
+        self.telemetry_strip(ui);
+        ui.add_space(4.0);
+        let h = if inner_w < 340.0 { 190.0 } else { 215.0 };
+        paint_topology(ui, &self.sim, lang, h);
+        ui.add_space(6.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let btn = egui::Button::new(
+                RichText::new(lang.tr(
+                    "进入完整弱网实验室与 Linux 终端 →",
+                    "Launch Net Lab & Linux Shell →",
+                ))
+                .small(),
+            )
+            .wrap();
+            if ui.add(btn).clicked() {
                 self.tab = ActiveTab::Lab;
             }
-            ui.hyperlink_to("GitHub ↗", GITHUB_URL);
         });
     }
 
-    fn lab_full_page(&mut self, ui: &mut Ui, content_w: f32) {
-        let topo_h = if content_w < CARD_TWO_COL_BREAKPOINT {
-            220.0
-        } else {
-            260.0
-        };
-        self.lab_controls_and_canvas(ui, content_w, topo_h);
-        ui.add_space(10.0);
+    fn preset_chips(&mut self, ui: &mut Ui) {
+        let lang = self.lang;
+        let items = [
+            (0, lang.tr("直连 QUIC", "Direct")),
+            (1, lang.tr("对称 NAT", "NAT")),
+            (2, lang.tr("跨区双跳", "Dual")),
+            (3, lang.tr("封锁 UDP → 443", "UDP→443")),
+            (4, lang.tr("30% 丢包", "30% Loss")),
+        ];
+        for (idx, lbl) in items {
+            if ui.small_button(lbl).clicked() {
+                match idx {
+                    0 => {
+                        self.sim.packet_loss_pct = 2.0;
+                        self.sim.base_rtt_ms = 24.0;
+                        self.sim.symmetric_nat = false;
+                        self.sim.cross_region = false;
+                        self.sim.block_udp = false;
+                        self.sim.redundancy = true;
+                        self.sim.file_lanes = 4;
+                    }
+                    1 => {
+                        self.sim.packet_loss_pct = 3.0;
+                        self.sim.base_rtt_ms = 28.0;
+                        self.sim.symmetric_nat = true;
+                        self.sim.cross_region = false;
+                        self.sim.block_udp = false;
+                        self.sim.redundancy = true;
+                    }
+                    2 => {
+                        self.sim.packet_loss_pct = 5.0;
+                        self.sim.base_rtt_ms = 45.0;
+                        self.sim.symmetric_nat = true;
+                        self.sim.cross_region = true;
+                        self.sim.block_udp = false;
+                        self.sim.redundancy = true;
+                    }
+                    3 => {
+                        self.sim.packet_loss_pct = 4.0;
+                        self.sim.base_rtt_ms = 30.0;
+                        self.sim.symmetric_nat = true;
+                        self.sim.cross_region = false;
+                        self.sim.block_udp = true;
+                        self.sim.redundancy = true;
+                    }
+                    _ => {
+                        self.sim.packet_loss_pct = 30.0;
+                        self.sim.base_rtt_ms = 110.0;
+                        self.sim.symmetric_nat = true;
+                        self.sim.cross_region = true;
+                        self.sim.block_udp = false;
+                        self.sim.redundancy = false;
+                        self.sim.file_lanes = 8;
+                    }
+                }
+            }
+        }
+    }
 
+    fn telemetry_strip(&self, ui: &mut Ui) {
+        let lang = self.lang;
+        let path = self.sim.active_path();
+        if ui.available_width() < 420.0 {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "{} {}",
+                        lang.tr("当前路径：", "Active path:"),
+                        path.label(lang)
+                    ))
+                    .color(path.color()),
+                )
+                .wrap(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+                ui.monospace(format!("P99 ≈ {:.0} ms", self.sim.effective_rtt_ms()));
+                ui.separator();
+                ui.monospace(format!(
+                    "C6 v2 ≈ {:.1} MiB/s",
+                    self.sim.effective_throughput_mibs()
+                ));
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+                ui.label(lang.tr("当前路径：", "Active path:"));
+                ui.add(
+                    egui::Label::new(RichText::new(path.label(lang)).color(path.color())).wrap(),
+                );
+                ui.separator();
+                ui.monospace(format!("P99 ≈ {:.0} ms", self.sim.effective_rtt_ms()));
+                ui.separator();
+                ui.monospace(format!(
+                    "C6 v2 ≈ {:.1} MiB/s",
+                    self.sim.effective_throughput_mibs()
+                ));
+            });
+        }
+    }
+
+    /// `L1-A`: Balanced 7:5 dual-row Net Lab.
+    fn lab_full_page(&mut self, ui: &mut Ui, content_w: f32) {
         let stroke_pad = ui.style().visuals.widgets.noninteractive.bg_stroke.width * 2.0;
-        let shell_inner_w = (content_w - 20.0 - stroke_pad).max(120.0);
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
+        let gap = 12.0;
+        let mut ping_ip: Option<String> = None;
+
+        if content_w >= SPLIT_BREAKPOINT {
+            let left_w = ((content_w - gap) * 0.583).floor();
+            let right_w = content_w - gap - left_w;
+            let left_inner = (left_w - 24.0 - stroke_pad).max(160.0);
+            let right_inner = (right_w - 24.0 - stroke_pad).max(140.0);
+
+            // Top row: Topology+Controls (7) | Transfer+P99 (5)
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                egui::Frame::group(ui.style())
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(left_inner);
+                            ui.set_max_width(left_inner);
+                            self.lab_controls_and_canvas(ui, left_inner, 215.0);
+                        });
+                    });
                 ui.vertical(|ui| {
-                    ui.set_width(shell_inner_w);
-                    ui.set_max_width(shell_inner_w);
+                    ui.set_width(right_w);
+                    ui.set_max_width(right_w);
+                    egui::Frame::group(ui.style())
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(right_inner);
+                                ui.set_max_width(right_inner);
+                                self.transfer_widget(ui, right_inner);
+                            });
+                        });
+                    ui.add_space(10.0);
+                    egui::Frame::group(ui.style())
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(right_inner);
+                                ui.set_max_width(right_inner);
+                                ui.strong(self.lang.tr("链路质量 P99", "Link Quality P99"));
+                                ui.add_space(4.0);
+                                paint_sparkline(ui, &self.sim, right_inner, 108.0);
+                            });
+                        });
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // Bottom row: T1 Ubuntu Bash Shell (7) | Peers with ping button (5)
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.vertical(|ui| {
+                    ui.set_width(left_w);
+                    ui.set_max_width(left_w);
                     self.shell.ui(
                         ui,
                         ShellEnv {
@@ -849,43 +1004,31 @@ impl AraWebApp {
                             preset: self.preset,
                             lang: self.lang,
                         },
-                        shell_inner_w,
-                        190.0,
-                        "shell_inline",
+                        left_w,
+                        285.0,
+                        "shell_lab",
                     );
                 });
-            });
-        ui.add_space(10.0);
-
-        let gap = 10.0;
-        if content_w >= LAB_TWO_COL_BREAKPOINT {
-            let col_w = ((content_w - gap) * 0.5).floor();
-            let inner_w = (col_w - 20.0 - stroke_pad).max(120.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
                 egui::Frame::group(ui.style())
-                    .inner_margin(egui::Margin::same(10))
+                    .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
-                            ui.set_width(inner_w);
-                            ui.set_max_width(inner_w);
-                            self.transfer_widget(ui, inner_w);
-                        });
-                    });
-                egui::Frame::group(ui.style())
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(inner_w);
-                            ui.set_max_width(inner_w);
-                            ui.strong(self.lang.tr("链路质量 P99", "Link Quality P99"));
-                            ui.add_space(4.0);
-                            paint_sparkline(ui, &self.sim, inner_w, 108.0);
+                            ui.set_width(right_inner);
+                            ui.set_max_width(right_inner);
+                            ping_ip = self.peer_list_widget(ui, right_inner, 265.0);
                         });
                     });
             });
         } else {
             let inner_w = (content_w - 20.0 - stroke_pad).max(120.0);
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    self.lab_controls_and_canvas(ui, inner_w, 200.0);
+                });
+            ui.add_space(8.0);
             egui::Frame::group(ui.style())
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
@@ -901,27 +1044,51 @@ impl AraWebApp {
                     ui.set_max_width(inner_w);
                     ui.strong(self.lang.tr("链路质量 P99", "Link Quality P99"));
                     ui.add_space(4.0);
-                    paint_sparkline(ui, &self.sim, inner_w, 110.0);
+                    paint_sparkline(ui, &self.sim, inner_w, 104.0);
+                });
+            ui.add_space(8.0);
+            self.shell.ui(
+                ui,
+                ShellEnv {
+                    sim: &mut self.sim,
+                    peers: &self.peers,
+                    preset: self.preset,
+                    lang: self.lang,
+                },
+                content_w,
+                220.0,
+                "shell_lab_m",
+            );
+            ui.add_space(8.0);
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ping_ip = self.peer_list_widget(ui, inner_w, 220.0);
                 });
         }
 
-        ui.add_space(8.0);
-        let inner_w = (content_w - 20.0 - stroke_pad).max(120.0);
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.set_width(inner_w);
-                self.peer_list_widget(ui, inner_w, 230.0);
-            });
+        if let Some(ip) = ping_ip {
+            let now = ui.input(|i| i.time);
+            let cmd = format!("ara-client ping {ip}");
+            self.shell
+                .execute(&cmd, now, &mut self.sim, &self.peers, self.preset, self.lang);
+        }
     }
 
     fn lab_controls_and_canvas(&mut self, ui: &mut Ui, avail_w: f32, height: f32) {
         let lang = self.lang;
-        let path = self.sim.active_path();
-        let slider_w = (avail_w - 165.0).clamp(80.0, 180.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            ui.strong(lang.tr("弱网多路径拓扑", "Weak-Net Topology"));
+            self.preset_chips(ui);
+        });
+        ui.add_space(4.0);
+        let slider_w = (avail_w - 165.0).clamp(80.0, 175.0);
         ui.scope(|ui| {
             ui.spacing_mut().slider_width = slider_w;
-            if avail_w >= 640.0 {
+            if avail_w >= 560.0 {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
                     ui.add(
@@ -948,7 +1115,7 @@ impl AraWebApp {
             }
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
+                ui.spacing_mut().item_spacing = vec2(10.0, 4.0);
                 ui.checkbox(
                     &mut self.sim.symmetric_nat,
                     lang.tr("对称 NAT", "Symmetric NAT"),
@@ -964,17 +1131,7 @@ impl AraWebApp {
                 ui.checkbox(&mut self.sim.redundancy, lang.tr("双路冗余", "Redundancy"));
             });
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(lang.tr("当前路径：", "Active path:"));
-            ui.colored_label(path.color(), path.label(lang));
-            ui.separator();
-            ui.monospace(format!("P99 ≈ {:.0} ms", self.sim.effective_rtt_ms()));
-            ui.separator();
-            ui.monospace(format!(
-                "C6 v2 ≈ {:.1} MiB/s",
-                self.sim.effective_throughput_mibs()
-            ));
-        });
+        self.telemetry_strip(ui);
         ui.add_space(6.0);
         paint_topology(ui, &self.sim, lang, height);
     }
@@ -983,7 +1140,7 @@ impl AraWebApp {
         let lang = self.lang;
         ui.strong(lang.tr("多流文件传输", "Multi-Stream File Transfer"));
         ui.add_space(4.0);
-        let slider_w = (avail_w - 155.0).clamp(80.0, 180.0);
+        let slider_w = (avail_w - 155.0).clamp(80.0, 175.0);
         ui.scope(|ui| {
             ui.spacing_mut().slider_width = slider_w;
             ui.add(
@@ -1026,7 +1183,7 @@ impl AraWebApp {
         );
     }
 
-    fn peer_list_widget(&self, ui: &mut Ui, avail_w: f32, max_h: f32) {
+    fn peer_list_widget(&self, ui: &mut Ui, avail_w: f32, max_h: f32) -> Option<String> {
         let lang = self.lang;
         let count = self.peers.len();
         let heading = if lang.is_en() {
@@ -1052,11 +1209,11 @@ impl AraWebApp {
                 )
                 .wrap(),
             );
-            return;
+            return None;
         }
 
-        let compact = avail_w < 540.0;
-        let row_h = if compact { 58.0 } else { 26.0 };
+        let mut clicked_ping: Option<String> = None;
+        let row_h = 56.0;
         egui::ScrollArea::vertical()
             .id_salt(("ara_peer_rows", self.preset))
             .max_height(max_h)
@@ -1068,106 +1225,59 @@ impl AraWebApp {
                         Some(ms) => format!("{ms} ms"),
                         None => "—".to_owned(),
                     };
-                    if compact {
-                        egui::Frame::new()
-                            .fill(if idx % 2 == 1 {
-                                ui.visuals().faint_bg_color
-                            } else {
-                                Color32::TRANSPARENT
-                            })
-                            .inner_margin(egui::Margin::symmetric(6, 4))
-                            .show(ui, |ui| {
-                                ui.set_width((avail_w - 16.0).max(100.0));
-                                ui.horizontal(|ui| {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.monospace(&rtt_text);
-                                        ui.with_layout(
-                                            Layout::left_to_right(Align::Center),
-                                            |ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&peer.name).strong(),
-                                                    )
-                                                    .truncate(),
-                                                )
-                                                .on_hover_text(&peer.name);
-                                            },
-                                        );
-                                    });
-                                });
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
-                                    click_to_copy_chip(
-                                        ui,
-                                        ("peer_ip", idx),
-                                        &peer.ip,
-                                        &peer.ip,
-                                        lang,
-                                    );
-                                    ui.colored_label(peer.path.color(), peer.path.label(lang));
-                                });
-                            });
-                    } else {
-                        let name_w = (avail_w * 0.28).clamp(110.0, 240.0);
-                        let ip_w = (avail_w * 0.26).clamp(120.0, 220.0);
-                        let rtt_w = 64.0;
-                        let path_w = (avail_w - name_w - ip_w - rtt_w - 30.0).max(90.0);
-                        egui::Frame::new()
-                            .fill(if idx % 2 == 1 {
-                                ui.visuals().faint_bg_color
-                            } else {
-                                Color32::TRANSPARENT
-                            })
-                            .inner_margin(egui::Margin::symmetric(4, 2))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    ui.allocate_ui_with_layout(
-                                        vec2(name_w, 20.0),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            ui.add(egui::Label::new(&peer.name).truncate())
-                                                .on_hover_text(&peer.name);
-                                        },
-                                    );
-                                    ui.allocate_ui_with_layout(
-                                        vec2(ip_w, 20.0),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            click_to_copy_chip(
-                                                ui,
-                                                ("peer_ip", idx),
-                                                &truncate_middle(&peer.ip, 24),
-                                                &peer.ip,
-                                                lang,
-                                            );
-                                        },
-                                    );
-                                    ui.allocate_ui_with_layout(
-                                        vec2(path_w, 20.0),
+                    egui::Frame::new()
+                        .fill(if idx % 2 == 1 {
+                            ui.visuals().faint_bg_color
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .inner_margin(egui::Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.set_width((avail_w - 16.0).max(100.0));
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .small_button(RichText::new("ping").monospace())
+                                        .clicked()
+                                    {
+                                        clicked_ping = Some(peer.ip.clone());
+                                    }
+                                    ui.monospace(&rtt_text);
+                                    ui.with_layout(
                                         Layout::left_to_right(Align::Center),
                                         |ui| {
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(peer.path.label(lang))
-                                                        .color(peer.path.color()),
+                                                    RichText::new(&peer.name).strong(),
                                                 )
                                                 .truncate(),
-                                            );
-                                        },
-                                    );
-                                    ui.allocate_ui_with_layout(
-                                        vec2(rtt_w, 20.0),
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            ui.monospace(&rtt_text);
+                                            )
+                                            .on_hover_text(&peer.name);
                                         },
                                     );
                                 });
                             });
-                    }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+                                click_to_copy_chip(
+                                    ui,
+                                    ("peer_ip", idx),
+                                    &truncate_middle(&peer.ip, 24),
+                                    &peer.ip,
+                                    lang,
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(peer.path.label(lang))
+                                            .color(peer.path.color()),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
                 }
             });
+        clicked_ping
     }
 
     fn architecture_page(&mut self, ui: &mut Ui, content_w: f32) {
@@ -1177,17 +1287,32 @@ impl AraWebApp {
         ui.add(
             egui::Label::new(lang.tr(
                 "桌面端与 CLI 共享同一本机内核进程 ara-client daemon；控制面 ara-control 负责签名快照与 30 分钟通行密钥下载链接；数据面支持直连、UDP 加密中继与 TCP 443 透明桥接。",
-                "Desktop and CLI share one local ara-client daemon kernel; ara-control issues signed snapshots and 30m passkey download links; data plane seamlessly falls back across QUIC, UDP relay, and TCP 443 bridge.",
+                "Desktop and CLI share one local ara-client daemon kernel; ara-control issues signed snapshots and 30m passkey download links; data plane falls back across QUIC, UDP relay, and TCP 443 bridge.",
             ))
             .wrap(),
         );
         ui.add_space(10.0);
-        let topo_h = if content_w < CARD_TWO_COL_BREAKPOINT {
-            220.0
-        } else {
-            260.0
-        };
-        paint_topology(ui, &self.sim, lang, topo_h);
+
+        let stroke_pad = ui.style().visuals.widgets.noninteractive.bg_stroke.width * 2.0;
+        let inner_w = (content_w - 24.0 - stroke_pad).max(120.0);
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    self.telemetry_strip(ui);
+                    self.preset_chips(ui);
+                });
+                ui.add_space(6.0);
+                let topo_h = if content_w < CARD_TWO_COL_BREAKPOINT {
+                    210.0
+                } else {
+                    245.0
+                };
+                paint_topology(ui, &self.sim, lang, topo_h);
+            });
         ui.add_space(10.0);
 
         let rows = [
@@ -1228,14 +1353,13 @@ impl AraWebApp {
             ),
         ];
 
-        let stroke_pad = ui.style().visuals.widgets.noninteractive.bg_stroke.width * 2.0;
-        let inner_w = (content_w - 20.0 - stroke_pad).max(120.0);
+        let table_inner = (content_w - 20.0 - stroke_pad).max(120.0);
         if content_w < CARD_TWO_COL_BREAKPOINT {
             for (bin, desc) in rows {
                 egui::Frame::group(ui.style())
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
-                        ui.set_width(inner_w);
+                        ui.set_width(table_inner);
                         ui.monospace(RichText::new(bin).strong());
                         ui.add_space(2.0);
                         ui.add(egui::Label::new(desc).wrap());
@@ -1243,8 +1367,8 @@ impl AraWebApp {
                 ui.add_space(4.0);
             }
         } else {
-            let bin_w = 132.0;
-            let desc_w = (inner_w - bin_w - 14.0).max(120.0);
+            let bin_w = 136.0;
+            let desc_w = (table_inner - bin_w - 14.0).max(120.0);
             for (i, (bin, desc)) in rows.into_iter().enumerate() {
                 egui::Frame::new()
                     .fill(if i % 2 == 1 {
@@ -1254,14 +1378,18 @@ impl AraWebApp {
                     })
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
-                        ui.set_width(inner_w);
+                        ui.set_width(table_inner);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 14.0;
                             ui.allocate_ui_with_layout(
                                 vec2(bin_w, 20.0),
                                 Layout::left_to_right(Align::TOP),
                                 |ui| {
-                                    ui.monospace(RichText::new(bin).strong());
+                                    ui.monospace(
+                                        RichText::new(bin)
+                                            .strong()
+                                            .color(Color32::from_rgb(56, 189, 248)),
+                                    );
                                 },
                             );
                             ui.allocate_ui_with_layout(
@@ -1308,8 +1436,8 @@ impl AraWebApp {
             (
                 format!("ara-v{ver}-linux-x86_64.tar.gz"),
                 lang.tr(
-                    "Linux 客户端包（ara-desktop + ara-client）",
-                    "Linux client archive (ara-desktop + ara-client)",
+                    "Linux 客户端包（ara-desktop + ara-client，Ubuntu 22.04+）",
+                    "Linux client archive (ara-desktop + ara-client, Ubuntu 22.04+)",
                 ),
             ),
             (
@@ -1359,254 +1487,6 @@ impl AraWebApp {
         }
     }
 
-    fn about_contents(&self, ui: &mut Ui, spoiler_salt: &'static str) {
-        let lang = self.lang;
-        ui.horizontal(|ui| {
-            paint_emblem(ui, 36.0);
-            ui.add_space(6.0);
-            ui.vertical(|ui| {
-                ui.strong(format!("Ara v{}", env!("CARGO_PKG_VERSION")));
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("Rust 1.95.0 · eframe + egui 0.38.1 · MIT / Apache-2.0")
-                            .weak(),
-                    )
-                    .wrap(),
-                );
-            });
-        });
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            if lang.is_en() {
-                ui.strong("Repos we learned from ");
-                spoiler_chip(ui, spoiler_salt, "stole");
-            } else {
-                ui.strong("借鉴");
-                spoiler_chip(ui, spoiler_salt, "抄");
-                ui.strong("的仓库");
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(12.0, 4.0);
-            ui.hyperlink_to("egui / eframe", "https://github.com/emilk/egui");
-            ui.hyperlink_to("Tailscale", "https://github.com/tailscale/tailscale");
-            ui.hyperlink_to("Quinn & Rustls", "https://github.com/quinn-rs/quinn");
-            ui.hyperlink_to("smoltcp & tun-rs", "https://github.com/smoltcp-rs/smoltcp");
-        });
-    }
-
-    fn floating_windows(&mut self, ctx: &egui::Context, workspace: Rect) {
-        let lang = self.lang;
-        let org = self.organize_pending;
-        self.organize_pending = false;
-        let ws_w = workspace.width().max(260.0);
-        let ws_h = workspace.height().max(200.0);
-        let clamp_size =
-            |w: f32, h: f32| vec2(w.min(ws_w - 16.0).max(220.0), h.min(ws_h - 16.0).max(140.0));
-        let clamp_min =
-            |w: f32, h: f32| vec2(w.min(ws_w - 24.0).max(200.0), h.min(ws_h - 24.0).max(120.0));
-
-        let mut slot = 0usize;
-        let mut next_pos = || -> Option<Pos2> {
-            if !org {
-                return None;
-            }
-            let p = pos2(
-                workspace.left() + 18.0 + (slot as f32) * 32.0,
-                workspace.top() + 18.0 + (slot as f32) * 28.0,
-            );
-            slot += 1;
-            Some(p)
-        };
-
-        if self.win_lab {
-            let mut open = self.win_lab;
-            let def_sz = clamp_size(560.0, 290.0);
-            let def_pos = pos2(
-                workspace.left() + 20.0,
-                (workspace.bottom() - def_sz.y - 20.0).max(workspace.top() + 10.0),
-            );
-            let mut win = egui::Window::new(lang.tr("📡 弱网拓扑实验室", "📡 Weak-Net Lab"))
-                .id(egui::Id::unique("web_win_lab"))
-                .open(&mut open)
-                .constrain_to(workspace)
-                .default_pos(def_pos)
-                .default_size(def_sz)
-                .min_size(clamp_min(340.0, 210.0));
-            if let Some(p) = next_pos() {
-                win = win.current_pos(p);
-            }
-            win.show(ctx, |ui| {
-                let w = ui.available_width();
-                self.lab_controls_and_canvas(ui, w, 175.0);
-            });
-            self.win_lab = open;
-        }
-
-        if self.win_shell {
-            let mut open = self.win_shell;
-            let mut win = egui::Window::new(lang.tr("💻 模拟终端", "💻 Mock Shell"))
-                .id(egui::Id::unique("web_win_shell"))
-                .open(&mut open)
-                .constrain_to(workspace)
-                .default_size(clamp_size(560.0, 340.0))
-                .min_size(clamp_min(320.0, 220.0));
-            if let Some(p) = next_pos() {
-                win = win.current_pos(p);
-            }
-            win.show(ctx, |ui| {
-                let w = ui.available_width();
-                self.shell.ui(
-                    ui,
-                    ShellEnv {
-                        sim: &mut self.sim,
-                        peers: &self.peers,
-                        preset: self.preset,
-                        lang,
-                    },
-                    w,
-                    210.0,
-                    "shell_win",
-                );
-            });
-            self.win_shell = open;
-        }
-
-        if self.win_peers {
-            let mut open = self.win_peers;
-            let mut win = egui::Window::new(lang.tr("👥 房间成员表", "👥 Room Peers"))
-                .id(egui::Id::unique("web_win_peers"))
-                .open(&mut open)
-                .constrain_to(workspace)
-                .default_size(clamp_size(520.0, 240.0))
-                .min_size(clamp_min(320.0, 160.0));
-            if let Some(p) = next_pos() {
-                win = win.current_pos(p);
-            }
-            win.show(ctx, |ui| {
-                let w = ui.available_width();
-                self.peer_list_widget(ui, w, 180.0);
-            });
-            self.win_peers = open;
-        }
-
-        if self.win_transfer {
-            let mut open = self.win_transfer;
-            let mut win = egui::Window::new(lang.tr("📦 多流文件传输", "📦 Multi-Stream File"))
-                .id(egui::Id::unique("web_win_transfer"))
-                .open(&mut open)
-                .constrain_to(workspace)
-                .default_size(clamp_size(400.0, 170.0))
-                .min_size(clamp_min(280.0, 130.0));
-            if let Some(p) = next_pos() {
-                win = win.current_pos(p);
-            }
-            win.show(ctx, |ui| {
-                let w = ui.available_width();
-                self.transfer_widget(ui, w);
-            });
-            self.win_transfer = open;
-        }
-
-        if self.win_quality {
-            let mut open = self.win_quality;
-            let mut win = egui::Window::new(lang.tr("📈 链路质量 P99", "📈 Link Quality P99"))
-                .id(egui::Id::unique("web_win_quality"))
-                .open(&mut open)
-                .constrain_to(workspace)
-                .default_size(clamp_size(380.0, 200.0))
-                .min_size(clamp_min(260.0, 150.0));
-            if let Some(p) = next_pos() {
-                win = win.current_pos(p);
-            }
-            win.show(ctx, |ui| {
-                paint_sparkline(ui, &self.sim, ui.available_width(), 120.0);
-            });
-            self.win_quality = open;
-        }
-
-        if self.win_passkey {
-            let mut open = self.win_passkey;
-            let mut win = egui::Window::new(lang.tr("🔑 30m 通行密钥", "🔑 30m Passkey"))
-                .id(egui::Id::unique("web_win_passkey"))
-                .open(&mut open)
-                .constrain_to(workspace)
-                .default_size(clamp_size(430.0, 200.0))
-                .min_size(clamp_min(280.0, 140.0));
-            if let Some(p) = next_pos() {
-                win = win.current_pos(p);
-            }
-            win.show(ctx, |ui| {
-                ui.add(
-                    egui::Label::new(lang.tr(
-                        "1. 仅由 ara-control 生成，用于设备接入服务器",
-                        "1. Issued exclusively by ara-control for server enrollment",
-                    ))
-                    .wrap(),
-                );
-                ui.add(
-                    egui::Label::new(lang.tr(
-                        "2. 启动或调用 ara-control passkey create --download-link 生成 30m 下载链接",
-                        "2. Generates a temporary 30-min download link (/v1/passkeys/download/<tok>.arakey)",
-                    ))
-                    .wrap(),
-                );
-                click_to_copy_chip(
-                    ui,
-                    "pk_demo",
-                    "https://ctrl.example.com:8443/v1/passkeys/download/<32B-token>.arakey",
-                    "ara-control passkey create --download-link --label team",
-                    lang,
-                );
-                ui.add(
-                    egui::Label::new(lang.tr(
-                        "3. 其他电脑下载后拖入桌面窗口（或双击 .arakey）即可连接",
-                        "3. Other PCs download and drag-drop (or double-click) .arakey to connect",
-                    ))
-                    .wrap(),
-                );
-            });
-            self.win_passkey = open;
-        }
-
-        if self.win_download {
-            let mut open = self.win_download;
-            let mut win = egui::Window::new(lang.tr("⬇ 快速下载", "⬇ Quick Download"))
-                .id(egui::Id::unique("web_win_download"))
-                .open(&mut open)
-                .constrain_to(workspace)
-                .default_size(clamp_size(380.0, 170.0))
-                .min_size(clamp_min(260.0, 130.0));
-            if let Some(p) = next_pos() {
-                win = win.current_pos(p);
-            }
-            win.show(ctx, |ui| {
-                ui.hyperlink_to("Windows setup.exe / portable.zip ↗", RELEASES_URL);
-                ui.hyperlink_to("Linux client / server tar.gz ↗", RELEASES_URL);
-                click_to_copy_chip(ui, "dl_cmd", "ara-client status", "ara-client status", lang);
-            });
-            self.win_download = open;
-        }
-
-        if self.win_about {
-            let mut open = self.win_about;
-            let mut win = egui::Window::new(lang.tr("ℹ 关于 Ara", "ℹ About Ara"))
-                .id(egui::Id::unique("web_win_about"))
-                .open(&mut open)
-                .constrain_to(workspace)
-                .default_size(clamp_size(400.0, 220.0))
-                .min_size(clamp_min(260.0, 150.0));
-            if let Some(p) = next_pos() {
-                win = win.current_pos(p);
-            }
-            win.show(ctx, |ui| {
-                self.about_contents(ui, "web_spoiler");
-            });
-            self.win_about = open;
-        }
-    }
-
     fn break_ui_pill(&mut self, ctx: &egui::Context, screen: Rect) {
         egui::Area::new(egui::Id::unique("ara_break_ui_pill"))
             .order(egui::Order::Foreground)
@@ -1638,6 +1518,15 @@ impl AraWebApp {
 impl eframe::App for AraWebApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw_ui(ui);
+    }
+}
+
+fn path_short(path: ActivePath) -> &'static str {
+    match path {
+        ActivePath::DirectQuic => "DirectQUIC",
+        ActivePath::UdpRelay => "UdpRelay",
+        ActivePath::DualRelay => "DualRelay",
+        ActivePath::Tcp443Bridge => "TCP-443",
     }
 }
 
@@ -1684,39 +1573,6 @@ fn click_to_copy_chip(
     }
 }
 
-fn spoiler_chip(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, text: &str) {
-    let id = ui.scope_id().with(id_salt);
-    let mut revealed = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
-    let rich = RichText::new(text)
-        .strong()
-        .strikethrough()
-        .color(ui.visuals().selection.stroke.color);
-    let galley = egui::WidgetText::from(rich).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        egui::TextStyle::Body,
-    );
-    let pad = vec2(3.0, 1.0);
-    let (rect, resp) = ui.allocate_exact_size(galley.size() + pad * 2.0, Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    if resp.clicked() {
-        revealed = !revealed;
-        ui.ctx().data_mut(|d| d.insert_temp(id, revealed));
-    }
-    if ui.is_rect_visible(rect) {
-        if revealed || resp.hovered() {
-            ui.painter()
-                .rect_filled(rect, 3.0, ui.visuals().faint_bg_color);
-            ui.painter()
-                .galley(rect.min + pad, galley, ui.visuals().selection.stroke.color);
-        } else {
-            ui.painter()
-                .rect_filled(rect, 3.0, Color32::from_rgb(66, 70, 78));
-        }
-    }
-}
-
 fn paint_topology(ui: &mut Ui, sim: &NetSim, lang: Lang, height: f32) {
     let w = ui.available_width().max(120.0);
     let (rect, _) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
@@ -1760,7 +1616,6 @@ fn paint_topology(ui: &mut Ui, sim: &NetSim, lang: Lang, height: f32) {
         Stroke::new(3.0, active.color()),
     ));
 
-    // Animate packet dot traveling along active path segments.
     let segs = route_pts.len() - 1;
     let scaled = sim.phase() * segs as f32;
     let idx = (scaled.floor() as usize).min(segs - 1);
@@ -1848,14 +1703,6 @@ fn paint_sparkline(ui: &mut Ui, sim: &NetSim, width: f32, height: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn floating_windows_default_closed() {
-        let ctx = egui::Context::default();
-        let app = AraWebApp::new(&ctx);
-        assert!(!app.any_floating_window_open());
-        assert!(!app.break_ui_enabled);
-    }
 
     #[test]
     fn break_ui_query_parsing() {
@@ -1955,72 +1802,67 @@ mod tests {
 
             for preset in DataPreset::ALL {
                 app.apply_preset(preset);
-                for tab in [
-                    ActiveTab::Overview,
-                    ActiveTab::Lab,
-                    ActiveTab::Architecture,
-                    ActiveTab::Download,
-                ] {
+                for tab in ActiveTab::ALL {
                     app.tab = tab;
-                    for lang in [Lang::Zh, Lang::En] {
-                        app.lang = lang;
-                        for dark in [true, false] {
-                            ctx.set_theme(if dark {
-                                egui::Theme::Dark
-                            } else {
-                                egui::Theme::Light
-                            });
-                            t += 0.05;
-                            let mut out = ctx.run_ui(
-                                egui::RawInput {
-                                    screen_rect: Some(screen),
-                                    time: Some(t),
-                                    ..Default::default()
-                                },
-                                |ui| app.draw_ui(ui),
-                            );
-                            out.textures_delta.clear();
-                            assert!(
-                                !app.last_topbar_overlap,
-                                "topbar overlap at {w}x{h} tab={tab:?} lang={lang:?} dark={dark} preset={preset:?}"
-                            );
-                            let used = ctx.globally_used_rect();
-                            assert!(
-                                used.right() <= screen.right() + 2.0,
-                                "horizontal overflow at {w}x{h} tab={tab:?} lang={lang:?} dark={dark} preset={preset:?}: used={} screen={}",
-                                used.right(),
-                                screen.right()
-                            );
+                    let chapters: &[DocChapter] = if tab == ActiveTab::Docs {
+                        &DocChapter::ALL
+                    } else {
+                        &[DocChapter::QuickStart]
+                    };
+                    for &ch in chapters {
+                        app.doc_chapter = ch;
+                        for lang in [Lang::Zh, Lang::En] {
+                            app.lang = lang;
+                            for dark in [true, false] {
+                                ctx.set_theme(if dark {
+                                    egui::Theme::Dark
+                                } else {
+                                    egui::Theme::Light
+                                });
+                                t += 0.05;
+                                let mut out = ctx.run_ui(
+                                    egui::RawInput {
+                                        screen_rect: Some(screen),
+                                        time: Some(t),
+                                        ..Default::default()
+                                    },
+                                    |ui| app.draw_ui(ui),
+                                );
+                                out.textures_delta.clear();
+                                assert!(
+                                    !app.last_topbar_overlap,
+                                    "topbar overlap at {w}x{h} tab={tab:?} lang={lang:?} dark={dark} preset={preset:?}"
+                                );
+                                let used = ctx.globally_used_rect();
+                                assert!(
+                                    used.right() <= screen.right() + 2.0,
+                                    "horizontal overflow at {w}x{h} tab={tab:?} ch={ch:?} lang={lang:?} dark={dark} preset={preset:?}: used={} screen={}",
+                                    used.right(),
+                                    screen.right()
+                                );
+                            }
                         }
                     }
                 }
             }
+            t += 0.05;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |ui| app.draw_ui(ui),
+            );
+            out.textures_delta.clear();
+            let used = ctx.globally_used_rect();
+            assert!(
+                used.right() <= screen.right() + 2.0,
+                "final frame horizontal overflow at {w}x{h}: used={} screen={}",
+                used.right(),
+                screen.right()
+            );
         }
-    }
-
-    #[test]
-    fn floating_windows_render_on_desktop() {
-        let ctx = egui::Context::default();
-        let mut app = AraWebApp::new(&ctx);
-        app.win_lab = true;
-        app.win_shell = true;
-        app.win_peers = true;
-        app.win_transfer = true;
-        app.win_quality = true;
-        app.win_passkey = true;
-        app.win_download = true;
-        app.win_about = true;
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
-        let mut out = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                time: Some(0.1),
-                ..Default::default()
-            },
-            |ui| app.draw_ui(ui),
-        );
-        out.textures_delta.clear();
-        assert!(!app.last_topbar_overlap);
     }
 
     #[test]
@@ -2028,6 +1870,7 @@ mod tests {
         for (w, h) in [
             (320.0_f32, 568.0_f32),
             (375.0, 812.0),
+            (430.0, 932.0),
             (768.0, 1024.0),
             (1280.0, 800.0),
         ] {
@@ -2035,24 +1878,17 @@ mod tests {
             let mut app = AraWebApp::new(&ctx);
             app.tab = ActiveTab::Lab;
             app.apply_preset(DataPreset::WorstCase);
-            app.shell.execute(
+            for cmd in [
+                "help",
+                "ara-client -help",
+                "ip a",
+                "ls -la /etc/ara",
                 "ara-client status",
-                0.0,
-                &mut app.sim,
-                &app.peers,
-                app.preset,
-                Lang::Zh,
-            );
-            app.shell
-                .execute("help", 0.1, &mut app.sim, &app.peers, app.preset, Lang::Zh);
-            app.shell.execute(
-                "cat bootstrap.arakey",
-                0.2,
-                &mut app.sim,
-                &app.peers,
-                app.preset,
-                Lang::Zh,
-            );
+                "cat /etc/os-release",
+            ] {
+                app.shell
+                    .execute(cmd, 0.0, &mut app.sim, &app.peers, app.preset, Lang::Zh);
+            }
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
             let mut t = 0.2;
             for lang in [Lang::Zh, Lang::En] {
