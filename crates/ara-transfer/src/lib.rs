@@ -227,10 +227,10 @@ pub async fn read_file_frame<R: AsyncRead + Unpin>(
     receive_frame(reader, &mut BytesMut::new()).await
 }
 
-pub(crate) async fn receive_frame<R: AsyncRead + Unpin>(
+pub(crate) async fn read_prefixed_body<R: AsyncRead + Unpin>(
     reader: &mut R,
     pending: &mut BytesMut,
-) -> Result<Option<FileMessage>, ErrorCode> {
+) -> Result<Option<Bytes>, ErrorCode> {
     loop {
         let target = if pending.len() < 4 {
             4
@@ -244,7 +244,7 @@ pub(crate) async fn receive_frame<R: AsyncRead + Unpin>(
             }
             if pending.len() == length + 4 {
                 pending.advance(4);
-                return FileMessage::decode_frame(pending.split().freeze()).map(Some);
+                return Ok(Some(pending.split().freeze()));
             }
             length + 4
         };
@@ -264,6 +264,16 @@ pub(crate) async fn receive_frame<R: AsyncRead + Unpin>(
             Err(_) => return Err(ErrorCode::NotFound),
         }
     }
+}
+
+pub(crate) async fn receive_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    pending: &mut BytesMut,
+) -> Result<Option<FileMessage>, ErrorCode> {
+    read_prefixed_body(reader, pending)
+        .await?
+        .map(FileMessage::decode_frame)
+        .transpose()
 }
 
 struct ActiveTransfer {

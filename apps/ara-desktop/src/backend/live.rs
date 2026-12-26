@@ -1,0 +1,540 @@
+#[cfg(any(target_os = "linux", windows))]
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+
+#[cfg(any(target_os = "linux", windows))]
+use crate::launcher::{
+    OwnedDaemon, default_state_dir, probe_running_shared_daemon, start_owned_daemon_with_opts,
+    start_shared_daemon_with_opts,
+};
+#[cfg(windows)]
+use crate::live_driver::LiveCommand;
+#[cfg(any(target_os = "linux", windows))]
+use crate::live_driver::{LiveC7Driver, LiveEndpoint};
+use crate::model::{
+    LogLevel, MAX_HISTORY_SAMPLES, MAX_PATH_CHANGES, PathChange, PathKind, ReceiveMode,
+    TransferState, valid_room_code,
+};
+#[cfg(any(target_os = "linux", windows))]
+use crate::prefs::resolve_receive_path;
+
+use super::{AppBackend, AppScene};
+
+#[cfg(any(target_os = "linux", windows))]
+pub(super) type DaemonLaunchResult = Result<OwnedDaemon, String>;
+
+impl AppBackend {
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn attach_owned_daemon(
+        &mut self,
+        owned: OwnedDaemon,
+        state_dir: PathBuf,
+        control_url: Option<String>,
+    ) {
+        let pid = owned.pid();
+        let ep = owned.endpoint();
+        self.custom_state_dir = Some(state_dir);
+        if let Some(url) = control_url {
+            self.control_url = url.clone();
+            self.last_valid_control_url = url;
+        }
+        self.external_daemon = false;
+        self.owned_daemon = Some(owned);
+        self.connect_live_driver(pid, ep, 0.0);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn attach_live_daemon(&mut self, pid: u64, endpoint: LiveEndpoint) {
+        self.external_daemon = true;
+        self.connect_live_driver(pid, endpoint, 0.0);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn connect_live_driver(&mut self, pid: u64, endpoint: LiveEndpoint, now: f64) {
+        #[cfg(feature = "test-harness")]
+        {
+            self.demo_mode = false;
+        }
+        self.last_live_target = Some((pid, endpoint.clone()));
+        self.connection_generation = self.connection_generation.saturating_add(1);
+        match LiveC7Driver::connect(pid, endpoint, self.connection_generation, None) {
+            Ok(driver) => {
+                self.live_driver = Some(driver);
+                self.daemon_pid = Some(pid);
+                self.scene = AppScene::StartingDaemon;
+                self.last_error = None;
+                self.push_log(
+                    LogLevel::Info,
+                    "ara::ipc",
+                    format!("正在连接本机守护进程（PID {pid}，C7 v1+v2）"),
+                    now,
+                );
+            }
+            Err(err) => {
+                self.scene = AppScene::Offline;
+                self.last_error = Some(err.clone());
+                self.push_log(LogLevel::Error, "ara::ipc", format!("连接失败：{err}"), now);
+                self.notify("连接守护进程失败", now);
+            }
+        }
+    }
+
+    pub fn reconnect(&mut self, now: f64) {
+        #[cfg(any(target_os = "linux", windows))]
+        if self.external_daemon
+            && let Some((pid, ep)) = self.last_live_target.clone()
+        {
+            self.stop_live_backend();
+            self.connect_live_driver(pid, ep, now);
+            return;
+        }
+        self.start_daemon(now);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub(super) fn spawn_daemon_launch(
+        &mut self,
+        url: String,
+        auth: Option<String>,
+        passkey_raw: Option<String>,
+        log_scope: &'static str,
+        start_msg: &'static str,
+        now: f64,
+    ) {
+        self.stop_live_backend();
+        let use_shared = self.custom_state_dir.is_none();
+        let dir = match &self.custom_state_dir {
+            Some(d) => d.clone(),
+            None => match default_state_dir() {
+                Ok(d) => d,
+                Err(e) => {
+                    let msg = e.to_string();
+                    self.last_error = Some(msg.clone());
+                    self.push_log(LogLevel::Error, log_scope, msg, now);
+                    return;
+                }
+            },
+        };
+        let display_name = self.local_username.trim().to_owned();
+        let enable_tun = self.prefs.enable_tun;
+        let (tx, rx) = std::sync::mpsc::channel();
+        match std::thread::Builder::new()
+            .name("ara-daemon-launch".to_owned())
+            .spawn(move || {
+                let res = if use_shared {
+                    start_shared_daemon_with_opts(
+                        &dir,
+                        (!url.is_empty()).then_some(url.as_str()),
+                        auth.as_deref(),
+                        (!display_name.is_empty()).then_some(display_name.as_str()),
+                        passkey_raw.as_deref(),
+                        enable_tun,
+                    )
+                } else {
+                    start_owned_daemon_with_opts(
+                        &dir,
+                        (!url.is_empty()).then_some(url.as_str()),
+                        auth.as_deref(),
+                        (!display_name.is_empty()).then_some(display_name.as_str()),
+                        passkey_raw.as_deref(),
+                        enable_tun,
+                    )
+                }
+                .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            }) {
+            Ok(_) => {
+                self.daemon_launch_rx = Some(rx);
+                self.scene = AppScene::StartingDaemon;
+                self.push_log(LogLevel::Info, log_scope, start_msg, now);
+            }
+            Err(e) => {
+                let msg = format!("启动线程创建失败：{e}");
+                self.scene = AppScene::Error;
+                self.last_error = Some(msg.clone());
+                self.push_log(LogLevel::Error, log_scope, msg, now);
+                self.notify("启动本机服务失败", now);
+            }
+        }
+    }
+
+    pub fn start_daemon(&mut self, now: f64) {
+        self.commit_username_or_revert();
+        self.commit_server_name_or_revert();
+        self.commit_control_url_or_revert();
+        self.commit_authority_peer_id();
+        self.prefs
+            .record_recent_server(&self.server_name, &self.control_url);
+        self.last_error = None;
+        self.auto_reconnect_attempted = false;
+        let config_dirty = std::mem::take(&mut self.daemon_config_dirty);
+        self.external_daemon = false;
+
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            // When using the default shared state dir and config hasn't changed, attach to an
+            // already-running shared `ara-client` daemon so GUI and CLI stay in sync.
+            if self.custom_state_dir.is_none()
+                && !config_dirty
+                && let Some((pid, ep)) = probe_running_shared_daemon()
+            {
+                self.external_daemon = true;
+                self.connect_live_driver(pid, ep, now);
+                return;
+            }
+            let url = self.control_url.trim().to_owned();
+            let auth = self.authority_peer_id.clone();
+            self.spawn_daemon_launch(url, auth, None, "ara::daemon", "正在启动本机守护进程…", now);
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let _ = config_dirty;
+        #[cfg(all(feature = "test-harness", not(any(target_os = "linux", windows))))]
+        {
+            self.enter_demo_mode(now);
+        }
+    }
+
+    pub fn disconnect(&mut self, now: f64) {
+        self.stop_live_backend();
+        #[cfg(feature = "test-harness")]
+        {
+            self.demo_mode = false;
+        }
+        self.scene = AppScene::Offline;
+        self.daemon_pid = None;
+        self.daemon_config_dirty = false;
+        self.external_daemon = false;
+        self.local_peer_hex.clear();
+        self.local_virtual_ip = None;
+        self.peer_virtual_ips.clear();
+        self.peer_acl.clear();
+        self.room_name = None;
+        self.room_code.clear();
+        self.peers.clear();
+        self.peer_cache_gen = self.peer_cache_gen.wrapping_add(1);
+        self.transfers.clear();
+        self.p99_history.clear();
+        self.path_changes.clear();
+        self.last_error = None;
+        self.push_log(LogLevel::Info, "ara::ipc", "已断开本机服务连接", now);
+    }
+
+    pub(super) fn stop_live_backend(&mut self) {
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            self.daemon_launch_rx = None;
+            if let Some(drv) = self.live_driver.take() {
+                drv.request_shutdown();
+            }
+            if let Some(owned) = self.owned_daemon.take() {
+                owned.shutdown();
+            }
+        }
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context, now: f64) {
+        #[cfg(feature = "test-harness")]
+        if self.demo_mode {
+            self.tick_demo(now);
+            return;
+        }
+
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            if let Some(rx) = &self.daemon_launch_rx {
+                match rx.try_recv() {
+                    Ok(Ok(owned)) => {
+                        self.daemon_launch_rx = None;
+                        let pid = owned.pid();
+                        let ep = owned.endpoint();
+                        self.owned_daemon = Some(owned);
+                        self.connect_live_driver(pid, ep, now);
+                    }
+                    Ok(Err(msg)) => {
+                        self.daemon_launch_rx = None;
+                        self.scene = AppScene::Offline;
+                        self.last_error = Some(msg.clone());
+                        self.push_log(
+                            LogLevel::Error,
+                            "ara::daemon",
+                            format!("启动本机服务失败：{msg}"),
+                            now,
+                        );
+                        self.notify("启动本机服务失败", now);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        ctx.request_repaint_after(Duration::from_millis(50));
+                        return;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.daemon_launch_rx = None;
+                        self.scene = AppScene::Offline;
+                        self.last_error = Some("守护进程启动线程意外终止".to_owned());
+                    }
+                }
+            }
+            let mut snap_update = None;
+            let mut replies = Vec::new();
+            let mut meta_opt = None;
+            let mut ping_res = None;
+
+            if let Some(driver) = &mut self.live_driver {
+                let wake_ctx = ctx.clone();
+                driver.ensure_waker(move || {
+                    Arc::new(move || {
+                        wake_ctx.request_repaint();
+                    })
+                });
+                snap_update = driver.take_latest_snapshot();
+                while let Some(r) = driver.try_recv_reply() {
+                    replies.push(r);
+                }
+                ping_res = driver.take_last_ping();
+                meta_opt = Some(driver.meta());
+            }
+            if let Some(ping) = ping_res
+                && let Ok(peer_id) = <[u8; 32]>::try_from(ping.peer_id.as_ref())
+            {
+                let path = crate::ipc_driver::map_path_kind(ping.path).unwrap_or(PathKind::Offline);
+                self.peer_ping_results.insert(peer_id, (ping.rtt_ms, path));
+                self.notify(format!("Ping: {} ms ({})", ping.rtt_ms, path.label()), now);
+            }
+
+            for reply in replies {
+                if let Some(err) = reply.error {
+                    if self.scene == AppScene::Lobby
+                        && let Some(code) = self.pending_join_code.take()
+                    {
+                        self.join_error =
+                            Some(format!("房间 [{code}] 无法加入（可能已超时关闭）：{err}"));
+                        if self.prefs.is_favorite_room(&code) {
+                            self.expired_favorite_codes.insert(code.clone());
+                        }
+                        if self.prefs.last_room_code.as_deref() == Some(code.as_str()) {
+                            self.prefs.last_room_code = None;
+                            self.prefs.save();
+                        }
+                    }
+                    self.push_log(
+                        LogLevel::Warn,
+                        "ara::ipc",
+                        format!("请求 #{} 失败：{err}", reply.request_id),
+                        now,
+                    );
+                    self.notify(err, now);
+                }
+            }
+
+            if let Some(meta) = meta_opt {
+                self.policy_revision = meta.policy_revision;
+                if meta.daemon_version.is_some() {
+                    self.daemon_version = meta.daemon_version;
+                }
+                if meta.daemon_ipc_range.is_some() {
+                    self.daemon_ipc_range = meta.daemon_ipc_range;
+                }
+                self.daemon_update_available = meta.daemon_update_available;
+                if let Some(pref) = meta.preferred {
+                    self.preferred = pref;
+                    self.sync_rate_input_from_policy(pref.file_bytes_per_sec);
+                }
+                if let Some(eff) = meta.effective {
+                    self.effective = eff;
+                }
+                if let Some(hex) = meta.local_peer_hex {
+                    self.local_peer_hex = hex;
+                }
+                if meta.local_virtual_ip.is_some() || self.room_name.is_none() {
+                    self.local_virtual_ip = meta.local_virtual_ip;
+                }
+                if let Some(code) = meta.room_code
+                    && self.room_code.is_empty()
+                {
+                    self.room_code = code;
+                }
+                if !meta.peer_virtual_ips.is_empty() || self.peers.is_empty() {
+                    self.peer_virtual_ips = meta.peer_virtual_ips;
+                }
+                if !meta.peer_allow_files.is_empty() || self.peers.is_empty() {
+                    self.peer_acl = meta.peer_allow_files;
+                }
+                if meta.net_status.is_some() {
+                    self.net_status = meta.net_status;
+                }
+                if let Some(code) = meta.created_room_code {
+                    self.room_code = code.clone();
+                    self.prefs.last_room_code = Some(code.clone());
+                    if let Some(old_code) = self.replace_favorite_code.take() {
+                        self.expired_favorite_codes.remove(&old_code);
+                        let new_name = self.create_room_name.trim().to_owned();
+                        self.prefs
+                            .replace_favorite_code(&old_code, &code, &new_name);
+                    } else {
+                        self.prefs.save();
+                    }
+                    if let Some(driver) = &self.live_driver {
+                        driver.clear_created_room_code();
+                    }
+                    self.push_log(
+                        LogLevel::Info,
+                        "ara::room",
+                        "房间创建成功，已生成 6 位邀请码（出于隐私保护不写入日志）",
+                        now,
+                    );
+                    self.notify("已创建房间，邀请码就绪", now);
+                }
+                if let Some(diag) = meta.diagnostics_status
+                    && self.diagnostics.last_daemon_diag.as_deref() != Some(diag.as_str())
+                {
+                    self.diagnostics.last_daemon_diag = Some(diag.clone());
+                    self.push_log(LogLevel::Info, "ara::diag", diag, now);
+                }
+                if let Some(reason) = meta.disconnected_reason {
+                    if self.scene != AppScene::Error
+                        && self.scene != AppScene::Reconnecting
+                        && self.scene != AppScene::Offline
+                    {
+                        self.scene = match self.scene {
+                            AppScene::InRoom | AppScene::Lobby => AppScene::Reconnecting,
+                            _ => AppScene::Error,
+                        };
+                        self.last_error = Some(reason.clone());
+                        self.push_log(
+                            LogLevel::Error,
+                            "ara::ipc",
+                            format!("守护进程连接中断：{reason}"),
+                            now,
+                        );
+                    }
+                } else if meta.connected && self.scene == AppScene::StartingDaemon {
+                    self.scene = if self.room_name.is_some() {
+                        AppScene::InRoom
+                    } else {
+                        AppScene::Lobby
+                    };
+                    self.push_log(
+                        LogLevel::Info,
+                        "ara::ipc",
+                        "已建立 C7 v1+v2 实时双向连接",
+                        now,
+                    );
+                }
+            }
+
+            if let Some((_gen, snap)) = snap_update {
+                self.apply_live_snapshot(snap, now);
+            }
+
+            // Optional auto-reconnect last room once on entering Lobby
+            if self.scene == AppScene::Lobby
+                && self.prefs.auto_reconnect_last_room
+                && !self.auto_reconnect_attempted
+            {
+                self.auto_reconnect_attempted = true;
+                if let Some(code) = self.prefs.last_room_code.clone()
+                    && valid_room_code(&code)
+                {
+                    self.push_log(
+                        LogLevel::Info,
+                        "ara::room",
+                        "正在自动重连上次加入的房间…",
+                        now,
+                    );
+                    self.join_room_code(&code, now);
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn apply_live_snapshot(&mut self, snap: crate::ipc_driver::SnapshotView, now: f64) {
+        self.sequence = snap.sequence;
+        self.game_p99_ms = snap.game_p99_ms;
+        self.tx_bytes_per_sec = snap.tx_bytes_per_sec;
+        if let Some(pref) = snap.preferred {
+            self.preferred = pref;
+            self.sync_rate_input_from_policy(pref.file_bytes_per_sec);
+        }
+        if let Some(eff) = snap.effective {
+            self.effective = eff;
+        }
+
+        // Detect path switches against previous peers
+        let prev_paths: HashMap<[u8; 32], PathKind> =
+            self.peers.iter().map(|p| (p.peer_id, p.path)).collect();
+        for p in &snap.peers {
+            if let Some(&old_path) = prev_paths.get(&p.peer_id)
+                && old_path != p.path
+            {
+                let note = format!("{} → {}", old_path.label(), p.path.label());
+                self.peer_switch_notes.insert(p.peer_id, note.clone());
+                self.path_changes.push_front(PathChange {
+                    sequence: snap.sequence,
+                    peer_label: p.label.clone(),
+                    from: old_path,
+                    to: p.path,
+                });
+                while self.path_changes.len() > MAX_PATH_CHANGES {
+                    self.path_changes.pop_back();
+                }
+                self.push_log(
+                    LogLevel::Info,
+                    "ara::path",
+                    format!("节点 {} 路径切换：{note}", p.label),
+                    now,
+                );
+            }
+        }
+
+        self.peers = snap.peers;
+        self.peer_cache_gen = self.peer_cache_gen.wrapping_add(1);
+        self.transfers = snap.transfers;
+        self.room_name = snap.room_name;
+
+        if self.room_name.is_some() {
+            if let Some(code) = self.pending_join_code.take() {
+                self.expired_favorite_codes.remove(&code);
+            }
+            if self.scene != AppScene::Error && self.scene != AppScene::Reconnecting {
+                self.scene = AppScene::InRoom;
+            }
+            if self.p99_history.len() >= MAX_HISTORY_SAMPLES {
+                self.p99_history.pop_front();
+            }
+            self.p99_history.push_back(Some(self.game_p99_ms));
+        } else if self.scene == AppScene::InRoom || self.scene == AppScene::StartingDaemon {
+            self.scene = AppScene::Lobby;
+        }
+
+        // Auto-accept incoming offered transfers if configured
+        if self.prefs.receive_mode == ReceiveMode::AutoAccept {
+            let to_accept: Vec<(u64, String)> = self
+                .transfers
+                .iter()
+                .filter(|t| {
+                    t.incoming
+                        && t.state == TransferState::Offered
+                        && !self.auto_accepted_transfers.contains(&t.transfer_id)
+                })
+                .map(|t| (t.transfer_id, t.display_name.clone()))
+                .collect();
+            for (tid, name) in to_accept {
+                self.auto_accepted_transfers.insert(tid);
+                let dest = resolve_receive_path(
+                    &self.prefs.default_save_dir,
+                    &name,
+                    self.prefs.file_conflict_policy,
+                );
+                self.accept_transfer(tid, dest, now);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn set_window_hidden(&self, hidden: bool) {
+        if !self.is_demo_mode()
+            && let Some(driver) = &self.live_driver
+        {
+            let _ = driver.send(LiveCommand::SetHidden(hidden));
+        }
+    }
+}

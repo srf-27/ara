@@ -1,0 +1,463 @@
+use std::path::PathBuf;
+
+use egui::{Align, Layout, Ui};
+
+use crate::egui_official::click_to_copy;
+use crate::i18n::Language;
+use crate::model::{
+    CloseBehavior, FileConflictPolicy, ReceiveMode, validate_control_url, validate_server_name,
+    validate_username,
+};
+use crate::shared_views::settings_form_ui;
+use crate::win_platform::open_folder_in_explorer;
+
+use super::AraWorkbenchApp;
+
+impl AraWorkbenchApp {
+    pub(super) fn config_page_ui(&mut self, ui: &mut Ui) {
+        let lang = self.backend.language();
+        let now = ui.input(|i| i.time);
+        let avail_w = ui.available_width();
+        let card_inner_w = (avail_w - 64.0).max(260.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("ara_config_page_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 12,
+                        top: 10,
+                        bottom: 14,
+                    })
+                    .show(ui, |ui| {
+                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                            self.config_identity_card_ui(ui, lang, card_inner_w, now);
+                            ui.add_space(12.0);
+                            self.config_policy_card_ui(ui, lang, card_inner_w);
+                            ui.add_space(12.0);
+                            self.config_receive_card_ui(ui, lang, card_inner_w);
+                            ui.add_space(12.0);
+                            self.config_general_card_ui(ui, lang, card_inner_w);
+                            ui.add_space(12.0);
+                        });
+                    });
+            });
+    }
+
+    fn config_identity_card_ui(
+        &mut self,
+        ui: &mut Ui,
+        lang: Language,
+        card_inner_w: f32,
+        now: f64,
+    ) {
+        let user_err = validate_username(&self.backend.local_username).err();
+        let srv_err = validate_server_name(&self.backend.server_name).err();
+        let url_err = validate_control_url(&self.backend.control_url).err();
+        let mut copied_toast: Option<&str> = None;
+
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_width(card_inner_w);
+                ui.strong(lang.tr("本机与服务器", "Local & Server"));
+                ui.separator();
+                egui::Grid::new("ara_cfg_identity_grid")
+                    .num_columns(2)
+                    .spacing([16.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label(lang.tr("用户名", "Username"));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.backend.local_username)
+                                    .desired_width(116.0)
+                                    .hint_text(lang.tr("限 16 字节", "Max 16 B")),
+                            );
+                            if resp.lost_focus() {
+                                self.backend.commit_username_or_revert();
+                            }
+                            if let Some(err) = user_err {
+                                ui.colored_label(ui.visuals().error_fg_color, err);
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(lang.tr("本机编号", "Local ID"));
+                        let hex = &self.backend.local_peer_hex;
+                        if hex.is_empty() {
+                            ui.weak(lang.tr(
+                                "未连接（启动本机服务后生成）",
+                                "Offline (generated when started)",
+                            ));
+                        } else {
+                            let id_text = format!(
+                                "#{} ({}…{})",
+                                self.backend.local_short_id(),
+                                &hex[..8.min(hex.len())],
+                                &hex[hex.len().saturating_sub(8)..]
+                            );
+                            if click_to_copy(
+                                ui,
+                                "cfg_local_id",
+                                &id_text,
+                                hex,
+                                &format!(
+                                    "{}\n{hex}",
+                                    lang.tr(
+                                        "点击复制完整公钥 / 节点 ID",
+                                        "Click to copy full public key / peer ID"
+                                    )
+                                ),
+                                lang.tr("已复制", "Copied"),
+                            ) {
+                                copied_toast = Some(lang.tr("已复制节点 ID", "Copied peer ID"));
+                            }
+                        }
+                        ui.end_row();
+
+                        ui.label(lang.tr("虚拟地址", "Virtual IP"));
+                        if let Some(ip) = self.backend.local_virtual_ip() {
+                            if click_to_copy(
+                                ui,
+                                "cfg_local_vip",
+                                ip,
+                                ip,
+                                lang.tr("点击复制本机虚拟地址", "Click to copy virtual IP"),
+                                lang.tr("已复制", "Copied"),
+                            ) {
+                                copied_toast =
+                                    Some(lang.tr("已复制本机虚拟地址", "Copied virtual IP"));
+                            }
+                        } else {
+                            ui.weak(lang.tr(
+                                "未分配（加入房间后自动分配）",
+                                "Unassigned (allocated in room)",
+                            ));
+                        }
+                        ui.end_row();
+
+                        ui.label(lang.tr("服务器名称", "Server name"));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.backend.server_name)
+                                    .desired_width(116.0)
+                                    .hint_text(lang.tr("限 16 字节", "Max 16 B")),
+                            );
+                            if resp.lost_focus() {
+                                self.backend.commit_server_name_or_revert();
+                            }
+                            if let Some(err) = srv_err {
+                                ui.colored_label(ui.visuals().error_fg_color, err);
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(lang.tr("控制面地址", "Control URL"));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.backend.control_url)
+                                    .desired_width(220.0)
+                                    .char_limit(256)
+                                    .hint_text(lang.tr(
+                                        "https://ctrl.example.com 或 http://127.0.0.1:8080",
+                                        "https://ctrl.example.com or http://127.0.0.1:8080",
+                                    ))
+                                    .font(egui::TextStyle::Monospace),
+                            );
+                            if resp.lost_focus() {
+                                self.backend.commit_control_url_or_revert();
+                            }
+                            if let Some(err) = url_err {
+                                ui.colored_label(ui.visuals().error_fg_color, err);
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(lang.tr("权威公钥", "Authority key"));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.backend.authority_peer_id_input,
+                                )
+                                .desired_width(220.0)
+                                .char_limit(64)
+                                .hint_text(lang.tr(
+                                    "可选：64 位十六进制 Ed25519 公钥",
+                                    "Optional: 64-hex Ed25519 pubkey",
+                                ))
+                                .font(egui::TextStyle::Monospace),
+                            );
+                            if resp.lost_focus() {
+                                self.backend.commit_authority_peer_id();
+                            }
+                            if let Some(err) = &self.backend.authority_peer_id_error {
+                                ui.colored_label(ui.visuals().error_fg_color, err);
+                            }
+                            if self.backend.daemon_config_dirty {
+                                ui.colored_label(
+                                    ui.visuals().warn_fg_color,
+                                    lang.tr(
+                                        "修改将在重新启动本机服务后生效",
+                                        "Restart local service to apply",
+                                    ),
+                                );
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(lang.tr("L3 虚拟网卡", "L3 TUN"));
+                        ui.vertical(|ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.backend.prefs.enable_tun,
+                                    lang.tr(
+                                        "启用 L3 虚拟网卡 (TUN，可选)",
+                                        "Enable L3 virtual adapter (TUN, optional)",
+                                    ),
+                                )
+                                .changed()
+                            {
+                                self.backend.prefs.save();
+                                self.backend.daemon_config_dirty = true;
+                            }
+                            ui.weak(lang.tr(
+                                "无管理员权限或缺失 WinTun 时自动回退到用户态模式",
+                                "Falls back to userspace mode without admin or WinTun",
+                            ));
+                        });
+                        ui.end_row();
+                    });
+            });
+
+        if let Some(msg) = copied_toast {
+            self.backend.notify(msg, now);
+        }
+    }
+
+    fn config_policy_card_ui(&mut self, ui: &mut Ui, lang: Language, card_inner_w: f32) {
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_width(card_inner_w);
+                ui.strong(lang.tr("传输策略", "Transport Policy"));
+                ui.separator();
+                settings_form_ui(ui, &mut self.backend);
+            });
+    }
+
+    fn config_receive_card_ui(&mut self, ui: &mut Ui, lang: Language, card_inner_w: f32) {
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_width(card_inner_w);
+                ui.strong(lang.tr("文件接收设置", "File Receive"));
+                ui.separator();
+                egui::Grid::new("ara_cfg_file_grid")
+                    .num_columns(2)
+                    .spacing([16.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label(lang.tr("默认保存目录", "Default folder"));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            let mut pick_clicked = false;
+                            let mut open_clicked = false;
+                            if ui.available_width() >= 345.0 {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.backend.prefs.default_save_dir,
+                                        )
+                                        .desired_width(220.0)
+                                        .interactive(false),
+                                    );
+                                    pick_clicked =
+                                        ui.small_button(lang.tr("选择目录…", "Browse…")).clicked();
+                                    open_clicked =
+                                        ui.small_button(lang.tr("打开", "Open")).clicked();
+                                });
+                            } else {
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.backend.prefs.default_save_dir,
+                                    )
+                                    .desired_width(220.0)
+                                    .interactive(false),
+                                );
+                                ui.horizontal(|ui| {
+                                    pick_clicked =
+                                        ui.small_button(lang.tr("选择目录…", "Browse…")).clicked();
+                                    open_clicked =
+                                        ui.small_button(lang.tr("打开", "Open")).clicked();
+                                });
+                                ui.add_space(2.0);
+                            }
+                            if pick_clicked
+                                && let Some(dir) =
+                                    rfd::FileDialog::new()
+                                        .set_title(lang.tr(
+                                            "选择默认接收目录",
+                                            "Select default receive folder",
+                                        ))
+                                        .pick_folder()
+                            {
+                                self.backend
+                                    .set_default_save_dir(dir.to_string_lossy().into_owned());
+                            }
+                            if open_clicked {
+                                open_folder_in_explorer(&PathBuf::from(
+                                    &self.backend.prefs.default_save_dir,
+                                ));
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(lang.tr("接收方式", "Receive mode"));
+                        let mut recv_mode = self.backend.prefs.receive_mode;
+                        egui::ComboBox::from_id_salt("ara_recv_mode_combo")
+                            .selected_text(recv_mode.label_i18n(lang))
+                            .width(200.0)
+                            .show_ui(ui, |ui| {
+                                for m in [ReceiveMode::Prompt, ReceiveMode::AutoAccept] {
+                                    if ui
+                                        .selectable_value(&mut recv_mode, m, m.label_i18n(lang))
+                                        .changed()
+                                    {
+                                        self.backend.set_receive_mode(m);
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label(lang.tr("同名文件处理", "Name conflict"));
+                        let mut conflict = self.backend.prefs.file_conflict_policy;
+                        egui::ComboBox::from_id_salt("ara_conflict_combo")
+                            .selected_text(conflict.label_i18n(lang))
+                            .width(200.0)
+                            .show_ui(ui, |ui| {
+                                for c in [
+                                    FileConflictPolicy::AutoRename,
+                                    FileConflictPolicy::Overwrite,
+                                ] {
+                                    if ui
+                                        .selectable_value(&mut conflict, c, c.label_i18n(lang))
+                                        .changed()
+                                    {
+                                        self.backend.set_conflict_policy(c);
+                                    }
+                                }
+                            });
+                        ui.end_row();
+                    });
+            });
+    }
+
+    // Card 4: 常规与安全 (NO auto-start on boot)
+    fn config_general_card_ui(&mut self, ui: &mut Ui, lang: Language, card_inner_w: f32) {
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_width(card_inner_w);
+                ui.strong(lang.tr("常规与安全", "General & Security"));
+                ui.separator();
+                egui::Grid::new("ara_cfg_diag_grid")
+                    .num_columns(2)
+                    .spacing([16.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label(lang.tr("关闭主窗口时", "On close"));
+                        let mut cb = self.backend.prefs.close_behavior;
+                        egui::ComboBox::from_id_salt("ara_close_behavior_combo")
+                            .selected_text(cb.label_i18n(lang))
+                            .width(156.0)
+                            .show_ui(ui, |ui| {
+                                let choices: &[CloseBehavior] = if cfg!(windows) {
+                                    &[
+                                        CloseBehavior::Ask,
+                                        CloseBehavior::HideToTray,
+                                        CloseBehavior::MiniBar,
+                                        CloseBehavior::Quit,
+                                    ]
+                                } else {
+                                    &[
+                                        CloseBehavior::Ask,
+                                        CloseBehavior::MiniBar,
+                                        CloseBehavior::Quit,
+                                    ]
+                                };
+                                for &b in choices {
+                                    if ui
+                                        .selectable_value(&mut cb, b, b.label_i18n(lang))
+                                        .changed()
+                                    {
+                                        self.backend.set_close_behavior(b);
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label(lang.tr("启动与重连", "Startup"));
+                        ui.vertical(|ui| {
+                            #[cfg(windows)]
+                            if ui
+                                .checkbox(
+                                    &mut self.backend.prefs.start_hidden_to_tray,
+                                    lang.tr(
+                                        "启动时直接隐藏到系统托盘",
+                                        "Start hidden to system tray",
+                                    ),
+                                )
+                                .changed()
+                            {
+                                self.backend.prefs.save();
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut self.backend.prefs.auto_reconnect_last_room,
+                                    lang.tr(
+                                        "连接服务后自动重连上次房间",
+                                        "Auto-rejoin last room on connect",
+                                    ),
+                                )
+                                .changed()
+                            {
+                                self.backend.prefs.save();
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(lang.tr("内存日志上限", "Log buffer cap"));
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.backend.prefs.log_max_entries)
+                                        .range(200..=5000)
+                                        .speed(50)
+                                        .suffix(lang.tr(" 条", " rows")),
+                                )
+                                .changed()
+                            {
+                                self.backend.trim_logs_to_cap();
+                                self.backend.prefs.save();
+                            }
+                            ui.weak(lang.tr(
+                                "仅内存保存，手动导出才落盘",
+                                "In-memory only; written on export",
+                            ));
+                        });
+                        ui.end_row();
+
+                        ui.label(lang.tr("敏感信息脱敏", "Redaction"));
+                        ui.label(lang.tr(
+                            "已启用（房间码与私钥不写入日志）",
+                            "Enabled (room codes and keys omitted)",
+                        ));
+                        ui.end_row();
+                    });
+            });
+    }
+}

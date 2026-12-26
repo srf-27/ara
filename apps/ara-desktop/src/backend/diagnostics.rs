@@ -1,0 +1,256 @@
+use std::{
+    net::{TcpStream, ToSocketAddrs},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+#[cfg(any(target_os = "linux", windows))]
+use crate::live_driver::LiveCommand;
+use crate::model::{LogLevel, format_rate};
+use crate::win_platform::is_process_elevated;
+
+use super::AppBackend;
+
+#[derive(Debug, Clone)]
+pub enum ControlProbeState {
+    Idle,
+    Checking,
+    Reachable { rtt_ms: u128, addr: String },
+    Unreachable(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct DiagnosticsState {
+    pub tun_elevated: bool,
+    pub control_probe: Arc<Mutex<ControlProbeState>>,
+    pub last_daemon_diag: Option<String>,
+    pub last_checked_label: String,
+}
+
+impl DiagnosticsState {
+    pub fn new() -> Self {
+        Self {
+            tun_elevated: is_process_elevated(),
+            control_probe: Arc::new(Mutex::new(ControlProbeState::Idle)),
+            last_daemon_diag: None,
+            last_checked_label: "未检测".to_owned(),
+        }
+    }
+
+    pub fn probe_state(&self) -> ControlProbeState {
+        self.control_probe
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(ControlProbeState::Idle)
+    }
+}
+
+impl AppBackend {
+    pub fn export_diagnostics(&mut self, now: f64) {
+        #[cfg(feature = "test-harness")]
+        if self.demo_mode {
+            self.diagnostics.last_daemon_diag =
+                Some("已生成演示诊断快照（不含房间码与私钥）".to_owned());
+            self.notify("已生成诊断快照", now);
+            return;
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver {
+            match driver.send(LiveCommand::ExportDiagnostics) {
+                Ok(()) => {
+                    self.push_log(LogLevel::Info, "ara::diag", "已请求守护进程导出诊断包", now);
+                    self.notify("正在导出诊断包…", now);
+                }
+                Err(e) => self.notify(e, now),
+            }
+        } else {
+            self.notify("未连接守护进程", now);
+        }
+    }
+
+    pub fn run_diagnostics_check(&mut self, ctx: &egui::Context, now: f64) {
+        self.diagnostics.tun_elevated = is_process_elevated();
+        self.diagnostics.last_checked_label = format_wall_clock_now();
+        let url = self.control_url.clone();
+        let probe_arc = self.diagnostics.control_probe.clone();
+        if let Ok(mut g) = probe_arc.lock() {
+            *g = ControlProbeState::Checking;
+        }
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let result = probe_control_plane_tcp(&url);
+            if let Ok(mut g) = probe_arc.lock() {
+                *g = result;
+            }
+            wake.request_repaint();
+        });
+        self.push_log(
+            LogLevel::Info,
+            "ara::diag",
+            "已触发本机与控制面连通性诊断",
+            now,
+        );
+    }
+
+    pub fn sanitize_shareable_text(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut i = 0usize;
+        let bytes = input.as_bytes();
+        while i < bytes.len() {
+            let rest = &input[i..];
+            if rest.starts_with("arakey1_") {
+                out.push_str("arakey1_[redacted]");
+                i += "arakey1_".len();
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-'))
+                {
+                    i += 1;
+                }
+                continue;
+            }
+            if rest.starts_with("https://") || rest.starts_with("http://") {
+                out.push_str("[url-redacted]");
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                continue;
+            }
+            if rest.starts_with("room_code=")
+                && rest.len() >= 16
+                && rest.as_bytes()[10..16].iter().all(u8::is_ascii_digit)
+            {
+                out.push_str("room_code=[redacted]");
+                i += 16;
+                continue;
+            }
+            if bytes.len() - i >= 9 && bytes[i..i + 9].eq_ignore_ascii_case(b"c:\\users\\") {
+                out.push_str(&input[i..i + 9]);
+                out.push_str("[user]");
+                i += 9;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'\\' | b'/')
+                {
+                    i += 1;
+                }
+                continue;
+            }
+            if rest.starts_with("/home/") {
+                out.push_str("/home/[user]");
+                i += 6;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+                    i += 1;
+                }
+                continue;
+            }
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    pub fn format_diagnostics_report(&self) -> String {
+        let probe = match self.diagnostics.probe_state() {
+            ControlProbeState::Idle => "未检测".to_owned(),
+            ControlProbeState::Checking => "检测中…".to_owned(),
+            ControlProbeState::Reachable { rtt_ms, .. } => {
+                format!("可达（[redacted]，TCP 建连 {rtt_ms} ms）")
+            }
+            ControlProbeState::Unreachable(_) => "不可达（details redacted）".to_owned(),
+        };
+        let (nat_text, _) = self.nat_path_summary();
+        let report = format!(
+            "=== Ara 网络诊断报告 ===\n\
+             版本: v{}\n\
+             运行模式: {}\n\
+             连接状态: {}\n\
+             守护进程 PID: {}\n\
+             控制面地址: {}\n\
+             控制面探测: {}\n\
+             虚拟网卡(TUN)权限: {}\n\
+             房间状态: {}\n\
+             在线节点数: {}\n\
+             NAT/路径评估: {}\n\
+             当前 P99 延迟: {} ms\n\
+             当前上行速率: {}\n\
+             最近检测时间: {}\n",
+            env!("CARGO_PKG_VERSION"),
+            if self.is_demo_mode() {
+                "演示模式"
+            } else {
+                "实机 C7 IPC"
+            },
+            self.scene.label(),
+            if self.daemon_pid.is_some() {
+                "[redacted]"
+            } else {
+                "未启动"
+            },
+            if self.control_url.trim().is_empty() {
+                "未配置（单机模式）"
+            } else {
+                "[redacted]"
+            },
+            probe,
+            if self.diagnostics.tun_elevated {
+                "就绪（管理员权限）"
+            } else {
+                "缺少管理员权限（建议提权重启）"
+            },
+            if self.room_name.is_some() {
+                "已加入（名称已脱敏）"
+            } else {
+                "未加入"
+            },
+            self.peers.len(),
+            nat_text,
+            self.game_p99_ms,
+            format_rate(self.tx_bytes_per_sec),
+            self.diagnostics.last_checked_label,
+        );
+        Self::sanitize_shareable_text(&report)
+    }
+}
+
+pub(super) fn format_wall_clock_now() -> String {
+    chrono::Local::now().format("%H:%M:%S").to_string()
+}
+
+pub(super) fn parse_host_port(url: &str) -> Result<String, &'static str> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("未配置控制面地址（单机模式）");
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| "URL 格式无效")?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("URL 格式无效");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL 不允许包含用户信息");
+    }
+    let host = parsed.host_str().ok_or("缺少主机地址")?;
+    let port = parsed.port_or_known_default().ok_or("端口格式无效")?;
+    Ok(format!("{host}:{port}"))
+}
+
+fn probe_control_plane_tcp(url: &str) -> ControlProbeState {
+    let host_port = match parse_host_port(url) {
+        Ok(hp) => hp,
+        Err(msg) => return ControlProbeState::Unreachable(msg.to_owned()),
+    };
+    let Ok(mut addrs) = host_port.to_socket_addrs() else {
+        return ControlProbeState::Unreachable(format!("DNS 解析失败：{host_port}"));
+    };
+    let Some(addr) = addrs.next() else {
+        return ControlProbeState::Unreachable("未解析到可用 IP".to_owned());
+    };
+    let t0 = std::time::Instant::now();
+    match TcpStream::connect_timeout(&addr, Duration::from_millis(1500)) {
+        Ok(_) => ControlProbeState::Reachable {
+            rtt_ms: t0.elapsed().as_millis(),
+            addr: addr.to_string(),
+        },
+        Err(e) => ControlProbeState::Unreachable(format!("{addr} ({e})")),
+    }
+}
