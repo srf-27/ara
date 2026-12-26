@@ -1,8 +1,6 @@
 //! Ubuntu-focused tutorial docs page and desktop-parity About page for `ara-web`.
 
-use egui::{
-    Align, Align2, Color32, CursorIcon, Layout, RichText, Sense, Stroke, Ui, pos2, vec2,
-};
+use egui::{Align, Align2, Color32, CursorIcon, Layout, RichText, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::i18n::Lang;
 use crate::logo::paint_emblem;
@@ -92,11 +90,10 @@ pub(crate) fn hover_easter_label(
 
     if resp.hovered() || tapped {
         let bounds = ui.input(|i| i.viewport_rect());
-        let x = resp
-            .rect
-            .center()
-            .x
-            .clamp(bounds.left() + 34.0, (bounds.right() - 34.0).max(bounds.left() + 34.0));
+        let x = resp.rect.center().x.clamp(
+            bounds.left() + 34.0,
+            (bounds.right() - 34.0).max(bounds.left() + 34.0),
+        );
         let y = (resp.rect.top() - 5.0).max(bounds.top() + 26.0);
         egui::Area::new(id.with("pop"))
             .order(egui::Order::Tooltip)
@@ -222,7 +219,10 @@ ara-client --version"
             );
             doc_h2(
                 ui,
-                lang.tr("2. 粘贴单行 arakey1_... 并接入", "2. Enroll with arakey1_..."),
+                lang.tr(
+                    "2. 粘贴单行 arakey1_... 并接入",
+                    "2. Enroll with arakey1_...",
+                ),
             );
             doc_p(
                 ui,
@@ -421,7 +421,10 @@ ara-relayd --dynamic \\\n\
             );
             doc_h2(
                 ui,
-                lang.tr("2. TCP 443 透明桥接与非 root 授权", "2. TCP 443 Bridge (cap_net_bind_service)"),
+                lang.tr(
+                    "2. TCP 443 透明桥接与非 root 授权",
+                    "2. TCP 443 Bridge (cap_net_bind_service)",
+                ),
             );
             code_block_copy(
                 ui,
@@ -436,7 +439,10 @@ ara-tcp-bridge --paired \\\n\
                 lang,
                 inner_w,
             );
-            doc_h2(ui, lang.tr("3. systemd 服务查看", "3. systemd Service Checks"));
+            doc_h2(
+                ui,
+                lang.tr("3. systemd 服务查看", "3. systemd Service Checks"),
+            );
             code_block_copy(
                 ui,
                 "doc_rel_sysd",
@@ -463,7 +469,10 @@ journalctl -u ara-client -f",
             );
             doc_h2(
                 ui,
-                lang.tr("1. 安装系统依赖与工具链", "1. Apt Dependencies & Rust 1.95.0"),
+                lang.tr(
+                    "1. 安装系统依赖与工具链",
+                    "1. Apt Dependencies & Rust 1.95.0",
+                ),
             );
             code_block_copy(
                 ui,
@@ -475,7 +484,10 @@ cargo +1.95.0 test --workspace --locked",
                 lang,
                 inner_w,
             );
-            doc_h2(ui, lang.tr("2. 构建并安装 .deb 包", "2. Build & Install .deb"));
+            doc_h2(
+                ui,
+                lang.tr("2. 构建并安装 .deb 包", "2. Build & Install .deb"),
+            );
             code_block_copy(
                 ui,
                 "doc_bld_deb",
@@ -506,16 +518,12 @@ ara-client status --redacted",
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
         if let Some(p) = prev
-            && ui
-                .button(format!("← {}", p.title(lang)))
-                .clicked()
+            && ui.button(format!("← {}", p.title(lang))).clicked()
         {
             *chapter = p;
         }
         if let Some(n) = next
-            && ui
-                .button(format!("{} →", n.title(lang)))
-                .clicked()
+            && ui.button(format!("{} →", n.title(lang))).clicked()
         {
             *chapter = n;
         }
@@ -626,17 +634,15 @@ pub(crate) fn about_page(ui: &mut Ui, lang: Lang, content_w: f32, releases_url: 
                         ui.weak(lang.tr("版本", "Version"));
                         ui.horizontal_wrapped(|ui| {
                             ui.monospace(format!("v{VERSION}"));
-                            ui.hyperlink_to(
-                                lang.tr("查看发行版 ↗", "Releases ↗"),
-                                releases_url,
-                            );
+                            ui.hyperlink_to(lang.tr("查看发行版 ↗", "Releases ↗"), releases_url);
                         });
                         ui.end_row();
 
                         ui.weak(lang.tr("工具链", "Toolchain"));
                         ui.add(
                             egui::Label::new(
-                                RichText::new("Rust 1.95.0 (Edition 2024) · egui 0.38.1").monospace(),
+                                RichText::new("Rust 1.95.0 (Edition 2024) · egui 0.38.1")
+                                    .monospace(),
                             )
                             .wrap(),
                         );
@@ -725,8 +731,7 @@ pub(crate) fn about_page(ui: &mut Ui, lang: Lang, content_w: f32, releases_url: 
             });
             ui.add_space(6.0);
 
-            for (idx, (icon_kind, name, desc_zh, desc_en, url)) in
-                SPECIAL_THANKS.iter().enumerate()
+            for (idx, (icon_kind, name, desc_zh, desc_en, url)) in SPECIAL_THANKS.iter().enumerate()
             {
                 if idx > 0 {
                     ui.add_space(6.0);
