@@ -239,14 +239,15 @@ fn wait_ready_byte(child: &mut Child, timeout: Duration) -> io::Result<()> {
 }
 
 pub fn write_pending_passkey_file(state_dir: &Path, raw_passkey: &str) -> io::Result<PathBuf> {
+    use std::hash::BuildHasher;
     ensure_private_state_dir(state_dir)?;
-    ara_client::ipc::service::atomic_write_verified(
-        state_dir,
-        "pending-passkey.tmp",
-        raw_passkey.as_bytes(),
-    )
-    .map_err(|e| io::Error::other(format!("failed to stage passkey file: {e}")))?;
-    Ok(state_dir.join("pending-passkey.tmp"))
+    let seq = LAUNCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let rand_u32 =
+        std::collections::hash_map::RandomState::new().hash_one((seq, std::process::id())) as u32;
+    let fname = format!("pending-passkey-{}-{rand_u32:08x}.tmp", std::process::id());
+    ara_client::ipc::service::atomic_write_verified(state_dir, &fname, raw_passkey.as_bytes())
+        .map_err(|e| io::Error::other(format!("failed to stage passkey file: {e}")))?;
+    Ok(state_dir.join(fname))
 }
 
 pub fn start_owned_daemon(
@@ -447,8 +448,11 @@ fn start_daemon_inner(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
-            if let Some(key_file) = auth_key_file {
-                let _ = fs::remove_file(key_file);
+            if let Some(key_file) = auth_key_file
+                && let Err(rm_err) = fs::remove_file(key_file)
+                && rm_err.kind() != io::ErrorKind::NotFound
+            {
+                eprintln!("warning: failed to remove {}: {rm_err}", key_file.display());
             }
             return Err(err);
         }
@@ -456,8 +460,11 @@ fn start_daemon_inner(
     if let Err(err) = wait_ready_byte(&mut child, READY_TIMEOUT) {
         let _ = child.kill();
         let _ = child.wait();
-        if let Some(key_file) = auth_key_file {
-            let _ = fs::remove_file(key_file);
+        if let Some(key_file) = auth_key_file
+            && let Err(rm_err) = fs::remove_file(key_file)
+            && rm_err.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("warning: failed to remove {}: {rm_err}", key_file.display());
         }
         #[cfg(target_os = "linux")]
         {

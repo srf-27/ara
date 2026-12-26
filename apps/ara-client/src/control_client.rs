@@ -967,6 +967,8 @@ struct RedeemPasskeyResp {
 #[derive(Serialize)]
 struct UpsertRelayAllocReq {
     allocation_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relay_udp_endpoint: Option<SocketAddr>,
     ttl_secs: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     proof_boot_id_hex: Option<String>,
@@ -986,6 +988,10 @@ struct RequestRelayRouteReq<'a> {
     target_peer_id: &'a str,
 }
 
+const fn default_relay_hops() -> u8 {
+    1
+}
+
 #[derive(Deserialize)]
 struct RelayRouteLeaseResp {
     route_id: String,
@@ -997,6 +1003,8 @@ struct RelayRouteLeaseResp {
     rx_handle: u64,
     rx_key_hex: String,
     expires_at_unix_secs: u64,
+    #[serde(default = "default_relay_hops")]
+    relay_hops: u8,
 }
 
 #[derive(Clone)]
@@ -1010,12 +1018,37 @@ pub struct RelayRouteInfo {
     pub rx_handle: u64,
     pub rx_key: [u8; 32],
     pub expires_at_unix_secs: u64,
+    pub relay_hops: u8,
 }
 
 impl Drop for RelayRouteInfo {
     fn drop(&mut self) {
         self.tx_key.zeroize();
         self.rx_key.zeroize();
+    }
+}
+
+#[derive(Deserialize)]
+struct TcpBridgeTicketResp {
+    pair_id_hex: String,
+    peer_id: String,
+    bridge_addr: SocketAddr,
+    ticket_hex: String,
+    expires_at_unix_secs: u64,
+}
+
+#[derive(Clone)]
+pub struct TcpBridgeTicketInfo {
+    pub pair_id: [u8; 16],
+    pub peer_id: PeerId,
+    pub bridge_addr: SocketAddr,
+    pub ticket: [u8; 51],
+    pub expires_at_unix_secs: u64,
+}
+
+impl Drop for TcpBridgeTicketInfo {
+    fn drop(&mut self) {
+        self.ticket.zeroize();
     }
 }
 
@@ -1026,6 +1059,10 @@ pub struct ControlNetcheckInfo {
     pub observed_ip: String,
     pub public_https: bool,
     pub relay_udp_endpoint: Option<String>,
+    #[serde(default)]
+    pub peer_relay_udp_endpoint: Option<String>,
+    #[serde(default)]
+    pub tcp_bridge_addr: Option<String>,
     pub server_time_unix_secs: u64,
     #[serde(default)]
     pub challenge: Option<String>,
@@ -2085,6 +2122,7 @@ impl ControlBridge {
         &self,
         network_id: [u8; 16],
         allocation_id: u64,
+        relay_udp_endpoint: Option<SocketAddr>,
         ttl_secs: u64,
         proof: Option<([u8; 16], u64, [u8; 16])>,
     ) -> Result<Option<SocketAddr>, ErrorCode> {
@@ -2099,6 +2137,7 @@ impl ControlBridge {
         };
         let payload = serde_json::to_vec(&UpsertRelayAllocReq {
             allocation_id,
+            relay_udp_endpoint,
             ttl_secs,
             proof_boot_id_hex,
             proof_ttl_ms,
@@ -2172,6 +2211,59 @@ impl ControlBridge {
         Ok(list
             .into_iter()
             .filter_map(|d| parse_relay_route_dto(d).ok())
+            .collect())
+    }
+
+    pub async fn request_tcp_bridge_ticket(
+        &self,
+        network_id: [u8; 16],
+        target: PeerId,
+    ) -> Result<TcpBridgeTicketInfo, ErrorCode> {
+        let path = format!("/v1/rooms/{}/tcp-bridge-tickets", hex::encode(network_id));
+        let target_hex = hex::encode(target.0);
+        let payload = serde_json::to_vec(&RequestRelayRouteReq {
+            target_peer_id: &target_hex,
+        })
+        .map_err(|_| ErrorCode::InvalidFrame)?;
+        let resp = self
+            .send_pooled(
+                "POST",
+                &path,
+                Some((&self.self_peer_hex, &self.auth_token_hex)),
+                &[],
+                Some(&payload),
+            )
+            .await?;
+        if resp.status != 200 {
+            return Err(map_http_error(&resp));
+        }
+        let dto: TcpBridgeTicketResp =
+            serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+        parse_tcp_bridge_ticket_dto(dto)
+    }
+
+    pub async fn list_tcp_bridge_tickets(
+        &self,
+        network_id: [u8; 16],
+    ) -> Result<Vec<TcpBridgeTicketInfo>, ErrorCode> {
+        let path = format!("/v1/rooms/{}/tcp-bridge-tickets", hex::encode(network_id));
+        let resp = self
+            .send_pooled(
+                "GET",
+                &path,
+                Some((&self.self_peer_hex, &self.auth_token_hex)),
+                &[],
+                None,
+            )
+            .await?;
+        if resp.status != 200 {
+            return Err(map_http_error(&resp));
+        }
+        let list: Vec<TcpBridgeTicketResp> =
+            serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+        Ok(list
+            .into_iter()
+            .filter_map(|d| parse_tcp_bridge_ticket_dto(d).ok())
             .collect())
     }
 
@@ -2330,6 +2422,17 @@ fn parse_relay_route_dto(dto: RelayRouteLeaseResp) -> Result<RelayRouteInfo, Err
         tx_key: parse_hex_fixed::<32>(&dto.tx_key_hex)?,
         rx_handle: dto.rx_handle,
         rx_key: parse_hex_fixed::<32>(&dto.rx_key_hex)?,
+        expires_at_unix_secs: dto.expires_at_unix_secs,
+        relay_hops: dto.relay_hops,
+    })
+}
+
+fn parse_tcp_bridge_ticket_dto(dto: TcpBridgeTicketResp) -> Result<TcpBridgeTicketInfo, ErrorCode> {
+    Ok(TcpBridgeTicketInfo {
+        pair_id: parse_hex_fixed::<16>(&dto.pair_id_hex)?,
+        peer_id: PeerId(parse_hex_fixed::<32>(&dto.peer_id)?),
+        bridge_addr: dto.bridge_addr,
+        ticket: parse_hex_fixed::<51>(&dto.ticket_hex)?,
         expires_at_unix_secs: dto.expires_at_unix_secs,
     })
 }

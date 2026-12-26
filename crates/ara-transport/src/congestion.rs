@@ -46,6 +46,9 @@ pub struct AraBbr {
     init_cwnd: u64,
     min_rtt: Duration,
     min_rtt_stamp: Instant,
+    recent_min_rtt: Duration,
+    recent_min_rtt_start: Instant,
+    high_rtt_windows: u32,
     latest_rtt: Duration,
     round_acked: u64,
     round_lost: u64,
@@ -68,6 +71,9 @@ impl Clone for AraBbr {
             init_cwnd: self.init_cwnd,
             min_rtt: self.min_rtt,
             min_rtt_stamp: self.min_rtt_stamp,
+            recent_min_rtt: self.recent_min_rtt,
+            recent_min_rtt_start: self.recent_min_rtt_start,
+            high_rtt_windows: self.high_rtt_windows,
             latest_rtt: self.latest_rtt,
             round_acked: self.round_acked,
             round_lost: self.round_lost,
@@ -98,6 +104,9 @@ impl AraBbr {
             init_cwnd,
             min_rtt: Duration::ZERO,
             min_rtt_stamp: now,
+            recent_min_rtt: Duration::ZERO,
+            recent_min_rtt_start: now,
+            high_rtt_windows: 0,
             latest_rtt: Duration::ZERO,
             round_acked: 0,
             round_lost: 0,
@@ -120,21 +129,25 @@ impl AraBbr {
         }
     }
 
-    fn update_rtt(&mut self, now: Instant, sample_rtt: Duration, rtt_min: Duration) {
+    fn update_rtt(&mut self, now: Instant, sample_rtt: Duration) {
         self.latest_rtt = sample_rtt;
-        let candidate = if !rtt_min.is_zero() {
-            rtt_min
-        } else {
-            sample_rtt
-        };
-        if candidate.is_zero() {
+        if sample_rtt.is_zero() {
             return;
         }
+        // Track live ACK samples rather than RttEstimator::min() so a base-RTT reset isn't undone.
+        if self.recent_min_rtt.is_zero() || sample_rtt < self.recent_min_rtt {
+            self.recent_min_rtt = sample_rtt;
+        }
         let expired = now.saturating_duration_since(self.min_rtt_stamp) > MIN_RTT_WINDOW;
-        if self.min_rtt.is_zero() || candidate <= self.min_rtt || expired {
-            self.min_rtt = candidate;
+        if self.min_rtt.is_zero() || sample_rtt <= self.min_rtt || expired {
+            self.min_rtt = sample_rtt;
             self.min_rtt_stamp = now;
         }
+    }
+    fn record_ack_sample(&mut self, now: Instant, sample_rtt: Duration, bytes: u64) {
+        self.round_acked = self.round_acked.saturating_add(bytes);
+        self.win_acked = self.win_acked.saturating_add(bytes);
+        self.update_rtt(now, sample_rtt);
     }
 }
 
@@ -152,9 +165,7 @@ impl Controller for AraBbr {
         rtt: &quinn_proto::RttEstimator,
     ) {
         let sample_rtt = now.saturating_duration_since(sent);
-        self.round_acked = self.round_acked.saturating_add(bytes);
-        self.win_acked = self.win_acked.saturating_add(bytes);
-        self.update_rtt(now, sample_rtt, rtt.min());
+        self.record_ack_sample(now, sample_rtt, bytes);
         self.inner.on_ack(now, sent, bytes, app_limited, rtt);
     }
 
@@ -174,6 +185,37 @@ impl Controller for AraBbr {
         self.round_lost = 0;
         self.inner
             .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+
+        // Reset stale min_rtt after a persistent base-RTT step-up while drained near min_cwnd.
+        if now.saturating_duration_since(self.recent_min_rtt_start) >= Duration::from_secs(1) {
+            if !self.recent_min_rtt.is_zero() {
+                let stepped_up = !self.min_rtt.is_zero()
+                    && self.recent_min_rtt >= Duration::from_millis(5)
+                    && self.recent_min_rtt >= self.min_rtt.saturating_mul(3)
+                    && in_flight <= self.min_cwnd.saturating_mul(4);
+                if stepped_up {
+                    self.high_rtt_windows = self.high_rtt_windows.saturating_add(1);
+                    if self.high_rtt_windows >= 2 {
+                        self.min_rtt = self.recent_min_rtt;
+                        self.latest_rtt = self.recent_min_rtt;
+                        self.min_rtt_stamp = now;
+                        self.inflight_hi = None;
+                        self.peak_delivered_bdp = 0;
+                        self.high_rtt_windows = 0;
+                        self.win_acked = 0;
+                        self.win_lost = 0;
+                        self.win_start = now;
+                        let mut cfg = BbrConfig::default();
+                        cfg.initial_window(self.init_cwnd);
+                        self.inner = Arc::new(cfg).build(now, self.current_mtu as u16);
+                    }
+                } else {
+                    self.high_rtt_windows = 0;
+                }
+            }
+            self.recent_min_rtt = Duration::ZERO;
+            self.recent_min_rtt_start = now;
+        }
 
         // BBRv2-style inflight_hi ceiling prevents BBRv1 from overshooting flat-RTT UDP policers.
         let win_elapsed = now.saturating_duration_since(self.win_start);
@@ -440,5 +482,26 @@ mod tests {
             "sustained 5% random loss must not trip inflight_hi, got {:?}",
             bbr.inflight_hi
         );
+    }
+
+    #[test]
+    fn base_rtt_step_up_resets_stale_min_rtt_instead_of_starving() {
+        let t0 = Instant::now();
+        let mut bbr = seeded_bbr(t0, 1);
+        bbr.inflight_hi = Some(bbr.min_cwnd);
+        bbr.peak_delivered_bdp = 10_000;
+        let t1 = t0 + Duration::from_secs(1);
+        bbr.record_ack_sample(t1, Duration::from_millis(16), 1200);
+        bbr.on_end_acks(t1, bbr.min_cwnd, false, None);
+        assert_eq!(bbr.high_rtt_windows, 1);
+        assert_eq!(bbr.min_rtt, Duration::from_millis(1));
+
+        let t2 = t1 + Duration::from_secs(1);
+        bbr.record_ack_sample(t2, Duration::from_millis(16), 1200);
+        bbr.on_end_acks(t2, bbr.min_cwnd, false, None);
+        assert_eq!(bbr.min_rtt, Duration::from_millis(16));
+        assert!(bbr.inflight_hi.is_none());
+        assert_eq!(bbr.peak_delivered_bdp, 0);
+        assert!(bbr.window() >= bbr.init_cwnd);
     }
 }

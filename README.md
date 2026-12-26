@@ -27,9 +27,11 @@
 | Linux x86_64 | `ara-vX.Y.Z-linux-x86_64.tar.gz` | 客户端包（`ara-desktop` + `ara-client`） |
 | Linux x86_64 | `ara-vX.Y.Z-server-linux-x86_64.tar.gz` | 服务端包（`ara-control` + `ara-relayd` + `ara-tcp-bridge`） |
 
+- **Linux 运行基线**：官方 Linux 包最低要求 `glibc >= 2.35`（Ubuntu 22.04+ / Debian 12+ / RHEL 9+ / Alibaba Cloud Linux 3）。
+
 ## 快速开始
 
-### 启动控制面（并生成 30 分钟通行密钥下载链接）
+### 启动控制面（并生成引导通行密钥）
 
 ```bash
 ./ara-control \
@@ -40,7 +42,7 @@
   --bootstrap-passkey-file bootstrap.arakey
 ```
 
-启动日志会输出 `download_url=...`（30 分钟有效），其他电脑直接下载 `.arakey` 文件后拖入 `ara-desktop` 或双击即可连接。
+默认仅写入本机 `bootstrap.arakey`（24 小时有效、单次使用，不输出下载链接或密钥到日志）。如需一次性 30 分钟下载链接，请追加 `--bootstrap-download-link-file bootstrap.url`。
 
 ### 使用桌面端与共享 CLI
 
@@ -52,7 +54,8 @@ ara-desktop
 ara-client status
 ara-client ping <PEER_ID_OR_VIP>
 ara-client netcheck
-ara-client send <PEER_ID_OR_VIP> ./file.bin
+ara-client send <PEER_ID_OR_VIP> ./file.bin --wait
+ara-client transfers
 ```
 
 ## 源码构建

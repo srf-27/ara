@@ -71,6 +71,7 @@ pub struct BenchArgs {
     pub room_code: Option<String>,
     #[arg(long)]
     pub create_room: Option<String>,
+    /// Run as benchmark responder; when `--dest-dir` is set, auto-grants `allow_files` and auto-accepts incoming offers.
     #[arg(long)]
     pub serve: bool,
     #[arg(long)]
@@ -79,12 +80,13 @@ pub struct BenchArgs {
     pub mode: BenchMode,
     #[arg(long, default_value_t = 32 * 1024 * 1024)]
     pub bytes: u64,
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u64).range(1..=3600))]
     pub duration_secs: u64,
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=4))]
     pub streams: u32,
     #[arg(long)]
     pub source: Option<PathBuf>,
+    /// Destination directory for `--serve` (auto-grants `allow_files` and auto-accepts offers into this directory).
     #[arg(long)]
     pub dest_dir: Option<PathBuf>,
     #[arg(long, default_value_t = MIN_LANES, value_parser = clap::value_parser!(u8).range(MIN_LANES as i64..=MAX_LANES as i64))]
@@ -110,13 +112,20 @@ fn write_ready_file(path: &std::path::Path, content: &str) -> io::Result<()> {
         .map_err(|e| io::Error::other(format!("write ready file failed: {e:?}")))
 }
 
-fn percentile_ms(samples: &mut [f64], p: f64) -> f64 {
+fn split_bytes_exact(total: u64, streams: u32) -> Vec<u64> {
+    let n = u64::from(streams.max(1));
+    let base = total / n;
+    let rem = total % n;
+    (0..n).map(|i| base + u64::from(i < rem)).collect()
+}
+
+fn percentile_ms(samples: &mut [f64], p: f64) -> Option<f64> {
     if samples.is_empty() {
-        return 0.0;
+        return None;
     }
     samples.sort_by(|a, b| a.total_cmp(b));
     let idx = ((samples.len() - 1) as f64 * p).round() as usize;
-    samples[idx.min(samples.len() - 1)]
+    Some(samples[idx.min(samples.len() - 1)])
 }
 
 pub fn run(args: BenchArgs) -> io::Result<()> {
@@ -174,7 +183,7 @@ async fn run_async(args: BenchArgs) -> io::Result<()> {
 
     let passkey_tok = match args.auth_key_file.as_deref() {
         Some(p) => {
-            let raw = ara_client::daemon::read_passkey_file_bounded(p, false)?;
+            let raw = ara_client::daemon::read_passkey_file_bounded(p)?;
             Some(
                 ara_proto::passkey::parse_passkey_input(&raw)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
@@ -266,6 +275,11 @@ async fn run_async(args: BenchArgs) -> io::Result<()> {
     ));
 
     if args.serve {
+        if args.dest_dir.is_some() {
+            eprintln!(
+                "warning: bench --serve --dest-dir automatically grants allow_files and accepts incoming offers"
+            );
+        }
         // When --dest-dir is set on room owner, auto-grant allow_files and accept incoming offers.
         let auto_accept_task = args.dest_dir.clone().map(|dest_dir| {
             let svc_c = service.clone();
@@ -397,9 +411,12 @@ async fn run_async(args: BenchArgs) -> io::Result<()> {
                 samples.push(t0.elapsed().as_secs_f64() * 1000.0);
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            let p50 = percentile_ms(&mut samples, 0.50);
-            let p95 = percentile_ms(&mut samples, 0.95);
-            let p99 = percentile_ms(&mut samples, 0.99);
+            let p50 = percentile_ms(&mut samples, 0.50)
+                .ok_or_else(|| io::Error::other("rtt produced zero samples"))?;
+            let p95 = percentile_ms(&mut samples, 0.95)
+                .ok_or_else(|| io::Error::other("rtt produced zero samples"))?;
+            let p99 = percentile_ms(&mut samples, 0.99)
+                .ok_or_else(|| io::Error::other("rtt produced zero samples"))?;
             let after = session.stats_snapshot();
             serde_json::json!({
                 "mode": "rtt",
@@ -415,10 +432,10 @@ async fn run_async(args: BenchArgs) -> io::Result<()> {
         }
         BenchMode::MemStream => {
             static TX_BUF: [u8; 64 * 1024] = [0x5Au8; 64 * 1024];
-            let per_stream = args.bytes / u64::from(args.streams.max(1));
+            let shares = split_bytes_exact(args.bytes, args.streams);
             let t0 = Instant::now();
             let mut futs = Vec::new();
-            for _ in 0..args.streams {
+            for per_stream in shares {
                 let sess = session.clone();
                 futs.push(tokio::spawn(async move {
                     let stream = sess
@@ -457,6 +474,15 @@ async fn run_async(args: BenchArgs) -> io::Result<()> {
                     ))
                 })?;
             }
+            if total != args.bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "mem-stream byte mismatch: acked {total}, expected {}",
+                        args.bytes
+                    ),
+                ));
+            }
             let secs = t0.elapsed().as_secs_f64().max(1e-6);
             let after = session.stats_snapshot();
             serde_json::json!({
@@ -473,10 +499,10 @@ async fn run_async(args: BenchArgs) -> io::Result<()> {
         }
         BenchMode::Bidir => {
             static TX_BUF: [u8; 64 * 1024] = [0x3Cu8; 64 * 1024];
-            let per_stream = args.bytes / u64::from(args.streams.max(1));
+            let shares = split_bytes_exact(args.bytes, args.streams);
             let t0 = Instant::now();
             let mut futs = Vec::new();
-            for _ in 0..args.streams {
+            for per_stream in shares {
                 let sess = session.clone();
                 futs.push(tokio::spawn(async move {
                     let stream = sess
@@ -541,6 +567,13 @@ async fn run_async(args: BenchArgs) -> io::Result<()> {
                     ))
                 })?;
             }
+            let expected_total = args.bytes.saturating_mul(2);
+            if total != expected_total {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("bidir byte mismatch: got {total}, expected {expected_total}"),
+                ));
+            }
             let secs = t0.elapsed().as_secs_f64().max(1e-6);
             let after = session.stats_snapshot();
             serde_json::json!({
@@ -574,17 +607,14 @@ async fn run_async(args: BenchArgs) -> io::Result<()> {
             let rate_mbps = args.rate_mbps.filter(|r| r.is_finite() && *r > 0.0);
             let bulk = tokio::spawn(async move {
                 static TX_BUF: [u8; 64 * 1024] = [0x77u8; 64 * 1024];
-                let Ok(stream) = sess_bulk.open_stream_with_priority(0).await else {
-                    return 0u64;
-                };
-                let (mut rx, mut tx) = stream.into_inner();
-                if tx
-                    .write_all(&[StreamHeader::BulkStream.encode(), 0x01])
+                let stream = sess_bulk
+                    .open_stream_with_priority(0)
                     .await
-                    .is_err()
-                {
-                    return 0u64;
-                }
+                    .map_err(|e| io::Error::other(format!("s6 bulk open_stream: {e:?}")))?;
+                let (mut rx, mut tx) = stream.into_inner();
+                tx.write_all(&[StreamHeader::BulkStream.encode(), 0x01])
+                    .await
+                    .map_err(|e| io::Error::other(format!("s6 bulk header: {e}")))?;
                 let slice_len = if rate_mbps.is_some() {
                     16 * 1024
                 } else {
@@ -606,18 +636,23 @@ async fn run_async(args: BenchArgs) -> io::Result<()> {
                         }
                     }
                 }
-                let _ = tx.flush().await;
+                tx.flush()
+                    .await
+                    .map_err(|e| io::Error::other(format!("s6 bulk flush: {e}")))?;
                 let _ = tx.shutdown().await;
                 let mut ack = [0u8; 8];
-                let _ = rx.read_exact(&mut ack).await;
-                sent
+                rx.read_exact(&mut ack)
+                    .await
+                    .map_err(|e| io::Error::other(format!("s6 bulk ack read: {e}")))?;
+                Ok::<(u64, u64), io::Error>((sent, u64::from_be_bytes(ack)))
             });
             tokio::time::sleep(Duration::from_millis(250)).await;
             let mut loaded_samples = Vec::new();
             let mut indexed_samples = Vec::new();
             let mut failed_pings = 0u64;
             let mut sample_idx = 0usize;
-            let end = Instant::now() + Duration::from_secs(args.duration_secs.max(3));
+            let probe_start = Instant::now();
+            let end = probe_start + Duration::from_secs(args.duration_secs);
             while Instant::now() < end {
                 match probe_stream.probe(Duration::from_secs(3)).await {
                     Ok(rtt_ms) => {
@@ -631,23 +666,36 @@ async fn run_async(args: BenchArgs) -> io::Result<()> {
                 sample_idx += 1;
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            let elapsed_secs = probe_start.elapsed().as_secs_f64().max(1e-6);
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            let sent = bulk.await.unwrap_or(0);
+            let (sent, acked) = bulk.await.map_err(io::Error::other)??;
+            if acked < sent {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("s6-loaded bulk short ack: acked {acked} < sent {sent}"),
+                ));
+            }
             indexed_samples.sort_by(|a, b| b.1.total_cmp(&a.1));
             let top5_samples: Vec<_> = indexed_samples
                 .into_iter()
                 .take(5)
                 .map(|(i, ms)| serde_json::json!({"idx": i, "rtt_ms": ms}))
                 .collect();
-            let idle_p50 = percentile_ms(&mut idle_samples, 0.50);
-            let loaded_p50 = percentile_ms(&mut loaded_samples, 0.50);
-            let loaded_p95 = percentile_ms(&mut loaded_samples, 0.95);
-            let loaded_p99 = percentile_ms(&mut loaded_samples, 0.99);
+            let idle_p50 = percentile_ms(&mut idle_samples, 0.50)
+                .ok_or_else(|| io::Error::other("s6-loaded produced zero idle RTT samples"))?;
+            let loaded_p50 = percentile_ms(&mut loaded_samples, 0.50)
+                .ok_or_else(|| io::Error::other("s6-loaded produced zero loaded RTT samples"))?;
+            let loaded_p95 = percentile_ms(&mut loaded_samples, 0.95)
+                .ok_or_else(|| io::Error::other("s6-loaded produced zero loaded RTT samples"))?;
+            let loaded_p99 = percentile_ms(&mut loaded_samples, 0.99)
+                .ok_or_else(|| io::Error::other("s6-loaded produced zero loaded RTT samples"))?;
             let after = session.stats_snapshot();
             serde_json::json!({
                 "mode": "s6-loaded",
                 "path": format!("{path_kind:?}"),
                 "rate_cap_mbps": rate_mbps,
+                "elapsed_secs": elapsed_secs,
+                "probe_attempts": sample_idx,
                 "samples": loaded_samples.len(),
                 "failed_pings": failed_pings,
                 "idle_p50_ms": idle_p50,
@@ -657,6 +705,7 @@ async fn run_async(args: BenchArgs) -> io::Result<()> {
                 "inflation_p95_ms": (loaded_p95 - idle_p50).max(0.0),
                 "top5_samples": top5_samples,
                 "bulk_bytes_sent": sent,
+                "bulk_bytes_acked": acked,
                 "wire_tx_bytes": after.udp_tx_bytes.saturating_sub(before.udp_tx_bytes),
                 "wire_rx_bytes": after.udp_rx_bytes.saturating_sub(before.udp_rx_bytes),
                 "lost_packets": after.lost_packets.saturating_sub(before.lost_packets),
@@ -741,6 +790,7 @@ async fn run_async(args: BenchArgs) -> io::Result<()> {
                 let recover_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 serde_json::json!({
                     "mode": "failover",
+                    "failover_type": "session_close_reconnect",
                     "initial_path": format!("{path_kind:?}"),
                     "recovered_path": format!("{new_path:?}"),
                     "recover_ms": recover_ms,
@@ -892,4 +942,17 @@ async fn run_async(args: BenchArgs) -> io::Result<()> {
     accept_task.abort();
     mesh.shutdown();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_bytes_exact_and_empty_percentile() {
+        let parts = split_bytes_exact(1_048_579, 4);
+        assert_eq!(parts, vec![262_145, 262_145, 262_145, 262_144]);
+        assert_eq!(parts.iter().sum::<u64>(), 1_048_579);
+        assert_eq!(percentile_ms(&mut [], 0.95), None);
+    }
 }

@@ -16,12 +16,7 @@ use ara_proto::{
 use bytes::Bytes;
 use rustls::pki_types::CertificateDer;
 use serde::Deserialize;
-use std::{
-    error::Error,
-    io::Read,
-    net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
-};
+use std::{error::Error, io::Read, net::Ipv4Addr, sync::Arc};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -144,8 +139,9 @@ impl Profile {
         })
     }
 
-    pub(super) async fn serve(self, bind: SocketAddr, state: ControlState) -> Result<()> {
-        if bind.ip() != Ipv4Addr::LOCALHOST {
+    pub(super) async fn serve(self, listener: TcpListener, state: ControlState) -> Result<()> {
+        let bound = listener.local_addr()?;
+        if bound.ip() != Ipv4Addr::LOCALHOST {
             return Err("prearranged profile requires IPv4 localhost".into());
         }
         let Store::Postgres(pg) = state.store() else {
@@ -156,11 +152,10 @@ impl Profile {
             network_id: self.network_id,
             server: self.key.peer_id(),
         };
-        let listener = TcpListener::bind(bind).await?;
         let trust = ControlTrust::load_durable(scope, pg.clone(), &self.snapshot).await?;
         let stop = CancellationToken::new();
         // A bound address is not a production readiness or enrollment signal.
-        println!("prearranged_listen={}", listener.local_addr()?);
+        println!("prearranged_listen={bound}");
         let server = serve_prearranged_peers(
             listener,
             state,
@@ -198,5 +193,55 @@ impl Profile {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ara_control::{ControlConfig, MemStore};
+
+    #[tokio::test]
+    async fn prearranged_serve_accepts_prebound_fixed_port_without_rebinding() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = DeviceKey::from_seed(&[9; 32]);
+        let client = DeviceKey::from_seed(&[10; 32]);
+        let authority = DeviceKey::from_seed(&[8; 32]);
+        let agreement = Agreement {
+            context: BindContext {
+                network_id: [1; 16],
+                session_id: ara_proto::SessionId([2; 16]),
+                path_id: ara_proto::PathId(1),
+                generation: 1,
+                server: key.peer_id(),
+                client: client.peer_id(),
+                server_epoch: 1,
+                client_epoch: 1,
+            },
+            remote_cert: client.tls_identity().unwrap().0,
+        };
+        let peers = PrearrangedPeers::new(&key, vec![agreement]).unwrap();
+        // Verify Profile::serve takes the already-bound TcpListener directly and fails on store check, not AddrInUse.
+        let mut cfg = ControlConfig::new("r1", authority, [7; 32]);
+        cfg.isolated_development = true;
+        let state = ControlState::new(Store::Memory(MemStore::new()), cfg);
+        let err = Profile {
+            key,
+            peers,
+            network_id: [1; 16],
+            snapshot: SignedSnapshot {
+                payload: Bytes::new(),
+                signature: Bytes::new(),
+            },
+        }
+        .serve(listener, state)
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("PostgreSQL"),
+            "unexpected err on {addr}: {err}"
+        );
     }
 }

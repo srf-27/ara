@@ -6,3 +6,7 @@
 /apps/ara-web/target/
 /apps/ara-web/dist/
 /apps/ara-web/assets/ara-cjk-subset.ttf
+*.arakey
+*.key
+*.pem
+/tmp-bench-data/

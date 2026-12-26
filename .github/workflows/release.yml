@@ -27,7 +27,7 @@ jobs:
       prerelease: ${{ steps.detect.outputs.prerelease }}
       create_tag: ${{ steps.detect.outputs.create_tag }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
@@ -51,41 +51,31 @@ jobs:
     if: needs.detect.outputs.should_release == 'true'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Verify release signing secret
+      - name: Verify update public key variable
         shell: bash
         env:
-          ARA_RELEASE_SIGNING_KEY_HEX: ${{ secrets.ARA_RELEASE_SIGNING_KEY_HEX }}
+          ARA_UPDATE_PUBLIC_KEY_HEX: ${{ vars.ARA_UPDATE_PUBLIC_KEY_HEX }}
         run: |
-          if [ -z "$ARA_RELEASE_SIGNING_KEY_HEX" ]; then
-            echo "::error::ARA_RELEASE_SIGNING_KEY_HEX secret is required for signed releases"
+          if ! [[ "$ARA_UPDATE_PUBLIC_KEY_HEX" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::ARA_UPDATE_PUBLIC_KEY_HEX repository variable (64 hex chars) is required"
             exit 1
           fi
 
       - name: Setup Rust 1.95.0
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
           targets: x86_64-pc-windows-msvc
 
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Build ara-release-tool and derive public key
-        id: pubkey
-        shell: bash
-        env:
-          ARA_RELEASE_SIGNING_KEY_HEX: ${{ secrets.ARA_RELEASE_SIGNING_KEY_HEX }}
-        run: |
-          cargo +1.95.0 build --release --locked -p ara-update --bin ara-release-tool
-          PUBKEY="$(target/release/ara-release-tool.exe pubkey --signing-key-env ARA_RELEASE_SIGNING_KEY_HEX | tr -d '\r')"
-          echo "key=$PUBKEY" >> "$GITHUB_OUTPUT"
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build Windows client & desktop binaries
         shell: pwsh
         env:
-          ARA_UPDATE_PUBLIC_KEY_HEX: ${{ steps.pubkey.outputs.key }}
+          ARA_UPDATE_PUBLIC_KEY_HEX: ${{ vars.ARA_UPDATE_PUBLIC_KEY_HEX }}
         run: |
           cargo +1.95.0 build --release --locked --target x86_64-pc-windows-msvc -p ara-client -p ara-desktop
           $rel = "target/x86_64-pc-windows-msvc/release"
@@ -123,13 +113,13 @@ jobs:
           Copy-Item "target/x86_64-pc-windows-msvc/release/ara-client.exe" "dist-raw/ara-client.exe"
           Copy-Item "target/x86_64-pc-windows-msvc/release/ara-desktop.exe" "dist-raw/ara-desktop.exe"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-windows
           path: dist/*
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: raw-windows
           path: dist-raw/*
@@ -139,16 +129,16 @@ jobs:
     name: Build Linux x86_64 (Client + Server tar.gz)
     needs: detect
     if: needs.detect.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Verify release signing secret
+      - name: Verify update public key variable
         env:
-          ARA_RELEASE_SIGNING_KEY_HEX: ${{ secrets.ARA_RELEASE_SIGNING_KEY_HEX }}
+          ARA_UPDATE_PUBLIC_KEY_HEX: ${{ vars.ARA_UPDATE_PUBLIC_KEY_HEX }}
         run: |
-          if [ -z "$ARA_RELEASE_SIGNING_KEY_HEX" ]; then
-            echo "::error::ARA_RELEASE_SIGNING_KEY_HEX secret is required for signed releases"
+          if ! [[ "$ARA_UPDATE_PUBLIC_KEY_HEX" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::ARA_UPDATE_PUBLIC_KEY_HEX repository variable (64 hex chars) is required"
             exit 1
           fi
 
@@ -158,26 +148,17 @@ jobs:
           sudo apt-get install -y --no-install-recommends pkg-config
 
       - name: Setup Rust 1.95.0
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
           targets: x86_64-unknown-linux-gnu
 
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Build ara-release-tool and derive public key
-        id: pubkey
-        env:
-          ARA_RELEASE_SIGNING_KEY_HEX: ${{ secrets.ARA_RELEASE_SIGNING_KEY_HEX }}
-        run: |
-          cargo +1.95.0 build --release --locked -p ara-update --bin ara-release-tool
-          PUBKEY="$(target/release/ara-release-tool pubkey --signing-key-env ARA_RELEASE_SIGNING_KEY_HEX | tr -d '\r')"
-          echo "key=$PUBKEY" >> "$GITHUB_OUTPUT"
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build all 5 Linux binaries & create client/server archives
         env:
-          ARA_UPDATE_PUBLIC_KEY_HEX: ${{ steps.pubkey.outputs.key }}
+          ARA_UPDATE_PUBLIC_KEY_HEX: ${{ vars.ARA_UPDATE_PUBLIC_KEY_HEX }}
         run: |
           VER="${{ needs.detect.outputs.version }}"
           REL="target/x86_64-unknown-linux-gnu/release"
@@ -186,6 +167,7 @@ jobs:
           for b in ara-desktop ara-client ara-control ara-relayd ara-tcp-bridge; do
             "$REL/$b" --version | grep -F "$VER"
           done
+          python3 -B bench/harness/check_workspace.py "$REL" --max-glibc 2.35
 
           mkdir -p dist dist-raw stage-client "stage-client/ara-v${VER}-linux-x86_64" \
             stage-server "stage-server/ara-v${VER}-server-linux-x86_64"
@@ -198,13 +180,13 @@ jobs:
 
           cp "$REL/ara-desktop" "$REL/ara-client" "$REL/ara-control" dist-raw/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-linux
           path: dist/*
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: raw-linux
           path: dist-raw/*
@@ -218,7 +200,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
@@ -230,29 +212,33 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-windows
           path: dist
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-linux
           path: dist
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: raw-windows
           path: raw-win
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: raw-linux
           path: raw-linux
 
+      - name: Build ara-release-tool without signing secret
+        run: cargo +1.95.0 build --release --locked -p ara-update --bin ara-release-tool
+
       - name: Sign unified manifest and generate SHA256SUMS.txt
         env:
           ARA_RELEASE_SIGNING_KEY_HEX: ${{ secrets.ARA_RELEASE_SIGNING_KEY_HEX }}
+          EXPECTED_PUBKEY: ${{ vars.ARA_UPDATE_PUBLIC_KEY_HEX }}
         run: |
           VER="${{ needs.detect.outputs.version }}"
           TAG="${{ needs.detect.outputs.tag }}"
@@ -261,9 +247,12 @@ jobs:
           LIN_CLIENT="ara-v${VER}-linux-x86_64.tar.gz"
           LIN_SERVER="ara-v${VER}-server-linux-x86_64.tar.gz"
 
-          cargo +1.95.0 build --release --locked -p ara-update --bin ara-release-tool
           TOOL="target/release/ara-release-tool"
           PUBKEY="$("$TOOL" pubkey --signing-key-env ARA_RELEASE_SIGNING_KEY_HEX)"
+          if [ "${PUBKEY,,}" != "${EXPECTED_PUBKEY,,}" ]; then
+            echo "::error::Signing key public key does not match vars.ARA_UPDATE_PUBLIC_KEY_HEX"
+            exit 1
+          fi
 
           "$TOOL" sign-suite \
             --version "$VER" \
@@ -312,6 +301,7 @@ jobs:
 
           - 在线交互演示页：https://srf-27.github.io/ara/
           - 使用与部署指南：https://github.com/srf-27/ara/blob/${TAG}/docs/guide.md
+          - Linux 兼容基线：\`glibc >= 2.35\`（Ubuntu 22.04+ / Debian 12+ / RHEL 9+ / Alibaba Cloud Linux 3）
 
           ### 下载文件
 

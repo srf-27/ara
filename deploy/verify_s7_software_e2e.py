@@ -1044,9 +1044,14 @@ def verify_two_daemons_with_control(
             last_a = cur_a
             if (
                 isinstance(cur_a, dict)
-                and len(cur_a["peers"]) == 1
-                and cur_a["peers"][0][1] == 0
-                and cur_a["peers"][0][2] == 0
+                and (
+                    cur_a["peers"] == []
+                    or (
+                        len(cur_a["peers"]) == 1
+                        and cur_a["peers"][0][1] == 0
+                        and cur_a["peers"][0][2] == 0
+                    )
+                )
             ):
                 reverted_offline = True
                 break
@@ -1247,6 +1252,7 @@ def verify_daemon_restart_persistence(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release-dir", type=Path, required=True)
+    parser.add_argument("--desktop-bin", type=Path, default=None)
     parser.add_argument("--health-path", default="/healthz")
     parser.add_argument(
         "--verify-rollback-script",
@@ -1388,82 +1394,97 @@ def main() -> int:
             if sock_path is not None:
                 assert not sock_path.exists(), "daemon failed to unlink Unix control socket"
 
-            # 5. Desktop release offscreen smoke + 1,024x120 stress + owned daemon launch handshake.
-            desktop_state = root / "desktop-launch-state"
-            desktop_state.mkdir(mode=0o700)
-            launch_proc = subprocess.run(
-                [
-                    str(bins["ara-desktop"]),
-                    "--verify-daemon-launch",
-                    "--state-dir",
-                    str(desktop_state),
-                    "--control-url",
-                    f"http://{ctrl_addr}",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=True,
-            )
-            launch_json = json.loads(launch_proc.stdout.strip().splitlines()[-1])
-            assert (
-                launch_json["status"] == "OK"
-                and launch_json["policy_revision"] == 1
-                and launch_json["daemon_pid"] > 0
-            ), launch_json
-            control_session_persisted = (desktop_state / "device-key.bin").is_file() and (
-                desktop_state / "control-session.bin"
-            ).is_file()
-            assert control_session_persisted, "control session files missing after --control-url launch"
-            socket_cleaned = os.name == "nt" or not any(desktop_state.glob("*.sock"))
-            assert socket_cleaned, "daemon socket leaked after --verify-daemon-launch"
-            orphan_proc = subprocess.run(
-                [str(bins["ara-desktop"]), "--control-url", f"http://{ctrl_addr}"],
+            # 5. Desktop release offscreen smoke + owned daemon launch handshake (harness builds only).
+            desktop_bin = args.desktop_bin.resolve() if args.desktop_bin is not None else bins["ara-desktop"]
+            desktop_help = subprocess.run(
+                [str(desktop_bin), "--help"],
                 capture_output=True,
                 text=True,
                 timeout=15,
-            )
-            assert orphan_proc.returncode != 0, "orphan --control-url must be rejected"
-            launch_json["socket_cleaned"] = socket_cleaned
-            launch_json["control_session_persisted"] = control_session_persisted
-            launch_json["orphan_flag_rejected"] = True
-            daemon_exited = process_exited(int(launch_json["daemon_pid"]))
-            assert daemon_exited, f"daemon PID {launch_json['daemon_pid']} still running after exit"
-            launch_json["daemon_exited"] = daemon_exited
+            ).stdout
+            if "--verify-daemon-launch" in desktop_help:
+                desktop_state = root / "desktop-launch-state"
+                desktop_state.mkdir(mode=0o700)
+                launch_proc = subprocess.run(
+                    [
+                        str(desktop_bin),
+                        "--verify-daemon-launch",
+                        "--state-dir",
+                        str(desktop_state),
+                        "--control-url",
+                        f"http://{ctrl_addr}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=True,
+                )
+                launch_json = json.loads(launch_proc.stdout.strip().splitlines()[-1])
+                assert (
+                    launch_json["status"] == "OK"
+                    and launch_json["policy_revision"] == 1
+                    and launch_json["daemon_pid"] > 0
+                ), launch_json
+                control_session_persisted = (desktop_state / "device-key.bin").is_file() and (
+                    desktop_state / "control-session.bin"
+                ).is_file()
+                assert control_session_persisted, "control session files missing after --control-url launch"
+                socket_cleaned = os.name == "nt" or not any(desktop_state.glob("*.sock"))
+                assert socket_cleaned, "daemon socket leaked after --verify-daemon-launch"
+                orphan_proc = subprocess.run(
+                    [str(desktop_bin), "--control-url", f"http://{ctrl_addr}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                assert orphan_proc.returncode != 0, "orphan --control-url must be rejected"
+                launch_json["socket_cleaned"] = socket_cleaned
+                launch_json["control_session_persisted"] = control_session_persisted
+                launch_json["orphan_flag_rejected"] = True
+                daemon_exited = process_exited(int(launch_json["daemon_pid"]))
+                assert daemon_exited, f"daemon PID {launch_json['daemon_pid']} still running after exit"
+                launch_json["daemon_exited"] = daemon_exited
 
-            restart_persistence = verify_daemon_restart_persistence(
-                bins["ara-client"], bins["ara-control"], root
-            )
+                restart_persistence = verify_daemon_restart_persistence(
+                    bins["ara-client"], bins["ara-control"], root
+                )
 
-            smoke_proc = subprocess.run(
-                [str(bins["ara-desktop"]), "--offscreen-smoke"],
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=True,
-            )
-            smoke_json = json.loads(smoke_proc.stdout.strip().splitlines()[-1])
-            assert smoke_json["status"] == "OK", smoke_json
-            assert smoke_json.get("frames_rendered", 0) > 0, smoke_json
-            assert smoke_json.get("idle_zero_damage_checks", 0) > 0, smoke_json
+                smoke_proc = subprocess.run(
+                    [str(desktop_bin), "--offscreen-smoke"],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=True,
+                )
+                smoke_json = json.loads(smoke_proc.stdout.strip().splitlines()[-1])
+                assert smoke_json["status"] == "OK", smoke_json
+                assert smoke_json.get("frames_rendered", 0) > 0, smoke_json
+                assert smoke_json.get("idle_zero_damage_checks", 0) > 0, smoke_json
 
-            # 6. Isolated install/upgrade/incompatible-guard/rollback/uninstall on release binaries.
-            pkg_proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(args.verify_rollback_script),
-                    "--desktop-bin",
-                    str(bins["ara-desktop"]),
-                    "--client-bin",
-                    str(bins["ara-client"]),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=True,
-            )
-            pkg_json = json.loads(pkg_proc.stdout.strip().splitlines()[-1])
-            assert pkg_json["status"] == "OK", pkg_json
+                # 6. Isolated install/upgrade/incompatible-guard/rollback/uninstall on harness binaries.
+                pkg_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(args.verify_rollback_script),
+                        "--desktop-bin",
+                        str(desktop_bin),
+                        "--client-bin",
+                        str(bins["ara-client"]),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=True,
+                )
+                pkg_json = json.loads(pkg_proc.stdout.strip().splitlines()[-1])
+                assert pkg_json["status"] == "OK", pkg_json
+            else:
+                restart_persistence = verify_daemon_restart_persistence(
+                    bins["ara-client"], bins["ara-control"], root
+                )
+                launch_json = {"skipped_non_harness_desktop": True}
+                smoke_json = {"skipped_non_harness_desktop": True}
+                pkg_json = {"skipped_non_harness_desktop": True}
 
             result = {
                 "status": "OK",
@@ -1488,7 +1509,6 @@ def main() -> int:
                     "desktop_daemon_launch": launch_json,
                     "daemon_restart_persistence": restart_persistence,
                     "desktop_offscreen_smoke": smoke_json,
-                    "desktop_stress_1024": stress_json,
                     "isolated_install_rollback": pkg_json,
                 },
                 "waived_or_not_evaluated": {

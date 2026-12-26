@@ -32,6 +32,7 @@ struct Args {
     bind: SocketAddr,
     #[arg(long, default_value = "1000000000")]
     bytes_per_second: NonZeroU32,
+    /// Optional unauthenticated Prometheus metrics HTTP listener (prefer loopback + SSH tunnel).
     #[arg(long)]
     metrics_bind: Option<SocketAddr>,
     #[arg(long)]
@@ -148,6 +149,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .try_init();
     let args = Args::parse();
     if let Some(metrics_bind) = args.metrics_bind {
+        if !metrics_bind.ip().is_loopback() {
+            let msg = format!(
+                "warning: --metrics-bind {metrics_bind} exposes unauthenticated metrics on a non-loopback address"
+            );
+            eprintln!("{msg}");
+            tracing::warn!(%metrics_bind, "metrics listener is unauthenticated on non-loopback address");
+        }
         PrometheusBuilder::new()
             .with_http_listener(metrics_bind)
             .install()?;

@@ -2865,3 +2865,259 @@ async fn public_https_readiness_gate() {
         .unwrap();
     assert_eq!(resp_plain.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[tokio::test]
+async fn bootstrap_passkey_cli_defaults_and_no_secret_in_logs() {
+    use std::process::{Command, Stdio};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = std::env::temp_dir().join(format!("ara-ctl-boot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pk_path = dir.join("boot.arakey");
+    let dl_path = dir.join("boot.url");
+    let bin = env!("CARGO_BIN_EXE_ara-control");
+
+    // Non-TTY --bootstrap-download-link without --bootstrap-download-link-file must fail.
+    let bad = Command::new(bin)
+        .args([
+            "--bind",
+            "127.0.0.1:0",
+            "--bootstrap-passkey-file",
+            pk_path.to_str().unwrap(),
+            "--bootstrap-download-link",
+            "--update-check-interval-secs",
+            "0",
+        ])
+        .env("NO_COLOR", "1")
+        .env("ARA_CONTROL_MODE", "isolated-development")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    let mut child = Command::new(bin)
+        .args([
+            "--bind",
+            "127.0.0.1:0",
+            "--bootstrap-passkey-file",
+            pk_path.to_str().unwrap(),
+            "--bootstrap-download-link-file",
+            dl_path.to_str().unwrap(),
+            "--update-check-interval-secs",
+            "0",
+        ])
+        .env("NO_COLOR", "1")
+        .env("ARA_CONTROL_MODE", "isolated-development")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let (bind, _auth) = {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut logs = String::new();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+        for stream in [
+            Box::new(stdout) as Box<dyn std::io::Read + Send>,
+            Box::new(stderr) as Box<dyn std::io::Read + Send>,
+        ] {
+            let tx_c = tx.clone();
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    if tx_c.blocking_send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let mut found = None;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(line)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+            {
+                logs.push_str(&line);
+                logs.push('\n');
+                if line.contains("ara-control listening")
+                    && let Some(b) = line
+                        .split("bind=")
+                        .nth(1)
+                        .and_then(|s| s.split_whitespace().next())
+                {
+                    let a = line
+                        .split("authority_peer_id=")
+                        .nth(1)
+                        .and_then(|s| s.split_whitespace().next())
+                        .unwrap_or("")
+                        .to_owned();
+                    found = Some((b.to_owned(), a));
+                    break;
+                }
+            }
+        }
+        assert!(
+            !logs.contains("/v1/passkeys/download/") && !logs.contains("arakey1_"),
+            "bootstrap logs leaked secret or download link: {logs}"
+        );
+        found.expect("ara-control listening log")
+    };
+
+    let raw_pk = std::fs::read_to_string(&pk_path).unwrap();
+    let tok = ara_proto::passkey::parse_passkey_input(&raw_pk).unwrap();
+    assert!(tok.expires_at_unix_secs.is_some());
+    assert_eq!(tok.max_uses, Some(1));
+
+    let dl_url = std::fs::read_to_string(&dl_path).unwrap().trim().to_owned();
+    let dl_path_uri = dl_url
+        .split_once("http://")
+        .and_then(|(_, r)| r.split_once('/'))
+        .map(|(_, p)| format!("/{p}"))
+        .expect("download URL path");
+
+    // First download succeeds with no-store; default single-download rejects second with 404.
+    for (expected_status, expect_no_store) in [("200", true), ("404", false)] {
+        let mut tcp = tokio::net::TcpStream::connect(&bind).await.unwrap();
+        let req =
+            format!("GET {dl_path_uri} HTTP/1.1\r\nHost: {bind}\r\nConnection: close\r\n\r\n");
+        tcp.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        tcp.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        let status_line = text.lines().next().unwrap_or("");
+        assert!(
+            status_line.contains(&format!(" {expected_status} ")),
+            "expected {expected_status}, got {status_line}"
+        );
+        if expect_no_store {
+            assert!(
+                text.to_ascii_lowercase()
+                    .contains("cache-control: no-store")
+            );
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn operator_passkey_create_loopback_https_pin_enforcement() {
+    use std::process::{Command, Stdio};
+
+    let dir = std::env::temp_dir().join(format!("ara-ctl-op-tls-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let out_path = dir.join("op.arakey");
+    let bin = env!("CARGO_BIN_EXE_ara-control");
+    let admin_tok = "0123456789abcdef0123456789abcdef";
+
+    let mut child = Command::new(bin)
+        .args([
+            "--bind",
+            "127.0.0.1:0",
+            "--tls-self-signed",
+            "--update-check-interval-secs",
+            "0",
+        ])
+        .env("NO_COLOR", "1")
+        .env("ARA_CONTROL_ADMIN_TOKEN", admin_tok)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let (bind, auth) = {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+        for stream in [
+            Box::new(stdout) as Box<dyn std::io::Read + Send>,
+            Box::new(stderr) as Box<dyn std::io::Read + Send>,
+        ] {
+            let tx_c = tx.clone();
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    if tx_c.blocking_send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let mut found = None;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(line)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+                && line.contains("ara-control listening")
+                && let Some(b) = line
+                    .split("bind=")
+                    .nth(1)
+                    .and_then(|s| s.split_whitespace().next())
+                && let Some(a) = line
+                    .split("authority_peer_id=")
+                    .nth(1)
+                    .and_then(|s| s.split_whitespace().next())
+            {
+                found = Some((b.to_owned(), a.to_owned()));
+                break;
+            }
+        }
+        found.expect("ara-control TLS listening log")
+    };
+    let url = format!("https://{bind}");
+
+    // Missing or wrong pin must fail.
+    for extra in [None, Some("00".repeat(32))] {
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "passkey",
+            "create",
+            "--control-url",
+            &url,
+            "--once",
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .env("ARA_CONTROL_ADMIN_TOKEN", admin_tok);
+        if let Some(pin) = extra {
+            cmd.args(["--authority-peer-id", &pin]);
+        }
+        assert!(!cmd.output().unwrap().status.success());
+    }
+
+    // Correct pin succeeds and writes owner-only .arakey file.
+    let ok = Command::new(bin)
+        .args([
+            "passkey",
+            "create",
+            "--control-url",
+            &url,
+            "--authority-peer-id",
+            &auth,
+            "--once",
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .env("ARA_CONTROL_ADMIN_TOKEN", admin_tok)
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let doc = std::fs::read_to_string(&out_path).unwrap();
+    assert!(ara_proto::passkey::parse_passkey_input(&doc).is_ok());
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}

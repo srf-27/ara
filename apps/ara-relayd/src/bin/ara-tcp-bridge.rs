@@ -22,12 +22,14 @@ use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(
+    name = "ara-tcp-bridge",
     version,
     about = "Transparent TCP 443 byte bridge without TLS termination"
 )]
 struct Args {
     #[arg(long, default_value = "127.0.0.1:443")]
     bind: SocketAddr,
+    /// Optional unauthenticated Prometheus metrics HTTP listener (prefer loopback + SSH tunnel).
     #[arg(long)]
     metrics_bind: Option<SocketAddr>,
     #[arg(long, conflicts_with_all = ["paired", "ticket_key_file", "max_handshakes", "max_control_conns", "max_bridges"])]
@@ -66,6 +68,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .try_init();
     let args = Args::parse();
     if let Some(metrics_bind) = args.metrics_bind {
+        if !metrics_bind.ip().is_loopback() {
+            let msg = format!(
+                "warning: --metrics-bind {metrics_bind} exposes unauthenticated metrics on a non-loopback address"
+            );
+            eprintln!("{msg}");
+            tracing::warn!(%metrics_bind, "metrics listener is unauthenticated on non-loopback address");
+        }
         PrometheusBuilder::new()
             .with_http_listener(metrics_bind)
             .install()?;

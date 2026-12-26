@@ -1,7 +1,15 @@
 //! Optional L3 TUN adapter bridge (`--enable-tun`) with anti-spoofing virtual IP checks
 //! and graceful degradation to user-space mode when unprivileged or Wintun is unavailable.
 
-use std::{net::IpAddr, sync::Arc, thread};
+use std::{
+    net::IpAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use ara_platform::{DesiredNetwork, DeviceGeneration, OsTunDevice, TunDevice};
 use ara_proto::PacketBuffer;
@@ -31,6 +39,7 @@ impl TunStatus {
 pub struct OptionalTunBridge {
     tun: Arc<OsTunDevice>,
     local_ip: IpAddr,
+    last_inject_warn_sec: AtomicU64,
 }
 
 /// Extract `(src_ip, dst_ip)` from a raw L3 IPv4/IPv6 packet.
@@ -112,8 +121,19 @@ impl OptionalTunBridge {
                                 }
                             }
                         }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return,
-                        Err(_) => return,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "tun rx loop encountered unexpected error");
+                            return;
+                        }
                     }
                 }
             })
@@ -123,7 +143,21 @@ impl OptionalTunBridge {
             address: Some(local_vip.to_owned()),
             detail: format!("L3 TUN 已启用 (ara0, MTU {TUN_MTU})"),
         };
-        (Some((Self { tun: dev, local_ip }, rx)), status)
+        (
+            Some((
+                Self {
+                    tun: dev,
+                    local_ip,
+                    last_inject_warn_sec: AtomicU64::new(0),
+                },
+                rx,
+            )),
+            status,
+        )
+    }
+
+    pub fn mtu(&self) -> u16 {
+        self.tun.mtu()
     }
 
     pub fn local_ip(&self) -> IpAddr {
@@ -133,7 +167,7 @@ impl OptionalTunBridge {
     /// Inject a verified remote IP packet into the local TUN device.
     /// Drops spoofed packets whose source != `expected_src` or destination != `self.local_ip`.
     pub fn write_from_peer(&self, expected_src: IpAddr, payload: &[u8]) {
-        if payload.is_empty() || payload.len() > usize::from(TUN_MTU) {
+        if payload.is_empty() || payload.len() > usize::from(self.tun.mtu().max(TUN_MTU)) {
             return;
         }
         let Some((src, dst)) = parse_ip_endpoints(payload) else {
@@ -143,7 +177,21 @@ impl OptionalTunBridge {
             return;
         }
         let pkt = PacketBuffer::copy_from_slice(payload);
-        let _ = self.tun.send_batch(&[pkt]);
+        if let Err(err) = self.tun.send_batch(&[pkt]) {
+            metrics::counter!("ara_tun_rx_inject_errors_total").increment(1);
+            let now_sec = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let prev = self.last_inject_warn_sec.load(Ordering::Relaxed);
+            if now_sec > prev
+                && self
+                    .last_inject_warn_sec
+                    .compare_exchange(prev, now_sec, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                tracing::warn!(error = %err, len = payload.len(), "failed to inject packet into TUN");
+            }
+        }
     }
 }
 

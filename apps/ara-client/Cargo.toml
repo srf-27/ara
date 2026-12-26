@@ -38,6 +38,10 @@ webpki-roots = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+ara-control = { path = "../ara-control" }
+ara-relay = { workspace = true }
+ara-relayd = { path = "../ara-relayd" }
+axum = { workspace = true }
 quinn = { workspace = true }
 rustls = { workspace = true }
 

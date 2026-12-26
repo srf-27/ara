@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     env,
     future::Future,
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
@@ -20,11 +20,11 @@ use ara_control::{
         BootstrapDirectoryConfig, CreatePasskeyRequest, parse_hex_fixed, parse_peer_id,
         random_bytes,
     },
-    relay_broker::{RelayBroker, RelayControlConfig},
+    relay_broker::{RelayBroker, RelayNodeConfig, TcpBridgeBroker},
 };
-use ara_identity::{DeviceKey, SnapshotVerifier, load_pem_cert_and_key};
+use ara_identity::{DeviceKey, SnapshotVerifier, load_pem_cert_and_key, peer_id_from_certificate};
 use ara_proto::{
-    ErrorCode,
+    ErrorCode, PeerId,
     version::{Component, SemVer},
 };
 use ara_update::{
@@ -99,13 +99,63 @@ struct Cli {
     #[arg(long)]
     bootstrap_passkey_file: Option<PathBuf>,
 
-    /// Restrict the temporary 30-minute bootstrap `.arakey` download link to a single download.
-    #[arg(long, requires = "bootstrap_passkey_file")]
+    /// Restrict the temporary 30-minute bootstrap `.arakey` download link to a single download (default).
+    #[arg(
+        long,
+        requires = "bootstrap_passkey_file",
+        conflicts_with = "bootstrap_download_multi"
+    )]
     bootstrap_passkey_download_once: bool,
 
-    /// Disable publishing the temporary 30-minute bootstrap `.arakey` download link.
+    /// Allow multiple downloads of the temporary bootstrap `.arakey` download link.
+    #[arg(long, requires = "bootstrap_passkey_file")]
+    bootstrap_download_multi: bool,
+
+    /// Publish a temporary 30-minute bootstrap `.arakey` download link (disabled by default).
+    #[arg(
+        long,
+        requires = "bootstrap_passkey_file",
+        conflicts_with = "no_bootstrap_download_link"
+    )]
+    bootstrap_download_link: bool,
+
+    /// Write the temporary bootstrap `.arakey` download URL to an owner-only file (implies `--bootstrap-download-link`).
+    #[arg(
+        long,
+        requires = "bootstrap_passkey_file",
+        conflicts_with = "no_bootstrap_download_link"
+    )]
+    bootstrap_download_link_file: Option<PathBuf>,
+
+    /// Disable publishing the temporary 30-minute bootstrap `.arakey` download link (default; accepted as no-op).
     #[arg(long, requires = "bootstrap_passkey_file")]
     no_bootstrap_download_link: bool,
+
+    /// Bootstrap passkey expiry in seconds (default: 86400).
+    #[arg(
+        long,
+        requires = "bootstrap_passkey_file",
+        conflicts_with = "bootstrap_passkey_permanent",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    bootstrap_passkey_ttl_secs: Option<u64>,
+
+    /// Mint a permanent bootstrap passkey without expiry.
+    #[arg(long, requires = "bootstrap_passkey_file")]
+    bootstrap_passkey_permanent: bool,
+
+    /// Maximum redemptions for the bootstrap passkey (default: 1).
+    #[arg(
+        long,
+        requires = "bootstrap_passkey_file",
+        conflicts_with = "bootstrap_passkey_unlimited",
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    bootstrap_passkey_max_uses: Option<u32>,
+
+    /// Mint a bootstrap passkey with unlimited redemptions.
+    #[arg(long, requires = "bootstrap_passkey_file")]
+    bootstrap_passkey_unlimited: bool,
 
     /// Optional dynamic `ara-relayd` logical ID.
     #[arg(long)]
@@ -122,6 +172,42 @@ struct Cli {
     /// Path to the 64-hex `ara-relayd` admin key file (never passed on argv).
     #[arg(long)]
     relay_admin_key_file: Option<PathBuf>,
+
+    /// Optional logical region name for the primary `ara-relayd`.
+    #[arg(long)]
+    relay_region: Option<String>,
+
+    /// Optional peer `ara-relayd` logical ID for cross-region dual-relay pairing.
+    #[arg(long)]
+    peer_relay_id: Option<String>,
+
+    /// Optional peer `ara-relayd` region name for cross-region dual-relay pairing.
+    #[arg(long)]
+    peer_relay_region: Option<String>,
+
+    /// Optional peer `ara-relayd` public UDP endpoint.
+    #[arg(long)]
+    peer_relay_udp_endpoint: Option<SocketAddr>,
+
+    /// Optional peer `ara-relayd` loopback TCP control endpoint.
+    #[arg(long)]
+    peer_relay_control_addr: Option<SocketAddr>,
+
+    /// Path to the 64-hex peer `ara-relayd` admin key file.
+    #[arg(long)]
+    peer_relay_admin_key_file: Option<PathBuf>,
+
+    /// Optional paired `ara-tcp-bridge --paired` public TCP endpoint.
+    #[arg(long)]
+    tcp_bridge_addr: Option<SocketAddr>,
+
+    /// Path to the 64-hex paired `ara-tcp-bridge` ticket key file.
+    #[arg(long)]
+    tcp_bridge_ticket_key_file: Option<PathBuf>,
+
+    /// Live `boot_id` printed by `ara-tcp-bridge --paired`.
+    #[arg(long)]
+    tcp_bridge_boot_id: Option<u64>,
 
     /// Automatically download, verify, install, and restart on compatible GitHub Release updates.
     #[arg(long)]
@@ -168,6 +254,9 @@ enum PasskeyOperatorAction {
     Create {
         #[arg(long, default_value = "http://127.0.0.1:8080")]
         control_url: String,
+        /// Optional pinned authority PeerId (64-hex) for loopback self-signed HTTPS.
+        #[arg(long)]
+        authority_peer_id: Option<String>,
         #[arg(long, default_value = "")]
         label: String,
         #[arg(long, conflicts_with = "permanent")]
@@ -186,10 +275,121 @@ enum PasskeyOperatorAction {
         /// Also publish a 30-minute temporary download URL on `ara-control`.
         #[arg(long)]
         download_link: bool,
+        /// Write the temporary download URL to an owner-only local file.
+        #[arg(long, requires = "download_link")]
+        download_link_out: Option<PathBuf>,
         /// Make the 30-minute temporary download URL single-use.
         #[arg(long, requires = "download_link")]
         download_once: bool,
     },
+}
+
+#[derive(Debug)]
+struct OperatorTlsVerifier {
+    webpki: Arc<rustls::client::WebPkiServerVerifier>,
+    pinned_authority: Option<PeerId>,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl rustls::client::danger::ServerCertVerifier for OperatorTlsVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if let Ok(ok) = self.webpki.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            return Ok(ok);
+        }
+        if let Some(expected) = self.pinned_authority
+            && intermediates.is_empty()
+            && peer_id_from_certificate(end_entity).ok() == Some(expected)
+        {
+            return Ok(rustls::client::danger::ServerCertVerified::assertion());
+        }
+        Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer,
+        ))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.2 disabled".to_owned()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        if self.pinned_authority.is_some() && dss.scheme == rustls::SignatureScheme::ED25519 {
+            return rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms);
+        }
+        self.webpki.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        let mut schemes = self.webpki.supported_verify_schemes();
+        if !schemes.contains(&rustls::SignatureScheme::ED25519) {
+            schemes.push(rustls::SignatureScheme::ED25519);
+        }
+        schemes
+    }
+}
+
+fn parse_loopback_operator_url(
+    url: &str,
+) -> Result<(bool, String, u16, String), Box<dyn std::error::Error>> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let (is_tls, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r, 443u16)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r, 80u16)
+    } else {
+        return Err("operator CLI requires loopback http:// or https:// control URL".into());
+    };
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (h, after) = bracketed
+            .split_once(']')
+            .ok_or("invalid IPv6 host in control URL")?;
+        let p = match after.strip_prefix(':') {
+            Some(ps) => ps.parse::<u16>()?,
+            None if after.is_empty() => default_port,
+            None => return Err("invalid authority in control URL".into()),
+        };
+        (h.to_owned(), p)
+    } else if let Some((h, ps)) = authority.rsplit_once(':') {
+        (h.to_owned(), ps.parse::<u16>()?)
+    } else {
+        (authority.to_owned(), default_port)
+    };
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if !is_loopback {
+        return Err(
+            "operator passkey CLI only permits loopback http:// or https:// addresses".into(),
+        );
+    }
+    let full_path = if path.is_empty() {
+        "/v1/passkeys".to_owned()
+    } else {
+        format!("/{path}/v1/passkeys")
+    };
+    Ok((is_tls, host, port, full_path))
 }
 
 async fn run_passkey_operator_cli(
@@ -198,6 +398,7 @@ async fn run_passkey_operator_cli(
     match action {
         PasskeyOperatorAction::Create {
             control_url,
+            authority_peer_id,
             label,
             ttl_secs,
             permanent,
@@ -206,9 +407,14 @@ async fn run_passkey_operator_cli(
             unlimited,
             out,
             download_link,
+            download_link_out,
             download_once,
         } => {
-            let url = format!("{}/v1/passkeys", control_url.trim_end_matches('/'));
+            let (is_tls, host, port, path) = parse_loopback_operator_url(&control_url)?;
+            let pinned_authority = authority_peer_id
+                .as_deref()
+                .map(|s| parse_peer_id(s.trim()))
+                .transpose()?;
             let body = CreatePasskeyRequest {
                 label,
                 ttl_secs: if permanent { None } else { ttl_secs },
@@ -224,27 +430,76 @@ async fn run_passkey_operator_cli(
             };
             let payload = serde_json::to_vec(&body)?;
             let admin_token = env::var("ARA_CONTROL_ADMIN_TOKEN").ok();
-            let rest = url
-                .strip_prefix("http://")
-                .ok_or("operator CLI connects to local loopback http:// control URL (use SSH forward for remote TLS)")?;
-            let (host_port, path) = rest.split_once('/').unwrap_or((rest, ""));
-            let addr: SocketAddr = host_port.parse()?;
-            if !addr.ip().is_loopback() {
-                return Err("operator passkey CLI only permits loopback http:// addresses".into());
+            let target_addrs: Vec<SocketAddr> = if host.eq_ignore_ascii_case("localhost") {
+                vec![
+                    SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port),
+                    SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port),
+                ]
+            } else {
+                vec![SocketAddr::new(host.parse()?, port)]
+            };
+            let mut tcp_opt = None;
+            let mut last_err = None;
+            for addr in target_addrs {
+                match TcpStream::connect(addr).await {
+                    Ok(s) => {
+                        tcp_opt = Some(s);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
             }
-            let mut stream = TcpStream::connect(addr).await?;
+            let tcp = match tcp_opt {
+                Some(s) => s,
+                None => return Err(last_err.unwrap().into()),
+            };
+            let host_header = if host.contains(':') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            };
             let mut req = format!(
-                "POST /{path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
                 payload.len()
             );
             if let Some(tok) = admin_token.as_deref().filter(|s| !s.is_empty()) {
                 req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
             }
             req.push_str("\r\n");
-            tokio::io::AsyncWriteExt::write_all(&mut stream, req.as_bytes()).await?;
-            tokio::io::AsyncWriteExt::write_all(&mut stream, &payload).await?;
             let mut resp_bytes = Vec::new();
-            tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp_bytes).await?;
+            if is_tls {
+                let roots = Arc::new(rustls::RootCertStore::from_iter(
+                    webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+                ));
+                #[expect(deprecated, reason = "workspace pins rustls to ring")]
+                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                let webpki = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                    roots,
+                    provider.clone(),
+                )
+                .build()?;
+                let verifier = Arc::new(OperatorTlsVerifier {
+                    webpki,
+                    pinned_authority,
+                    algorithms: provider.signature_verification_algorithms,
+                });
+                let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[&rustls::version::TLS13])?
+                    .dangerous()
+                    .with_custom_certificate_verifier(verifier)
+                    .with_no_client_auth();
+                let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+                let server_name = rustls::pki_types::ServerName::try_from(host.clone())?;
+                let mut tls = connector.connect(server_name, tcp).await?;
+                tokio::io::AsyncWriteExt::write_all(&mut tls, req.as_bytes()).await?;
+                tokio::io::AsyncWriteExt::write_all(&mut tls, &payload).await?;
+                tokio::io::AsyncReadExt::read_to_end(&mut tls, &mut resp_bytes).await?;
+            } else {
+                let mut stream = tcp;
+                tokio::io::AsyncWriteExt::write_all(&mut stream, req.as_bytes()).await?;
+                tokio::io::AsyncWriteExt::write_all(&mut stream, &payload).await?;
+                tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp_bytes).await?;
+            }
             let resp_text = String::from_utf8_lossy(&resp_bytes);
             let (head, resp_body) = resp_text
                 .split_once("\r\n\r\n")
@@ -261,13 +516,23 @@ async fn run_passkey_operator_cli(
                 write_secret_file(&path, &created.arakey_document)?;
                 println!("key_id={} written={}", created.key_id, path.display());
             } else {
+                eprintln!("warning: passkey token printed to stdout; prefer --out <file>");
                 println!("key_id={} token={}", created.key_id, created.passkey_token);
             }
             if let Some(dl) = created.download_url {
-                println!(
-                    "download_url={dl} expires_at_unix_secs={}",
-                    created.download_expires_at_unix_secs.unwrap_or(0)
-                );
+                let exp = created.download_expires_at_unix_secs.unwrap_or(0);
+                if let Some(dl_path) = download_link_out {
+                    write_secret_file(&dl_path, &format!("{dl}\n"))?;
+                    println!(
+                        "download_link_written={} expires_at_unix_secs={exp}",
+                        dl_path.display()
+                    );
+                } else {
+                    eprintln!(
+                        "warning: download URL printed to stdout; prefer --download-link-out <file>"
+                    );
+                    println!("download_url={dl} expires_at_unix_secs={exp}");
+                }
             }
         }
     }
@@ -471,25 +736,97 @@ fn read_hex_key_file(path: &Path) -> Result<[u8; 32], Box<dyn std::error::Error>
 }
 
 fn write_secret_file(path: &Path, content: &str) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|_| io::Error::other("OS secure random failed"))?;
+    let tmp = parent.join(format!(
+        ".ara-secret-{:016x}.tmp",
+        u64::from_be_bytes(nonce)
+    ));
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        if !parent.as_os_str().is_empty() && parent != Path::new(".") && !parent.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "secret file path must not be a symlink or non-regular file",
+                    ));
+                }
+                if meta.uid() != unsafe { geteuid() } {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "secret file is owned by another user",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .write(true)
             .mode(0o600)
-            .open(path)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()
+            .open(&tmp)?;
+        let res = f
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .and_then(|()| f.write_all(content.as_bytes()))
+            .and_then(|()| f.sync_all());
+        drop(f);
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
     }
     #[cfg(not(unix))]
     {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+        }
+        if !parent.as_os_str().is_empty() && parent != Path::new(".") {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    || !meta.file_type().is_file()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "secret file path must not be a symlink, reparse point, or non-regular file",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         let mut user_spec = String::new();
         if let Ok(domain) = env::var("USERDOMAIN")
             && !domain.is_empty()
@@ -507,16 +844,6 @@ fn write_secret_file(path: &Path, content: &str) -> io::Result<()> {
                 "cannot determine current Windows user for secret file ACL",
             ));
         }
-        let mut nonce = [0u8; 8];
-        getrandom::fill(&mut nonce).map_err(|_| io::Error::other("OS secure random failed"))?;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let tmp = parent.join(format!(
-            ".ara-secret-{:016x}.tmp",
-            u64::from_be_bytes(nonce)
-        ));
         let mut f = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -541,12 +868,19 @@ fn write_secret_file(path: &Path, content: &str) -> io::Result<()> {
             return Err(e);
         }
         drop(f);
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-        }
-        if let Err(e) = std::fs::rename(&tmp, path) {
+        let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let moved = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved == 0 {
+            let err = io::Error::last_os_error();
             let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+            return Err(err);
         }
         Ok(())
     }
@@ -958,6 +1292,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let ephemeral_identity = authority_seed_hex.is_none();
+    let persistent_store = database_url.is_some();
+    if !cli.migrate_only {
+        if authority_seed_hex.is_none() {
+            tracing::warn!(
+                "ARA_CONTROL_AUTHORITY_SEED_HEX unset; using ephemeral authority identity"
+            );
+        }
+        if hmac_secret_hex.is_none() {
+            tracing::warn!("ARA_CONTROL_HMAC_SECRET_HEX unset; using ephemeral HMAC secret");
+        }
+        if database_url.is_none() {
+            tracing::warn!("DATABASE_URL unset; using ephemeral in-memory store");
+        }
+    }
+
     let authority_key = match &authority_seed_hex {
         Some(hex_seed) => {
             let seed = parse_hex_fixed::<32>(
@@ -1030,6 +1380,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let peer_relay = match (
+        cli.peer_relay_id.as_deref(),
+        cli.peer_relay_region.as_deref(),
+        cli.peer_relay_udp_endpoint,
+        cli.peer_relay_control_addr,
+        cli.peer_relay_admin_key_file.as_deref(),
+    ) {
+        (Some(pid), Some(preg), Some(pudp), Some(pctrl), Some(pkey_file)) => {
+            let admin_key = read_hex_key_file(pkey_file)?;
+            Some(RelayNodeConfig {
+                relay_id: pid.to_owned(),
+                region: preg.to_owned(),
+                relay_udp_endpoint: pudp,
+                control_addr: pctrl,
+                admin_key,
+            })
+        }
+        (None, None, None, None, None) => None,
+        _ => {
+            return Err(
+                "peer relay requires --peer-relay-id, --peer-relay-region, --peer-relay-udp-endpoint, --peer-relay-control-addr, and --peer-relay-admin-key-file"
+                    .into(),
+            );
+        }
+    };
     let relay_broker = match (
         cli.relay_udp_endpoint,
         cli.relay_control_addr,
@@ -1038,17 +1413,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Some(udp_ep), Some(ctrl_addr), Some(key_file)) => {
             let admin_key = read_hex_key_file(key_file)?;
             let relay_id = cli.relay_id.clone().unwrap_or_else(|| "relay-1".to_owned());
-            Some(Arc::new(RelayBroker::new(RelayControlConfig {
-                relay_id,
-                relay_udp_endpoint: udp_ep,
-                control_addr: ctrl_addr,
-                admin_key,
-            })?))
+            let region = cli
+                .relay_region
+                .clone()
+                .unwrap_or_else(|| "region-a".to_owned());
+            Some(Arc::new(RelayBroker::new_with_peer(
+                RelayNodeConfig {
+                    relay_id,
+                    region,
+                    relay_udp_endpoint: udp_ep,
+                    control_addr: ctrl_addr,
+                    admin_key,
+                },
+                peer_relay,
+            )?))
+        }
+        (None, None, None) if peer_relay.is_none() => None,
+        _ => {
+            return Err(
+                "relay broker requires --relay-udp-endpoint, --relay-control-addr, and --relay-admin-key-file"
+                    .into(),
+            );
+        }
+    };
+    let tcp_bridge_broker = match (
+        cli.tcp_bridge_addr,
+        cli.tcp_bridge_ticket_key_file.as_deref(),
+        cli.tcp_bridge_boot_id,
+    ) {
+        (Some(addr), Some(key_file), Some(boot_id)) => {
+            let key = read_hex_key_file(key_file)?;
+            Some(Arc::new(TcpBridgeBroker::new(addr, key, boot_id)?))
         }
         (None, None, None) => None,
         _ => {
             return Err(
-                "relay broker requires --relay-udp-endpoint, --relay-control-addr, and --relay-admin-key-file"
+                "tcp bridge broker requires --tcp-bridge-addr, --tcp-bridge-ticket-key-file, and --tcp-bridge-boot-id"
                     .into(),
             );
         }
@@ -1088,10 +1488,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     cfg.require_passkey = tls_enabled && !cli.open_enrollment;
     cfg.public_url = public_url.clone();
     cfg.relay_broker = relay_broker;
+    cfg.tcp_bridge_broker = tcp_bridge_broker;
     let state = ControlState::new(store, cfg);
 
     if let Some(profile) = profile {
-        return profile.serve(bind, state).await;
+        return profile.serve(listener, state).await;
     }
     if let Some(path) = &bootstrap_json {
         let raw = tokio::fs::read_to_string(path).await?;
@@ -1103,6 +1504,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(passkey_path) = &cli.bootstrap_passkey_file {
         let url = public_url.as_deref().unwrap_or("http://127.0.0.1:8080");
+        let ttl_secs = if cli.bootstrap_passkey_permanent {
+            None
+        } else {
+            Some(cli.bootstrap_passkey_ttl_secs.unwrap_or(86_400))
+        };
+        let max_uses = if cli.bootstrap_passkey_unlimited {
+            None
+        } else {
+            Some(cli.bootstrap_passkey_max_uses.unwrap_or(1))
+        };
         let created = state
             .store()
             .create_passkey(
@@ -1110,8 +1521,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None,
                 CreatePasskeyRequest {
                     label: "bootstrap".to_owned(),
-                    ttl_secs: None,
-                    max_uses: None,
+                    ttl_secs,
+                    max_uses,
                     create_download_link: false,
                     download_once: false,
                 },
@@ -1122,24 +1533,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .await?;
         write_secret_file(passkey_path, &created.arakey_document)?;
-        if !cli.no_bootstrap_download_link {
-            let (dl_url, exp) = state.register_passkey_download_link(
-                created.arakey_document.clone(),
-                cli.bootstrap_passkey_download_once,
-            )?;
-            info!(
-                key_id = %created.key_id,
-                path = %passkey_path.display(),
-                download_url = %dl_url,
-                expires_at_unix_secs = exp,
-                ttl_secs = ara_control::PASSKEY_DOWNLOAD_TTL_SECS,
-                one_time = cli.bootstrap_passkey_download_once,
-                "bootstrap enrollment passkey written with temporary 30m download link"
-            );
+        let emit_link = !cli.no_bootstrap_download_link
+            && (cli.bootstrap_download_link || cli.bootstrap_download_link_file.is_some());
+        if emit_link {
+            let download_once = !cli.bootstrap_download_multi;
+            let (dl_url, exp) = state
+                .register_passkey_download_link(created.arakey_document.clone(), download_once)?;
+            if let Some(dl_file) = &cli.bootstrap_download_link_file {
+                write_secret_file(dl_file, &format!("{dl_url}\n"))?;
+                info!(
+                    key_id = %created.key_id,
+                    path = %passkey_path.display(),
+                    download_link_file = %dl_file.display(),
+                    expires_at_unix_secs = exp,
+                    ttl_secs = ?ttl_secs,
+                    max_uses = ?max_uses,
+                    one_time = download_once,
+                    "bootstrap enrollment passkey and download link written"
+                );
+            } else if io::stdout().is_terminal() {
+                eprintln!(
+                    "bootstrap_download_url={dl_url} expires_at_unix_secs={exp} one_time={download_once}"
+                );
+                info!(
+                    key_id = %created.key_id,
+                    path = %passkey_path.display(),
+                    expires_at_unix_secs = exp,
+                    ttl_secs = ?ttl_secs,
+                    max_uses = ?max_uses,
+                    one_time = download_once,
+                    "bootstrap enrollment passkey written with temporary download link on stderr"
+                );
+            } else {
+                return Err(
+                    "--bootstrap-download-link requires --bootstrap-download-link-file when stdout is not a terminal"
+                        .into(),
+                );
+            }
         } else {
             info!(
                 key_id = %created.key_id,
                 path = %passkey_path.display(),
+                ttl_secs = ?ttl_secs,
+                max_uses = ?max_uses,
                 "bootstrap enrollment passkey written"
             );
         }
@@ -1202,6 +1638,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bind = %bound_addr,
         tls = tls_enabled,
         require_passkey = tls_enabled && !cli.open_enrollment,
+        ephemeral_identity,
+        persistent_store,
         region = %region,
         authority_peer_id = %hex::encode(state.authority_peer_id().0),
         version = env!("CARGO_PKG_VERSION"),
@@ -1324,4 +1762,36 @@ fn no_implicit_dev_or_remote_plaintext() {
     ] {
         assert!(Cli::try_parse_from(["ara-control", secret, "dummy"]).is_err());
     }
+}
+
+#[test]
+fn write_secret_file_enforces_atomic_owner_only_and_rejects_symlinks_and_dirs() {
+    let base = env::temp_dir().join(format!("ara-secret-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let target = base.join("secret.arakey");
+    write_secret_file(&target, "first").unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "first");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_secret_file(&target, "second").unwrap();
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let link = base.join("link.arakey");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_secret_file(&link, "bad").is_err());
+    }
+    #[cfg(not(unix))]
+    {
+        write_secret_file(&target, "second").unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "second");
+    let dir = base.join("subdir");
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(write_secret_file(&dir, "bad").is_err());
+    let _ = std::fs::remove_dir_all(&base);
 }

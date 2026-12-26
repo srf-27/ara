@@ -103,6 +103,8 @@ pub struct ControlConfig {
     pub public_url: Option<String>,
     /// Optional dynamic `ara-relayd` control broker.
     pub relay_broker: Option<Arc<RelayBroker>>,
+    /// Optional paired TCP 443 bridge ticket broker.
+    pub tcp_bridge_broker: Option<Arc<crate::relay_broker::TcpBridgeBroker>>,
 }
 
 impl ControlConfig {
@@ -119,6 +121,7 @@ impl ControlConfig {
             require_passkey: false,
             public_url: None,
             relay_broker: None,
+            tcp_bridge_broker: None,
         }
     }
 }
@@ -215,6 +218,7 @@ struct ControlInner {
     require_passkey: bool,
     public_url: Option<String>,
     relay_broker: Option<Arc<RelayBroker>>,
+    tcp_bridge_broker: Option<Arc<crate::relay_broker::TcpBridgeBroker>>,
     prometheus: Option<PrometheusHandle>,
     available_update: std::sync::RwLock<Option<String>>,
     passkey_downloads: Mutex<PasskeyDownloadStore>,
@@ -285,6 +289,7 @@ impl ControlState {
                 require_passkey: cfg.require_passkey,
                 public_url: cfg.public_url,
                 relay_broker: cfg.relay_broker,
+                tcp_bridge_broker: cfg.tcp_bridge_broker,
                 available_update: std::sync::RwLock::new(None),
                 passkey_downloads: Mutex::new(PasskeyDownloadStore::default()),
             }),
@@ -405,6 +410,10 @@ pub fn build_router(state: ControlState) -> Router {
         .route(
             "/v1/rooms/{network_id}/relay-routes",
             post(request_relay_route).get(list_relay_routes),
+        )
+        .route(
+            "/v1/rooms/{network_id}/tcp-bridge-tickets",
+            post(request_tcp_bridge_ticket).get(list_tcp_bridge_tickets),
         )
         .route("/v1/rooms/{network_id}", delete(delete_room))
         .route("/v1/rooms/{network_id}/leave", post(leave_room))
@@ -1660,6 +1669,17 @@ async fn netcheck(
             .relay_broker
             .as_ref()
             .map(|b| b.relay_udp_endpoint().to_string()),
+        peer_relay_udp_endpoint: state
+            .inner
+            .relay_broker
+            .as_ref()
+            .and_then(|b| b.peer_relay_udp_endpoint())
+            .map(|a| a.to_string()),
+        tcp_bridge_addr: state
+            .inner
+            .tcp_bridge_broker
+            .as_ref()
+            .map(|b| b.bridge_addr().to_string()),
         server_time_unix_secs: state.now(),
         challenge,
         challenge_sig_hex,
@@ -1856,11 +1876,17 @@ async fn upsert_relay_allocation(
             ));
         }
     };
+    let (node_idx, relay_id, relay_ep) =
+        broker.resolve_node(req.relay_id.as_deref(), req.relay_udp_endpoint)?;
+    let relay_id = relay_id.to_owned();
     if let Some(ref p) = proof {
-        broker.verify_allocation_proof_mac(caller, req.allocation_id, p)?;
-        broker.sync_boot_id_if_needed(&p.boot_id).await?;
+        broker.verify_allocation_proof_mac_on(node_idx, caller, req.allocation_id, p)?;
+        broker
+            .sync_boot_id_if_needed_on(node_idx, &p.boot_id)
+            .await?;
     }
-    let expires = broker.upsert_allocation(
+    let expires = broker.upsert_allocation_on(
+        node_idx,
         network_id,
         caller,
         req.allocation_id,
@@ -1870,8 +1896,8 @@ async fn upsert_relay_allocation(
         state.now(),
     )?;
     Ok(Json(serde_json::json!({
-        "relay_id": broker.relay_id(),
-        "relay_udp_endpoint": broker.relay_udp_endpoint().to_string(),
+        "relay_id": relay_id,
+        "relay_udp_endpoint": relay_ep.to_string(),
         "expires_at_unix_secs": expires,
     })))
 }
@@ -1943,4 +1969,77 @@ async fn list_relay_routes(
         .filter(|r| !is_acl_blocked(&rules, &caller_hex, &r.peer_id))
         .collect();
     Ok(Json(routes))
+}
+
+async fn request_tcp_bridge_ticket(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Path(network_id_hex): Path<String>,
+    Json(req): Json<crate::model::RequestTcpBridgeTicketRequest>,
+) -> Result<Json<crate::model::TcpBridgeTicketDto>, ControlError> {
+    let caller = authenticate_caller(&state, &credentials).await?;
+    let network_id = parse_network_id(&network_id_hex)?;
+    let target = parse_peer_id(&req.target_peer_id)?;
+    let rules = state.inner.store.list_acl_rules(caller, network_id).await?;
+    let caller_hex = hex::encode(caller.0);
+    let target_hex = hex::encode(target.0);
+    if is_acl_blocked(&rules, &caller_hex, &target_hex) {
+        return Err(ControlError::forbidden(
+            "tcp bridge ticket blocked by room acl",
+        ));
+    }
+    let snap = state
+        .inner
+        .store
+        .get_latest_snapshot(caller, network_id, &state.inner.authority_key, state.now())
+        .await?;
+    let mut verifier = ara_identity::SnapshotVerifier::new(
+        state.authority_peer_id(),
+        network_id,
+        snap.version.saturating_sub(1),
+    )
+    .map_err(ControlError::from_proto)?;
+    let verified = verifier
+        .apply(&snap.signed, state.now())
+        .map_err(ControlError::from_proto)?;
+    if !verified
+        .members
+        .iter()
+        .any(|m| m.peer_id.as_ref() == target.0.as_slice())
+    {
+        return Err(ControlError::forbidden(
+            "target peer is not an active member",
+        ));
+    }
+    let broker = state
+        .inner
+        .tcp_bridge_broker
+        .as_ref()
+        .ok_or_else(|| ControlError::not_found("tcp bridge broker not configured"))?;
+    Ok(Json(broker.ensure_pair(
+        network_id,
+        caller,
+        target,
+        state.now(),
+    )?))
+}
+
+async fn list_tcp_bridge_tickets(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+    Path(network_id_hex): Path<String>,
+) -> Result<Json<Vec<crate::model::TcpBridgeTicketDto>>, ControlError> {
+    let caller = authenticate_caller(&state, &credentials).await?;
+    let network_id = parse_network_id(&network_id_hex)?;
+    let rules = state.inner.store.list_acl_rules(caller, network_id).await?;
+    let Some(broker) = state.inner.tcp_bridge_broker.as_ref() else {
+        return Ok(Json(Vec::new()));
+    };
+    let caller_hex = hex::encode(caller.0);
+    let tickets = broker
+        .list_pairs_for_peer(network_id, caller, state.now())
+        .into_iter()
+        .filter(|t| !is_acl_blocked(&rules, &caller_hex, &t.peer_id))
+        .collect();
+    Ok(Json(tickets))
 }

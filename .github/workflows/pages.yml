@@ -22,7 +22,7 @@ jobs:
     name: Build Ara eframe+egui WASM Showcase
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install CJK font and fontTools for minimal WASM subset
         run: |
@@ -30,21 +30,21 @@ jobs:
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk python3-fonttools fonttools pkg-config
 
       - name: Setup Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886f43607 # v5
         with:
           enablement: true
 
       - name: Setup Rust 1.95.0 with wasm32-unknown-unknown
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
           targets: wasm32-unknown-unknown
 
       - name: Install Trunk
-        uses: taiki-e/install-action@trunk
+        uses: taiki-e/install-action@8d80b0b1d164c16213306206f9079b5f23d81d3c # trunk
 
       - name: Cache Cargo (ara-web)
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: apps/ara-web -> target
 
@@ -58,7 +58,7 @@ jobs:
           test -s dist/assets/ara-cjk-subset.ttf
           ls -lh dist/*.wasm dist/assets/ara-cjk-subset.ttf
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: apps/ara-web/dist
 
@@ -70,4 +70,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
