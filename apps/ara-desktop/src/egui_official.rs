@@ -155,51 +155,67 @@ pub fn click_to_copy(
     clicked
 }
 
-/// Interactive strikethrough text masked by a clickable spoiler bar (hover peeks, click toggles).
-pub fn spoiler_strikethrough(
+/// Renders `visible_text` and pops `popup_text` directly above it on hover (or tap on touch).
+pub fn hover_easter_label(
     ui: &mut Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
-    text: &str,
-    font_size: f32,
-    reveal_tip: &str,
+    visible_text: &str,
+    popup_text: &str,
+    color: Color32,
 ) {
     let id = ui.scope_id().with(id_salt);
-    let mut revealed = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
-    let rich = egui::RichText::new(text)
-        .size(font_size)
-        .strong()
-        .strikethrough()
-        .color(ui.visuals().selection.stroke.color);
-    let galley = egui::WidgetText::from(rich).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        egui::TextStyle::Body,
-    );
-    let pad = vec2(3.0, 1.0);
-    let (rect, resp) = ui.allocate_exact_size(galley.size() + pad * 2.0, Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let mut tapped = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let resp = ui
+        .add(
+            egui::Label::new(egui::RichText::new(visible_text).strong().color(color))
+                .sense(Sense::click()),
+        )
+        .on_hover_cursor(egui::CursorIcon::Help);
     if resp.clicked() {
-        revealed = !revealed;
-        ui.ctx().data_mut(|d| d.insert_temp(id, revealed));
+        tapped = !tapped;
+        ui.ctx().data_mut(|d| d.insert_temp(id, tapped));
+    } else if !resp.hovered() && ui.input(|i| i.pointer.any_pressed()) {
+        tapped = false;
+        ui.ctx().data_mut(|d| d.insert_temp(id, false));
     }
-    let show_text = revealed || resp.hovered();
-    if ui.is_rect_visible(rect) {
-        if show_text {
-            ui.painter()
-                .rect_filled(rect, 3.0, ui.visuals().faint_bg_color);
-            ui.painter()
-                .galley(rect.min + pad, galley, ui.visuals().selection.stroke.color);
-        } else {
-            let spoiler_fill = if ui.visuals().dark_mode {
-                Color32::from_rgb(70, 74, 82)
-            } else {
-                Color32::from_rgb(48, 52, 60)
-            };
-            ui.painter().rect_filled(rect, 3.0, spoiler_fill);
+
+    if ui.is_rect_visible(resp.rect) {
+        let p = ui.painter();
+        let y = resp.rect.bottom() - 1.0;
+        let line_color = ui.visuals().weak_text_color().linear_multiply(0.7);
+        let mut x = resp.rect.left();
+        while x < resp.rect.right() {
+            let x2 = (x + 2.5).min(resp.rect.right());
+            p.line_segment([pos2(x, y), pos2(x2, y)], Stroke::new(1.0, line_color));
+            x += 5.0;
         }
     }
-    let _ = resp.on_hover_text(reveal_tip);
+
+    if resp.hovered() || tapped {
+        let bounds = ui.input(|i| i.viewport_rect());
+        let x = resp.rect.center().x.clamp(
+            bounds.left() + 34.0,
+            (bounds.right() - 34.0).max(bounds.left() + 34.0),
+        );
+        let y = (resp.rect.top() - 5.0).max(bounds.top() + 26.0);
+        egui::Area::new(id.with("pop"))
+            .order(egui::Order::Tooltip)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(pos2(x, y))
+            .interactable(false)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style())
+                    .corner_radius(5.0)
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(popup_text)
+                                .strong()
+                                .color(Color32::from_rgb(56, 189, 248)),
+                        );
+                    });
+            });
+    }
 }
 
 pub fn p99_sparkline(ui: &mut Ui, samples: &VecDeque<Option<u32>>, height: f32) {

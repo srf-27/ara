@@ -1,6 +1,7 @@
 //! Ara Web Showcase — `eframe + egui` project site in official `egui.rs` workbench style.
 
 mod app;
+mod docs;
 mod fonts;
 mod i18n;
 mod logo;

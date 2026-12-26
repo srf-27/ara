@@ -20,7 +20,7 @@ use egui::{
 
 use crate::ara_logo::{paint_ara_logo, paint_ara_wordmark};
 use crate::backend::{AppBackend, AppScene, ControlProbeState, UpdateUiState};
-use crate::egui_official::{click_to_copy, spoiler_strikethrough};
+use crate::egui_official::{click_to_copy, hover_easter_label};
 use crate::i18n::Language;
 use crate::model::{
     CloseBehavior, FileConflictPolicy, LogLevel, PathKind, ReceiveMode, format_rate,
@@ -2857,25 +2857,24 @@ impl AraWorkbenchApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
+                                ui.spacing_mut().item_spacing.x = 0.0;
                                 let color = ui.visuals().selection.stroke.color;
                                 if lang.is_en() {
-                                    ui.label(RichText::new("Repos we learned from ").strong().color(color));
-                                    spoiler_strikethrough(
+                                    ui.label(RichText::new("Repos we ").strong().color(color));
+                                    hover_easter_label(
                                         ui,
-                                        "about_spoiler_chao",
-                                        "stole",
-                                        14.0,
-                                        "Click or hover to reveal",
+                                        "about_hover_chao",
+                                        "learned from",
+                                        "stole(",
+                                        color,
                                     );
                                 } else {
-                                    ui.label(RichText::new("借鉴").strong().color(color));
-                                    spoiler_strikethrough(
+                                    hover_easter_label(
                                         ui,
-                                        "about_spoiler_chao",
-                                        "抄",
-                                        14.0,
-                                        "悬停或点击揭开",
+                                        "about_hover_chao",
+                                        "借鉴",
+                                        "抄(",
+                                        color,
                                     );
                                     ui.label(RichText::new("的仓库").strong().color(color));
                                 }

@@ -1,0 +1,1063 @@
+//! Ubuntu-focused tutorial docs page and desktop-parity About page for `ara-web`.
+
+use egui::{
+    Align, Align2, Color32, CursorIcon, Layout, RichText, Sense, Stroke, Ui, pos2, vec2,
+};
+
+use crate::i18n::Lang;
+use crate::logo::paint_emblem;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DocChapter {
+    QuickStart,
+    Cli,
+    Server,
+    Relay,
+    Build,
+}
+
+impl DocChapter {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::QuickStart,
+        Self::Cli,
+        Self::Server,
+        Self::Relay,
+        Self::Build,
+    ];
+
+    pub(crate) const fn title(self, lang: Lang) -> &'static str {
+        match (lang, self) {
+            (Lang::Zh, Self::QuickStart) => "1. Ubuntu 客户端快速上手",
+            (Lang::Zh, Self::Cli) => "2. 共享 CLI 与多流传输",
+            (Lang::Zh, Self::Server) => "3. Ubuntu 服务端与通行密钥",
+            (Lang::Zh, Self::Relay) => "4. 中继、443 桥接与 systemd",
+            (Lang::Zh, Self::Build) => "5. Ubuntu 源码编译与排障",
+            (Lang::En, Self::QuickStart) => "1. Ubuntu Client Quick Start",
+            (Lang::En, Self::Cli) => "2. Shared CLI & Transfers",
+            (Lang::En, Self::Server) => "3. Ubuntu Server & Passkeys",
+            (Lang::En, Self::Relay) => "4. Relay, 443 Bridge & systemd",
+            (Lang::En, Self::Build) => "5. Ubuntu Build & Diagnostics",
+        }
+    }
+
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::QuickStart => 0,
+            Self::Cli => 1,
+            Self::Server => 2,
+            Self::Relay => 3,
+            Self::Build => 4,
+        }
+    }
+}
+
+/// Renders `visible_text` and pops `popup_text` directly above it on hover (or tap on touch screens).
+pub(crate) fn hover_easter_label(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    visible_text: &str,
+    popup_text: &str,
+    color: Color32,
+) {
+    let id = ui.scope_id().with(id_salt);
+    let mut tapped = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let resp = ui
+        .add(
+            egui::Label::new(RichText::new(visible_text).strong().color(color))
+                .sense(Sense::click()),
+        )
+        .on_hover_cursor(CursorIcon::Help);
+    if resp.clicked() {
+        tapped = !tapped;
+        ui.ctx().data_mut(|d| d.insert_temp(id, tapped));
+    } else if !resp.hovered() && ui.input(|i| i.pointer.any_pressed()) {
+        // Dismiss tap-opened tooltip on next outside press.
+        tapped = false;
+        ui.ctx().data_mut(|d| d.insert_temp(id, false));
+    }
+
+    if ui.is_rect_visible(resp.rect) {
+        let p = ui.painter();
+        let y = resp.rect.bottom() - 1.0;
+        let line_color = ui.visuals().weak_text_color().linear_multiply(0.7);
+        let mut x = resp.rect.left();
+        while x < resp.rect.right() {
+            let x2 = (x + 2.5).min(resp.rect.right());
+            p.line_segment([pos2(x, y), pos2(x2, y)], Stroke::new(1.0, line_color));
+            x += 5.0;
+        }
+    }
+
+    if resp.hovered() || tapped {
+        let bounds = ui.input(|i| i.viewport_rect());
+        let x = resp
+            .rect
+            .center()
+            .x
+            .clamp(bounds.left() + 34.0, (bounds.right() - 34.0).max(bounds.left() + 34.0));
+        let y = (resp.rect.top() - 5.0).max(bounds.top() + 26.0);
+        egui::Area::new(id.with("pop"))
+            .order(egui::Order::Tooltip)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(pos2(x, y))
+            .interactable(false)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style())
+                    .corner_radius(5.0)
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(popup_text)
+                                .strong()
+                                .color(Color32::from_rgb(56, 189, 248)),
+                        );
+                    });
+            });
+    }
+}
+
+pub(crate) fn docs_page(ui: &mut Ui, chapter: &mut DocChapter, lang: Lang, content_w: f32) {
+    let stroke_pad = ui.style().visuals.widgets.noninteractive.bg_stroke.width * 2.0;
+    if content_w >= 720.0 {
+        let nav_w = 216.0;
+        let gap = 12.0;
+        let body_w = (content_w - nav_w - gap).max(200.0);
+        let nav_inner = (nav_w - 20.0 - stroke_pad).max(100.0);
+        let body_inner = (body_w - 28.0 - stroke_pad).max(140.0);
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(nav_inner);
+                        ui.set_max_width(nav_inner);
+                        ui.strong(lang.tr("Ubuntu 教程目录", "Ubuntu Tutorials"));
+                        ui.add_space(6.0);
+                        for ch in DocChapter::ALL {
+                            let selected = *chapter == ch;
+                            let btn = egui::Button::selectable(selected, ch.title(lang))
+                                .wrap()
+                                .min_size(vec2(nav_inner, 28.0));
+                            if ui.add(btn).clicked() {
+                                *chapter = ch;
+                            }
+                        }
+                    });
+                });
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(body_inner);
+                        ui.set_max_width(body_inner);
+                        render_chapter(ui, chapter, lang, body_inner);
+                    });
+                });
+        });
+    } else {
+        let inner_w = (content_w - 20.0 - stroke_pad).max(120.0);
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(inner_w);
+                ui.strong(lang.tr("Ubuntu 教程目录", "Ubuntu Tutorials"));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    for ch in DocChapter::ALL {
+                        if ui
+                            .add(
+                                egui::Button::selectable(*chapter == ch, ch.title(lang))
+                                    .min_size(vec2(0.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            *chapter = ch;
+                        }
+                    }
+                });
+            });
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                let body_inner = (content_w - 24.0 - stroke_pad).max(120.0);
+                ui.set_width(body_inner);
+                ui.set_max_width(body_inner);
+                render_chapter(ui, chapter, lang, body_inner);
+            });
+    }
+}
+
+fn render_chapter(ui: &mut Ui, chapter: &mut DocChapter, lang: Lang, inner_w: f32) {
+    let cur = *chapter;
+    ui.heading(cur.title(lang));
+    ui.add_space(4.0);
+
+    match cur {
+        DocChapter::QuickStart => {
+            doc_p(
+                ui,
+                lang.tr(
+                    "面向 Ubuntu 22.04 LTS / 24.04 LTS（官方 Linux 包要求 glibc >= 2.35）：安装客户端、导入 .arakey 并启动桌面端或无头守护进程。",
+                    "For Ubuntu 22.04 / 24.04 LTS (official Linux archives require glibc >= 2.35): install binaries, enroll with .arakey, and launch desktop or headless daemon.",
+                ),
+            );
+            doc_h2(ui, lang.tr("1. 安装依赖与客户端包", "1. Install Packages"));
+            code_block_copy(
+                ui,
+                "doc_qs_install",
+                &format!(
+                    "sudo apt update && sudo apt install -y ca-certificates curl\n\
+tar -xzf ara-v{VERSION}-linux-x86_64.tar.gz\n\
+sudo install -m 0755 ara-client ara-desktop /usr/local/bin/\n\
+ara-client --version"
+                ),
+                lang,
+                inner_w,
+            );
+            doc_h2(
+                ui,
+                lang.tr("2. 导入 .arakey 并接入", "2. Enroll with .arakey"),
+            );
+            doc_p(
+                ui,
+                lang.tr(
+                    "桌面用户启动 ara-desktop 后直接拖入 .arakey 即可；Ubuntu 无桌面服务器可直接使用 ara-client up 接入。",
+                    "Desktop users can launch ara-desktop and drag-drop .arakey; headless Ubuntu hosts can connect with ara-client up.",
+                ),
+            );
+            code_block_copy(
+                ui,
+                "doc_qs_up",
+                "# 桌面端（自动挂载当前用户的共享 ara-client daemon）\n\
+ara-desktop\n\
+\n\
+# Ubuntu 无桌面 CLI 接入\n\
+ara-client up --auth-key-file ./bootstrap.arakey",
+                lang,
+                inner_w,
+            );
+            doc_h2(
+                ui,
+                lang.tr("3. 共享内核 IPC 路径与快捷键", "3. IPC Socket & Shortcuts"),
+            );
+            doc_p(
+                ui,
+                lang.tr(
+                    "Linux 下优先使用 /run/ara/<uid>/control.sock（权限 0700），回退到 $XDG_STATE_HOME/ara/control.sock（~/.local/state/ara/control.sock）。",
+                    "On Linux, Ara prefers /run/ara/<uid>/control.sock (mode 0700), falling back to $XDG_STATE_HOME/ara/control.sock (~/.local/state/ara/control.sock).",
+                ),
+            );
+            doc_p(
+                ui,
+                lang.tr(
+                    "桌面快捷键：Ctrl+, 设置 · Ctrl+F 搜索成员 · Ctrl+C 复制房间码 · Enter 成员详情 · Esc 关闭浮层。房间码、节点 ID、虚拟 IP 与地址均支持点击即复制。",
+                    "Shortcuts: Ctrl+, settings · Ctrl+F search peers · Ctrl+C copy room code · Enter peer details · Esc close overlay. IDs, room codes, and IPs copy on click.",
+                ),
+            );
+        }
+        DocChapter::Cli => {
+            doc_p(
+                ui,
+                lang.tr(
+                    "ara-client CLI 与桌面端共享同一个本地守护进程，无需手填 --daemon-pid 即可实时查看房间状态、探测延迟并发起多流文件传输。",
+                    "ara-client CLI shares the local daemon kernel with ara-desktop without passing --daemon-pid.",
+                ),
+            );
+            doc_h2(
+                ui,
+                lang.tr("状态、RTT 与网络检测", "Status, Ping & Netcheck"),
+            );
+            code_block_copy(
+                ui,
+                "doc_cli_probe",
+                "# 查看房间与成员状态（默认脱敏房间码）\n\
+ara-client status\n\
+ara-client status --reveal\n\
+ara-client status --redacted\n\
+\n\
+# 探测指定节点端到端 RTT\n\
+ara-client ping <PEER_ID_OR_VIP> --count 3\n\
+\n\
+# 检测本机网卡、控制面 HTTPS 与中继反射地址\n\
+ara-client netcheck --control-url https://ctrl.example.com:8443",
+                lang,
+                inner_w,
+            );
+            doc_h2(
+                ui,
+                lang.tr("多流文件传输 (C6 v2)", "Multi-Stream Transfers (C6 v2)"),
+            );
+            doc_p(
+                ui,
+                lang.tr(
+                    "默认使用 4–8 条 QUIC 并发流、断点续传、SHA-256 校验与默认拒绝 (Fail-Closed) 授权。",
+                    "Uses 4–8 parallel QUIC lanes, resume support, SHA-256 verification, and fail-closed authorization.",
+                ),
+            );
+            code_block_copy(
+                ui,
+                "doc_cli_send",
+                "ara-client send <PEER_ID_OR_VIP> ./archive.zip --wait --timeout-secs 300\n\
+ara-client transfers",
+                lang,
+                inner_w,
+            );
+            doc_h2(ui, lang.tr("多实例隔离", "Multi-Instance Isolation"));
+            doc_p(
+                ui,
+                lang.tr(
+                    "同机隔离测试多个客户端实例时，可显式传入 --daemon-pid、--socket-path 或 --state-dir。",
+                    "For isolated multi-instance runs on Ubuntu, pass --daemon-pid, --socket-path, or --state-dir.",
+                ),
+            );
+        }
+        DocChapter::Server => {
+            doc_p(
+                ui,
+                lang.tr(
+                    "在 Ubuntu 服务器上部署 ara-control 控制面。通行密钥仅由 ara-control 签发，客户端不提供创建/管理通行密钥界面。",
+                    "Deploy ara-control on an Ubuntu server. Passkeys are minted solely by ara-control for server enrollment.",
+                ),
+            );
+            doc_h2(
+                ui,
+                lang.tr("1. 安装服务端包与防火墙", "1. Install Server & UFW Rules"),
+            );
+            code_block_copy(
+                ui,
+                "doc_srv_ufw",
+                &format!(
+                    "tar -xzf ara-v{VERSION}-server-linux-x86_64.tar.gz\n\
+sudo install -m 0755 ara-control ara-relayd ara-tcp-bridge /usr/local/bin/\n\
+sudo mkdir -p /etc/ara\n\
+sudo ufw allow 8443/tcp && sudo ufw allow 51820/udp && sudo ufw allow 443/tcp"
+                ),
+                lang,
+                inner_w,
+            );
+            doc_h2(
+                ui,
+                lang.tr("2. 启动 HTTPS 控制面", "2. Start HTTPS Control Plane"),
+            );
+            code_block_copy(
+                ui,
+                "doc_srv_run",
+                "export DATABASE_URL=\"postgres://ara:<PASSWORD>@127.0.0.1:5432/ara\"\n\
+export ARA_CONTROL_AUTHORITY_SEED_HEX=\"<64-hex>\"\n\
+export ARA_CONTROL_HMAC_SECRET_HEX=\"<64-hex>\"\n\
+\n\
+ara-control \\\n\
+  --tls-self-signed \\\n\
+  --bind 0.0.0.0:8443 \\\n\
+  --tls-san ctrl.example.com \\\n\
+  --public-url https://ctrl.example.com:8443 \\\n\
+  --bootstrap-passkey-file /etc/ara/bootstrap.arakey \\\n\
+  --relay-udp-endpoint <PUBLIC_IP>:51820 \\\n\
+  --relay-control-addr 127.0.0.1:19001 \\\n\
+  --relay-admin-key-file /etc/ara/admin.key",
+                lang,
+                inner_w,
+            );
+            doc_p(
+                ui,
+                lang.tr(
+                    "引导密钥默认 24 小时有效、单次使用且不写入日志。如需 30 分钟限时下载链接，追加 --bootstrap-download-link-file /etc/ara/link.url（多次下载再加 --bootstrap-download-multi）。",
+                    "Bootstrap keys default to 24h single-use and are never logged. Add --bootstrap-download-link-file /etc/ara/link.url for a 30m URL (plus --bootstrap-download-multi if needed).",
+                ),
+            );
+            doc_h2(
+                ui,
+                lang.tr("3. 按需签发新通行密钥", "3. Mint On-Demand Passkeys"),
+            );
+            code_block_copy(
+                ui,
+                "doc_srv_pk",
+                "ara-control passkey create \\\n\
+  --control-url https://127.0.0.1:8443 \\\n\
+  --authority-peer-id <AUTHORITY_PEER_ID_HEX> \\\n\
+  --label ubuntu-peer \\\n\
+  --ttl-secs 86400 \\\n\
+  --once \\\n\
+  --out peer.arakey \\\n\
+  --download-link \\\n\
+  --download-link-out peer.url",
+                lang,
+                inner_w,
+            );
+        }
+        DocChapter::Relay => {
+            doc_p(
+                ui,
+                lang.tr(
+                    "数据面四级降级：mTLS 1.3 QUIC 直连 → ara-relayd UDP 中继 → 跨区双跳 R1 → R2 → ara-tcp-bridge TCP 443 透明桥接。",
+                    "4-tier fallback: Direct mTLS 1.3 QUIC → ara-relayd UDP → R1 → R2 Dual-Hop → ara-tcp-bridge TCP 443.",
+                ),
+            );
+            doc_h2(
+                ui,
+                lang.tr("1. UDP 动态中继与跨区双跳", "1. Dynamic & Dual-Hop Relay"),
+            );
+            code_block_copy(
+                ui,
+                "doc_rel_udp",
+                "# 单节点动态 UDP 中继\n\
+ara-relayd --dynamic \\\n\
+  --bind 0.0.0.0:51820 \\\n\
+  --control-bind 127.0.0.1:19001 \\\n\
+  --admin-key-file /etc/ara/admin.key\n\
+\n\
+# 跨区双跳入口节点（R1 -> R2）\n\
+ara-relayd --dynamic \\\n\
+  --bind 0.0.0.0:51820 \\\n\
+  --control-bind 127.0.0.1:19001 \\\n\
+  --admin-key-file /etc/ara/admin.key \\\n\
+  --region r1 \\\n\
+  --peer-region r2=<R2_PUBLIC_IP>:51820",
+                lang,
+                inner_w,
+            );
+            doc_h2(
+                ui,
+                lang.tr("2. TCP 443 透明桥接与非 root 授权", "2. TCP 443 Bridge (cap_net_bind_service)"),
+            );
+            code_block_copy(
+                ui,
+                "doc_rel_tcp",
+                "# 允许非 root 进程绑定 443 端口\n\
+sudo setcap cap_net_bind_service=+ep /usr/local/bin/ara-tcp-bridge\n\
+\n\
+ara-tcp-bridge --paired \\\n\
+  --bind 0.0.0.0:443 \\\n\
+  --ticket-key-file /etc/ara/ticket.key \\\n\
+  --write-timeout-secs 3",
+                lang,
+                inner_w,
+            );
+            doc_h2(ui, lang.tr("3. systemd 服务查看", "3. systemd Service Checks"));
+            code_block_copy(
+                ui,
+                "doc_rel_sysd",
+                "sudo systemctl status ara-client\n\
+journalctl -u ara-client -f",
+                lang,
+                inner_w,
+            );
+            doc_p(
+                ui,
+                lang.tr(
+                    "客户端如需在 UDP 被封锁的环境下强制走桥接，可传 --tcp-bridge-addr 与 --force-tcp-relay。",
+                    "Clients can pass --tcp-bridge-addr and --force-tcp-relay when UDP is blocked.",
+                ),
+            );
+        }
+        DocChapter::Build => {
+            doc_p(
+                ui,
+                lang.tr(
+                    "在 Ubuntu 22.04/24.04 上使用 Rust 1.95.0（Edition 2024）从源码编译工作区与 .deb 包。",
+                    "Build the workspace and .deb archive from source on Ubuntu 22.04/24.04 using Rust 1.95.0.",
+                ),
+            );
+            doc_h2(
+                ui,
+                lang.tr("1. 安装系统依赖与工具链", "1. Apt Dependencies & Rust 1.95.0"),
+            );
+            code_block_copy(
+                ui,
+                "doc_bld_apt",
+                "sudo apt update && sudo apt install -y build-essential pkg-config libssl-dev\n\
+rustup toolchain install 1.95.0\n\
+cargo +1.95.0 build --workspace --release --locked\n\
+cargo +1.95.0 test --workspace --locked",
+                lang,
+                inner_w,
+            );
+            doc_h2(ui, lang.tr("2. 构建并安装 .deb 包", "2. Build & Install .deb"));
+            code_block_copy(
+                ui,
+                "doc_bld_deb",
+                "bash deploy/desktop/build_deb.sh target/release dist/ara-suite.deb\n\
+sudo apt install -y ./dist/ara-suite.deb",
+                lang,
+                inner_w,
+            );
+            doc_h2(ui, lang.tr("3. 常用排障命令", "3. Ubuntu Diagnostics"));
+            code_block_copy(
+                ui,
+                "doc_bld_diag",
+                "ip -brief addr show ara0\n\
+ss -tunap | grep ara\n\
+ara-client netcheck\n\
+ara-client status --redacted",
+                lang,
+                inner_w,
+            );
+        }
+    }
+
+    ui.add_space(12.0);
+    ui.separator();
+    let idx = cur.index();
+    let prev = (idx > 0).then(|| DocChapter::ALL[idx - 1]);
+    let next = (idx + 1 < DocChapter::ALL.len()).then(|| DocChapter::ALL[idx + 1]);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        if let Some(p) = prev
+            && ui
+                .button(format!("← {}", p.title(lang)))
+                .clicked()
+        {
+            *chapter = p;
+        }
+        if let Some(n) = next
+            && ui
+                .button(format!("{} →", n.title(lang)))
+                .clicked()
+        {
+            *chapter = n;
+        }
+    });
+}
+
+fn doc_h2(ui: &mut Ui, text: &str) {
+    ui.add_space(8.0);
+    ui.strong(RichText::new(text).size(14.5));
+    ui.add_space(2.0);
+}
+
+fn doc_p(ui: &mut Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).color(ui.visuals().weak_text_color())).wrap());
+    ui.add_space(4.0);
+}
+
+fn code_block_copy(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    code: &str,
+    lang: Lang,
+    avail_w: f32,
+) {
+    let now = ui.input(|i| i.time);
+    let id = ui.scope_id().with(id_salt);
+    let until = ui.ctx().data(|d| d.get_temp::<f64>(id).unwrap_or(-10.0));
+    let copied = now < until;
+    let stroke_pad = ui.style().visuals.widgets.noninteractive.bg_stroke.width * 2.0;
+    let inner_w = (avail_w - 20.0 - stroke_pad).max(80.0);
+
+    egui::Frame::new()
+        .fill(ui.visuals().extreme_bg_color)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let lbl = if copied {
+                        format!("✓ {}", lang.tr("已复制", "Copied"))
+                    } else {
+                        lang.tr("复制", "Copy").to_owned()
+                    };
+                    let fg = if copied {
+                        Color32::from_rgb(52, 211, 153)
+                    } else {
+                        ui.visuals().text_color()
+                    };
+                    if ui
+                        .small_button(RichText::new(lbl).color(fg))
+                        .on_hover_text(lang.tr("点击复制命令", "Copy commands"))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(code.to_owned());
+                        ui.ctx().data_mut(|d| d.insert_temp(id, now + 1.2));
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(RichText::new(code).monospace())
+                    .wrap()
+                    .selectable(true),
+            );
+        });
+    ui.add_space(4.0);
+}
+
+pub(crate) fn about_page(ui: &mut Ui, lang: Lang, content_w: f32, releases_url: &str) {
+    let stroke_pad = ui.style().visuals.widgets.noninteractive.bg_stroke.width * 2.0;
+    let card_w = (content_w - 24.0 - stroke_pad).max(120.0);
+
+    // Header matching ara-desktop About window
+    ui.horizontal(|ui| {
+        paint_emblem(ui, 42.0);
+        ui.add_space(8.0);
+        ui.vertical(|ui| {
+            ui.set_max_width((content_w - 58.0).max(120.0));
+            ui.heading("Ara");
+            ui.add(
+                egui::Label::new(
+                    RichText::new(lang.tr(
+                        "面向弱网环境的纯 Rust 覆盖网络与点对点多流文件传输套件",
+                        "Pure-Rust overlay networking & multi-stream P2P file transfer for weak links",
+                    ))
+                    .weak(),
+                )
+                .wrap(),
+            );
+        });
+    });
+    ui.add_space(8.0);
+
+    // Metadata grid (stacks vertically on narrow viewports so 320px never overflows)
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(card_w);
+            ui.set_max_width(card_w);
+            if card_w >= 460.0 {
+                egui::Grid::new("ara_web_about_meta")
+                    .num_columns(2)
+                    .spacing([14.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.weak(lang.tr("版本", "Version"));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.monospace(format!("v{VERSION}"));
+                            ui.hyperlink_to(
+                                lang.tr("查看发行版 ↗", "Releases ↗"),
+                                releases_url,
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.weak(lang.tr("工具链", "Toolchain"));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Rust 1.95.0 (Edition 2024) · egui 0.38.1").monospace(),
+                            )
+                            .wrap(),
+                        );
+                        ui.end_row();
+
+                        ui.weak(lang.tr("许可证", "License"));
+                        ui.monospace("MIT OR Apache-2.0");
+                        ui.end_row();
+                    });
+            } else {
+                ui.weak(lang.tr("版本", "Version"));
+                ui.horizontal_wrapped(|ui| {
+                    ui.monospace(format!("v{VERSION}"));
+                    ui.hyperlink_to(lang.tr("查看发行版 ↗", "Releases ↗"), releases_url);
+                });
+                ui.add_space(4.0);
+                ui.weak(lang.tr("工具链", "Toolchain"));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Rust 1.95.0 (Edition 2024) · egui 0.38.1").monospace(),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
+                ui.weak(lang.tr("许可证", "License"));
+                ui.monospace("MIT OR Apache-2.0");
+            }
+        });
+
+    ui.add_space(10.0);
+
+    // Special Thanks (matching ara-desktop/src/workbench.rs SPECIAL_THANKS verbatim)
+    const SPECIAL_THANKS: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "egui",
+            "egui / eframe",
+            "提供原生即时模式 GUI 框架与官方演示界面设计参考",
+            "Native immediate-mode GUI framework and workbench reference",
+            "https://github.com/emilk/egui",
+        ),
+        (
+            "tauri",
+            "tray-icon & muda",
+            "提供 Windows 原生系统托盘图标与右键分段菜单能力",
+            "Native Windows system tray icon and context menus",
+            "https://github.com/tauri-apps/tray-icon",
+        ),
+        (
+            "tailscale",
+            "Tailscale",
+            "启发了 Windows 系统托盘状态图标与分段菜单交互",
+            "Inspired the tray status icon and segmented menu UX",
+            "https://github.com/tailscale/tailscale/blob/main/LICENSE",
+        ),
+        (
+            "quinn",
+            "Quinn & Rustls",
+            "提供纯 Rust QUIC 多路复用传输与 TLS 1.3 加密底座",
+            "Pure-Rust QUIC multiplexing and TLS 1.3 foundation",
+            "https://github.com/quinn-rs/quinn",
+        ),
+        (
+            "smoltcp",
+            "smoltcp & tun-rs",
+            "提供用户态 TCP/IP 协议栈与跨平台虚拟网卡支持",
+            "Userspace TCP/IP stack and cross-platform TUN support",
+            "https://github.com/smoltcp-rs/smoltcp",
+        ),
+    ];
+
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(card_w);
+            ui.set_max_width(card_w);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let color = ui.visuals().selection.stroke.color;
+                if lang.is_en() {
+                    ui.label(RichText::new("Repos we ").strong().color(color));
+                    hover_easter_label(ui, "about_hover_chao", "learned from", "stole(", color);
+                } else {
+                    hover_easter_label(ui, "about_hover_chao", "借鉴", "抄(", color);
+                    ui.label(RichText::new("的仓库").strong().color(color));
+                }
+            });
+            ui.add_space(6.0);
+
+            for (idx, (icon_kind, name, desc_zh, desc_en, url)) in
+                SPECIAL_THANKS.iter().enumerate()
+            {
+                if idx > 0 {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                }
+                if card_w >= 460.0 {
+                    ui.horizontal(|ui| {
+                        paint_repo_icon(ui, icon_kind, 32.0);
+                        ui.add_space(6.0);
+                        let link_w = 94.0;
+                        let text_w = (card_w - 32.0 - link_w - 26.0).max(120.0);
+                        ui.allocate_ui(vec2(text_w, 0.0), |ui| {
+                            ui.vertical(|ui| {
+                                ui.strong(*name);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(lang.tr(desc_zh, desc_en))
+                                            .small()
+                                            .color(ui.visuals().weak_text_color()),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.hyperlink_to(lang.tr("GitHub 页面 ↗", "GitHub ↗"), *url);
+                        });
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        paint_repo_icon(ui, icon_kind, 28.0);
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.set_max_width((card_w - 40.0).max(100.0));
+                            ui.strong(*name);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(lang.tr(desc_zh, desc_en))
+                                        .small()
+                                        .color(ui.visuals().weak_text_color()),
+                                )
+                                .wrap(),
+                            );
+                            ui.hyperlink_to(lang.tr("GitHub 页面 ↗", "GitHub ↗"), *url);
+                        });
+                    });
+                }
+            }
+        });
+
+    ui.add_space(10.0);
+
+    // Collapsible Licenses & Attributions (all 15 entries matching ara-desktop)
+    const LICENSES: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "egui / eframe / egui_extras",
+            "Copyright © Emil Ernerfeldt",
+            "Licensed under the MIT License or Apache License, Version 2.0.",
+            "https://github.com/emilk/egui",
+            "https://github.com/emilk/egui/blob/main/LICENSE-MIT",
+        ),
+        (
+            "tray-icon & muda",
+            "Copyright © Tauri Programme within The Commons Conservancy",
+            "Licensed under the MIT License or Apache License, Version 2.0.",
+            "https://github.com/tauri-apps/tray-icon",
+            "https://github.com/tauri-apps/tray-icon/blob/dev/LICENSE-MIT",
+        ),
+        (
+            "rfd",
+            "Copyright © PolyMeilex",
+            "Licensed under the MIT License.",
+            "https://github.com/PolyMeilex/rfd",
+            "https://github.com/PolyMeilex/rfd/blob/master/Cargo.toml",
+        ),
+        (
+            "Quinn",
+            "Copyright © Benjamin Saunders, Dirkjan Ochtman, and contributors",
+            "Licensed under the MIT License or Apache License, Version 2.0.",
+            "https://github.com/quinn-rs/quinn",
+            "https://github.com/quinn-rs/quinn/blob/main/README.md",
+        ),
+        (
+            "Rustls",
+            "Copyright © Joseph Birr-Pixton and contributors",
+            "Licensed under the Apache License, Version 2.0, ISC License, or MIT License.",
+            "https://github.com/rustls/rustls",
+            "https://github.com/rustls/rustls/blob/main/LICENSE-MIT",
+        ),
+        (
+            "Tokio",
+            "Copyright © Tokio Contributors",
+            "Licensed under the MIT License.",
+            "https://tokio.rs/",
+            "https://github.com/tokio-rs/tokio/blob/master/LICENSE",
+        ),
+        (
+            "smoltcp",
+            "Copyright © whitequark and contributors",
+            "Licensed under the 0-Clause BSD License (0BSD).",
+            "https://github.com/smoltcp-rs/smoltcp",
+            "https://github.com/smoltcp-rs/smoltcp/blob/main/LICENSE-0BSD.txt",
+        ),
+        (
+            "tun-rs",
+            "Copyright © tun-rs Contributors",
+            "Licensed under the Apache License, Version 2.0.",
+            "https://github.com/tun-rs/tun-rs",
+            "https://github.com/tun-rs/tun-rs/blob/main/README.md",
+        ),
+        (
+            "yamux",
+            "Copyright © Parity Technologies (UK) Ltd.",
+            "Licensed under the MIT License or Apache License, Version 2.0.",
+            "https://github.com/libp2p/rust-yamux",
+            "https://github.com/libp2p/rust-yamux/blob/master/README.md",
+        ),
+        (
+            "ed25519-dalek",
+            "Copyright © Isis Agora Lovecruft & Henry de Valence",
+            "Licensed under the BSD-3-Clause License.",
+            "https://github.com/dalek-cryptography/curve25519-dalek",
+            "https://github.com/dalek-cryptography/curve25519-dalek",
+        ),
+        (
+            "BLAKE3",
+            "Copyright © Jack O'Connor and Samuel Neves",
+            "Licensed under the CC0 1.0 Universal or Apache License, Version 2.0.",
+            "https://github.com/BLAKE3-team/BLAKE3",
+            "https://github.com/BLAKE3-team/BLAKE3/blob/master/LICENSE_A2",
+        ),
+        (
+            "Axum",
+            "Copyright © Tokio Contributors",
+            "Licensed under the MIT License.",
+            "https://github.com/tokio-rs/axum",
+            "https://github.com/tokio-rs/axum/blob/main/LICENSE",
+        ),
+        (
+            "SQLx",
+            "Copyright © LaunchBadge LLC",
+            "Licensed under the MIT License or Apache License, Version 2.0.",
+            "https://github.com/launchbadge/sqlx",
+            "https://github.com/launchbadge/sqlx/blob/main/sqlx-cli/Cargo.toml",
+        ),
+        (
+            "Prost",
+            "Copyright © Dan Burkert and Tokio Contributors",
+            "Licensed under the Apache License, Version 2.0.",
+            "https://github.com/tokio-rs/prost",
+            "https://github.com/tokio-rs/prost/blob/master/Cargo.toml",
+        ),
+        (
+            "Tailscale (Tray UX Reference)",
+            "Copyright © Tailscale Inc.",
+            "Licensed under the BSD-3-Clause License.",
+            "https://tailscale.com/docs/reference/tailscale-cli",
+            "https://github.com/tailscale/tailscale/blob/main/LICENSE",
+        ),
+    ];
+
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(card_w);
+            ui.set_max_width(card_w);
+            egui::CollapsingHeader::new(
+                RichText::new(lang.tr("许可与版权声明", "Licenses & Attributions"))
+                    .strong()
+                    .color(ui.visuals().selection.stroke.color),
+            )
+            .id_salt("ara_web_about_licenses")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                for (idx, (name, copyright, license, site_url, license_url)) in
+                    LICENSES.iter().enumerate()
+                {
+                    if idx > 0 {
+                        ui.separator();
+                    }
+                    if card_w >= 560.0 {
+                        let name_w = 210.0;
+                        let right_w = (card_w - name_w - 20.0).max(160.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            ui.allocate_ui(vec2(name_w, 0.0), |ui| {
+                                ui.add(egui::Label::new(RichText::new(*name).strong()).wrap());
+                            });
+                            ui.allocate_ui(vec2(right_w, 0.0), |ui| {
+                                ui.vertical(|ui| {
+                                    ui.add(egui::Label::new(*copyright).wrap());
+                                    ui.add(egui::Label::new(RichText::new(*license).weak()).wrap());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        ui.hyperlink_to(
+                                            lang.tr("查看来源网站 ↗", "Homepage ↗"),
+                                            *site_url,
+                                        );
+                                        ui.hyperlink_to(
+                                            lang.tr("查看许可文档 ↗", "License ↗"),
+                                            *license_url,
+                                        );
+                                    });
+                                });
+                            });
+                        });
+                    } else {
+                        ui.add(egui::Label::new(RichText::new(*name).strong()).wrap());
+                        ui.add(egui::Label::new(*copyright).wrap());
+                        ui.add(egui::Label::new(RichText::new(*license).weak()).wrap());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.hyperlink_to(lang.tr("查看来源网站 ↗", "Homepage ↗"), *site_url);
+                            ui.hyperlink_to(lang.tr("查看许可文档 ↗", "License ↗"), *license_url);
+                        });
+                    }
+                }
+            });
+        });
+}
+
+fn paint_repo_icon(ui: &mut Ui, kind: &str, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let c = rect.center();
+    let r = size * 0.46;
+    let p = ui.painter();
+
+    match kind {
+        "egui" => {
+            let mut pts = Vec::with_capacity(6);
+            for i in 0..6 {
+                let ang = std::f32::consts::FRAC_PI_3 * i as f32 - std::f32::consts::FRAC_PI_6;
+                pts.push(pos2(c.x + r * ang.cos(), c.y + r * ang.sin()));
+            }
+            p.add(egui::Shape::convex_polygon(
+                pts,
+                Color32::from_rgb(24, 28, 36),
+                Stroke::new(1.0, Color32::from_rgb(80, 175, 250)),
+            ));
+            let st = Stroke::new(1.7, Color32::WHITE);
+            let arm = r * 0.48;
+            p.line_segment([pos2(c.x - arm, c.y), pos2(c.x + arm, c.y)], st);
+            p.line_segment([pos2(c.x, c.y - arm), pos2(c.x, c.y + arm)], st);
+            p.circle_filled(c, 2.2, Color32::from_rgb(80, 175, 250));
+        }
+        "tauri" => {
+            p.circle_filled(c, r, Color32::from_rgb(24, 32, 46));
+            let cyan = Color32::from_rgb(36, 200, 219);
+            let gold = Color32::from_rgb(255, 193, 49);
+            p.circle_filled(pos2(c.x - r * 0.24, c.y - r * 0.24), r * 0.22, cyan);
+            p.circle_filled(pos2(c.x + r * 0.24, c.y + r * 0.24), r * 0.22, gold);
+            p.circle_stroke(
+                pos2(c.x - r * 0.16, c.y - r * 0.16),
+                r * 0.46,
+                Stroke::new(1.8, cyan),
+            );
+            p.circle_stroke(
+                pos2(c.x + r * 0.16, c.y + r * 0.16),
+                r * 0.46,
+                Stroke::new(1.8, gold),
+            );
+        }
+        "tailscale" => {
+            p.rect_filled(rect.shrink(1.0), 6.0, Color32::from_rgb(30, 32, 38));
+            let step = r * 0.56;
+            let dot_r = r * 0.16;
+            for row in -1..=1 {
+                for col in -1..=1 {
+                    let lit = row == 0 || (row == 1 && col == 0);
+                    let col_fill = if lit {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(105, 112, 126)
+                    };
+                    p.circle_filled(
+                        pos2(c.x + col as f32 * step, c.y + row as f32 * step),
+                        dot_r,
+                        col_fill,
+                    );
+                }
+            }
+        }
+        "quinn" => {
+            let emerald = Color32::from_rgb(46, 184, 138);
+            p.circle_filled(c, r, Color32::from_rgb(20, 42, 38));
+            p.circle_stroke(c, r * 0.54, Stroke::new(2.4, emerald));
+            p.line_segment(
+                [
+                    pos2(c.x + r * 0.18, c.y + r * 0.18),
+                    pos2(c.x + r * 0.62, c.y + r * 0.62),
+                ],
+                Stroke::new(2.4, emerald),
+            );
+        }
+        _ => {
+            p.rect_filled(rect.shrink(1.0), 6.0, Color32::from_rgb(34, 28, 56));
+            let violet = Color32::from_rgb(168, 120, 255);
+            let sky = Color32::from_rgb(96, 196, 255);
+            p.line_segment(
+                [
+                    pos2(c.x - r * 0.55, c.y - r * 0.25),
+                    pos2(c.x, c.y - r * 0.55),
+                ],
+                Stroke::new(2.0, violet),
+            );
+            p.line_segment(
+                [
+                    pos2(c.x, c.y - r * 0.55),
+                    pos2(c.x + r * 0.55, c.y - r * 0.25),
+                ],
+                Stroke::new(2.0, violet),
+            );
+            p.line_segment(
+                [
+                    pos2(c.x - r * 0.55, c.y + r * 0.25),
+                    pos2(c.x, c.y + r * 0.55),
+                ],
+                Stroke::new(2.0, sky),
+            );
+            p.line_segment(
+                [
+                    pos2(c.x, c.y + r * 0.55),
+                    pos2(c.x + r * 0.55, c.y + r * 0.25),
+                ],
+                Stroke::new(2.0, sky),
+            );
+        }
+    }
+}
