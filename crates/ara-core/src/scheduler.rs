@@ -150,13 +150,23 @@ mod tests {
                 },
             )
             .unwrap();
+        // Exercise the time cap separately so host preemption cannot change the class-order assertions.
+        let exhausted = sched.run_round(
+            t0,
+            64,
+            ROUND_MAX_BYTES,
+            Duration::ZERO,
+            |_, _| unreachable!(),
+        );
+        assert!(exhausted.yielded_by_budget);
+        assert_eq!(exhausted.attempts, 0);
         // P1 aged 10 ms expires before sending.
         let mut sent = Vec::new();
         let r = sched.run_round(
             t0 + P1_MAX_LOCAL_DWELL,
             64,
             ROUND_MAX_BYTES,
-            ROUND_MAX_DURATION,
+            Duration::MAX,
             |p, it| {
                 sent.push((p, it.class, it.wire_bytes));
                 SendAttemptOutcome::Sent {
@@ -371,7 +381,7 @@ mod tests {
                 .unwrap();
         }
         let mut seen = Vec::new();
-        let _ = sched.run_round(t0, 64, ROUND_MAX_BYTES, ROUND_MAX_DURATION, |pid, it| {
+        let _ = sched.run_round(t0, 64, ROUND_MAX_BYTES, Duration::MAX, |pid, it| {
             if pid == p1 {
                 SendAttemptOutcome::Yield
             } else {
@@ -384,7 +394,7 @@ mod tests {
         assert_eq!(seen, vec![(p2, 1)]);
 
         // Budget exhaustion keeps p1 at front with resume_pending (no second quantum added).
-        let r1 = sched.run_round(t0, 1, ROUND_MAX_BYTES, ROUND_MAX_DURATION, |_pid, it| {
+        let r1 = sched.run_round(t0, 1, ROUND_MAX_BYTES, Duration::MAX, |_pid, it| {
             SendAttemptOutcome::Sent {
                 actual_bytes: it.wire_bytes,
             }
@@ -396,7 +406,7 @@ mod tests {
         let saved_bulk_deficit = sched.peers[&p1].class_deficits[3];
         assert_eq!(saved_deficit, PEER_DRR_MAX_DEFICIT - 1_000);
         assert_eq!(saved_bulk_deficit, CLASS_MAX_DEFICIT[3] - 1_000);
-        let r2 = sched.run_round(t0, 1, ROUND_MAX_BYTES, ROUND_MAX_DURATION, |pid, it| {
+        let r2 = sched.run_round(t0, 1, ROUND_MAX_BYTES, Duration::MAX, |pid, it| {
             assert_eq!(pid, p1);
             assert_eq!(it.sequence, 2);
             SendAttemptOutcome::Sent {

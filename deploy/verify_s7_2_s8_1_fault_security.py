@@ -428,16 +428,17 @@ def _check_member_revocation_teardown(control_bin: Path, client_bin: Path, root:
         s7.terminate_proc(ctrl_proc)
 
 
-def _check_ipc_crash_and_desktop_concurrency(client_bin: Path, desktop_bin: Path, root: Path) -> dict:
-    proc = None
+def _check_ipc_crash_and_desktop_concurrency(control_bin: Path, client_bin: Path, desktop_bin: Path, root: Path) -> dict:
+    proc = ctrl_proc = None
     cli_sub = None
     cli_v1 = None
     cli_v2 = None
     try:
+        ctrl_proc, ctrl_addr = _start_control(control_bin)
         state_dir = root / "s72-ipc-conc"
         state_dir.mkdir(mode=0o700)
         ep = _make_ipc_endpoint("conc", state_dir)
-        proc = _start_daemon(client_bin, state_dir, ep, None, "s72-ipc-conc")
+        proc = _start_daemon(client_bin, state_dir, ep, ctrl_addr, "s72-ipc-conc")
 
         cli_sub = s7._C7Client(ep)
         sub_req = s7._pb_varint((11 << 3) | 0) + s7._pb_varint(2)
@@ -491,6 +492,7 @@ def _check_ipc_crash_and_desktop_concurrency(client_bin: Path, desktop_bin: Path
         if cli_v2 is not None:
             cli_v2.close()
         s7.terminate_proc(proc)
+        s7.terminate_proc(ctrl_proc)
 
 
 def _check_relay_restart_boot_id_isolation(relay_bin: Path, root: Path) -> dict:
@@ -570,14 +572,15 @@ def _check_relay_restart_boot_id_isolation(relay_bin: Path, root: Path) -> dict:
         s7.terminate_proc(p2)
 
 
-def _check_s8_1_c7_v1_interop_and_diagnostics(client_bin: Path, root: Path) -> dict:
-    proc = None
+def _check_s8_1_c7_v1_interop_and_diagnostics(control_bin: Path, client_bin: Path, root: Path) -> dict:
+    proc = ctrl_proc = None
     cli = None
     try:
+        ctrl_proc, ctrl_addr = _start_control(control_bin)
         state_dir = root / "s81-v1"
         state_dir.mkdir(mode=0o700)
         ep = _make_ipc_endpoint("s81v1", state_dir)
-        proc = _start_daemon(client_bin, state_dir, ep, None, "s81-v1")
+        proc = _start_daemon(client_bin, state_dir, ep, ctrl_addr, "s81-v1")
         cli = s7._C7Client(ep)
 
         # Raw C7 v1 lifecycle: GetSnapshot, SetPolicy (rejected as UnsupportedVersion=2), CreateRoom, RepairNetwork, ExportDiagnostics, LeaveRoom.
@@ -623,6 +626,7 @@ def _check_s8_1_c7_v1_interop_and_diagnostics(client_bin: Path, root: Path) -> d
         if cli is not None:
             cli.close()
         s7.terminate_proc(proc)
+        s7.terminate_proc(ctrl_proc)
 
 
 def _check_s8_1_c7_wire_and_grant_hardening(control_bin: Path, client_bin: Path, root: Path) -> dict:
@@ -860,13 +864,13 @@ def main() -> int:
             control_bin, client_bin, root
         )
         results["s7_2_ipc_crash_and_desktop_concurrency"] = _check_ipc_crash_and_desktop_concurrency(
-            client_bin, desktop_bin, root
+            control_bin, client_bin, desktop_bin, root
         )
         results["s7_2_relay_restart_boot_id_isolation"] = _check_relay_restart_boot_id_isolation(
             relay_bin, root
         )
         results["s8_1_c7_v1_interop_and_diagnostics_redaction"] = _check_s8_1_c7_v1_interop_and_diagnostics(
-            client_bin, root
+            control_bin, client_bin, root
         )
         results["s8_1_c7_wire_and_grant_hardening"] = _check_s8_1_c7_wire_and_grant_hardening(
             control_bin, client_bin, root

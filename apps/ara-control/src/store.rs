@@ -44,6 +44,12 @@ pub const MAX_IDEMPOTENCY_PER_PRINCIPAL: usize = 64;
 pub const MAX_MEM_DEVICES: usize = 20_000;
 pub const MAX_MEM_ROOMS: usize = 4_096;
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RevokePasskeyOutcome {
+    pub revoked_peers: Vec<PeerId>,
+    pub snapshots_bumped: u64,
+}
+
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 pub fn system_clock() -> Clock {
@@ -515,6 +521,39 @@ impl Store {
         }
     }
 
+    pub(crate) async fn remove_expired_rooms(
+        &self,
+        cutoff: u64,
+    ) -> Result<Vec<[u8; 16]>, ControlError> {
+        match self {
+            Self::Postgres(pg) => pg.remove_expired_rooms(cutoff).await,
+            Self::Memory(mem) => {
+                let mut guard = mem.lock();
+                let mut removed = Vec::new();
+                guard.rooms.retain(|id, r| {
+                    if r.latest_snapshot.expires_at_unix_secs > cutoff {
+                        return true;
+                    }
+                    removed.push(*id);
+                    false
+                });
+                let MemInner {
+                    room_code_index,
+                    rooms,
+                    passkeys,
+                    passkey_mac_index,
+                    passkey_redemptions,
+                    ..
+                } = &mut *guard;
+                room_code_index.retain(|_, id| rooms.contains_key(id));
+                passkeys.retain(|_, k| k.network_id.is_none_or(|id| rooms.contains_key(&id)));
+                passkey_mac_index.retain(|_, id| passkeys.contains_key(id));
+                passkey_redemptions.retain(|id, _| passkeys.contains_key(id));
+                Ok(removed)
+            }
+        }
+    }
+
     pub async fn delete_room(
         &self,
         caller: PeerId,
@@ -671,11 +710,15 @@ impl Store {
         caller: Option<PeerId>,
         network_id: Option<[u8; 16]>,
         key_id: [u8; PASSKEY_KEY_ID_LEN],
+        authority_key: &DeviceKey,
         now: u64,
-    ) -> Result<(), ControlError> {
+    ) -> Result<RevokePasskeyOutcome, ControlError> {
         match self {
-            Self::Memory(mem) => mem.revoke_passkey(caller, network_id, key_id, now),
-            Self::Postgres(pg) => pg.revoke_passkey(caller, network_id, key_id, now).await,
+            Self::Memory(mem) => mem.revoke_passkey(caller, network_id, key_id, authority_key, now),
+            Self::Postgres(pg) => {
+                pg.revoke_passkey(caller, network_id, key_id, authority_key, now)
+                    .await
+            }
         }
     }
 
@@ -685,7 +728,7 @@ impl Store {
         peer_id: PeerId,
         display_name: &str,
         presented_token: Option<&[u8]>,
-        secret: &[u8; PASSKEY_SECRET_LEN],
+        secret: &[u8],
         authority_key: &DeviceKey,
         hmac_secret: &[u8; 32],
         now: u64,
@@ -709,7 +752,7 @@ impl Store {
         peer_id: PeerId,
         display_name: &str,
         presented_token: Option<&[u8]>,
-        secret: &[u8; PASSKEY_SECRET_LEN],
+        secret: &[u8],
         authority_key: &DeviceKey,
         hmac_secret: &[u8; 32],
         restrict_new_device_to_enrollment: bool,
@@ -813,7 +856,7 @@ pub(crate) fn build_created_passkey_response(
         kind,
         control_url: control_url.trim_end_matches('/').to_owned(),
         authority_peer_id,
-        secret,
+        secret: secret.to_vec(),
         key_id,
         label: label.clone(),
         expires_at_unix_secs,
@@ -904,6 +947,7 @@ struct MemInner {
     idempotency: HashMap<(PeerId, String), StoredIdempotency>,
     passkeys: HashMap<[u8; PASSKEY_KEY_ID_LEN], PasskeyRow>,
     passkey_mac_index: HashMap<[u8; 16], [u8; PASSKEY_KEY_ID_LEN]>,
+    passkey_redemptions: HashMap<[u8; PASSKEY_KEY_ID_LEN], HashSet<PeerId>>,
 }
 
 #[derive(Clone)]
@@ -1356,10 +1400,15 @@ impl MemStore {
             let body = encode_json_bounded(&stored_resp)?;
             save_mem_idem(&mut guard.idempotency, peer_id, c, 201, body, now)?;
         }
-        if let Some(kid) = passkey_id
-            && let Some(row) = guard.passkeys.get_mut(&kid)
-        {
-            row.use_count = row.use_count.saturating_add(1);
+        if let Some(kid) = passkey_id {
+            if let Some(row) = guard.passkeys.get_mut(&kid) {
+                row.use_count = row.use_count.saturating_add(1);
+            }
+            guard
+                .passkey_redemptions
+                .entry(kid)
+                .or_default()
+                .insert(peer_id);
         }
         guard.devices.insert(
             peer_id,
@@ -2473,10 +2522,7 @@ impl MemStore {
             (room.snapshot_ttl_secs, room.offline_grace_secs),
             inputs,
         )?;
-        let member = room.members.get_mut(&caller).expect("active member");
-        member.revoked_at_unix_secs = Some(now);
-        member.allow_files = false;
-        member.file_grant_expires_at_unix_secs = None;
+        room.members.remove(&caller);
         room.candidates.remove(&caller);
         room.acl_rules
             .retain(|(src, dst), _| *src != caller.0 && *dst != caller.0);
@@ -2719,8 +2765,10 @@ impl MemStore {
         caller: Option<PeerId>,
         network_id: Option<[u8; 16]>,
         key_id: [u8; PASSKEY_KEY_ID_LEN],
+        authority_key: &DeviceKey,
         now: u64,
-    ) -> Result<(), ControlError> {
+    ) -> Result<RevokePasskeyOutcome, ControlError> {
+        i64_from_u64(now)?;
         let mut guard = self.lock();
         if let Some(nid) = network_id {
             let caller =
@@ -2731,17 +2779,164 @@ impl MemStore {
                 .ok_or_else(|| ControlError::not_found("room not found"))?;
             room.ensure_owner(&guard.devices, caller)?;
         }
-        let row = guard
-            .passkeys
-            .get_mut(&key_id)
-            .ok_or_else(|| ControlError::not_found("passkey not found"))?;
-        if row.network_id != network_id {
-            return Err(ControlError::not_found("passkey not found"));
+        {
+            let row = guard
+                .passkeys
+                .get(&key_id)
+                .ok_or_else(|| ControlError::not_found("passkey not found"))?;
+            if row.network_id != network_id {
+                return Err(ControlError::not_found("passkey not found"));
+            }
         }
+
+        let mut derived_peers: Vec<PeerId> = guard
+            .passkey_redemptions
+            .get(&key_id)
+            .map(|peers| peers.iter().copied().collect())
+            .unwrap_or_default();
+        derived_peers.sort_by_key(|p| p.0);
+
+        if let Some(nid) = network_id {
+            let room = guard
+                .rooms
+                .get(&nid)
+                .ok_or_else(|| ControlError::not_found("room not found"))?;
+            derived_peers.retain(|p| *p != room.owner_peer_id);
+            let derived_set: HashSet<PeerId> = derived_peers.iter().copied().collect();
+            let has_active_derived = derived_peers.iter().any(|peer| {
+                room.members
+                    .get(peer)
+                    .is_some_and(|m| m.revoked_at_unix_secs.is_none())
+            });
+            let staged = if has_active_derived {
+                let mut inputs = room.active_member_inputs(&guard.devices);
+                inputs.retain(|m| !derived_set.contains(&m.peer_id));
+                let next_ver = room
+                    .snapshot_version
+                    .checked_add(1)
+                    .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+                Some(mint_and_verify_snapshot(
+                    authority_key,
+                    nid,
+                    (room.snapshot_version, next_ver),
+                    now,
+                    (room.snapshot_ttl_secs, room.offline_grace_secs),
+                    inputs,
+                )?)
+            } else {
+                None
+            };
+
+            let row = guard.passkeys.get_mut(&key_id).expect("checked above");
+            if row.revoked_at_unix_secs.is_none() {
+                row.revoked_at_unix_secs = Some(now);
+            }
+            let room = guard.rooms.get_mut(&nid).expect("checked above");
+            for peer in &derived_peers {
+                room.candidates.remove(peer);
+            }
+            let snapshots_bumped = if let Some(published) = staged {
+                for peer in &derived_peers {
+                    if let Some(m) = room.members.get_mut(peer)
+                        && m.revoked_at_unix_secs.is_none()
+                    {
+                        m.revoked_at_unix_secs = Some(now);
+                        m.allow_files = false;
+                        m.file_grant_expires_at_unix_secs = None;
+                    }
+                    room.acl_rules
+                        .retain(|(src, dst), _| *src != peer.0 && *dst != peer.0);
+                }
+                room.snapshot_version = published.version;
+                room.latest_snapshot = published;
+                1
+            } else {
+                0
+            };
+            return Ok(RevokePasskeyOutcome {
+                revoked_peers: derived_peers,
+                snapshots_bumped,
+            });
+        }
+
+        let derived_set: HashSet<PeerId> = derived_peers.iter().copied().collect();
+        let mut affected_nids: Vec<[u8; 16]> = if derived_set.is_empty() {
+            Vec::new()
+        } else {
+            guard
+                .rooms
+                .iter()
+                .filter(|(_, room)| {
+                    derived_peers.iter().any(|peer| {
+                        room.members
+                            .get(peer)
+                            .is_some_and(|m| m.revoked_at_unix_secs.is_none())
+                    })
+                })
+                .map(|(nid, _)| *nid)
+                .collect()
+        };
+        affected_nids.sort();
+
+        // Mint and verify all affected snapshots before mutating in-memory state.
+        let mut staged_snapshots = Vec::with_capacity(affected_nids.len());
+        for nid in &affected_nids {
+            let room = &guard.rooms[nid];
+            let mut inputs = room.active_member_inputs(&guard.devices);
+            inputs.retain(|m| !derived_set.contains(&m.peer_id));
+            let next_ver = room
+                .snapshot_version
+                .checked_add(1)
+                .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+            let published = mint_and_verify_snapshot(
+                authority_key,
+                *nid,
+                (room.snapshot_version, next_ver),
+                now,
+                (room.snapshot_ttl_secs, room.offline_grace_secs),
+                inputs,
+            )?;
+            staged_snapshots.push((*nid, published));
+        }
+
+        let row = guard.passkeys.get_mut(&key_id).expect("checked above");
         if row.revoked_at_unix_secs.is_none() {
             row.revoked_at_unix_secs = Some(now);
         }
-        Ok(())
+        for peer in &derived_peers {
+            if let Some(dev) = guard.devices.get_mut(peer)
+                && dev.revoked_at_unix_secs.is_none()
+            {
+                dev.revoked_at_unix_secs = Some(now.max(dev.registered_at_unix_secs));
+            }
+        }
+        for room in guard.rooms.values_mut() {
+            for peer in &derived_peers {
+                room.candidates.remove(peer);
+            }
+        }
+        let snapshots_bumped = staged_snapshots.len() as u64;
+        for (nid, published) in staged_snapshots {
+            let room = guard.rooms.get_mut(&nid).expect("staged room");
+            for peer in &derived_peers {
+                if let Some(m) = room.members.get_mut(peer)
+                    && m.revoked_at_unix_secs.is_none()
+                {
+                    m.revoked_at_unix_secs = Some(now);
+                    m.allow_files = false;
+                    m.file_grant_expires_at_unix_secs = None;
+                }
+                room.acl_rules
+                    .retain(|(src, dst), _| *src != peer.0 && *dst != peer.0);
+            }
+            room.snapshot_version = published.version;
+            room.latest_snapshot = published;
+        }
+
+        Ok(RevokePasskeyOutcome {
+            revoked_peers: derived_peers,
+            snapshots_bumped,
+        })
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -2750,7 +2945,7 @@ impl MemStore {
         peer_id: PeerId,
         display_name: &str,
         presented_token: Option<&[u8]>,
-        secret: &[u8; PASSKEY_SECRET_LEN],
+        secret: &[u8],
         authority_key: &DeviceKey,
         hmac_secret: &[u8; 32],
         restrict_new_device_to_enrollment: bool,
@@ -2835,6 +3030,11 @@ impl MemStore {
         if let Some(row) = guard.passkeys.get_mut(&key_id) {
             row.use_count = row.use_count.saturating_add(1);
         }
+        guard
+            .passkey_redemptions
+            .entry(key_id)
+            .or_default()
+            .insert(peer_id);
 
         let kind_str = match pk_snapshot.kind {
             PasskeyKind::Enrollment => "enrollment",
@@ -3156,7 +3356,7 @@ fn mem_store_capacity_guards_reject_before_mutation() {
         )
         .unwrap();
     let tok = ara_proto::passkey::parse_passkey_input(&created_pk.passkey_token).unwrap();
-    let secret = tok.secret;
+    let secret = &tok.secret;
     {
         let mut guard = store.lock();
         while guard.devices.len() < MAX_MEM_DEVICES {
@@ -3177,7 +3377,7 @@ fn mem_store_capacity_guards_reject_before_mutation() {
     }
     let newbie = DeviceKey::from_seed(&[0x99; 32]).peer_id();
     let err = store
-        .redeem_passkey_with_policy(newbie, "newbie", None, &secret, &auth, &hmac, false, now)
+        .redeem_passkey_with_policy(newbie, "newbie", None, secret, &auth, &hmac, false, now)
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::Busy);
     let guard = store.lock();

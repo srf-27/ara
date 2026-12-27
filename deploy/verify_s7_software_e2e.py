@@ -1129,6 +1129,8 @@ def verify_daemon_restart_persistence(
         "file_bytes_per_sec": 4096,
         "disable_offload": True,
     }
+    # This daemon runs without a TUN. Only the preference can disable TUN offload.
+    expected_effective = {**expected_policy, "disable_offload": False}
     ctrl1 = None
     ctrl2 = None
     d1 = None
@@ -1166,6 +1168,8 @@ def verify_daemon_restart_persistence(
             and isinstance(cval, dict)
             and cval["revision"] == 2
         ), (crid, ckind, cval)
+        assert cval["preferred"] == expected_policy, cval
+        assert cval["effective"] == expected_effective, cval
         c1.close()
         c1 = None
         terminate_proc(d1)
@@ -1186,7 +1190,8 @@ def verify_daemon_restart_persistence(
         )
         assert pval2["revision"] == 2, pval2
         assert pval2["preferred"] == expected_policy, pval2
-        assert pval2["effective"] == expected_policy, pval2
+        assert pval2["effective"] == expected_effective, pval2
+        assert pval2 == cval, (pval2, cval)
         c2.close()
         c2 = None
         terminate_proc(d2)
@@ -1474,8 +1479,9 @@ def main() -> int:
                     capture_output=True,
                     text=True,
                     timeout=120,
-                    check=True,
                 )
+                if pkg_proc.returncode:
+                    raise RuntimeError(f"install/rollback failed: {pkg_proc.stderr}")
                 pkg_json = json.loads(pkg_proc.stdout.strip().splitlines()[-1])
                 assert pkg_json["status"] == "OK", pkg_json
             else:

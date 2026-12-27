@@ -9,7 +9,7 @@ use std::{
 use ara_identity::{DeviceKey, verify_peer_signature};
 use ara_proto::{
     ErrorCode, PeerId,
-    passkey::{PASSKEY_KEY_ID_LEN, PASSKEY_SECRET_LEN},
+    passkey::{PASSKEY_KEY_ID_LEN, PASSKEY_LEGACY_SECRET_LEN, PASSKEY_SECRET_LEN},
     version::{CONTROL_API_RANGE, Component, ProtocolRange},
 };
 use axum::{
@@ -257,6 +257,23 @@ impl ControlState {
 
     pub fn authority_peer_id(&self) -> PeerId {
         self.inner.authority_key.peer_id()
+    }
+
+    pub async fn collect_idle_rooms(&self, ttl: u64) -> Result<usize, ControlError> {
+        if ttl == 0 {
+            return Ok(0);
+        }
+        let removed = self
+            .inner
+            .store
+            .remove_expired_rooms(self.now().saturating_sub(ttl))
+            .await?;
+        if let Some(broker) = &self.inner.relay_broker {
+            for id in &removed {
+                broker.revoke_room_routes(*id).await;
+            }
+        }
+        Ok(removed.len())
     }
 
     pub fn store(&self) -> &Store {
@@ -573,16 +590,8 @@ async fn metrics_rate_limit_middleware(
     if let Err(resp) = state.check_rate_limit(&key, false) {
         return resp;
     }
-    let token_configured = std::env::var("ARA_CONTROL_METRICS_TOKEN")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty());
-    if token_configured {
-        if !admin_token_matches(req.headers(), "ARA_CONTROL_METRICS_TOKEN") {
-            return ControlError::unauthenticated("metrics bearer token required").into_response();
-        }
-    } else if !resolved_client_ip(&req).is_some_and(|ip| ip.is_loopback()) {
-        return ControlError::unauthenticated("metrics restricted to loopback without token")
-            .into_response();
+    if !admin_token_matches(req.headers(), "ARA_CONTROL_METRICS_TOKEN") {
+        return ControlError::unauthenticated("metrics bearer token required").into_response();
     }
     next.run(req).await
 }
@@ -989,15 +998,7 @@ async fn register_device(
     let enrollment_secret = req
         .passkey_secret_hex
         .as_deref()
-        .map(|raw| {
-            parse_hex_fixed::<PASSKEY_SECRET_LEN>(
-                raw,
-                ControlError::bad_request(
-                    ErrorCode::InvalidLength,
-                    "passkey_secret_hex must be 24-byte hex",
-                ),
-            )
-        })
+        .map(parse_passkey_secret_hex)
         .transpose()?;
     let outcome = state
         .inner
@@ -1532,6 +1533,22 @@ fn parse_passkey_id(raw: &str) -> Result<[u8; PASSKEY_KEY_ID_LEN], ControlError>
     )
 }
 
+fn parse_passkey_secret_hex(raw: &str) -> Result<Vec<u8>, ControlError> {
+    let bytes = hex::decode(raw.trim()).map_err(|_| {
+        ControlError::bad_request(
+            ErrorCode::InvalidLength,
+            "passkey_secret_hex must be 16- or 24-byte hex",
+        )
+    })?;
+    if !matches!(bytes.len(), PASSKEY_SECRET_LEN | PASSKEY_LEGACY_SECRET_LEN) {
+        return Err(ControlError::bad_request(
+            ErrorCode::InvalidLength,
+            "passkey_secret_hex must be 16- or 24-byte hex",
+        ));
+    }
+    Ok(bytes)
+}
+
 #[derive(Deserialize)]
 struct NetcheckQuery {
     challenge: Option<String>,
@@ -1631,11 +1648,19 @@ async fn revoke_enrollment_passkey(
 ) -> Result<StatusCode, ControlError> {
     require_admin(&state, &credentials.headers)?;
     let key_id = parse_passkey_id(&key_id_hex)?;
-    state
+    let outcome = state
         .inner
         .store
-        .revoke_passkey(None, None, key_id, state.now())
+        .revoke_passkey(None, None, key_id, &state.inner.authority_key, state.now())
         .await?;
+    if outcome.snapshots_bumped > 0 {
+        counter!("ara_control_snapshots_published_total").increment(outcome.snapshots_bumped);
+    }
+    if let Some(broker) = &state.inner.relay_broker {
+        for peer_id in &outcome.revoked_peers {
+            broker.revoke_device_routes(*peer_id).await;
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1664,13 +1689,7 @@ async fn redeem_passkey(
             .await
             .map_err(ControlError::from_proto)?;
     }
-    let secret = parse_hex_fixed::<PASSKEY_SECRET_LEN>(
-        &req.passkey_secret_hex,
-        ControlError::bad_request(
-            ErrorCode::InvalidLength,
-            "passkey_secret_hex must be 24-byte hex",
-        ),
-    )?;
+    let secret = parse_passkey_secret_hex(&req.passkey_secret_hex)?;
     let presented = extract_optional_bearer(&credentials.headers)?;
     let restrict_new = state.inner.require_passkey;
     let resp = state
@@ -1755,16 +1774,31 @@ async fn upsert_relay_allocation(
             .sync_boot_id_if_needed_on(node_idx, &p.boot_id)
             .await?;
     }
-    let expires = broker.upsert_allocation_on(
-        node_idx,
-        network_id,
-        caller,
-        req.allocation_id,
-        req.ttl_secs,
-        proof,
-        !state.inner.isolated_development,
-        state.now(),
-    )?;
+    let expires = if proof.is_some()
+        && let Some(expiry) = broker
+            .refresh_live_binding(
+                node_idx,
+                network_id,
+                caller,
+                req.allocation_id,
+                req.ttl_secs,
+                state.now(),
+            )
+            .await
+    {
+        expiry
+    } else {
+        broker.upsert_allocation_on(
+            node_idx,
+            network_id,
+            caller,
+            req.allocation_id,
+            req.ttl_secs,
+            proof,
+            !state.inner.isolated_development,
+            state.now(),
+        )?
+    };
     Ok(Json(serde_json::json!({
         "relay_id": relay_id,
         "relay_udp_endpoint": relay_ep.to_string(),

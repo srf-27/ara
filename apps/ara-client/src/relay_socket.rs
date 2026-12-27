@@ -68,10 +68,18 @@ struct RelayRouteEntry {
     _peer_id: PeerId,
     relay_udp: SocketAddr,
     relay_hops: u8,
+    key_fingerprint: [u8; 32],
     signer: RelaySigner,
     tx_counter: AtomicU32,
     rx_handle: u64,
     rx_window: Mutex<ReplayWindow>,
+}
+
+fn relay_key_fingerprint(tx_key: &[u8; 32], rx_key: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(tx_key);
+    hasher.update(rx_key);
+    *hasher.finalize().as_bytes()
 }
 
 struct TcpBridgeRouteEntry {
@@ -92,6 +100,8 @@ impl Drop for TcpBridgeRouteEntry {
 #[derive(Default)]
 struct Routes {
     by_rx_handle: HashMap<u64, SocketAddr>,
+    prev_rx_by_handle: HashMap<u64, (SocketAddr, Arc<RelayRouteEntry>)>,
+    prev_rx_handle_by_peer: HashMap<PeerId, u64>,
     synth_by_peer: HashMap<PeerId, SocketAddr>,
     entries: HashMap<SocketAddr, Arc<RelayRouteEntry>>,
     tcp_synth_by_peer: HashMap<PeerId, SocketAddr>,
@@ -112,6 +122,14 @@ impl Routes {
             if *cnt == 0 {
                 self.known_relays.remove(&addr);
             }
+        }
+    }
+
+    fn drop_prev_rx_for_peer(&mut self, peer_id: PeerId) {
+        if let Some(old_h) = self.prev_rx_handle_by_peer.remove(&peer_id)
+            && let Some((_, old_entry)) = self.prev_rx_by_handle.remove(&old_h)
+        {
+            self.remove_relay_addr(old_entry.relay_udp);
         }
     }
 }
@@ -172,21 +190,273 @@ pub fn is_tcp_bridge_synth_addr(addr: SocketAddr) -> bool {
     }
 }
 
-/// Best-effort local non-loopback LAN IP discovery without sending any network packets.
-pub fn discover_local_lan_ips() -> Vec<IpAddr> {
-    let mut out = Vec::new();
-    for probe in ["8.8.8.8:53", "1.1.1.1:53"] {
-        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
-            && sock.connect(probe).is_ok()
-            && let Ok(addr) = sock.local_addr()
-        {
-            let ip = addr.ip();
-            if !ip.is_unspecified() && !ip.is_loopback() && !out.contains(&ip) {
-                out.push(ip);
-            }
+fn is_usable_lan_candidate_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            // Exclude Ara TUN VIP range (CGNAT 100.64.0.0/10) and synthetic relay 198.18.0.0/15.
+            let is_cgnat_vip = o[0] == 100 && (64..=127).contains(&o[1]);
+            let is_synth = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+            !v4.is_unspecified()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && !is_cgnat_vip
+                && !is_synth
+        }
+        IpAddr::V6(v6) => {
+            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            !v6.is_unspecified()
+                && !v6.is_loopback()
+                && !v6.is_multicast()
+                && !is_link_local
+                && v6.to_ipv4_mapped().is_none()
         }
     }
+}
+
+fn push_candidate_ip(out: &mut Vec<IpAddr>, ip: IpAddr) {
+    if is_usable_lan_candidate_ip(ip) && !out.contains(&ip) {
+        out.push(ip);
+    }
+}
+
+fn probe_route_local_ip(target: SocketAddr) -> Option<IpAddr> {
+    let target = if target.port() == 0 {
+        SocketAddr::new(target.ip(), 53)
+    } else {
+        target
+    };
+    let bind_addr = match target {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    let sock = std::net::UdpSocket::bind(bind_addr).ok()?;
+    sock.connect(target).ok()?;
+    Some(sock.local_addr().ok()?.ip())
+}
+
+#[cfg(target_os = "linux")]
+fn enumerate_interface_ips(out: &mut Vec<IpAddr>) {
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `head` is a valid out-pointer; on success `getifaddrs` allocates a list freed by `freeifaddrs`.
+    if unsafe { libc::getifaddrs(&raw mut head) } != 0 || head.is_null() {
+        return;
+    }
+    struct IfAddrsGuard(*mut libc::ifaddrs);
+    impl Drop for IfAddrsGuard {
+        fn drop(&mut self) {
+            // SAFETY: pointer was returned by a successful `getifaddrs` call.
+            unsafe { libc::freeifaddrs(self.0) };
+        }
+    }
+    let _guard = IfAddrsGuard(head);
+    let mut cur = head;
+    let mut steps = 0usize;
+    while !cur.is_null() && steps < 1024 {
+        steps += 1;
+        // SAFETY: `cur` points to an initialized `ifaddrs` node owned by `_guard`.
+        let (next, flags, addr) = unsafe { ((*cur).ifa_next, (*cur).ifa_flags, (*cur).ifa_addr) };
+        cur = next;
+        let up = (flags & libc::IFF_UP as libc::c_uint) != 0;
+        let running = (flags & libc::IFF_RUNNING as libc::c_uint) != 0;
+        let loopback = (flags & libc::IFF_LOOPBACK as libc::c_uint) != 0;
+        if !up || !running || loopback || addr.is_null() {
+            continue;
+        }
+        // SAFETY: `addr` is non-null; `sa_family` selects the concrete sockaddr layout.
+        let family = unsafe { (*addr).sa_family } as libc::c_int;
+        let ip = match family {
+            libc::AF_INET => {
+                // SAFETY: `AF_INET` guarantees a `sockaddr_in` payload at `addr`.
+                let sa = unsafe { std::ptr::read_unaligned(addr.cast::<libc::sockaddr_in>()) };
+                IpAddr::V4(Ipv4Addr::from(sa.sin_addr.s_addr.to_ne_bytes()))
+            }
+            libc::AF_INET6 => {
+                // SAFETY: `AF_INET6` guarantees a `sockaddr_in6` payload at `addr`.
+                let sa = unsafe { std::ptr::read_unaligned(addr.cast::<libc::sockaddr_in6>()) };
+                IpAddr::V6(Ipv6Addr::from(sa.sin6_addr.s6_addr))
+            }
+            _ => continue,
+        };
+        push_candidate_ip(out, ip);
+    }
+}
+
+#[cfg(windows)]
+fn enumerate_interface_ips(out: &mut Vec<IpAddr>) {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SocketAddress {
+        lp_sockaddr: *const u8,
+        i_sockaddr_length: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct IpAdapterUnicastAddressHead {
+        _alignment: u64,
+        next: *mut IpAdapterUnicastAddressHead,
+        address: SocketAddress,
+        _prefix_origin: i32,
+        _suffix_origin: i32,
+        dad_state: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct IpAdapterAddressesHead {
+        _alignment: u64,
+        next: *mut IpAdapterAddressesHead,
+        _adapter_name: *mut u8,
+        first_unicast_address: *mut IpAdapterUnicastAddressHead,
+        _first_anycast: *mut std::ffi::c_void,
+        _first_multicast: *mut std::ffi::c_void,
+        _first_dns: *mut std::ffi::c_void,
+        _dns_suffix: *mut u16,
+        _description: *mut u16,
+        _friendly_name: *mut u16,
+        _physical_address: [u8; 8],
+        _physical_address_length: u32,
+        _flags: u32,
+        _mtu: u32,
+        if_type: u32,
+        oper_status: i32,
+    }
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetAdaptersAddresses(
+            family: u32,
+            flags: u32,
+            reserved: *const std::ffi::c_void,
+            adapter_addresses: *mut IpAdapterAddressesHead,
+            size_pointer: *mut u32,
+        ) -> u32;
+    }
+
+    const AF_UNSPEC: u32 = 0;
+    const AF_INET: u16 = 2;
+    const AF_INET6: u16 = 23;
+    const NO_ERROR: u32 = 0;
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    // Skip anycast (2) | multicast (4) | dns (8) | friendly name (32).
+    const GAA_FLAGS: u32 = 2 | 4 | 8 | 32;
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+    const IF_OPER_STATUS_UP: i32 = 1;
+    const IP_DAD_STATE_PREFERRED: i32 = 4;
+    const MAX_BUF_BYTES: usize = 4 * 1024 * 1024;
+
+    let mut buf_len: u32 = 16 * 1024;
+    let mut buf: Vec<u64> = Vec::new();
+    let mut ok = false;
+    for _ in 0..3 {
+        let needed = buf_len as usize;
+        if needed == 0 || needed > MAX_BUF_BYTES {
+            return;
+        }
+        buf.resize(needed.div_ceil(std::mem::size_of::<u64>()), 0);
+        // SAFETY: `buf` is 8-byte aligned and at least `buf_len` bytes long; `GetAdaptersAddresses`
+        // either fills it and returns `NO_ERROR` or writes the required byte count into `buf_len`.
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC,
+                GAA_FLAGS,
+                std::ptr::null(),
+                buf.as_mut_ptr().cast::<IpAdapterAddressesHead>(),
+                &raw mut buf_len,
+            )
+        };
+        if rc == NO_ERROR {
+            ok = true;
+            break;
+        }
+        if rc != ERROR_BUFFER_OVERFLOW {
+            return;
+        }
+    }
+    if !ok || (buf_len as usize) < std::mem::size_of::<IpAdapterAddressesHead>() {
+        return;
+    }
+
+    let mut cur = buf.as_ptr().cast::<IpAdapterAddressesHead>();
+    let mut adapters = 0usize;
+    while !cur.is_null() && adapters < 256 {
+        adapters += 1;
+        // SAFETY: `cur` walks the linked list initialized by `GetAdaptersAddresses` inside `buf`.
+        let adapter = unsafe { std::ptr::read_unaligned(cur) };
+        cur = adapter.next;
+        if adapter.oper_status != IF_OPER_STATUS_UP || adapter.if_type == IF_TYPE_SOFTWARE_LOOPBACK
+        {
+            continue;
+        }
+        let mut ua = adapter.first_unicast_address;
+        let mut addrs = 0usize;
+        while !ua.is_null() && addrs < 64 {
+            addrs += 1;
+            // SAFETY: `ua` walks the unicast list initialized by `GetAdaptersAddresses` inside `buf`.
+            let entry = unsafe { std::ptr::read_unaligned(ua) };
+            ua = entry.next;
+            if entry.dad_state != IP_DAD_STATE_PREFERRED {
+                continue;
+            }
+            let sa = entry.address;
+            if sa.lp_sockaddr.is_null() || sa.i_sockaddr_length < 2 {
+                continue;
+            }
+            // SAFETY: `lp_sockaddr` points to `i_sockaddr_length` bytes inside `buf`.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(sa.lp_sockaddr, sa.i_sockaddr_length as usize)
+            };
+            let family = u16::from_ne_bytes([bytes[0], bytes[1]]);
+            let ip = match family {
+                AF_INET if bytes.len() >= 8 => {
+                    IpAddr::V4(Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]))
+                }
+                AF_INET6 if bytes.len() >= 24 => {
+                    let octets: [u8; 16] = bytes[8..24].try_into().expect("16 bytes");
+                    IpAddr::V6(Ipv6Addr::from(octets))
+                }
+                _ => continue,
+            };
+            push_candidate_ip(out, ip);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn enumerate_interface_ips(_out: &mut Vec<IpAddr>) {}
+
+/// Best-effort local non-loopback LAN IP discovery without sending any network packets.
+/// Prioritizes route-selected local IPs for `extra_targets` (e.g. control/relay endpoints),
+/// then default/RFC1918 route probes, then all active non-loopback OS interfaces.
+pub fn discover_local_lan_ips_for(extra_targets: &[SocketAddr]) -> Vec<IpAddr> {
+    const DEFAULT_PROBES: [SocketAddr; 5] = [
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 53),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)), 53),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1)), 53),
+    ];
+    let mut out = Vec::new();
+    for &target in extra_targets {
+        if let Some(ip) = probe_route_local_ip(target) {
+            push_candidate_ip(&mut out, ip);
+        }
+    }
+    for target in DEFAULT_PROBES {
+        if let Some(ip) = probe_route_local_ip(target) {
+            push_candidate_ip(&mut out, ip);
+        }
+    }
+    enumerate_interface_ips(&mut out);
     out
+}
+
+/// Best-effort local non-loopback LAN IP discovery without sending any network packets.
+pub fn discover_local_lan_ips() -> Vec<IpAddr> {
+    discover_local_lan_ips_for(&[])
 }
 
 fn random_nonzero_u64() -> Result<u64, ErrorCode> {
@@ -410,31 +680,50 @@ impl RelayMuxUdpSocket {
         rx_key: [u8; 32],
         relay_hops: u8,
     ) -> Result<SocketAddr, ErrorCode> {
+        let key_fingerprint = relay_key_fingerprint(&tx_key, &rx_key);
         let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
         if let Some(prev_synth) = guard.synth_by_peer.get(&peer_id).copied()
             && let Some(prev) = guard.entries.get(&prev_synth)
             && prev.signer.handle() == tx_handle
             && prev.rx_handle == rx_handle
+            && prev.key_fingerprint == key_fingerprint
             && prev.relay_udp == relay_udp
             && prev.relay_hops == relay_hops
         {
             return Ok(prev_synth);
         }
-        if let Some(prev_synth) = guard.synth_by_peer.remove(&peer_id)
-            && let Some(old) = guard.entries.remove(&prev_synth)
-        {
-            guard.by_rx_handle.remove(&old.rx_handle);
-            guard.remove_relay_addr(old.relay_udp);
+        // On handle/key rotation for an existing peer, preserve `prev_synth` so live QUIC
+        // connections keep transmitting without disconnect, and retain the prior RX handle
+        // briefly to accept in-flight packets sent before the remote peer observes the new route.
+        let synth = if let Some(prev_synth) = guard.synth_by_peer.get(&peer_id).copied() {
+            if let Some(old) = guard.entries.remove(&prev_synth) {
+                guard.by_rx_handle.remove(&old.rx_handle);
+                guard.drop_prev_rx_for_peer(peer_id);
+                if old.rx_handle != rx_handle {
+                    guard.prev_rx_handle_by_peer.insert(peer_id, old.rx_handle);
+                    guard
+                        .prev_rx_by_handle
+                        .insert(old.rx_handle, (prev_synth, old));
+                } else {
+                    guard.remove_relay_addr(old.relay_udp);
+                }
+            }
+            prev_synth
+        } else {
+            if guard.entries.len() >= MAX_RELAY_ROUTES {
+                return Err(ErrorCode::Busy);
+            }
+            let id = guard.next_synth_id.wrapping_add(1).max(1);
+            guard.next_synth_id = id;
+            let synth_ip = Ipv4Addr::new(198, 18, ((id >> 8) & 0xff) as u8, (id & 0xff) as u8);
+            let synth_port = 40_000u16.wrapping_add((id % 20_000) as u16);
+            let synth = SocketAddr::new(IpAddr::V4(synth_ip), synth_port);
+            guard.synth_by_peer.insert(peer_id, synth);
+            synth
+        };
+        if let Some((_, evicted)) = guard.prev_rx_by_handle.remove(&rx_handle) {
+            guard.remove_relay_addr(evicted.relay_udp);
         }
-        if guard.entries.len() >= MAX_RELAY_ROUTES {
-            return Err(ErrorCode::Busy);
-        }
-        let id = guard.next_synth_id.wrapping_add(1).max(1);
-        guard.next_synth_id = id;
-        let synth_ip = Ipv4Addr::new(198, 18, ((id >> 8) & 0xff) as u8, (id & 0xff) as u8);
-        let synth_port = 40_000u16.wrapping_add((id % 20_000) as u16);
-        let synth = SocketAddr::new(IpAddr::V4(synth_ip), synth_port);
-        guard.synth_by_peer.insert(peer_id, synth);
         guard.by_rx_handle.insert(rx_handle, synth);
         guard.add_relay_addr(relay_udp);
         guard.entries.insert(
@@ -443,6 +732,7 @@ impl RelayMuxUdpSocket {
                 _peer_id: peer_id,
                 relay_udp,
                 relay_hops,
+                key_fingerprint,
                 signer: RelaySigner::new(tx_handle, tx_key),
                 tx_counter: AtomicU32::new(0),
                 rx_handle,
@@ -592,6 +882,7 @@ impl RelayMuxUdpSocket {
             guard.by_rx_handle.remove(&old.rx_handle);
             guard.remove_relay_addr(old.relay_udp);
         }
+        guard.drop_prev_rx_for_peer(peer_id);
         if let Some(synth) = guard.tcp_synth_by_peer.remove(&peer_id) {
             guard.tcp_entries.remove(&synth);
         }
@@ -612,6 +903,7 @@ impl RelayMuxUdpSocket {
                 guard.by_rx_handle.remove(&old.rx_handle);
                 guard.remove_relay_addr(old.relay_udp);
             }
+            guard.drop_prev_rx_for_peer(peer_id);
         }
         let departed_tcp: Vec<PeerId> = guard
             .tcp_synth_by_peer
@@ -638,6 +930,8 @@ impl RelayMuxUdpSocket {
     pub fn clear_routes(&self) {
         let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
         guard.by_rx_handle.clear();
+        guard.prev_rx_by_handle.clear();
+        guard.prev_rx_handle_by_peer.clear();
         guard.synth_by_peer.clear();
         guard.entries.clear();
         guard.tcp_synth_by_peer.clear();
@@ -900,6 +1194,7 @@ impl RelayMuxUdpSocket {
                     .get(&hdr.route_handle)
                     .copied()
                     .and_then(|synth| guard.entries.get(&synth).cloned().map(|e| (synth, e)))
+                    .or_else(|| guard.prev_rx_by_handle.get(&hdr.route_handle).cloned())
             };
             if let Some((synth, entry)) = entry_opt
                 && entry.relay_udp == from
@@ -956,6 +1251,53 @@ impl UdpPoller for RelayUdpPoller {
     }
 }
 
+/// Match `quinn-udp` send-side error handling so DF=1 DPLPMTUD probes and Windows ICMP
+/// unreachable notices drop the datagram instead of killing the QUIC connection.
+fn is_ignorable_udp_send_error(err: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        err.raw_os_error() == Some(libc::EMSGSIZE)
+    }
+    #[cfg(windows)]
+    {
+        matches!(err.raw_os_error(), Some(10040 | 10054))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            err.raw_os_error() == Some(40)
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        {
+            let _ = err;
+            false
+        }
+    }
+}
+
+fn map_udp_send_result(res: io::Result<usize>) -> io::Result<()> {
+    match res {
+        Ok(_) => Ok(()),
+        Err(err) if is_ignorable_udp_send_error(&err) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 impl AsyncUdpSocket for RelayMuxUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         Box::pin(RelayUdpPoller {
@@ -1006,7 +1348,7 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
                 let hdr = entry.signer.sign(ctr, chunk);
                 stack[..RelayHeader::LEN].copy_from_slice(&hdr.encode());
                 stack[RelayHeader::LEN..frame_len].copy_from_slice(chunk);
-                let _ = self.udp.try_send_to(&stack[..frame_len], entry.relay_udp)?;
+                map_udp_send_result(self.udp.try_send_to(&stack[..frame_len], entry.relay_udp))?;
             }
             return Ok(());
         }
@@ -1021,11 +1363,7 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
                 Some(n) => &stack[..n],
                 None => chunk,
             };
-            match self.udp.try_send_to(slice, transmit.destination) {
-                Ok(_) => {}
-                Err(err) if cfg!(windows) && err.raw_os_error() == Some(10054) => {}
-                Err(err) => return Err(err),
-            }
+            map_udp_send_result(self.udp.try_send_to(slice, transmit.destination))?;
         }
         Ok(())
     }
@@ -1226,5 +1564,303 @@ mod tests {
         }
         conn_a.close(0u32.into(), b"done");
         conn_b.close(0u32.into(), b"done");
+    }
+
+    #[test]
+    fn ignorable_udp_send_error_swallows_emsgsize_and_reset_only() {
+        #[cfg(target_os = "linux")]
+        {
+            let emsgsize = io::Error::from_raw_os_error(libc::EMSGSIZE);
+            assert!(is_ignorable_udp_send_error(&emsgsize));
+            assert!(map_udp_send_result(Err(emsgsize)).is_ok());
+            assert!(!is_ignorable_udp_send_error(&io::Error::from_raw_os_error(
+                libc::EAGAIN
+            )));
+        }
+        #[cfg(windows)]
+        {
+            let wsa_emsgsize = io::Error::from_raw_os_error(10040);
+            let wsa_connreset = io::Error::from_raw_os_error(10054);
+            assert!(is_ignorable_udp_send_error(&wsa_emsgsize));
+            assert!(is_ignorable_udp_send_error(&wsa_connreset));
+            assert!(map_udp_send_result(Err(wsa_emsgsize)).is_ok());
+            assert!(map_udp_send_result(Err(wsa_connreset)).is_ok());
+            assert!(!is_ignorable_udp_send_error(&io::Error::from_raw_os_error(
+                10035
+            )));
+        }
+        let would_block = io::Error::from(io::ErrorKind::WouldBlock);
+        let perm = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert!(!is_ignorable_udp_send_error(&would_block));
+        assert!(!is_ignorable_udp_send_error(&perm));
+        assert_eq!(
+            map_udp_send_result(Err(would_block)).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            map_udp_send_result(Err(perm)).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(map_udp_send_result(Ok(1200)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn try_send_swallows_os_emsgsize_on_direct_and_supports_relay_1400_frame() {
+        let sender = RelayMuxUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let peer = TokioUdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+
+        // Prime Tokio readiness (Quinn polls `create_io_poller` before `try_send`).
+        sender.udp.writable().await.unwrap();
+
+        // >65507 B triggers real OS EMSGSIZE / WSAEMSGSIZE even on loopback; try_send must swallow it.
+        let oversized = vec![0x40u8; 70_000];
+        let direct_tx = Transmit {
+            destination: peer_addr,
+            ecn: None,
+            contents: &oversized,
+            segment_size: None,
+            src_ip: None,
+        };
+        let res = sender.try_send(&direct_tx);
+        assert!(
+            res.is_ok(),
+            "oversized direct datagram must be swallowed (EMSGSIZE/WSAEMSGSIZE), got: {res:?}"
+        );
+
+        // Relay path: 1400 B QUIC payload + 28 B RelayHeader = 1428 B arrives signed at relay_udp.
+        let peer_id = PeerId([0x42; 32]);
+        let synth = sender
+            .install_relay_route(peer_id, peer_addr, 7, [0x11; 32], 9, [0x22; 32])
+            .unwrap();
+        let relay_payload = vec![0x40u8; 1400];
+        let relay_tx = Transmit {
+            destination: synth,
+            ecn: None,
+            contents: &relay_payload,
+            segment_size: None,
+            src_ip: None,
+        };
+        assert!(sender.try_send(&relay_tx).is_ok());
+        let mut rx_buf = [0u8; 2048];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut rx_buf))
+            .await
+            .expect("relay packet timeout")
+            .unwrap();
+        assert_eq!(n, RelayHeader::LEN + relay_payload.len());
+        let hdr = RelayHeader::decode(&rx_buf[..RelayHeader::LEN]).unwrap();
+        assert_eq!(hdr.route_handle, 7);
+    }
+
+    #[test]
+    fn discover_local_lan_ips_for_filters_invalid_dedups_and_prioritizes_target() {
+        for rejected in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "169.254.1.2",
+            "100.64.0.1",
+            "100.127.255.254",
+            "198.18.0.1",
+            "198.19.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:192.168.1.1",
+        ] {
+            let ip: IpAddr = rejected.parse().unwrap();
+            assert!(
+                !is_usable_lan_candidate_ip(ip),
+                "{rejected} must be filtered"
+            );
+        }
+        for accepted in [
+            "192.168.1.10",
+            "172.24.16.1",
+            "10.0.0.5",
+            "100.63.0.1",
+            "100.128.0.1",
+            "fd00::1",
+            "2001:db8::1",
+        ] {
+            let ip: IpAddr = accepted.parse().unwrap();
+            assert!(
+                is_usable_lan_candidate_ip(ip),
+                "{accepted} must be accepted"
+            );
+        }
+
+        let targets: Vec<SocketAddr> = vec![
+            "127.0.0.1:8443".parse().unwrap(),
+            "[::1]:8443".parse().unwrap(),
+            "0.0.0.0:8443".parse().unwrap(),
+            "8.8.8.8:53".parse().unwrap(),
+            "8.8.8.8:53".parse().unwrap(),
+        ];
+        let discovered = discover_local_lan_ips_for(&targets);
+        let mut seen = std::collections::HashSet::new();
+        for &ip in &discovered {
+            assert!(is_usable_lan_candidate_ip(ip), "unexpected candidate {ip}");
+            assert!(seen.insert(ip), "duplicate candidate {ip}");
+        }
+
+        // If the host has any usable interface IP, probing a target on it must include and prioritize it.
+        if let Some(&last_ip) = discovered.last() {
+            let target = SocketAddr::new(last_ip, 8443);
+            if let Some(expected) =
+                probe_route_local_ip(target).filter(|ip| is_usable_lan_candidate_ip(*ip))
+            {
+                let prioritized = discover_local_lan_ips_for(&[target, target]);
+                assert_eq!(prioritized.first().copied(), Some(expected));
+                let uniq: std::collections::HashSet<_> = prioritized.iter().copied().collect();
+                assert_eq!(
+                    uniq.len(),
+                    prioritized.len(),
+                    "duplicates in prioritized list"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn same_handle_renewal_preserves_tx_counter_and_replay_window() {
+        let sock = RelayMuxUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let relay = TokioUdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        sock.udp.writable().await.unwrap();
+
+        let peer_id = PeerId([0x33; 32]);
+        let tx_key = [0x11; 32];
+        let rx_key = [0x22; 32];
+        let synth = sock
+            .install_relay_route_with_hops(peer_id, relay_addr, 70, tx_key, 90, rx_key, 1)
+            .unwrap();
+
+        let send_and_read_ctr = |expected_ctr: u32| {
+            let sock = sock.clone();
+            let relay = &relay;
+            async move {
+                let payload = [0x40u8; 32];
+                let tx = Transmit {
+                    destination: synth,
+                    ecn: None,
+                    contents: &payload,
+                    segment_size: None,
+                    src_ip: None,
+                };
+                sock.try_send(&tx).unwrap();
+                let mut buf = [0u8; 256];
+                let (n, _) =
+                    tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(n, RelayHeader::LEN + payload.len());
+                let hdr = RelayHeader::decode(&buf[..RelayHeader::LEN]).unwrap();
+                assert_eq!(hdr.route_handle, 70);
+                assert_eq!(hdr.counter, expected_ctr);
+            }
+        };
+
+        send_and_read_ctr(0).await;
+        send_and_read_ctr(1).await;
+
+        // Accept an authenticated inbound packet on rx_handle=90, counter=5.
+        let signer = RelaySigner::new(90, rx_key);
+        let in_payload = b"hello-in";
+        let sign_frame = |ctr: u32| {
+            let hdr = signer.sign(ctr, in_payload);
+            let mut f = Vec::with_capacity(RelayHeader::LEN + in_payload.len());
+            f.extend_from_slice(&hdr.encode());
+            f.extend_from_slice(in_payload);
+            f
+        };
+        let mut out = [0u8; 256];
+        let mut slice = IoSliceMut::new(&mut out);
+        assert!(
+            sock.process_incoming_packet(relay_addr, &sign_frame(5), &mut slice)
+                .is_some()
+        );
+
+        // In-place renewal with identical handles & keys must keep synth, tx_counter, and rx_window.
+        let synth_renewed = sock
+            .install_relay_route_with_hops(peer_id, relay_addr, 70, tx_key, 90, rx_key, 1)
+            .unwrap();
+        assert_eq!(synth_renewed, synth);
+        send_and_read_ctr(2).await;
+
+        let mut slice2 = IoSliceMut::new(&mut out);
+        assert!(
+            sock.process_incoming_packet(relay_addr, &sign_frame(5), &mut slice2)
+                .is_none(),
+            "replay window must reject counter 5 after in-place renewal"
+        );
+        let mut slice3 = IoSliceMut::new(&mut out);
+        assert!(
+            sock.process_incoming_packet(relay_addr, &sign_frame(6), &mut slice3)
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn rotated_handles_preserve_synth_and_accept_inflight_prev_rx() {
+        let sock = RelayMuxUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let relay = TokioUdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        sock.udp.writable().await.unwrap();
+
+        let peer_id = PeerId([0x44; 32]);
+        let tx_k1 = [0x11; 32];
+        let rx_k1 = [0x22; 32];
+        let tx_k2 = [0x33; 32];
+        let rx_k2 = [0x44; 32];
+
+        let synth1 = sock
+            .install_relay_route_with_hops(peer_id, relay_addr, 11, tx_k1, 12, rx_k1, 1)
+            .unwrap();
+        let synth2 = sock
+            .install_relay_route_with_hops(peer_id, relay_addr, 21, tx_k2, 22, rx_k2, 1)
+            .unwrap();
+        assert_eq!(
+            synth2, synth1,
+            "handle rotation must keep existing synthetic addr for live QUIC sessions"
+        );
+
+        // Outbound packet on synth1 must sign with the new tx_handle=21 starting at counter=0.
+        let payload = [0x40u8; 24];
+        sock.try_send(&Transmit {
+            destination: synth1,
+            ecn: None,
+            contents: &payload,
+            segment_size: None,
+            src_ip: None,
+        })
+        .unwrap();
+        let mut buf = [0u8; 256];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, RelayHeader::LEN + payload.len());
+        let hdr = RelayHeader::decode(&buf[..RelayHeader::LEN]).unwrap();
+        assert_eq!(hdr.route_handle, 21);
+        assert_eq!(hdr.counter, 0);
+
+        // Both in-flight packets on old rx_handle=12 and new packets on rx_handle=22 map to synth1.
+        let mut out = [0u8; 256];
+        for (h, k) in [(12u64, rx_k1), (22u64, rx_k2)] {
+            let signer = RelaySigner::new(h, k);
+            let mut f = Vec::new();
+            f.extend_from_slice(&signer.sign(1, b"pkt").encode());
+            f.extend_from_slice(b"pkt");
+            let mut slice = IoSliceMut::new(&mut out);
+            let meta = sock
+                .process_incoming_packet(relay_addr, &f, &mut slice)
+                .expect("packet must be accepted");
+            assert_eq!(meta.addr, synth1);
+            assert_eq!(meta.len, 3);
+        }
     }
 }

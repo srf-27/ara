@@ -102,18 +102,7 @@ impl AraWorkbenchApp {
         }
     }
 
-    pub(crate) fn draw_ui(&mut self, ui: &mut Ui) {
-        let ctx = ui.ctx().clone();
-        let now = ui.input(|i| i.time);
-        let screen_rect = ui.max_rect();
-        let is_maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-        let monitor_size = ui.input(|i| i.viewport().monitor_size);
-
-        if ui.input(|i| i.viewport().close_requested()) && !self.allow_close {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.trigger_close_action(&ctx, now);
-        }
-
+    pub(crate) fn tick_logic(&mut self, ctx: &egui::Context, now: f64) {
         // Apply start-hidden-to-tray preference once on startup
         if !self.start_hidden_applied {
             self.start_hidden_applied = true;
@@ -124,24 +113,14 @@ impl AraWorkbenchApp {
             }
         }
 
-        // Poll backend (live C7 IPC or demo tick)
-        self.backend.poll(&ctx, now);
-
-        // Trigger one silent background update check after startup.
-        if !self.backend.auto_update_checked {
-            self.backend.auto_update_checked = true;
-            self.backend.check_for_updates(&ctx, now, true);
-        }
-
-        // Exit cleanly after a verified self-update spawns the new binary.
-        if self.backend.take_relaunch_ready() {
-            self.backend.disconnect(now);
+        // An installer request and a verified relaunch share the same controlled exit.
+        if self.backend.take_exit_requested() {
             self.allow_close = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
 
-        // Drain & sync Windows system tray
+        // Drain tray actions before close handling so TrayAction::Quit sets allow_close first.
         #[cfg(windows)]
         {
             let actions = self
@@ -150,12 +129,73 @@ impl AraWorkbenchApp {
                 .map(AraTray::drain_actions)
                 .unwrap_or_default();
             for action in actions {
-                self.handle_tray_action(&ctx, action, now);
-            }
-            if let Some(tray) = &mut self.tray {
-                tray.sync_state(&self.backend);
+                self.handle_tray_action(ctx, action, now);
             }
         }
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.trigger_close_action(ctx, now);
+        }
+
+        // Poll backend (live C7 IPC or demo tick)
+        self.backend.poll(ctx, now);
+
+        if let Some(text) = self.backend.pending_offer_alert.take() {
+            #[cfg(windows)]
+            if !self
+                .tray
+                .as_ref()
+                .is_some_and(|tray| tray.notify_offer(&text))
+            {
+                ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Critical,
+                ));
+            }
+            #[cfg(target_os = "linux")]
+            std::thread::spawn(move || {
+                let _ = std::process::Command::new("notify-send")
+                    .args([
+                        "-a",
+                        "Ara",
+                        "-h",
+                        "boolean:suppress-sound:true",
+                        "Ara",
+                        &text,
+                    ])
+                    .status();
+            });
+        }
+
+        // Trigger one silent background update check after startup.
+        if !self.backend.auto_update_checked {
+            self.backend.auto_update_checked = true;
+            self.backend.check_for_updates(ctx, now, true);
+        }
+
+        #[cfg(windows)]
+        if let Some(tray) = &mut self.tray {
+            tray.sync_state(&self.backend);
+        }
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub(crate) fn draw_ui(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let now = ui.input(|i| i.time);
+        self.tick_logic(&ctx, now);
+        if self.allow_close {
+            return;
+        }
+        self.draw_ui_only(ui);
+    }
+
+    fn draw_ui_only(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let now = ui.input(|i| i.time);
+        let screen_rect = ui.max_rect();
+        let is_maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        let monitor_size = ui.input(|i| i.viewport().monitor_size);
 
         if self.last_maximized != is_maximized {
             self.last_maximized = is_maximized;
@@ -461,8 +501,16 @@ impl AraWorkbenchApp {
 }
 
 impl eframe::App for AraWorkbenchApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = ctx.input(|i| i.time);
+        self.tick_logic(ctx, now);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.draw_ui(ui);
+        if self.allow_close {
+            return;
+        }
+        self.draw_ui_only(ui);
     }
 }
 
@@ -590,5 +638,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hidden_logic_processes_offer_alert_and_installer_exit() {
+        let ctx = egui::Context::default();
+        let mut backend = AppBackend::new(true);
+        backend.auto_update_checked = true;
+        backend.sim_running = false;
+        backend.pending_offer_alert = Some("New file requests: 1".to_owned());
+        let mut app = AraWorkbenchApp::new(backend, &ctx);
+
+        let logic_out = ctx.run_logic(
+            &egui::RawInput {
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ctx| app.tick_logic(ctx, 1.0),
+        );
+        let _ = logic_out;
+        assert!(app.backend.pending_offer_alert.is_none());
+        assert!(!app.allow_close);
+
+        app.backend
+            .exit_requested
+            .store(true, std::sync::atomic::Ordering::Release);
+        let exit_out = ctx.run_logic(
+            &egui::RawInput {
+                time: Some(2.0),
+                ..Default::default()
+            },
+            |ctx| app.tick_logic(ctx, 2.0),
+        );
+        assert!(app.allow_close);
+        assert!(
+            exit_out
+                .viewport_commands
+                .values()
+                .flatten()
+                .any(|cmd| matches!(cmd, ViewportCommand::Close))
+        );
     }
 }

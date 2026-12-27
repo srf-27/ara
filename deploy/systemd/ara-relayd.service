@@ -1,0 +1,16 @@
+[Unit]
+Description=Ara relayd
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ara-relayd
+NoNewPrivileges=yes
+EnvironmentFile=/etc/ara/ara-relayd.env
+ExecStart=/usr/local/bin/ara-relayd $ARA_ARGS
+Restart=always
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

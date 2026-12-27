@@ -26,7 +26,19 @@ pub enum UpdateUiState {
     Error(String),
 }
 
+fn major_upgrade(current: &SemVer, next: &SemVer) -> bool {
+    next.major > current.major
+}
+
 impl AppBackend {
+    pub fn major_update_available(&self) -> bool {
+        let UpdateUiState::Available { version, .. } = self.update_snapshot() else {
+            return false;
+        };
+        matches!((SemVer::parse(env!("CARGO_PKG_VERSION")), SemVer::parse(&version)),
+            (Ok(current), Ok(next)) if major_upgrade(&current, &next))
+    }
+
     pub fn update_snapshot(&self) -> UpdateUiState {
         self.update_state
             .lock()
@@ -34,8 +46,8 @@ impl AppBackend {
             .unwrap_or(UpdateUiState::Idle)
     }
 
-    pub fn take_relaunch_ready(&self) -> bool {
-        self.relaunch_ready.swap(false, Ordering::AcqRel)
+    pub fn take_exit_requested(&self) -> bool {
+        self.exit_requested.swap(false, Ordering::AcqRel)
     }
 
     pub fn check_for_updates(&mut self, ctx: &egui::Context, now: f64, silent: bool) {
@@ -131,6 +143,19 @@ impl AppBackend {
         let Ok(target_version) = SemVer::parse(&version) else {
             return;
         };
+        if major_upgrade(&current_version, &target_version) {
+            let lang = self.language();
+            let confirmed = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title(lang.tr("确认大版本升级", "Confirm major upgrade"))
+                .set_description(format!("v{current_version} → v{target_version}\n{}", lang.tr(
+                    "新版本可能与现有配置不兼容或导致数据丢失。请先备份。继续更新？",
+                    "This upgrade may be incompatible with existing settings or cause data loss. Back up first. Continue?")))
+                .set_buttons(rfd::MessageButtons::YesNo).show();
+            if confirmed != rfd::MessageDialogResult::Yes {
+                return;
+            }
+        }
         let Ok(exe_path) = std::env::current_exe() else {
             self.notify("无法定位当前程序路径", now);
             return;
@@ -158,7 +183,7 @@ impl AppBackend {
             peer_protocols,
         );
         let state_arc = self.update_state.clone();
-        let relaunch_flag = self.relaunch_ready.clone();
+        let relaunch_flag = self.exit_requested.clone();
         let wake = ctx.clone();
         std::thread::spawn(move || {
             let outcome = tokio::runtime::Builder::new_current_thread()
@@ -182,7 +207,11 @@ impl AppBackend {
                     let _ = std::fs::remove_dir_all(&staging);
                     res?;
                     crate::win_platform::release_single_instance_lock();
-                    ara_update::spawn_relaunch(&exe_path, &["--wait-relaunch"])
+                    let args = std::env::args_os()
+                        .skip(1)
+                        .filter(|arg| arg != "--wait-relaunch")
+                        .chain(std::iter::once("--wait-relaunch".into()));
+                    ara_update::spawn_relaunch(&exe_path, args)
                         .map_err(|e| ara_update::UpdateError::Io(e.to_string()))?;
                     Ok(())
                 });
@@ -199,4 +228,11 @@ impl AppBackend {
             wake.request_repaint();
         });
     }
+}
+
+#[test]
+fn major_warning_only_for_a_new_major() {
+    let current = SemVer::parse("0.2.6").unwrap();
+    assert!(major_upgrade(&current, &SemVer::parse("1.0.0").unwrap()));
+    assert!(!major_upgrade(&current, &SemVer::parse("0.3.0").unwrap()));
 }

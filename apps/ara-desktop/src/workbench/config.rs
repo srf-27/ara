@@ -232,6 +232,30 @@ impl AraWorkbenchApp {
                             ));
                         });
                         ui.end_row();
+
+                        #[cfg(any(target_os="linux", windows))]
+                        {
+                            ui.label(lang.tr("应用路由", "App routing"));
+                            ui.vertical(|ui| {
+                                ui.weak(lang.tr("仅限房间内通信，保留 DNS 和回环。应用后请重连。", "Room traffic only. DNS and loopback are exempt. Reconnect after applying."));
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button(lang.tr("选择并应用…", "Select and apply…")).clicked()
+                                        && let Some(paths) = rfd::FileDialog::new().pick_files()
+                                        && !paths.is_empty()
+                                    {
+                                        self.backend.set_app_routes(paths, now);
+                                    }
+                                    if ui.button(lang.tr("关闭应用路由", "Disable app routing")).clicked() {
+                                        self.backend.set_app_routes(Vec::new(), now);
+                                    }
+                                });
+                                if let Some(status) = self.backend.last_app_route_result() {
+                                    ui.weak(format!("{} {}", lang.tr("上次操作", "Last action"), status.detail))
+                                        .on_hover_text(status.app_paths.join("\n"));
+                                }
+                            });
+                            ui.end_row();
+                        }
                     });
             });
 
@@ -334,6 +358,17 @@ impl AraWorkbenchApp {
                             });
                         ui.end_row();
 
+                        ui.label(lang.tr("收件提示音量", "Offer volume"));
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.backend.prefs.alert_volume, 0..=100)
+                                    .suffix("%"),
+                            )
+                            .changed()
+                        {
+                            self.backend.prefs.save();
+                        }
+                        ui.end_row();
                         ui.label(lang.tr("同名文件处理", "Name conflict"));
                         let mut conflict = self.backend.prefs.file_conflict_policy;
                         egui::ComboBox::from_id_salt("ara_conflict_combo")
@@ -364,6 +399,13 @@ impl AraWorkbenchApp {
             .show(ui, |ui| {
                 ui.set_width(card_inner_w);
                 ui.strong(lang.tr("常规与安全", "General & Security"));
+                let version = concat!("Ara v", env!("CARGO_PKG_VERSION"));
+                if click_to_copy(ui, "cfg_version", version, version, lang.tr("复制当前版本", "Copy version"), lang.tr("已复制", "Copied")) {
+                    self.backend.notify(lang.tr("已复制版本号", "Version copied"), ui.input(|i| i.time));
+                }
+                if self.backend.major_update_available() {
+                    ui.colored_label(ui.visuals().warn_fg_color, lang.tr("检测到大版本更新，可能与现有数据不兼容。请先备份。", "Major upgrade available. Existing data may be incompatible. Back up first."));
+                }
                 ui.separator();
                 egui::Grid::new("ara_cfg_diag_grid")
                     .num_columns(2)

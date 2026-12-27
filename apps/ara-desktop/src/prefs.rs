@@ -41,6 +41,7 @@ pub struct UiPrefs {
     pub auto_reconnect_last_room: bool,
     pub default_save_dir: String,
     pub receive_mode: ReceiveMode,
+    pub alert_volume: u8,
     pub file_conflict_policy: FileConflictPolicy,
     pub log_max_entries: usize,
     #[serde(default)]
@@ -67,6 +68,7 @@ impl Default for UiPrefs {
             auto_reconnect_last_room: false,
             default_save_dir: default_downloads_dir().to_string_lossy().into_owned(),
             receive_mode: ReceiveMode::Prompt,
+            alert_volume: 50,
             file_conflict_policy: FileConflictPolicy::AutoRename,
             log_max_entries: MAX_LOG_ENTRIES,
             enable_tun: false,

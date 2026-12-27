@@ -27,20 +27,40 @@ fn random_hex_16() -> Result<String, UpdateError> {
     Ok(hex::encode(bytes))
 }
 
+#[cfg(unix)]
+fn private_directory(dir: &Path, fresh: bool) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    fs::DirBuilder::new()
+        .recursive(!fresh)
+        .mode(0o700)
+        .create(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[path = "staging_windows.rs"]
+mod staging_windows;
+#[cfg(windows)]
+use staging_windows::private_directory;
+
 /// Create a private CSPRNG-named `0700` staging directory beside `target_exe` (or temp fallback).
 pub fn create_private_staging_dir(target_exe: &Path, label: &str) -> Result<PathBuf, UpdateError> {
+    if label.is_empty()
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(UpdateError::InvalidTarget("invalid staging label".into()));
+    }
     let rand = random_hex_16()?;
     let dir_name = format!(".ara-stage-{label}-{rand}");
     let try_create = |base: &Path| -> io::Result<PathBuf> {
         let dir = base.join(&dir_name);
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&dir)?;
+        private_directory(&dir, true)?;
         Ok(dir)
     };
     if let Some(parent) = target_exe.parent()
@@ -172,22 +192,7 @@ pub async fn download_and_stage(
     asset: &ReleaseAsset,
     staging_dir: &Path,
 ) -> Result<PathBuf, UpdateError> {
-    if !staging_dir.exists() {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(staging_dir)?;
-    }
-    let meta = fs::symlink_metadata(staging_dir)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(UpdateError::InvalidTarget(
-            "staging dir must be a real non-symlink directory".to_owned(),
-        ));
-    }
+    private_directory(staging_dir, false)?;
     let staged = staging_dir.join(&asset.filename);
     download_to_file_verified(
         &asset.url,
@@ -498,7 +503,10 @@ pub fn cleanup_stale_backup(current_exe: &Path) {
     }
 }
 
-pub fn spawn_relaunch(exe: &Path, extra_args: &[&str]) -> io::Result<()> {
+pub fn spawn_relaunch(
+    exe: &Path,
+    extra_args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+) -> io::Result<()> {
     Command::new(exe)
         .args(extra_args)
         .stdin(Stdio::null())

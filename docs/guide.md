@@ -16,12 +16,24 @@
 
 ---
 
+桌面端彻底退出或崩溃时会自动停止本机共享内核（隐藏到系统托盘或收起为迷你条时继续运行），重开桌面端后可重新启动并尝试恢复；若需脱离桌面端常驻，请通过无头 CLI（`ara-client daemon`）或 `systemd` 单独运行。隐藏窗口仍接收通知，设置可调提醒音量，文件名可点击复制。
+
+发送失败后，可在原房间和当前内核会话中点“重试”。恢复操作会重新核对文件身份、摘要和权限，并沿用原任务编号。重新选择文件发送会创建独立任务。接收端须重新确认保存位置，恢复时应选择原目标。
+
+需要将接入凭证与服务器信息分开时，给 `ara-control passkey create` 加 `--credential-only`。生成的 `arakey-auth-…` 仅含随机密钥编号和凭证。客户端需另行提供 `--control-url` 和通过可信渠道取得的 `--authority-peer-id`，并用 `--auth-key-stdin` 读取。桌面端先在设置中填入这两项。次数与有效期以服务器为准。引导文件和默认签发继续使用 `arakey1_…`。
+
+两端支持时，文件传输按需建立单独的 QUIC 连接，仍执行双向身份验证、房间绑定和文件授权。旧版本协商原有传输协议。
+
 ## 2. 共享内核模式（Desktop ↔ CLI 自动同步）
 
 从 `0.2.6` 起，`ara-desktop` 启动默认以**共享默认用户 IPC 端点**拉起或挂载 `ara-client daemon`：
 
 - Windows：当前用户 SID 保护的默认命名管道（`\\.\pipe\ara-control-<SID>`）
 - Linux：优先 `/run/ara/<uid>/control.sock`（若存在且为 `0700`），否则 `$XDG_STATE_HOME/ara/control.sock`（或 `~/.local/state/ara/control.sock`）
+
+将 ARA_AUTHORITY_PEER_ID 设为可信控制面启动日志中的 authority_peer_id，PEER_ID_OR_VIP 设为目标设备编号或虚拟地址。按程序路由用 `ara-client app-routes /absolute/path/to/app`，无路径时关闭。也可在桌面端配置页选择应用。先启用 TUN 并进入房间，使用房间成员的虚拟 IP。Windows WFP 阻止所选程序的非隧道连接，未分配给房间成员的目的地址无法经 Ara 访问。两端保留常规 DNS 和回环访问，不提供公网出口。
+
+Linux 需要 cgroup v2、ip、nft 和相应权限。仅跟踪同用户所选程序。内核允许 fanotify 执行权限事件时在程序启动前附着，否则每 500 毫秒扫描运行中的程序，附着前已建立的连接不受约束。请查看应用结果，在附着后重建连接。关闭规则或退出房间时撤销本次设置。
 
 ```bash
 # 查看实时房间、节点、虚拟 IP 与网络状态（默认脱敏房间码；分享前可加 --redacted）
@@ -30,13 +42,13 @@ ara-client status --reveal
 ara-client status --redacted
 
 # 对指定节点发起真实端到端 RTT 探测
-ara-client ping <PEER_ID_OR_VIP> --count 3
+ara-client ping "$PEER_ID_OR_VIP" --count 3
 
 # 检测本机网卡、控制面 HTTPS 与中继反射地址（分享前可加 --redacted）
-ara-client netcheck --control-url https://ctrl.example.com:8443
+ara-client netcheck --control-url https://ctrl.example.com:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID"
 
 # 通过当前运行中的内核发送文件（可加 --wait 等待完成并检查退出码）
-ara-client send <PEER_ID_OR_VIP> ./archive.zip --wait --timeout-secs 300
+ara-client send "$PEER_ID_OR_VIP" ./archive.zip --wait --timeout-secs 300
 ara-client transfers
 ```
 
@@ -50,19 +62,28 @@ ara-client transfers
 
 ### 3.1 启动公网 HTTPS `ara-control`
 
+在解压出的版本目录运行。先替换示例值，设置 PUBLIC_IP，准备可写的私有引导文件目录和中继管理密钥。SQL 随服务端包放在 migrations/，也已编入控制端。升级前备份数据库。0008 迁移后登记的兑换可以联动撤销，旧记录缺少来源，须单独核对并撤销历史设备。控制端 /metrics 包括回环均须带 Authorization: Bearer $ARA_CONTROL_METRICS_TOKEN。--room-idle-ttl-secs 默认 3600（设 0 可禁用），从最近签名快照的离线授权到期后计时。
+
+使用预配置双向 TLS 并固定整张 DER 证书的部署，须在切换版本时同步更新证书。相同密钥、相同 SAN 在同一 90 天签发周期内生成相同证书。跨周期重新生成时须同步更新对端的 DER 固定值。常规接入密钥中的公钥标识不随证书轮换改变。
+
+安装服务时将二进制放到 /usr/local/bin，服务端单元放到 /etc/systemd/system，环境文件 /etc/ara/服务名.env 设为 0600。为 ara-control、ara-relayd、ara-tcp-bridge 分别创建同名的无登录系统用户。服务需要读取的密钥文件分别由对应用户持有并设为 0600。中继管理密钥在两端使用相同内容。默认仅桥接单元允许绑定 443 等低端口。客户端单元放到 ~/.config/systemd/user，环境文件 ~/.config/ara/ara-client.env。使用 ARA_ARGS 传入非敏感参数，例如 `ARA_ARGS="--state-dir /home/me/.local/state/ara --control-url https://ctrl.example.com:8443 --authority-peer-id 实际公钥"`。完成首次注册后再启用常驻服务，不保留引导参数或一次性密钥。用 `systemctl --user daemon-reload` 及 `systemctl --user enable --now ara-client` 启动。服务端用系统级 systemctl。--auto-update 要求可替换安装文件，控制端还需持久数据库。
+
 ```bash
 # 生产环境请设置持久化环境变量（未设置时使用临时内存态并打印警告）
 export DATABASE_URL="postgres://..."
 export ARA_CONTROL_AUTHORITY_SEED_HEX="<64-hex>"
 export ARA_CONTROL_HMAC_SECRET_HEX="<64-hex>"
 
+export ARA_CONTROL_ADMIN_TOKEN="<random-admin-token>"
+export ARA_CONTROL_METRICS_TOKEN="<different-random-token>"
+./ara-control --migrate-only
 ./ara-control \
   --tls-self-signed \
   --bind 0.0.0.0:8443 \
   --tls-san ctrl.example.com \
   --public-url https://ctrl.example.com:8443 \
   --bootstrap-passkey-file /etc/ara/bootstrap.key \
-  --relay-udp-endpoint <PUBLIC_IP>:51820 \
+  --relay-udp-endpoint "$PUBLIC_IP":51820 \
   --relay-control-addr 127.0.0.1:19001 \
   --relay-admin-key-file /path/to/admin.key
 ```
@@ -74,13 +95,17 @@ export ARA_CONTROL_HMAC_SECRET_HEX="<64-hex>"
 
 在服务器本机回环（或经 SSH 隧道转发）执行，直接输出单行 `arakey1_...` 字符串：
 
+先替换配置占位符，持久保存种子、HMAC 密钥及两个独立随机令牌。管理终端须使用相同的 ARA_CONTROL_ADMIN_TOKEN，并将可信启动日志中的 authority_peer_id 设为 ARA_AUTHORITY_PEER_ID。撤销时将 KEY_ID 设为列表中的密钥编号。
+
 ```bash
 ./ara-control passkey create \
   --control-url https://127.0.0.1:8443 \
-  --authority-peer-id <AUTHORITY_PEER_ID_HEX> \
+  --authority-peer-id "$ARA_AUTHORITY_PEER_ID" \
   --label friend-pc \
   --ttl-secs 86400 \
   --once
+./ara-control passkey list --control-url https://127.0.0.1:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID"
+# ./ara-control passkey revoke --control-url https://127.0.0.1:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID" --key-id "$KEY_ID"
 ```
 
 将输出的单行 `arakey1_...` 发给对方：桌面端直接粘贴到启动页输入框连接；无头 CLI 通过标准输入管道传入（客户端与桌面端零密钥文件落盘）：
@@ -109,7 +134,7 @@ printf '%s\n' "$ARA_PASSKEY" | ara-client up --auth-key-stdin
   --control-bind 127.0.0.1:19001 \
   --admin-key-file /path/to/admin.key \
   --region r1 \
-  --peer-region r2=<R2_PUBLIC_IP>:51820
+  --peer-region r2="$R2_PUBLIC_IP":51820
 
 # TCP 443 透明字节桥（不终止端到端 TLS）
 ./ara-tcp-bridge --paired \
@@ -120,11 +145,10 @@ printf '%s\n' "$ARA_PASSKEY" | ara-client up --auth-key-stdin
 
 ---
 
-## 4. 桌面端快捷键与交互
+## 4. 桌面端交互
 
 - **点击即复制**：房间码、本机编号/公钥、虚拟地址、节点 ID、公网映射地址、中继地址均为点击文本本身直接复制，不再附带多余按钮；整段日志与整份诊断报告保留动作按钮。
 - **中 / 英热切换**：启动页、大厅与工作台顶栏提供 `中 / EN` 切换按钮（首次启动自动跟随系统语言），零重启即时刷新界面与 Windows 系统托盘菜单。
-- **常用快捷键**：`Ctrl+,` 打开设置、`Ctrl+F` 搜索成员、`Ctrl+C` 复制房间码、`Enter` 打开成员详情、`Esc` 关闭浮层。
 
 ---
 
@@ -133,23 +157,21 @@ printf '%s\n' "$ARA_PASSKEY" | ara-client up --auth-key-stdin
 仓库采用统一版本号 `vX.Y.Z`（定义于根 `Cargo.toml` `[workspace.package]`），推送 `v*` 标签或手动触发 Release 工作流后，生成唯一 GitHub Release 并附带：
 
 - `ara-vX.Y.Z-windows-x86_64-setup.exe`（Inno Setup 安装器）
-- `ara-vX.Y.Z-windows-x86_64-portable.zip`（Windows 客户端便携包）
 - `ara-vX.Y.Z-linux-x86_64.tar.gz`（Linux 客户端包）
 - `ara-vX.Y.Z-server-linux-x86_64.tar.gz`（Linux 服务端包）
 - `SHA256SUMS.txt` 与统一 Ed25519 签名清单 `manifest.json`（自更新直接读取 `releases/latest/download/manifest.json`）
 - Linux 发行包在 Ubuntu 22.04 上构建，最低运行库要求为 **`glibc >= 2.35`**（Ubuntu 22.04+ / Debian 12+ / RHEL 9+ / Alibaba Cloud Linux 3）。
 - Release CI 密钥隔离：构建任务仅读取公开仓库变量 `vars.ARA_UPDATE_PUBLIC_KEY_HEX`，签名私钥 `secrets.ARA_RELEASE_SIGNING_KEY_HEX` 仅在最终 `publish` 的独立签名步骤中读取并校验公钥一致性。
 
+Windows 初次安装使用 setup.exe。发布页另外提供由 manifest.json 校验的 client.exe 和 desktop.exe 更新文件。Linux 包含相应的 systemd 单元。部署中继时，建议同步升级控制端和中继节点，旧节点不支持按原地址续租时会回退到更换路由句柄。
+
 ### 本地打包命令
 
 ```powershell
 # 生成 Windows 安装器（需安装 Inno Setup 6）
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy/installer/build_windows_installer.ps1 `
-  -ReleaseDir target\release -OutDir dist -Version 0.2.6
+  -ReleaseDir target\release -OutDir dist -Version 0.2.7-rc.1
 
-# 生成 Windows 客户端便携包
-powershell -NoProfile -ExecutionPolicy Bypass -File deploy/desktop/build_windows_bundle.ps1 `
-  -ReleaseDir target\release -OutZip dist\ara-v0.2.6-windows-x86_64-portable.zip -Version 0.2.6 -ClientOnly
 ```
 
 ```bash

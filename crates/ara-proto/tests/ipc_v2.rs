@@ -501,6 +501,7 @@ fn c7_v2_diagnostics_and_identity_info_roundtrip_and_rejections() {
             virtual_ip: Some("10.100.0.3".to_owned()),
             allow_files: true,
         }],
+        is_room_owner: true,
     });
     assert_eq!(
         EnvelopeV2::decode_response(&resp_v2(94, id_body.clone())),
@@ -515,6 +516,7 @@ fn c7_v2_diagnostics_and_identity_info_roundtrip_and_rejections() {
                 local_virtual_ip: None,
                 room_code: None,
                 peer_meta: vec![],
+                is_room_owner: false,
             })
         ))
         .is_err()
@@ -527,6 +529,7 @@ fn c7_v2_diagnostics_and_identity_info_roundtrip_and_rejections() {
                 local_virtual_ip: None,
                 room_code: Some("12345".to_owned()),
                 peer_meta: vec![],
+                is_room_owner: false,
             })
         ))
         .is_err()
@@ -543,6 +546,7 @@ fn c7_v2_diagnostics_and_identity_info_roundtrip_and_rejections() {
                     virtual_ip: None,
                     allow_files: false,
                 }],
+                is_room_owner: false,
             })
         ))
         .is_err()
@@ -556,7 +560,7 @@ fn c7_v2_passkeys_ping_and_net_status_roundtrip_and_rejections() {
         kind: PasskeyKind::Enrollment,
         control_url: "https://ara.example.com".to_owned(),
         authority_peer_id: ara_proto::PeerId([0xaa; 32]),
-        secret: [0xbb; PASSKEY_SECRET_LEN],
+        secret: vec![0xbb; PASSKEY_SECRET_LEN],
         key_id: [0x11; PASSKEY_KEY_ID_LEN],
         label: "friends".to_owned(),
         expires_at_unix_secs: None,
@@ -604,10 +608,41 @@ fn c7_v2_passkeys_ping_and_net_status_roundtrip_and_rejections() {
                 relay_addr: Some("203.0.113.10:51820".to_owned()),
                 public_addr: Some("198.51.100.9:41000".to_owned()),
                 local_addrs: vec!["192.168.1.5:41000".to_owned()],
+                relay_configured: true,
+                relay_probe_ok: true,
+                relay_lease_active: true,
+                active_path_summary: Some("direct".to_owned()),
+            }),
+        ),
+        (101, BodyV2::RoomCode("654321".to_owned())),
+        (
+            102,
+            BodyV2::AppRouteStatus(ara_proto::ipc::v2::AppRouteStatus {
+                active: true,
+                app_paths: vec!["/usr/bin/game".to_owned()],
+                detail: "active".to_owned(),
             }),
         ),
     ] {
         let raw = resp_v2(id, body.clone());
         assert_eq!(EnvelopeV2::decode_response(&raw), Ok((id, body)));
+    }
+}
+
+#[test]
+fn app_route_changes_require_explicit_enable_and_disable() {
+    use ara_proto::ipc::v2::SetAppRoutes;
+    for enabled in [false, true] {
+        for paths in [vec![], vec!["/opt/ara-fixture".to_string()]] {
+            let valid = enabled != paths.is_empty();
+            let frame = req_v2(
+                7,
+                CommandV2::SetAppRoutes(SetAppRoutes {
+                    enabled,
+                    app_paths: paths,
+                }),
+            );
+            assert_eq!(EnvelopeV2::decode_request(&frame).is_ok(), valid);
+        }
     }
 }

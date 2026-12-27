@@ -69,6 +69,7 @@ pub const CMD_REVOKE_BRIDGE_ROUTE: u8 = 0x0a;
 pub const CMD_REVOKE_ALLOCATION_GEN: u8 = 0x0b;
 pub const CMD_REVOKE_ROUTE_GEN: u8 = 0x0c;
 pub const CMD_INSTALL_ROUTE_BOUND: u8 = 0x0d;
+pub const CMD_REFRESH_VERIFIED_ALLOCATION: u8 = 0x0e;
 
 const CTRL_REQ_DOMAIN: &[u8] = b"Ara-Relay-Ctrl-Req-v1\0";
 const CTRL_RESP_DOMAIN: &[u8] = b"Ara-Relay-Ctrl-Resp-v1\0";
@@ -1012,6 +1013,14 @@ fn handle_control_cmd(
                 out.extend_from_slice(&route_gen.to_be_bytes());
                 Ok(out)
             }
+            CMD_REFRESH_VERIFIED_ALLOCATION => {
+                let current = c.u64()?;
+                let fresh = c.u64()?;
+                let peer = PeerId(c.key32()?);
+                c.end()?;
+                let remaining = engine.refresh_verified_allocation(current, fresh, peer, now)?;
+                Ok((remaining.as_millis() as u64).to_be_bytes().to_vec())
+            }
             CMD_RENEW_ALLOCATION => {
                 let alloc_id = c.u64()?;
                 let peer = PeerId(c.key32()?);
@@ -1030,7 +1039,12 @@ fn handle_control_cmd(
                 let auth_ttl_ms = c.u64()?;
                 c.end()?;
                 let auth_exp = parse_auth_expiry(auth_ttl_ms, now)?;
-                let exp = engine.renew_route_with_expiry(in_handle, auth_exp, now)?;
+                let exp = match bridge {
+                    Some(b) if b.has_handle(in_handle) => {
+                        b.renew_route(engine, in_handle, auth_exp, now)?
+                    }
+                    _ => engine.renew_route_with_expiry(in_handle, auth_exp, now)?,
+                };
                 Ok((exp.saturating_duration_since(now).as_millis() as u64)
                     .to_be_bytes()
                     .to_vec())

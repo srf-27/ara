@@ -54,6 +54,9 @@ fn map_transfer_state(raw: i32) -> Result<TransferState, &'static str> {
         ProtoTransferState::Complete => Ok(TransferState::Complete),
         ProtoTransferState::Cancelled => Ok(TransferState::Cancelled),
         ProtoTransferState::Failed => Ok(TransferState::Failed),
+        ProtoTransferState::Expired => Ok(TransferState::Expired),
+        ProtoTransferState::Declined => Ok(TransferState::Declined),
+        ProtoTransferState::Queued => Ok(TransferState::Queued),
     }
 }
 
@@ -166,11 +169,6 @@ impl TelemetryTracker {
 
     pub fn start_subscription(&mut self, sub_id: u64) {
         self.active_sub_id = Some(sub_id);
-        self.unacked_seq = None;
-    }
-
-    pub fn unsubscribe(&mut self) {
-        self.active_sub_id = None;
         self.unacked_seq = None;
     }
 

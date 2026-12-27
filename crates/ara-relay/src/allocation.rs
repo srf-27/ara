@@ -430,6 +430,33 @@ impl RelayEngine {
         })
     }
 
+    /// Keep live routes bound to the original ID after a fresh UDP address challenge.
+    pub fn refresh_verified_allocation(
+        &mut self,
+        current: u64,
+        fresh: u64,
+        peer: PeerId,
+        now: Instant,
+    ) -> Result<Duration, ErrorCode> {
+        let proof = self.allocations.get(&fresh).ok_or(ErrorCode::NotFound)?;
+        if proof.peer != peer || proof.auth_expires_at.is_some() {
+            return Err(ErrorCode::Forbidden);
+        }
+        let (addr, expiry) = (proof.verified_addr, proof.expires_at);
+        let live = self
+            .allocations
+            .get_mut(&current)
+            .ok_or(ErrorCode::NotFound)?;
+        if live.peer != peer || live.verified_addr != addr || live.auth_expires_at.is_some() {
+            return Err(ErrorCode::Forbidden);
+        }
+        if live.expires_at <= now || expiry <= now {
+            return Err(ErrorCode::Expired);
+        }
+        live.expires_at = live.expires_at.max(expiry);
+        Ok(live.expires_at.duration_since(now))
+    }
+
     /// Renew an existing live allocation for another 120 s from its verified peer and address.
     pub fn renew_allocation(
         &mut self,

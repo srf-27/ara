@@ -28,6 +28,7 @@ const CMD_INSTALL_OUTBOUND_REGION: u8 = 0x07;
 const CMD_INSTALL_INBOUND_REGION: u8 = 0x08;
 const CMD_REVOKE_BRIDGE_ROUTE: u8 = 0x0a;
 const CMD_INSTALL_ROUTE_BOUND: u8 = 0x0d;
+const CMD_REFRESH_VERIFIED_ALLOCATION: u8 = 0x0e;
 const TCP_BRIDGE_TICKET_TTL_SECS: u64 = 30;
 const UDP_ALLOC_PROOF_DOMAIN: &[u8] = b"Ara-Relay-Alloc-Proof-v1\0";
 const CTRL_REQ_DOMAIN: &[u8] = b"Ara-Relay-Ctrl-Req-v1\0";
@@ -39,7 +40,9 @@ const UDP_CTRL_MAGIC_HANDLE: u64 = u64::from_be_bytes(*b"ARACTRL1");
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const ALLOC_LEASE_SECS: u64 = 120;
 const ROUTE_LEASE_SECS: u64 = 55;
-const ROUTE_REFRESH_MARGIN_SECS: u64 = 15;
+// Renew in place during the entire second half of the 55s route lease so client
+// renewals (triggered at <=22s remaining) never miss the broker window.
+const ROUTE_REFRESH_MARGIN_SECS: u64 = ROUTE_LEASE_SECS / 2;
 const ROUTE_BYTES_PER_SEC: u32 = 500_000_000;
 const MAX_BROKER_ALLOCATIONS: usize = 1_024;
 const MAX_ALLOCATIONS_PER_NETWORK: usize = 256;
@@ -416,12 +419,24 @@ impl RelayBroker {
                 ));
             }
         }
+        let effective_expires_at = match guard.allocations.get(&(network_id, peer_id)) {
+            // Re-upserting the same UDP-confirmed allocation_id with a cached proof does not
+            // extend its real expiry on `ara-relayd`, so never hallucinate a longer lease.
+            Some(existing)
+                if proof.is_some()
+                    && existing.allocation_id == allocation_id
+                    && existing.relay_idx == node_idx =>
+            {
+                expires_at.min(existing.expires_at_unix_secs)
+            }
+            _ => expires_at,
+        };
         let prev = guard.allocations.insert(
             (network_id, peer_id),
             AllocEntry {
                 allocation_id,
                 relay_idx: node_idx,
-                expires_at_unix_secs: expires_at,
+                expires_at_unix_secs: effective_expires_at,
             },
         );
         if prev.is_some_and(|p| p.allocation_id != allocation_id || p.relay_idx != node_idx) {
@@ -429,7 +444,7 @@ impl RelayBroker {
                 .routes
                 .retain(|(nid, a, b), _| !(*nid == network_id && (*a == peer_id || *b == peer_id)));
         }
-        Ok(expires_at)
+        Ok(effective_expires_at)
     }
 
     pub async fn revoke_peer_routes(&self, network_id: [u8; 16], peer_id: PeerId) {
@@ -623,22 +638,30 @@ impl RelayBroker {
             .max(1);
         let ttl_ms = ttl_secs.saturating_mul(1_000);
 
-        // Renew existing same-region handles in place when allocations match so replay windows stay live.
-        if let Some(mut existing) = renewable_existing
-            && existing.relay_hops == 1
-            && self
-                .renew_one_way(existing.low_node, existing.low_half.tx_handle, ttl_ms)
-                .await
-                .is_ok()
-            && self
-                .renew_one_way(existing.high_node, existing.high_half.tx_handle, ttl_ms)
-                .await
-                .is_ok()
-        {
-            existing.expires_at_unix_secs = now.saturating_add(ttl_secs);
-            let dto = self.dto_for(&existing, caller);
-            self.lock().routes.insert(key, existing);
-            return Ok(dto);
+        let mut stale_failed_renew = None;
+        if let Some(mut existing) = renewable_existing {
+            let legs = [
+                (existing.low_node, Some(existing.low_half.tx_handle)),
+                (existing.high_node, Some(existing.high_half.tx_handle)),
+                (existing.high_node, existing.fwd_bridge_handle),
+                (existing.low_node, existing.rev_bridge_handle),
+            ];
+            let mut renewed = true;
+            for (node, handle) in legs {
+                if let Some(h) = handle
+                    && self.renew_one_way(node, h, ttl_ms).await.is_err()
+                {
+                    renewed = false;
+                    break;
+                }
+            }
+            if renewed {
+                existing.expires_at_unix_secs = now.saturating_add(ttl_secs);
+                let dto = self.dto_for(&existing, caller);
+                self.lock().routes.insert(key, existing);
+                return Ok(dto);
+            }
+            stale_failed_renew = Some(existing);
         }
 
         let cross_region = low_alloc.relay_idx != high_alloc.relay_idx;
@@ -815,6 +838,10 @@ impl RelayBroker {
         low_rx_k.zeroize();
         let dto = self.dto_for(&entry, caller);
         self.lock().routes.insert(key, entry);
+        // Revoke stale broken handles only AFTER the replacement route is installed.
+        if let Some(old) = stale_failed_renew {
+            self.revoke_route_handles(&old).await;
+        }
         Ok(dto)
     }
 
@@ -957,6 +984,45 @@ impl RelayBroker {
     }
 
     async fn send_control_cmd(&self, node_idx: usize, body: &[u8]) -> Result<(), ControlError> {
+        self.control_reply(node_idx, body).await.map(|_| ())
+    }
+
+    // A rotated UDP proof changes neither peer nor endpoint on a stable path. Preserve both
+    // route halves only when the relay authenticates that binding and returns its actual TTL.
+    pub(crate) async fn refresh_live_binding(
+        &self,
+        node: usize,
+        network: [u8; 16],
+        peer: PeerId,
+        fresh: u64,
+        requested: u64,
+        now: u64,
+    ) -> Option<u64> {
+        let key = (network, peer);
+        let previous = *self.lock().allocations.get(&key)?;
+        if previous.relay_idx != node
+            || previous.allocation_id == fresh
+            || previous.expires_at_unix_secs <= now
+        {
+            return None;
+        }
+        let mut body = vec![CMD_REFRESH_VERIFIED_ALLOCATION];
+        body.extend_from_slice(&previous.allocation_id.to_be_bytes());
+        body.extend_from_slice(&fresh.to_be_bytes());
+        body.extend_from_slice(&peer.0);
+        let reply = self.control_reply(node, &body).await.ok()?;
+        let remaining = u64::from_be_bytes(reply.try_into().ok()?) / 1000;
+        let expiry = now.saturating_add(remaining.min(requested.clamp(10, ALLOC_LEASE_SECS)));
+        let mut guard = self.lock();
+        let live = guard.allocations.get_mut(&key)?;
+        if live.allocation_id != previous.allocation_id || live.relay_idx != node {
+            return None;
+        }
+        live.expires_at_unix_secs = live.expires_at_unix_secs.max(expiry);
+        Some(live.expires_at_unix_secs)
+    }
+
+    async fn control_reply(&self, node_idx: usize, body: &[u8]) -> Result<Vec<u8>, ControlError> {
         let node = &self.nodes[node_idx];
         let nonce = self.next_nonce();
         let nonce_bytes = nonce.to_be_bytes();
@@ -1041,7 +1107,7 @@ impl RelayBroker {
             ));
         }
         self.lock().relay_boot_ids[node_idx] = Some(boot_id);
-        Ok(())
+        Ok(payload[1..].to_vec())
     }
 }
 
@@ -1203,5 +1269,246 @@ fn random_handle_distinct(used: &[u64]) -> Result<u64, ControlError> {
         if !used.contains(&h) {
             return Ok(h);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_relay_ctrl(
+        admin_key: [u8; 32],
+        boot_id: [u8; CTRL_BOOT_ID_LEN],
+        fail_renew_at: Option<usize>,
+    ) -> (SocketAddr, Arc<Mutex<Vec<(u8, u64)>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let log: Arc<Mutex<Vec<(u8, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_srv = log.clone();
+        tokio::spawn(async move {
+            let mut renew_calls = 0usize;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                if stream.write_all(&boot_id).await.is_err() {
+                    continue;
+                }
+                let mut prefix = [0u8; 4];
+                if stream.read_exact(&mut prefix).await.is_err() {
+                    continue;
+                }
+                let frame_len = u32::from_be_bytes(prefix) as usize;
+                let mut frame = vec![0u8; frame_len];
+                if stream.read_exact(&mut frame).await.is_err() {
+                    continue;
+                }
+                let req_boot = &frame[..CTRL_BOOT_ID_LEN];
+                let rest = &frame[CTRL_BOOT_ID_LEN..];
+                let req_nonce = &rest[..CTRL_NONCE_LEN];
+                let mac_off = rest.len() - CTRL_MAC_LEN;
+                let body = &rest[CTRL_NONCE_LEN..mac_off];
+                let req_mac = &rest[mac_off..];
+                verify_hmac_sha256_128(
+                    &admin_key,
+                    &[CTRL_REQ_DOMAIN, req_boot, req_nonce, body],
+                    req_mac,
+                )
+                .expect("valid request mac");
+
+                let cmd = body[0];
+                let handle = match cmd {
+                    CMD_INSTALL_ROUTE_BOUND if body.len() >= 1 + 8 + 8 + 32 + 32 + 8 => {
+                        u64::from_be_bytes(body[81..89].try_into().unwrap())
+                    }
+                    CMD_RENEW_ROUTE | CMD_REVOKE_ROUTE if body.len() >= 9 => {
+                        u64::from_be_bytes(body[1..9].try_into().unwrap())
+                    }
+                    _ => 0,
+                };
+                log_srv.lock().unwrap().push((cmd, handle));
+
+                let status = if cmd == CMD_RENEW_ROUTE {
+                    renew_calls += 1;
+                    if fail_renew_at == Some(renew_calls) {
+                        1u8
+                    } else {
+                        0u8
+                    }
+                } else {
+                    0u8
+                };
+                let resp_payload = [status];
+                let resp_mac = hmac_sha256_128(
+                    &admin_key,
+                    &[CTRL_RESP_DOMAIN, req_boot, req_nonce, &resp_payload],
+                );
+                let resp_len =
+                    (CTRL_BOOT_ID_LEN + CTRL_NONCE_LEN + resp_payload.len() + CTRL_MAC_LEN) as u32;
+                let mut out = Vec::with_capacity(4 + resp_len as usize);
+                out.extend_from_slice(&resp_len.to_be_bytes());
+                out.extend_from_slice(req_boot);
+                out.extend_from_slice(req_nonce);
+                out.extend_from_slice(&resp_payload);
+                out.extend_from_slice(&resp_mac);
+                let _ = stream.write_all(&out).await;
+            }
+        });
+        (addr, log)
+    }
+
+    fn make_proof(
+        admin_key: &[u8; 32],
+        boot_id: [u8; CTRL_BOOT_ID_LEN],
+        peer_id: PeerId,
+        allocation_id: u64,
+        ttl_ms: u64,
+    ) -> AllocationProof {
+        let mac = hmac_sha256_128(
+            admin_key,
+            &[
+                UDP_ALLOC_PROOF_DOMAIN,
+                &boot_id,
+                &peer_id.0,
+                &allocation_id.to_be_bytes(),
+                &ttl_ms.to_be_bytes(),
+            ],
+        );
+        AllocationProof {
+            boot_id,
+            ttl_ms,
+            mac,
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_route_renews_in_place_across_multiple_lease_cycles_without_rotating_handles() {
+        let admin_key = [0x42u8; 32];
+        let boot_id = [0x11u8; CTRL_BOOT_ID_LEN];
+        let (ctrl_addr, log) = spawn_mock_relay_ctrl(admin_key, boot_id, None).await;
+        let broker = RelayBroker::new(RelayControlConfig {
+            relay_id: "r1".to_owned(),
+            relay_udp_endpoint: "127.0.0.1:41000".parse().unwrap(),
+            control_addr: ctrl_addr,
+            admin_key,
+        })
+        .unwrap();
+
+        let net = [9u8; 16];
+        let low = PeerId([1u8; 32]);
+        let high = PeerId([2u8; 32]);
+        let t0 = 10_000u64;
+
+        // Re-upserting same allocation_id with a cached proof must NOT hallucinate extended expiry.
+        let proof_low = make_proof(&admin_key, boot_id, low, 1001, 120_000);
+        let exp0 = broker
+            .upsert_allocation(net, low, 1001, 120, Some(proof_low), true, t0)
+            .unwrap();
+        assert_eq!(exp0, t0 + 120);
+        let exp_cached = broker
+            .upsert_allocation(net, low, 1001, 120, Some(proof_low), true, t0 + 25)
+            .unwrap();
+        assert_eq!(exp_cached, t0 + 120);
+
+        // Register allocations without proof so we can advance clock across 4 consecutive 55s route cycles.
+        broker
+            .upsert_allocation(net, low, 1001, 120, None, false, t0)
+            .unwrap();
+        broker
+            .upsert_allocation(net, high, 2002, 120, None, false, t0)
+            .unwrap();
+
+        let initial = broker.ensure_route(net, low, high, t0).await.unwrap();
+        assert_eq!(initial.expires_at_unix_secs, t0 + ROUTE_LEASE_SECS);
+        assert_eq!(log.lock().unwrap().len(), 2);
+
+        // At t0+20 (remaining=35s > 27s): cached route returned without CMD_RENEW_ROUTE.
+        let cached = broker.ensure_route(net, low, high, t0 + 20).await.unwrap();
+        assert_eq!(cached.tx_handle, initial.tx_handle);
+        assert_eq!(cached.rx_handle, initial.rx_handle);
+        assert_eq!(cached.expires_at_unix_secs, initial.expires_at_unix_secs);
+        assert_eq!(log.lock().unwrap().len(), 2);
+
+        // Across 4 consecutive renewal cycles (t0+28, t0+56, t0+84, t0+112), CMD_RENEW_ROUTE keeps
+        // identical route_id, handles, and keys without ever rotating or revoking.
+        let mut t = t0;
+        for cycle in 1..=4u64 {
+            t += 28;
+            broker
+                .upsert_allocation(net, low, 1001, 120, None, false, t)
+                .unwrap();
+            broker
+                .upsert_allocation(net, high, 2002, 120, None, false, t)
+                .unwrap();
+            let renewed = broker.ensure_route(net, low, high, t).await.unwrap();
+            assert_eq!(renewed.route_id, initial.route_id, "cycle {cycle}");
+            assert_eq!(renewed.tx_handle, initial.tx_handle, "cycle {cycle}");
+            assert_eq!(renewed.rx_handle, initial.rx_handle, "cycle {cycle}");
+            assert_eq!(renewed.tx_key_hex, initial.tx_key_hex, "cycle {cycle}");
+            assert_eq!(renewed.rx_key_hex, initial.rx_key_hex, "cycle {cycle}");
+            assert_eq!(renewed.expires_at_unix_secs, t + ROUTE_LEASE_SECS);
+        }
+
+        let cmds = log.lock().unwrap().clone();
+        assert_eq!(
+            cmds.iter()
+                .filter(|(c, _)| *c == CMD_INSTALL_ROUTE_BOUND)
+                .count(),
+            2
+        );
+        assert_eq!(
+            cmds.iter().filter(|(c, _)| *c == CMD_RENEW_ROUTE).count(),
+            8
+        );
+        assert_eq!(
+            cmds.iter().filter(|(c, _)| *c == CMD_REVOKE_ROUTE).count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_route_failed_renewal_installs_new_handles_before_revoking_old() {
+        let admin_key = [0x55u8; 32];
+        let boot_id = [0x22u8; CTRL_BOOT_ID_LEN];
+        // Fail the 2nd CMD_RENEW_ROUTE call so the 1st leg succeeded and the 2nd failed.
+        let (ctrl_addr, log) = spawn_mock_relay_ctrl(admin_key, boot_id, Some(2)).await;
+        let broker = RelayBroker::new(RelayControlConfig {
+            relay_id: "r1".to_owned(),
+            relay_udp_endpoint: "127.0.0.1:41001".parse().unwrap(),
+            control_addr: ctrl_addr,
+            admin_key,
+        })
+        .unwrap();
+
+        let net = [7u8; 16];
+        let low = PeerId([3u8; 32]);
+        let high = PeerId([4u8; 32]);
+        let t0 = 20_000u64;
+        broker
+            .upsert_allocation(net, low, 10, 120, None, false, t0)
+            .unwrap();
+        broker
+            .upsert_allocation(net, high, 20, 120, None, false, t0)
+            .unwrap();
+
+        let first = broker.ensure_route(net, low, high, t0).await.unwrap();
+        let replaced = broker.ensure_route(net, low, high, t0 + 30).await.unwrap();
+        assert_ne!(replaced.tx_handle, first.tx_handle);
+        assert_ne!(replaced.rx_handle, first.rx_handle);
+
+        let cmds: Vec<u8> = log.lock().unwrap().iter().map(|(c, _)| *c).collect();
+        // Order must be: 2x initial install, 2x failed renew, 2x NEW install, THEN 2x old revoke.
+        assert_eq!(
+            cmds,
+            vec![
+                CMD_INSTALL_ROUTE_BOUND,
+                CMD_INSTALL_ROUTE_BOUND,
+                CMD_RENEW_ROUTE,
+                CMD_RENEW_ROUTE,
+                CMD_INSTALL_ROUTE_BOUND,
+                CMD_INSTALL_ROUTE_BOUND,
+                CMD_REVOKE_ROUTE,
+                CMD_REVOKE_ROUTE,
+            ]
+        );
     }
 }

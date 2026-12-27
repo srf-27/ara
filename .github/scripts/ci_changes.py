@@ -11,6 +11,8 @@ import fnmatch
 import json
 import subprocess
 import sys
+import tomllib
+from functools import cache
 from pathlib import Path
 
 FLAG_KEYS = (
@@ -51,15 +53,6 @@ IGNORED_EXACT = {
     ".github/workflows/release.yml",
 }
 
-CORE_PREFIXES = (
-    "crates/ara-proto/",
-    "crates/ara-identity/",
-    "crates/ara-transport/",
-    "crates/ara-core/",
-    "crates/ara-platform/",
-    "crates/ara-update/",
-    ".github/scripts/",
-)
 CORE_EXACT = {
     "Cargo.toml",
     "Cargo.lock",
@@ -105,6 +98,67 @@ def _enable_full(flags: dict[str, bool]) -> None:
             flags[key] = True
 
 
+@cache
+def _workspace_graph():
+    root = Path(__file__).resolve().parents[2]
+    members = tomllib.loads((root / "Cargo.toml").read_text("utf-8"))["workspace"]["members"]
+    packages, users, tests = {}, {}, {}
+    for member in members:
+        manifest = tomllib.loads((root / member / "Cargo.toml").read_text("utf-8"))
+        name = manifest["package"]["name"]
+        packages[member] = name
+        for table in (manifest, *manifest.get("target", {}).values()):
+            for kind in ("dependencies", "build-dependencies", "dev-dependencies"):
+                edges = tests if kind == "dev-dependencies" else users
+                for alias, spec in table.get(kind, {}).items():
+                    dep = spec.get("package", alias) if isinstance(spec, dict) else alias
+                    edges.setdefault(dep, set()).add(name)
+    return packages, users, tests
+
+
+def _rust_changes(flags, member):
+    packages, users, tests = _workspace_graph()
+    changed = packages.get(member)
+    if not changed:
+        _enable_full(flags)
+        return
+    affected, pending = set(), [changed]
+    while pending:
+        package = pending.pop()
+        if package not in affected:
+            affected.add(package)
+            pending.extend(users.get(package, ()))
+    # Packages without a dedicated job (and new workspace members) need the full matrix.
+    jobs = {name: "rust_" + name.removeprefix("ara-") for name in affected}
+    if "ara-relayd" in jobs:
+        jobs["ara-relayd"] = "rust_relay"
+    if any(job not in flags for job in jobs.values()):
+        _enable_full(flags)
+        return
+    for job in jobs.values():
+        flags[job] = True
+    flags["run_linux_rust"] = True
+    if "ara-desktop" in affected:
+        flags["run_windows"] = flags["run_python"] = flags["py_desktop"] = True
+    if "ara-client" in affected:
+        flags["py_harness"] = flags["run_python"] = True
+    if changed == "ara-client":
+        flags["linux_snapshot"] = True
+    if "ara-control" in affected:
+        flags["py_control"] = flags["run_python"] = True
+    # Dev-dependencies trigger the consuming test target, not its downstream apps.
+    for dep in affected:
+        for consumer in tests.get(dep, ()):
+            if consumer in affected:
+                continue
+            if consumer == "ara-client" and dep in {"ara-relay", "ara-relayd", "ara-control"}:
+                flags["client_control_tests" if dep == "ara-control" else "client_relay_tests"] = True
+            elif consumer == "ara-control" and dep == "ara-transfer":
+                flags["control_transfer_tests"] = True
+            else:
+                _enable_full(flags)
+
+
 def classify_paths(paths: list[str], event_name: str = "push") -> dict[str, bool]:
     flags = _empty_flags()
 
@@ -127,74 +181,16 @@ def classify_paths(paths: list[str], event_name: str = "push") -> dict[str, bool
 
         if (
             path in CORE_EXACT
-            or path.startswith(CORE_PREFIXES)
+            or path.startswith(".github/scripts/")
             or fnmatch.fnmatch(path, "deploy/verify_s7*.py")
             or fnmatch.fnmatch(path, "deploy/verify_s8*.py")
         ):
             _enable_full(flags)
             continue
 
-        if path.startswith("apps/ara-desktop/"):
-            flags["rust_desktop"] = True
-            flags["run_linux_rust"] = True
-            flags["run_windows"] = True
-            flags["py_desktop"] = True
-            flags["run_python"] = True
-            continue
-
-        if path.startswith(("apps/ara-control/", "migrations/")):
-            flags["rust_control"] = True
-            flags["client_control_tests"] = True
-            flags["run_linux_rust"] = True
-            flags["py_control"] = True
-            flags["run_python"] = True
-            continue
-
-        if path.startswith("crates/ara-relay/"):
-            flags["rust_relay"] = True
-            flags["rust_control"] = True
-            flags["client_relay_tests"] = True
-            flags["run_linux_rust"] = True
-            continue
-
-        if path.startswith("apps/ara-relayd/"):
-            flags["rust_relay"] = True
-            flags["client_relay_tests"] = True
-            flags["run_linux_rust"] = True
-            continue
-
-        if path.startswith("apps/ara-client/"):
-            flags["rust_client"] = True
-            flags["rust_desktop"] = True
-            flags["linux_snapshot"] = True
-            flags["run_linux_rust"] = True
-            flags["run_windows"] = True
-            flags["py_harness"] = True
-            flags["py_desktop"] = True
-            flags["run_python"] = True
-            continue
-
-        if path.startswith("crates/ara-proxy/"):
-            flags["rust_proxy"] = True
-            flags["rust_client"] = True
-            flags["rust_desktop"] = True
-            flags["run_linux_rust"] = True
-            flags["run_windows"] = True
-            flags["py_harness"] = True
-            flags["py_desktop"] = True
-            flags["run_python"] = True
-            continue
-
-        if path.startswith("crates/ara-transfer/"):
-            flags["rust_transfer"] = True
-            flags["rust_client"] = True
-            flags["rust_desktop"] = True
-            flags["control_transfer_tests"] = True
-            flags["run_linux_rust"] = True
-            flags["run_windows"] = True
-            flags["py_harness"] = True
-            flags["py_desktop"] = True
-            flags["run_python"] = True
+        if path.startswith(("apps/", "crates/", "migrations/")):
+            member = "apps/ara-control" if path.startswith("migrations/") else "/".join(path.split("/")[:2])
+            _rust_changes(flags, member)
             continue
 
         matched_py = False

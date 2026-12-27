@@ -5,7 +5,7 @@
 //! - Non-overlapping request ID allocation via C7 v2 `AllocateRequestRange`.
 //! - Bounded command and reply queues (capacity 16) plus a single-slot coalesced snapshot inbox.
 //! - Automatic `GetPolicyState` refresh on CAS `Rollback` (never silently overwrites).
-//! - Clean `UnsubscribeTelemetry` and exit on drop/hide without stopping the daemon or transfers.
+//! - Clean `UnsubscribeTelemetry` and exit on drop without stopping the daemon or transfers.
 
 #![cfg(any(target_os = "linux", windows))]
 
@@ -47,6 +47,10 @@ pub enum LiveCommand {
     CreateRoom(String),
     JoinRoom(String),
     LeaveRoom,
+    SetAppRoutes(Vec<String>),
+    RotateRoomCode,
+    KickMember([u8; 32]),
+    DeleteRoom,
     SetPolicyCas {
         expected_revision: u64,
         policy: Policy,
@@ -90,9 +94,11 @@ pub struct LiveDriverSnapshot {
     pub local_peer_hex: Option<String>,
     pub local_virtual_ip: Option<String>,
     pub room_code: Option<String>,
+    pub is_room_owner: bool,
     pub peer_virtual_ips: std::collections::HashMap<[u8; 32], String>,
     pub peer_allow_files: std::collections::HashMap<[u8; 32], bool>,
     pub last_ping: Option<PingResult>,
+    pub app_routes: Option<ara_proto::ipc::v2::AppRouteStatus>,
     pub net_status: Option<NetStatus>,
 }
 

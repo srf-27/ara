@@ -30,12 +30,27 @@ use tokio::{
     task::JoinSet,
 };
 
+fn propagate_lane_cancel(
+    err: ErrorCode,
+    lane_remote_cancel: &std::sync::atomic::AtomicBool,
+    remote_cancel_flag: Option<&Arc<std::sync::atomic::AtomicBool>>,
+) -> ErrorCode {
+    if err == ErrorCode::Unspecified
+        && lane_remote_cancel.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(flag) = remote_cancel_flag
+    {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    }
+    err
+}
+
 pub struct MultistreamSender {
     budget: Arc<DeviceTransferBudget>,
     config: MultistreamConfig,
     progress_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
     expected_source_identity: Option<crate::storage::FileIdentity>,
     precomputed_chunk_hashes: Option<Arc<Vec<[u8; 32]>>>,
+    offer_pending: Option<Arc<std::sync::atomic::AtomicBool>>,
     rate_limit_bytes_per_sec: Option<Arc<std::sync::atomic::AtomicU64>>,
     remote_pause_hook: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     remote_cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -49,6 +64,7 @@ impl MultistreamSender {
             progress_bytes: None,
             expected_source_identity: None,
             precomputed_chunk_hashes: None,
+            offer_pending: None,
             rate_limit_bytes_per_sec: None,
             remote_pause_hook: None,
             remote_cancel_flag: None,
@@ -67,6 +83,11 @@ impl MultistreamSender {
 
     pub fn with_precomputed_chunk_hashes(mut self, hashes: Vec<[u8; 32]>) -> Self {
         self.precomputed_chunk_hashes = Some(Arc::new(hashes));
+        self
+    }
+
+    pub fn with_offer_pending(mut self, pending: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.offer_pending = Some(pending);
         self
     }
 
@@ -175,6 +196,9 @@ impl MultistreamSender {
                 };
             }
             CoordLaneReply::Agreed(n) => {
+                if let Some(flag) = &self.offer_pending {
+                    flag.store(false, std::sync::atomic::Ordering::Release);
+                }
                 if source.lane_pref.require_exact && n != source.lane_pref.requested {
                     let _ = write_coord_frame(
                         &mut coord_tx,
@@ -225,6 +249,7 @@ impl MultistreamSender {
         let (done_tx, mut done_rx) = mpsc::channel::<(u8, u64, Result<u64, ErrorCode>)>(
             MAX_LANES as usize * MAX_LANE_PIPELINE_DEPTH * 2,
         );
+        let lane_remote_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut workers = JoinSet::new();
 
         let result: Result<ResumeStats, ErrorCode> = async {
@@ -277,7 +302,11 @@ impl MultistreamSender {
                         if let Some(res) = joined {
                             let worker_err = match res {
                                 Ok(Ok(())) => ErrorCode::NotFound,
-                                Ok(Err(e)) => e,
+                                Ok(Err(e)) => propagate_lane_cancel(
+                                    e,
+                                    &lane_remote_cancel,
+                                    self.remote_cancel_flag.as_ref(),
+                                ),
                                 Err(_) => ErrorCode::Unspecified,
                             };
                             return Err(worker_err);
@@ -371,7 +400,7 @@ impl MultistreamSender {
                     let idle = self.config.idle_timeout;
                     let hard = self.config.hard_deadline;
                     let worker_rate = self.rate_limit_bytes_per_sec.clone();
-                    let worker_remote_cancel = self.remote_cancel_flag.clone();
+                    let worker_remote_cancel = Some(lane_remote_cancel.clone());
                     workers.spawn(async move {
                         send_lane_worker(
                             rx,
@@ -391,7 +420,6 @@ impl MultistreamSender {
                             hard,
                             worker_paused,
                             worker_rate,
-                            agreed_lanes,
                             worker_remote_cancel,
                         )
                         .await
@@ -490,7 +518,11 @@ impl MultistreamSender {
                         if let Some(res) = joined {
                             let worker_err = match res {
                                 Ok(Ok(())) => ErrorCode::NotFound,
-                                Ok(Err(e)) => e,
+                                Ok(Err(e)) => propagate_lane_cancel(
+                                    e,
+                                    &lane_remote_cancel,
+                                    self.remote_cancel_flag.as_ref(),
+                                ),
                                 Err(_) => ErrorCode::Unspecified,
                             };
                             return Err(worker_err);
@@ -556,7 +588,11 @@ impl MultistreamSender {
                     if let Some(res) = joined {
                         let worker_err = match res {
                             Ok(Ok(())) => ErrorCode::NotFound,
-                            Ok(Err(e)) => e,
+                            Ok(Err(e)) => propagate_lane_cancel(
+                                e,
+                                &lane_remote_cancel,
+                                self.remote_cancel_flag.as_ref(),
+                            ),
                             Err(_) => ErrorCode::Unspecified,
                         };
                         return Err(worker_err);
@@ -593,7 +629,14 @@ impl MultistreamSender {
         pause_state.mark_sender_committed();
         lane_senders.clear();
         while let Some(joined) = workers.join_next().await {
-            joined.map_err(|_| ErrorCode::Unspecified)??;
+            let res = joined.map_err(|_| ErrorCode::Unspecified)?;
+            if let Err(e) = res {
+                return Err(propagate_lane_cancel(
+                    e,
+                    &lane_remote_cancel,
+                    self.remote_cancel_flag.as_ref(),
+                ));
+            }
         }
         coord_tx.shutdown().await.map_err(|_| ErrorCode::NotFound)?;
 

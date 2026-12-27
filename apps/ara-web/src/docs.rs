@@ -213,6 +213,7 @@ fn render_chapter(ui: &mut Ui, chapter: &mut DocChapter, lang: Lang, inner_w: f3
                 &format!(
                     "sudo apt update && sudo apt install -y ca-certificates curl\n\
 tar -xzf ara-v{VERSION}-linux-x86_64.tar.gz\n\
+cd ara-v{VERSION}-linux-x86_64\n\
 sudo install -m 0755 ara-client ara-desktop /usr/local/bin/\n\
 ara-client --version"
                 ),
@@ -258,8 +259,8 @@ printf '%s\\n' \"$ARA_PASSKEY\" | ara-client up --auth-key-stdin",
             doc_p(
                 ui,
                 lang.tr(
-                    "桌面快捷键：Ctrl+, 设置 · Ctrl+F 搜索成员 · Ctrl+C 复制房间码 · Enter 成员详情 · Esc 关闭浮层。房间码、节点 ID、虚拟 IP 与地址均支持点击即复制。",
-                    "Shortcuts: Ctrl+, settings · Ctrl+F search peers · Ctrl+C copy room code · Enter peer details · Esc close overlay. IDs, room codes, and IPs copy on click.",
+                    "文件名、房间码、节点 ID、虚拟 IP 与地址均支持点击即复制。",
+                    "Click file names to copy them. IDs, room codes, and IPs copy on click.",
                 ),
             );
         }
@@ -284,10 +285,10 @@ ara-client status --reveal\n\
 ara-client status --redacted\n\
 \n\
 # 探测指定节点端到端 RTT\n\
-ara-client ping <PEER_ID_OR_VIP> --count 3\n\
+ara-client ping \"$PEER_ID_OR_VIP\" --count 3\n\
 \n\
 # 检测本机网卡、控制面 HTTPS 与中继反射地址\n\
-ara-client netcheck --control-url https://ctrl.example.com:8443",
+ara-client netcheck --control-url https://ctrl.example.com:8443 --authority-peer-id \"$ARA_AUTHORITY_PEER_ID\"",
                 lang,
                 inner_w,
             );
@@ -305,7 +306,7 @@ ara-client netcheck --control-url https://ctrl.example.com:8443",
             code_block_copy(
                 ui,
                 "doc_cli_send",
-                "ara-client send <PEER_ID_OR_VIP> ./archive.zip --wait --timeout-secs 300\n\
+                "ara-client send \"$PEER_ID_OR_VIP\" ./archive.zip --wait --timeout-secs 300\n\
 ara-client transfers",
                 lang,
                 inner_w,
@@ -336,6 +337,7 @@ ara-client transfers",
                 "doc_srv_ufw",
                 &format!(
                     "tar -xzf ara-v{VERSION}-server-linux-x86_64.tar.gz\n\
+cd ara-v{VERSION}-server-linux-x86_64\n\
 sudo install -m 0755 ara-control ara-relayd ara-tcp-bridge /usr/local/bin/\n\
 sudo mkdir -p /etc/ara\n\
 sudo ufw allow 8443/tcp && sudo ufw allow 51820/udp && sudo ufw allow 443/tcp"
@@ -354,13 +356,16 @@ sudo ufw allow 8443/tcp && sudo ufw allow 51820/udp && sudo ufw allow 443/tcp"
 export ARA_CONTROL_AUTHORITY_SEED_HEX=\"<64-hex>\"\n\
 export ARA_CONTROL_HMAC_SECRET_HEX=\"<64-hex>\"\n\
 \n\
+export ARA_CONTROL_ADMIN_TOKEN=\"<random-admin-token>\"\n\
+export ARA_CONTROL_METRICS_TOKEN=\"<different-random-token>\"\n\
+ara-control --migrate-only\n\
 ara-control \\\n\
   --tls-self-signed \\\n\
   --bind 0.0.0.0:8443 \\\n\
   --tls-san ctrl.example.com \\\n\
   --public-url https://ctrl.example.com:8443 \\\n\
   --bootstrap-passkey-file /etc/ara/bootstrap.key \\\n\
-  --relay-udp-endpoint <PUBLIC_IP>:51820 \\\n\
+  --relay-udp-endpoint \"$PUBLIC_IP\":51820 \\\n\
   --relay-control-addr 127.0.0.1:19001 \\\n\
   --relay-admin-key-file /etc/ara/admin.key",
                 lang,
@@ -369,8 +374,8 @@ ara-control \\\n\
             doc_p(
                 ui,
                 lang.tr(
-                    "引导密钥默认 24 小时有效、单次使用，仅向属主只读文件写入纯单行 arakey1_... 字符串，且不写入日志。",
-                    "Bootstrap keys default to 24h single-use, write a pure single-line arakey1_... token to an owner-only file, and are never logged.",
+                    "先替换占位值并设置 PUBLIC_IP，持久保存数据库和密钥配置。管理终端使用相同的 ARA_CONTROL_ADMIN_TOKEN，ARA_AUTHORITY_PEER_ID 取自可信启动日志。迁移已内嵌。引导密钥默认 24 小时有效、单次使用，仅向属主只读文件写入纯单行 arakey1_... 字符串，且不写入日志。",
+                    "Replace placeholders, set PUBLIC_IP, and persist the database and secrets. Use the same ARA_CONTROL_ADMIN_TOKEN in the operator shell and set ARA_AUTHORITY_PEER_ID from trusted startup logs. Migrations are embedded. Bootstrap keys default to 24h single-use, write a pure single-line arakey1_... token to an owner-only file, and are never logged.",
                 ),
             );
             doc_h2(
@@ -382,10 +387,12 @@ ara-control \\\n\
                 "doc_srv_pk",
                 "ara-control passkey create \\\n\
   --control-url https://127.0.0.1:8443 \\\n\
-  --authority-peer-id <AUTHORITY_PEER_ID_HEX> \\\n\
+  --authority-peer-id \"$ARA_AUTHORITY_PEER_ID\" \\\n\
   --label node-peer \\\n\
   --ttl-secs 86400 \\\n\
-  --once",
+  --once\n\
+ara-control passkey list --control-url https://127.0.0.1:8443 --authority-peer-id \"$ARA_AUTHORITY_PEER_ID\"\n\
+# ara-control passkey revoke --control-url https://127.0.0.1:8443 --authority-peer-id \"$ARA_AUTHORITY_PEER_ID\" --key-id \"$KEY_ID\"",
                 lang,
                 inner_w,
             );
@@ -417,7 +424,7 @@ ara-relayd --dynamic \\\n\
   --control-bind 127.0.0.1:19001 \\\n\
   --admin-key-file /etc/ara/admin.key \\\n\
   --region r1 \\\n\
-  --peer-region r2=<R2_PUBLIC_IP>:51820",
+  --peer-region r2=\"$R2_PUBLIC_IP\":51820",
                 lang,
                 inner_w,
             );
@@ -448,8 +455,8 @@ ara-tcp-bridge --paired \\\n\
             code_block_copy(
                 ui,
                 "doc_rel_sysd",
-                "sudo systemctl status ara-client\n\
-journalctl -u ara-client -f",
+                "systemctl --user status ara-client\n\
+journalctl --user -u ara-client -f",
                 lang,
                 inner_w,
             );

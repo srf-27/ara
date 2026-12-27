@@ -56,6 +56,13 @@ class CiChangesTests(unittest.TestCase):
                 self.assertTrue(flags["full_workspace"])
                 self.assertTrue(flags["run_rust_compat"])
 
+    def test_dependency_graph_includes_target_and_dev_edges(self) -> None:
+        packages, users, tests = ci_changes._workspace_graph()
+        self.assertEqual(packages["crates/ara-proxy"], "ara-proxy")
+        self.assertIn("ara-desktop", users["ara-client"])
+        self.assertIn("ara-control", tests["ara-transfer"])
+        self.assertTrue(ci_changes.classify_paths(["crates/unknown/src/lib.rs"])["full_workspace"])
+
     def test_desktop_only(self) -> None:
         flags = ci_changes.classify_paths(["apps/ara-desktop/src/workbench.rs"])
         self.assertTrue(flags["rust_desktop"])

@@ -94,12 +94,13 @@ async fn daemon_backend_controls_real_handles_journal_and_redacted_diagnostics()
     let snap0 = backend.snapshot();
     assert!(snap0.peers.is_empty() && snap0.transfers.is_empty() && snap0.room_name.is_none());
 
-    // CreateRoom -> JoinRoom(wrong) fails -> JoinRoom(right) succeeds -> LeaveRoom clears.
-    let code = backend.create_room("Alpha Squad").unwrap();
-    assert_eq!(code.len(), 6);
-    assert!(code.bytes().all(|b| b.is_ascii_digit()));
+    assert_eq!(backend.create_room("Alpha Squad"), Err(ErrorCode::NotFound));
     assert_eq!(backend.join_room("000000"), Err(ErrorCode::NotFound));
-    assert_eq!(backend.join_room(&code), Ok(()));
+
+    let code = String::from("123456");
+    backend
+        .set_verified_room("Alpha Squad".to_owned(), Some(code.clone()), vec![])
+        .unwrap();
 
     // Register real peer + real MultistreamHandle transfer and drive Pause/Resume/Cancel.
     let peer_bytes = [0x42; 32];
@@ -143,7 +144,8 @@ async fn daemon_backend_controls_real_handles_journal_and_redacted_diagnostics()
     assert_eq!(ctrl_rx.try_recv(), Ok(ControlSignal::Cancel));
     assert_eq!(backend.resume_transfer(tid), Err(ErrorCode::InvalidFrame));
 
-    // RepairNetwork passes when no journal exists, fails closed (Busy) on unfinished journal.
+    assert_eq!(backend.repair_network(), Err(ErrorCode::NotFound));
+    backend.attach_repair_hook(Box::new(|| Ok(())));
     assert_eq!(backend.repair_network(), Ok(()));
     let journal = IntentJournal::new(dir.join("platform").join("intent.journal"));
     let owner = RouteOwner {
@@ -418,24 +420,17 @@ async fn concurrent_os_authenticated_ipc_multiplexes_v1_v2_and_rejects_stale_cas
         (1, Body::Error(ErrorCode::Replay as i32))
     );
 
-    // 7. CreateRoom on CLI works and its plaintext code is NOT written to disk journal.
+    // A standalone daemon cannot create a room locally.
     let create = encode_c7_request(3, Command::CreateRoom("Live Room".to_owned())).unwrap();
     write_c7_frame(&mut cli, &create, MAX_REQUEST_LEN)
         .await
         .unwrap();
-    let (rid, Body::RoomCode(code)) = read_c7_response(&mut cli).await.unwrap() else {
-        panic!("expected RoomCode");
-    };
-    assert_eq!(rid, 3);
-    let journal_bytes = fs::read(dir.join("c7-write-journal.bin")).unwrap();
-    assert!(
-        !journal_bytes
-            .windows(code.len())
-            .any(|w| w == code.as_bytes())
+    assert_eq!(
+        read_c7_response(&mut cli).await.unwrap(),
+        (3, Body::Error(ErrorCode::NotFound as i32))
     );
 
-    // 8. UI receives live v1 telemetry push reflecting CLI's room + policy update
-    // (acknowledge any earlier pre-room snapshot if a loaded host fired a tick mid-test).
+    // The next push still reflects the policy update.
     let mut ack_id = 150u64;
     let snap = loop {
         let snap = if let Some(saved) = deferred_snap.take() {
@@ -452,7 +447,11 @@ async fn concurrent_os_authenticated_ipc_multiplexes_v1_v2_and_rejects_stale_cas
             };
             snap
         };
-        if snap.room_name.as_deref() == Some("Live Room") {
+        if snap
+            .effective
+            .as_ref()
+            .is_some_and(|p| p.mode == Mode::Throughput as i32)
+        {
             break snap;
         }
         let sent_ack_id = ack_id;
@@ -466,7 +465,7 @@ async fn concurrent_os_authenticated_ipc_multiplexes_v1_v2_and_rejects_stale_cas
         };
         assert_eq!(ack_resp_id, sent_ack_id);
     };
-    assert_eq!(snap.room_name.as_deref(), Some("Live Room"));
+    assert!(snap.room_name.is_none());
     assert_eq!(snap.effective.unwrap().mode, Mode::Throughput as i32);
 
     drop(cli);
@@ -580,6 +579,9 @@ async fn concurrent_os_authenticated_ipc_multiplexes_v1_v2_and_rejects_stale_cas
         let snap_d = guard.backend_mut().snapshot();
         assert_eq!(snap_d.preferred, Some(pref_distinct));
         assert_eq!(snap_d.effective, Some(eff_distinct));
+        guard.backend_mut().sync_effective_policy(default_policy());
+        assert_eq!(guard.effective_policy(), default_policy());
+        assert_eq!(guard.policy_revision(), 7);
     }
     drop(distinct_svc);
 

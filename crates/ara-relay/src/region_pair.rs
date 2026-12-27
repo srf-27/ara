@@ -212,6 +212,31 @@ impl StaticRegionBridge {
             })
     }
 
+    pub fn renew_route(
+        &mut self,
+        engine: &RelayEngine,
+        handle: u64,
+        auth_exp: Option<Instant>,
+        now: Instant,
+    ) -> Result<Instant, ErrorCode> {
+        let generation = self.route_generation(handle).ok_or(ErrorCode::NotFound)?;
+        if !self.is_route_live(handle, generation, engine, now) {
+            return Err(ErrorCode::Expired);
+        }
+        let route = self.routes.get_mut(&handle).ok_or(ErrorCode::NotFound)?;
+        let (_, alloc_exp) = engine
+            .allocation_info(route.local_allocation)
+            .ok_or(ErrorCode::Expired)?;
+        let exp = (now + ROUTE_TTL)
+            .min(alloc_exp)
+            .min(auth_exp.unwrap_or(alloc_exp));
+        if exp <= now || route.outgoing_counter == u32::MAX {
+            return Err(ErrorCode::Expired);
+        }
+        route.expires_at = exp;
+        Ok(exp)
+    }
+
     pub fn revoke_route(&mut self, incoming_handle: u64) -> bool {
         let Some(route) = self.routes.remove(&incoming_handle) else {
             return false;

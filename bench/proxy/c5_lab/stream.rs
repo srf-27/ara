@@ -442,8 +442,7 @@ impl Archive {
     }
 
     fn export(&self, flip: usize, tag: &str) -> std::io::Result<()> {
-        let dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/benchmarks/raw");
+        let dir = std::env::temp_dir().join("ara-c5-traces");
         std::fs::create_dir_all(&dir)?;
         let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -476,7 +475,10 @@ impl Tape {
         let a = self.0.try_lock().unwrap();
         let flip = a.orientation()?;
         let lines = a.audit(flip)?;
-        a.export(flip, tag).map_err(|_| "TRACE_EXPORT")?;
+        a.export(flip, tag).map_err(|err| {
+            eprintln!("trace export: {err}");
+            "TRACE_EXPORT"
+        })?;
         println!("trace_driver0_side={flip} trace_events={}", a.frames.len());
         for line in lines {
             println!("{line}");

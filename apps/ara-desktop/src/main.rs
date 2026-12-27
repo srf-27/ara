@@ -135,7 +135,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             frames_rendered += 1;
         }
         let mut idle_zero_damage_checks = 0u64;
-        for step in 0..2u64 {
+        let mut last_shapes = None;
+        for step in 0..3u64 {
             let input = egui::RawInput {
                 screen_rect: Some(rect),
                 time: Some(1.0 + step as f64 * 0.016),
@@ -144,16 +145,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut out = ctx.run_ui(input, |ui| {
                 app.draw_ui(ui);
             });
-            out.textures_delta.clear();
-            idle_zero_damage_checks += 1;
+            if last_shapes.as_ref() == Some(&out.shapes)
+                && out.textures_delta.is_empty()
+                && !ctx.has_requested_repaint()
+            {
+                idle_zero_damage_checks += 1;
+            }
+            last_shapes = Some(std::mem::take(&mut out.shapes));
         }
         let summary = serde_json::json!({
-            "status": "OK",
+            "status": if idle_zero_damage_checks==2 {"OK"} else {"DAMAGE"},
             "mode": "offscreen_smoke",
             "frames_rendered": frames_rendered,
             "idle_zero_damage_checks": idle_zero_damage_checks,
         });
         println!("{summary}");
+        if idle_zero_damage_checks != 2 {
+            return Err("idle viewport did not settle".into());
+        }
         return Ok(());
     }
 
@@ -271,6 +280,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         native_options,
         Box::new(move |cc| {
             configure_native_egui_fonts(&cc.egui_ctx);
+            #[cfg(windows)]
+            {
+                let exit = backend.exit_requested.clone();
+                let ctx = cc.egui_ctx.clone();
+                ara_client::ipc::on_installer_exit(move || {
+                    exit.store(true, std::sync::atomic::Ordering::Release);
+                    ctx.request_repaint();
+                })?;
+            }
             Ok(Box::new(AraWorkbenchApp::new(backend, &cc.egui_ctx)))
         }),
     )

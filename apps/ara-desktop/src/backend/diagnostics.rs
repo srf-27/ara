@@ -98,9 +98,16 @@ impl AppBackend {
         let bytes = input.as_bytes();
         while i < bytes.len() {
             let rest = &input[i..];
-            if rest.starts_with("arakey1_") {
-                out.push_str("arakey1_[redacted]");
-                i += "arakey1_".len();
+            if let Some(prefix) = [
+                ara_proto::passkey::PASSKEY_PREFIX,
+                ara_proto::passkey::CREDENTIAL_PREFIX,
+            ]
+            .into_iter()
+            .find(|s| rest.starts_with(s))
+            {
+                out.push_str(prefix);
+                out.push_str("[redacted]");
+                i += prefix.len();
                 while i < bytes.len()
                     && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-'))
                 {

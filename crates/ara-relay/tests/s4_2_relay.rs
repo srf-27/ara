@@ -614,3 +614,38 @@ fn auth_expiry_key_rotation_and_generation_checked_egress() {
     assert_eq!(sched.counters().dropped_revoked, 1);
     assert_eq!(sched.counters().dropped_expired, 1);
 }
+
+#[test]
+fn same_address_reconfirmation_keeps_route_binding_without_extending_cached_proof() {
+    let now = Instant::now();
+    let mut engine = RelayEngine::new([7; 32], RelayEngineConfig::default(), now).unwrap();
+    let peer = PeerId([9; 32]);
+    let addr = SocketAddr::from(([127, 0, 0, 1], 4500));
+    let later = now + Duration::from_secs(60);
+    let mut allocate = |address, at| {
+        let c = engine.issue_challenge(peer, address, at).unwrap();
+        engine
+            .confirm_allocation(peer, address, &c, at)
+            .unwrap()
+            .allocation_id
+    };
+    let old = allocate(addr, now);
+    let fresh = allocate(addr, later);
+    let other = allocate(SocketAddr::from(([127, 0, 0, 1], 4501)), later);
+    assert_eq!(
+        engine.refresh_verified_allocation(old, other, peer, later),
+        Err(ErrorCode::Forbidden)
+    );
+    assert_eq!(
+        engine.refresh_verified_allocation(old, fresh, PeerId([8; 32]), later),
+        Err(ErrorCode::Forbidden)
+    );
+    assert_eq!(
+        engine.refresh_verified_allocation(old, fresh, peer, later),
+        Ok(Duration::from_secs(120))
+    );
+    assert_eq!(
+        engine.refresh_verified_allocation(old, fresh, peer, later + Duration::from_secs(15)),
+        Ok(Duration::from_secs(105))
+    );
+}

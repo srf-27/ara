@@ -34,6 +34,49 @@ pub struct ReceiverTaskStore {
 }
 
 impl ReceiverTaskStore {
+    pub(crate) fn map_io_err(err: io::Error) -> ErrorCode {
+        if err.kind() == io::ErrorKind::StorageFull {
+            return ErrorCode::Busy;
+        }
+        #[cfg(unix)]
+        if matches!(err.raw_os_error(), Some(28 | 69 | 122)) {
+            return ErrorCode::Busy;
+        }
+        #[cfg(windows)]
+        if matches!(err.raw_os_error(), Some(39 | 112)) {
+            return ErrorCode::Busy;
+        }
+        match err.kind() {
+            io::ErrorKind::PermissionDenied => ErrorCode::Forbidden,
+            io::ErrorKind::NotFound => ErrorCode::NotFound,
+            _ => io_err(err),
+        }
+    }
+
+    /// Verify one chunk in memory and write it positionally, preserving storage-full/permission error codes.
+    pub(crate) fn write_chunk_positional_mapped(
+        writer: &StagingWriter,
+        expected_size: u64,
+        chunk: u64,
+        expected_hash: &[u8; 32],
+        chunk_data: &[u8],
+    ) -> Result<usize, ErrorCode> {
+        let clen = chunk_len(expected_size, chunk).ok_or(ErrorCode::InvalidFrame)?;
+        if chunk_data.len() != clen {
+            return Err(ErrorCode::InvalidLength);
+        }
+        if Sha256::digest(chunk_data)[..] != expected_hash[..] {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let chunk_start = chunk
+            .checked_mul(u64::from(CHUNK_SIZE))
+            .ok_or(ErrorCode::InvalidLength)?;
+        writer
+            .write_all_at(chunk_start, chunk_data)
+            .map_err(Self::map_io_err)?;
+        Ok(clen)
+    }
+
     pub fn open_or_create(
         dir: PathBuf,
         task_key: TransferTaskKey,
@@ -45,22 +88,22 @@ impl ReceiverTaskStore {
         if task_key.transfer_id == 0 || attempt == 0 {
             return Err(ErrorCode::InvalidFrame);
         }
-        fs::create_dir_all(&dir).map_err(io_err)?;
+        fs::create_dir_all(&dir).map_err(Self::map_io_err)?;
         let lock_file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
             .open(dir.join("lock.bin"))
-            .map_err(io_err)?;
+            .map_err(Self::map_io_err)?;
         lock_file.try_lock().map_err(|_| ErrorCode::Busy)?;
         cleanup_stale_tmp_files(&dir);
 
         let staging_path = dir.join("staging.part");
         let binding_path = dir.join("binding.bin");
 
-        if binding_path.try_exists().map_err(io_err)? {
-            let raw = fs::read(&binding_path).map_err(io_err)?;
+        if binding_path.try_exists().map_err(Self::map_io_err)? {
+            let raw = fs::read(&binding_path).map_err(Self::map_io_err)?;
             let mut binding = TaskBindingRecord::decode(&raw)?;
             if binding.task_key != task_key
                 || binding.size != size
@@ -72,23 +115,29 @@ impl ReceiverTaskStore {
             if attempt <= binding.highest_attempt {
                 return Err(ErrorCode::Replay);
             }
-            let staging = if staging_path.try_exists().map_err(io_err)? {
+            let staging = if staging_path.try_exists().map_err(Self::map_io_err)? {
                 let staging = OpenOptions::new()
                     .read(true)
                     .write(true)
                     .open(&staging_path)
-                    .map_err(io_err)?;
-                let id = file_identity(&staging).map_err(io_err)?;
+                    .map_err(Self::map_io_err)?;
+                let id = file_identity(&staging).map_err(Self::map_io_err)?;
                 if id != binding.staging_file_id {
                     return Err(ErrorCode::Forbidden);
                 }
-                let meta = staging.metadata().map_err(io_err)?;
+                let meta = staging.metadata().map_err(Self::map_io_err)?;
                 if !meta.is_file() || meta.len() > size {
                     return Err(ErrorCode::InvalidLength);
                 }
                 Some(staging)
-            } else if dir.join("publish.receipt").try_exists().map_err(io_err)?
-                || dir.join("publish.intent").try_exists().map_err(io_err)?
+            } else if dir
+                .join("publish.receipt")
+                .try_exists()
+                .map_err(Self::map_io_err)?
+                || dir
+                    .join("publish.intent")
+                    .try_exists()
+                    .map_err(Self::map_io_err)?
             {
                 // staging.part is unlinked once published; keep handle absent so receipt-shortcut reopens succeed.
                 None
@@ -98,7 +147,7 @@ impl ReceiverTaskStore {
             binding.highest_attempt = attempt;
             binding.commit_seq = binding.commit_seq.checked_add(1).ok_or(ErrorCode::Busy)?;
             atomic_write_record(&dir, "binding.bin", binding.commit_seq, &binding.encode())
-                .map_err(io_err)?;
+                .map_err(Self::map_io_err)?;
             Ok(Self {
                 dir,
                 _lock: lock_file,
@@ -108,7 +157,7 @@ impl ReceiverTaskStore {
             })
         } else {
             // Never silently overwrite an existing orphan staging file without a binding.
-            if staging_path.try_exists().map_err(io_err)? {
+            if staging_path.try_exists().map_err(Self::map_io_err)? {
                 return Err(ErrorCode::Forbidden);
             }
             let staging = OpenOptions::new()
@@ -116,9 +165,9 @@ impl ReceiverTaskStore {
                 .write(true)
                 .create_new(true)
                 .open(&staging_path)
-                .map_err(io_err)?;
-            staging.sync_all().map_err(io_err)?;
-            let staging_file_id = file_identity(&staging).map_err(io_err)?;
+                .map_err(Self::map_io_err)?;
+            staging.sync_all().map_err(Self::map_io_err)?;
+            let staging_file_id = file_identity(&staging).map_err(Self::map_io_err)?;
             let binding = TaskBindingRecord {
                 task_key,
                 size,
@@ -129,7 +178,7 @@ impl ReceiverTaskStore {
                 commit_seq: 1,
             };
             atomic_write_record(&dir, "binding.bin", binding.commit_seq, &binding.encode())
-                .map_err(io_err)?;
+                .map_err(Self::map_io_err)?;
             Ok(Self {
                 dir,
                 _lock: lock_file,
@@ -155,12 +204,14 @@ impl ReceiverTaskStore {
     /// Pre-allocate `staging.part` to the exact target size to avoid fragmented writes and metadata churn.
     pub fn preallocate_staging(&mut self) -> Result<(), ErrorCode> {
         let staging = self.staging.as_mut().ok_or(ErrorCode::Forbidden)?;
-        let meta = staging.metadata().map_err(io_err)?;
+        let meta = staging.metadata().map_err(Self::map_io_err)?;
         if !meta.is_file() || meta.len() > self.binding.size {
             return Err(ErrorCode::InvalidLength);
         }
         if meta.len() < self.binding.size {
-            staging.set_len(self.binding.size).map_err(io_err)?;
+            staging
+                .set_len(self.binding.size)
+                .map_err(Self::map_io_err)?;
         }
         Ok(())
     }
@@ -170,14 +221,14 @@ impl ReceiverTaskStore {
     pub fn staging_writer(&self) -> Result<StagingWriter, ErrorCode> {
         let staging = self.staging.as_ref().ok_or(ErrorCode::Forbidden)?;
         Ok(StagingWriter::from_file(
-            staging.try_clone().map_err(io_err)?,
+            staging.try_clone().map_err(Self::map_io_err)?,
         ))
     }
 
     /// Flush buffered chunk writes (`sync_data`) and atomically persist the page bitmap.
     pub fn checkpoint_page(&mut self, bitmap: &mut PageBitmap) -> Result<(), ErrorCode> {
         let staging = self.staging.as_mut().ok_or(ErrorCode::Forbidden)?;
-        staging.sync_data().map_err(io_err)?;
+        staging.sync_data().map_err(Self::map_io_err)?;
         self.save_page_bitmap(bitmap)
     }
 
@@ -187,10 +238,10 @@ impl ReceiverTaskStore {
 
     fn load_intent(&self) -> Result<Option<PublishIntent>, ErrorCode> {
         let path = self.dir.join("publish.intent");
-        if !path.try_exists().map_err(io_err)? {
+        if !path.try_exists().map_err(Self::map_io_err)? {
             return Ok(None);
         }
-        let intent = PublishIntent::decode(&fs::read(path).map_err(io_err)?)?;
+        let intent = PublishIntent::decode(&fs::read(path).map_err(Self::map_io_err)?)?;
         if intent.task_key != self.binding.task_key
             || intent.size != self.binding.size
             || intent.sha256 != self.binding.sha256
@@ -203,10 +254,10 @@ impl ReceiverTaskStore {
 
     fn load_receipt(&self) -> Result<Option<PublishReceipt>, ErrorCode> {
         let path = self.dir.join("publish.receipt");
-        if !path.try_exists().map_err(io_err)? {
+        if !path.try_exists().map_err(Self::map_io_err)? {
             return Ok(None);
         }
-        let receipt = PublishReceipt::decode(&fs::read(path).map_err(io_err)?)?;
+        let receipt = PublishReceipt::decode(&fs::read(path).map_err(Self::map_io_err)?)?;
         if receipt.task_key != self.binding.task_key
             || receipt.size != self.binding.size
             || receipt.sha256 != self.binding.sha256
@@ -229,7 +280,7 @@ impl ReceiverTaskStore {
             self.binding.commit_seq,
             &receipt.encode(),
         )
-        .map_err(io_err)
+        .map_err(Self::map_io_err)
     }
 
     /// Reconcile publish intent / receipt against the actual destination file identity and hash.
@@ -246,7 +297,7 @@ impl ReceiverTaskStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Ok(StoreRecoveryState::Unpublished);
             }
-            Err(e) => return Err(io_err(e)),
+            Err(e) => return Err(Self::map_io_err(e)),
         };
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Ok(StoreRecoveryState::PublishConflict);
@@ -254,8 +305,8 @@ impl ReceiverTaskStore {
         let mut dest = OpenOptions::new()
             .read(true)
             .open(dest_path)
-            .map_err(io_err)?;
-        let actual_id = file_identity(&dest).map_err(io_err)?;
+            .map_err(Self::map_io_err)?;
+        let actual_id = file_identity(&dest).map_err(Self::map_io_err)?;
         if actual_id != intent.staging_file_id {
             return Ok(StoreRecoveryState::PublishConflict);
         }
@@ -264,7 +315,7 @@ impl ReceiverTaskStore {
             return Ok(StoreRecoveryState::PublishConflict);
         }
         if let Some(parent) = dest_path.parent() {
-            sync_dir_if_supported(parent).map_err(io_err)?;
+            sync_dir_if_supported(parent).map_err(Self::map_io_err)?;
         }
         let receipt = PublishReceipt {
             task_key: intent.task_key,
@@ -282,10 +333,10 @@ impl ReceiverTaskStore {
         let count =
             page_chunk_count(self.binding.size, page_index).ok_or(ErrorCode::InvalidFrame)?;
         let path = self.dir.join(Self::page_file_name(page_index));
-        if !path.try_exists().map_err(io_err)? {
+        if !path.try_exists().map_err(Self::map_io_err)? {
             return Ok(None);
         }
-        let raw = fs::read(path).map_err(io_err)?;
+        let raw = fs::read(path).map_err(Self::map_io_err)?;
         let Ok(bitmap) = PageBitmap::decode(&raw) else {
             // Corrupt bitmap is ignored so chunks are re-verified from staging.
             return Ok(None);
@@ -312,7 +363,7 @@ impl ReceiverTaskStore {
             bitmap.commit_seq,
             &bitmap.encode(),
         )
-        .map_err(io_err)
+        .map_err(Self::map_io_err)
     }
 
     /// Re-verify persisted and complete-length candidate chunks in `staging.part` against
@@ -330,9 +381,9 @@ impl ReceiverTaskStore {
         }
         let page_hashes_sha256: [u8; 32] = Sha256::digest(hashes).into();
         let staging = self.staging.as_mut().ok_or(ErrorCode::Forbidden)?;
-        let existing_len = staging.metadata().map_err(io_err)?.len();
+        let existing_len = staging.metadata().map_err(Self::map_io_err)?.len();
         if existing_len > 0 {
-            staging.sync_data().map_err(io_err)?;
+            staging.sync_data().map_err(Self::map_io_err)?;
         }
 
         let prior = self.load_page_bitmap(page_index)?;
@@ -363,8 +414,12 @@ impl ReceiverTaskStore {
 
             if end <= existing_len {
                 let buf = buf.get_or_insert_with(|| vec![0u8; CHUNK_SIZE as usize]);
-                staging.seek(SeekFrom::Start(start)).map_err(io_err)?;
-                staging.read_exact(&mut buf[..clen]).map_err(io_err)?;
+                staging
+                    .seek(SeekFrom::Start(start))
+                    .map_err(Self::map_io_err)?;
+                staging
+                    .read_exact(&mut buf[..clen])
+                    .map_err(Self::map_io_err)?;
                 let digest = Sha256::digest(&buf[..clen]);
                 let expected_hash = &hashes[i * 32..(i + 1) * 32];
                 if digest[..] == expected_hash[..] {
@@ -419,8 +474,8 @@ impl ReceiverTaskStore {
             }
             staging
                 .seek(SeekFrom::Start(chunk_start + u64::from(offset)))
-                .map_err(io_err)?;
-            staging.write_all(data).map_err(io_err)?;
+                .map_err(Self::map_io_err)?;
+            staging.write_all(data).map_err(Self::map_io_err)?;
             expected_offset = expected_offset
                 .checked_add(blen as u32)
                 .ok_or(ErrorCode::InvalidLength)?;
@@ -428,11 +483,15 @@ impl ReceiverTaskStore {
         if expected_offset as usize != clen {
             return Err(ErrorCode::InvalidLength);
         }
-        staging.sync_all().map_err(io_err)?;
+        staging.sync_all().map_err(Self::map_io_err)?;
 
         let mut verify_buf = vec![0u8; clen];
-        staging.seek(SeekFrom::Start(chunk_start)).map_err(io_err)?;
-        staging.read_exact(&mut verify_buf).map_err(io_err)?;
+        staging
+            .seek(SeekFrom::Start(chunk_start))
+            .map_err(Self::map_io_err)?;
+        staging
+            .read_exact(&mut verify_buf)
+            .map_err(Self::map_io_err)?;
         if Sha256::digest(&verify_buf)[..] != expected_hash[..] {
             return Err(ErrorCode::InvalidFrame);
         }
@@ -450,10 +509,12 @@ impl ReceiverTaskStore {
         sync: bool,
     ) -> Result<(), ErrorCode> {
         let staging = self.staging.as_mut().ok_or(ErrorCode::Forbidden)?;
-        staging.seek(SeekFrom::Start(offset)).map_err(io_err)?;
-        staging.write_all(data).map_err(io_err)?;
+        staging
+            .seek(SeekFrom::Start(offset))
+            .map_err(Self::map_io_err)?;
+        staging.write_all(data).map_err(Self::map_io_err)?;
         if sync {
-            staging.sync_all().map_err(io_err)?;
+            staging.sync_all().map_err(Self::map_io_err)?;
         }
         Ok(())
     }
@@ -481,11 +542,11 @@ impl ReceiverTaskStore {
             }
         }
         let staging = self.staging.as_mut().ok_or(ErrorCode::Forbidden)?;
-        let actual_id = file_identity(staging).map_err(io_err)?;
+        let actual_id = file_identity(staging).map_err(Self::map_io_err)?;
         if actual_id != self.binding.staging_file_id {
             return Err(ErrorCode::Forbidden);
         }
-        staging.sync_all().map_err(io_err)?;
+        staging.sync_all().map_err(Self::map_io_err)?;
         let digest = hash_file_with_progress(staging, self.binding.size, on_progress)?;
         if digest != self.binding.sha256 {
             return Err(ErrorCode::InvalidFrame);
@@ -511,7 +572,7 @@ impl ReceiverTaskStore {
             self.binding.commit_seq,
             &intent.encode(),
         )
-        .map_err(io_err)?;
+        .map_err(Self::map_io_err)?;
 
         let mut published_id = actual_id;
         match fs::hard_link(&self.staging_path, dest_path) {
@@ -521,6 +582,9 @@ impl ReceiverTaskStore {
                 return Err(ErrorCode::Forbidden);
             }
             Err(err) if is_cross_device_error(&err) => {
+                if fs::symlink_metadata(dest_path).is_ok() {
+                    return Err(ErrorCode::Forbidden);
+                }
                 let parent = dest_path.parent().ok_or(ErrorCode::InvalidFrame)?;
                 let mut tmp = tempfile::Builder::new()
                     .prefix(&format!(
@@ -529,7 +593,7 @@ impl ReceiverTaskStore {
                     ))
                     .suffix(".tmp")
                     .tempfile_in(parent)
-                    .map_err(io_err)?;
+                    .map_err(Self::map_io_err)?;
                 let staging = self.staging.as_mut().ok_or(ErrorCode::Forbidden)?;
                 let copy_id = (|| -> io::Result<FileIdentity> {
                     staging.seek(SeekFrom::Start(0))?;
@@ -537,7 +601,7 @@ impl ReceiverTaskStore {
                     tmp.as_file().sync_all()?;
                     file_identity(tmp.as_file())
                 })()
-                .map_err(io_err)?;
+                .map_err(Self::map_io_err)?;
                 // Close handle before persisting so Windows MoveFileExW succeeds and auto-cleans on error.
                 let tmp_path = tmp.into_temp_path();
                 let next_seq = self
@@ -553,7 +617,7 @@ impl ReceiverTaskStore {
                     next_seq,
                     &updated_intent.encode(),
                 )
-                .map_err(io_err)?;
+                .map_err(Self::map_io_err)?;
                 match tmp_path.persist_noclobber(dest_path) {
                     Ok(()) => {
                         // Keep binding.staging_file_id pinned to staging.part so crashing before
@@ -564,13 +628,13 @@ impl ReceiverTaskStore {
                     Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
                         return Err(ErrorCode::Forbidden);
                     }
-                    Err(e) => return Err(io_err(e.error)),
+                    Err(e) => return Err(Self::map_io_err(e.error)),
                 }
             }
-            Err(_) => return Err(ErrorCode::Unspecified),
+            Err(err) => return Err(Self::map_io_err(err)),
         }
         if let Some(parent) = dest_path.parent() {
-            sync_dir_if_supported(parent).map_err(io_err)?;
+            sync_dir_if_supported(parent).map_err(Self::map_io_err)?;
         }
         let receipt = PublishReceipt {
             task_key: self.binding.task_key,
@@ -608,6 +672,31 @@ impl ReceiverTaskStore {
             self.binding.commit_seq,
             &intent.encode(),
         )
-        .map_err(io_err)
+        .map_err(Self::map_io_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_io_err_distinguishes_storage_full_and_permission_denied() {
+        assert_eq!(
+            ReceiverTaskStore::map_io_err(io::Error::from(io::ErrorKind::StorageFull)),
+            ErrorCode::Busy
+        );
+        assert_eq!(
+            ReceiverTaskStore::map_io_err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            ErrorCode::Forbidden
+        );
+        assert_eq!(
+            ReceiverTaskStore::map_io_err(io::Error::from(io::ErrorKind::NotFound)),
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            ReceiverTaskStore::map_io_err(io::Error::other("other io")),
+            ErrorCode::Unspecified
+        );
     }
 }

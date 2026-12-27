@@ -39,7 +39,10 @@ pub struct EnvelopeV2 {
     pub version: u32,
     #[prost(uint64, tag = "2")]
     pub request_id: u64,
-    #[prost(oneof = "BodyV2", tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16")]
+    #[prost(
+        oneof = "BodyV2",
+        tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 17, 18"
+    )]
     pub body: Option<BodyV2>,
 }
 
@@ -69,13 +72,17 @@ pub enum BodyV2 {
     PingResult(PingResult),
     #[prost(message, tag = "16")]
     NetStatus(NetStatus),
+    #[prost(string, tag = "17")]
+    RoomCode(String),
+    #[prost(message, tag = "18")]
+    AppRouteStatus(AppRouteStatus),
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct RequestV2 {
     #[prost(
         oneof = "CommandV2",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 23, 24"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 23, 24, 25, 26, 27, 28"
     )]
     pub command: Option<CommandV2>,
 }
@@ -135,10 +142,37 @@ pub enum CommandV2 {
     PingPeer(Bytes),
     #[prost(message, tag = "24")]
     GetNetStatus(()),
+    #[prost(message, tag = "25")]
+    RotateRoomCode(()),
+    #[prost(bytes = "bytes", tag = "26")]
+    KickMember(Bytes),
+    #[prost(message, tag = "27")]
+    DeleteRoom(()),
+    #[prost(message, tag = "28")]
+    SetAppRoutes(SetAppRoutes),
 }
 
 pub const MAX_DIAGNOSTICS_TEXT_LEN: usize = 65_536;
 pub const MAX_IDENTITY_PEERS: usize = 2_048;
+pub const MAX_ROUTED_APPS: usize = 64;
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SetAppRoutes {
+    #[prost(bool, tag = "1")]
+    pub enabled: bool,
+    #[prost(string, repeated, tag = "2")]
+    pub app_paths: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AppRouteStatus {
+    #[prost(bool, tag = "1")]
+    pub active: bool,
+    #[prost(string, repeated, tag = "2")]
+    pub app_paths: Vec<String>,
+    #[prost(string, tag = "3")]
+    pub detail: String,
+}
 
 #[derive(Clone, PartialEq, Message)]
 pub struct PingResult {
@@ -166,6 +200,14 @@ pub struct NetStatus {
     pub public_addr: Option<String>,
     #[prost(string, repeated, tag = "6")]
     pub local_addrs: Vec<String>,
+    #[prost(bool, tag = "7")]
+    pub relay_configured: bool,
+    #[prost(bool, tag = "8")]
+    pub relay_probe_ok: bool,
+    #[prost(bool, tag = "9")]
+    pub relay_lease_active: bool,
+    #[prost(string, optional, tag = "10")]
+    pub active_path_summary: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -188,6 +230,8 @@ pub struct IdentityInfo {
     pub room_code: Option<String>,
     #[prost(message, repeated, tag = "4")]
     pub peer_meta: Vec<PeerMeta>,
+    #[prost(bool, tag = "5")]
+    pub is_room_owner: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -271,10 +315,23 @@ impl CommandV2 {
             Self::GetPolicyState(())
             | Self::GetVersionInfo(())
             | Self::GetIdentityInfo(())
-            | Self::GetNetStatus(()) => true,
+            | Self::GetNetStatus(())
+            | Self::RotateRoomCode(())
+            | Self::DeleteRoom(()) => true,
             Self::RedeemDiagnostics(token) => token.len() == FILE_GRANT_TOKEN_LEN,
             Self::RedeemPasskey(raw) => crate::passkey::parse_passkey_input(raw).is_ok(),
-            Self::PingPeer(peer_id) => peer_id.len() == 32,
+            Self::PingPeer(peer_id) | Self::KickMember(peer_id) => peer_id.len() == 32,
+            Self::SetAppRoutes(req) => {
+                req.enabled != req.app_paths.is_empty()
+                    && req.app_paths.len() <= MAX_ROUTED_APPS
+                    && req.app_paths.iter().all(|p| {
+                        !p.trim().is_empty()
+                            && p.len() <= MAX_GRANT_PATH_LEN
+                            && !p.contains('\0')
+                            && !p.contains('\r')
+                            && !p.contains('\n')
+                    })
+            }
             Self::SetPolicyCas(cas) => cas.policy.as_ref().is_some_and(valid_policy),
             Self::QueryOperation(id) => *id != 0,
             Self::AllocateRequestRange(count) => (1..=MAX_RANGE_ALLOC_COUNT).contains(count),
@@ -395,6 +452,16 @@ impl EnvelopeV2 {
                     && ns.public_addr.as_deref().is_none_or(|s| s.len() <= 128)
                     && ns.local_addrs.len() <= 32
                     && ns.local_addrs.iter().all(|s| s.len() <= 128)
+                    && ns
+                        .active_path_summary
+                        .as_deref()
+                        .is_none_or(|s| s.len() <= 128)
+            }
+            BodyV2::RoomCode(code) => code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()),
+            BodyV2::AppRouteStatus(st) => {
+                st.app_paths.len() <= MAX_ROUTED_APPS
+                    && st.app_paths.iter().all(|p| p.len() <= MAX_GRANT_PATH_LEN)
+                    && st.detail.len() <= 512
             }
         };
         if !valid {

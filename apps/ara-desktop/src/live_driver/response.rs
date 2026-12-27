@@ -123,9 +123,6 @@ async fn handle_v1_response<S: AsyncRead + AsyncWrite + Unpin>(
         (PendingKind::Subscribe(_), Body::Error(code)) => {
             return Err(format!("SubscribeTelemetry failed: {}", error_label(code)));
         }
-        (PendingKind::Unsubscribe, _) => {
-            tracker.unsubscribe();
-        }
         (PendingKind::Ack(seq), Body::Success(())) => {
             let _ = tracker.mark_acked(seq);
         }
@@ -299,6 +296,7 @@ async fn handle_v2_response<S: AsyncRead + AsyncWrite + Unpin>(
                     m.local_peer_hex = Some(ara_proto::passkey::encode_hex(&info.local_peer_id));
                 }
                 m.local_virtual_ip = info.local_virtual_ip;
+                m.is_room_owner = info.is_room_owner;
                 m.room_code = info.room_code;
                 let mut vips = std::collections::HashMap::new();
                 let mut acls = std::collections::HashMap::new();
@@ -330,7 +328,23 @@ async fn handle_v2_response<S: AsyncRead + AsyncWrite + Unpin>(
             enqueue_reply(reply_tx, id, None);
             slot.wake_saved();
         }
-        (PendingKind::SetPeerFileGrant, BodyV2::Success(())) => {
+        (PendingKind::AppRoutes(enabled), BodyV2::AppRouteStatus(status)) => {
+            let error = (status.active != enabled).then(|| status.detail.clone());
+            if let Ok(mut m) = meta.lock() {
+                m.app_routes = Some(status);
+            }
+            enqueue_reply(reply_tx, id, error);
+            slot.wake_saved();
+        }
+        (PendingKind::OwnerAction, BodyV2::RoomCode(code)) => {
+            if let Ok(mut m) = meta.lock() {
+                m.room_code = Some(code.clone());
+                m.created_room_code = Some(code);
+            }
+            enqueue_reply(reply_tx, id, None);
+            slot.wake_saved();
+        }
+        (PendingKind::OwnerAction | PendingKind::SetPeerFileGrant, BodyV2::Success(())) => {
             enqueue_reply(reply_tx, id, None);
             if let Some(id_req) = ids.take() {
                 let req = encode_c7_v2_request(id_req, CommandV2::GetIdentityInfo(()))
@@ -354,7 +368,8 @@ async fn handle_v2_response<S: AsyncRead + AsyncWrite + Unpin>(
             slot.wake_saved();
         }
         (PendingKind::GetNetStatus, BodyV2::Error(_)) => {}
-        (PendingKind::PingPeer, BodyV2::Error(code))
+        (PendingKind::AppRoutes(_) | PendingKind::OwnerAction, BodyV2::Error(code))
+        | (PendingKind::PingPeer, BodyV2::Error(code))
         | (PendingKind::PolicyState, BodyV2::Error(code))
         | (PendingKind::IssueGrantForSend { .. }, BodyV2::Error(code))
         | (PendingKind::IssueGrantForAccept { .. }, BodyV2::Error(code)) => {

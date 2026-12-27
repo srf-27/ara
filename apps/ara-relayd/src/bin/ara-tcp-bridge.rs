@@ -78,6 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         PrometheusBuilder::new()
             .with_http_listener(metrics_bind)
             .install()?;
+        register_bridge_metrics();
     }
     let (tx, rx) = watch::channel(false);
     tokio::spawn(async move {
@@ -138,4 +139,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", server.local_addr()?);
     server.serve(rx).await?;
     Ok(())
+}
+
+fn register_bridge_metrics() {
+    metrics::counter!("ara_tcp_bridge_connections_total").increment(0);
+    metrics::counter!("ara_tcp_bridge_bytes_total").increment(0);
+    metrics::counter!("ara_tcp_bridge_errors_total").increment(0);
+}
+
+#[test]
+fn idle_metrics_include_zero_counters() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    metrics::with_local_recorder(&recorder, register_bridge_metrics);
+    let text = recorder.handle().render();
+    for field in ["connections", "bytes", "errors"] {
+        assert!(
+            text.contains(&format!("ara_tcp_bridge_{field}_total 0\n")),
+            "{text}"
+        );
+    }
 }

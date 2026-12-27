@@ -491,3 +491,69 @@ impl FullUnixServer {
         Ok(())
     }
 }
+
+/// Send `SIGTERM` to a verified same-UID live daemon via `pidfd_open` + `pidfd_send_signal`.
+pub fn signal_daemon_stop(pid: u32) -> io::Result<()> {
+    let uid = caller_uid()?;
+    let pid_i32 =
+        i32::try_from(pid).map_err(|_| deny("a positive trusted daemon PID is required"))?;
+    let fd = open_pidfd(pid_i32)?;
+    let status = std::fs::read_to_string(format!("/proc/{pid_i32}/status"))
+        .map_err(|_| deny("daemon PID is not accessible"))?;
+    let same_uid = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .is_some_and(|rest| {
+            rest.split_whitespace()
+                .next()
+                .and_then(|u| u.parse::<u32>().ok())
+                == Some(uid)
+        });
+    if !same_uid {
+        return Err(deny("daemon PID UID mismatch"));
+    }
+    require_live(&fd)?;
+    // SAFETY: `fd` is a live owned pidfd; null siginfo and flags 0 are valid for pidfd_send_signal.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            libc::SIGTERM,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn signal_daemon_stop_rejects_zero_and_terminates_same_uid_child() {
+        assert!(signal_daemon_stop(0).is_err());
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep child");
+        let pid = child.id();
+        signal_daemon_stop(pid).expect("signal_daemon_stop child");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let status = loop {
+            if let Some(st) = child.try_wait().expect("try_wait") {
+                break st;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child did not exit after SIGTERM"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+    }
+}

@@ -15,6 +15,22 @@ import verify_install_rollback as vir  # noqa: E402
 
 
 class VerifyInstallRollbackTests(unittest.TestCase):
+    def test_removal_retries_only_transient_sharing_violations(self) -> None:
+        locked = PermissionError()
+        locked.winerror = 32
+        path = Path("versions")
+        with mock.patch.object(vir.shutil, "rmtree", side_effect=[locked, None]) as remove:
+            vir._remove_versions(path)
+            self.assertEqual(remove.call_args_list, [mock.call(path), mock.call(path)])
+        with mock.patch.object(vir.shutil, "rmtree", side_effect=PermissionError()) as remove:
+            with self.assertRaises(PermissionError):
+                vir._remove_versions(path)
+            remove.assert_called_once_with(path)
+        with mock.patch.object(vir.shutil, "rmtree", side_effect=locked):
+            with mock.patch.object(vir.time, "monotonic", side_effect=[0, 6]):
+                with self.assertRaises(PermissionError):
+                    vir._remove_versions(path)
+
     def test_suite_all_five_scenarios_with_stub_bins(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)

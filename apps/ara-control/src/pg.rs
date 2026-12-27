@@ -1,4 +1,4 @@
-use std::{collections::HashSet, path::Path, str::FromStr, sync::Arc};
+use std::{borrow::Cow, collections::HashSet, path::Path, str::FromStr, sync::Arc};
 
 use ara_identity::DeviceKey;
 use ara_proto::{
@@ -9,7 +9,11 @@ use ara_proto::{
 use axum::http::StatusCode;
 use bytes::Bytes;
 use ipnet::IpNet;
-use sqlx::{PgConnection, PgPool, Row, postgres::PgPoolOptions};
+use sqlx::{
+    PgConnection, PgPool, Row, SqlSafeStr,
+    migrate::{Migration, MigrationType, Migrator},
+    postgres::PgPoolOptions,
+};
 
 use crate::{
     idempotency::{
@@ -31,10 +35,54 @@ use crate::{
         validate_peer_public_key, validate_snapshot_windows, validate_subnet, verify_device_token,
     },
     store::{
-        MAX_PASSKEYS_PER_SCOPE, build_created_passkey_response, validate_candidates_req,
-        validate_display_name, validate_passkey_create_req, validate_room_name,
+        MAX_PASSKEYS_PER_SCOPE, RevokePasskeyOutcome, build_created_passkey_response,
+        validate_candidates_req, validate_display_name, validate_passkey_create_req,
+        validate_room_name,
     },
 };
+
+const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
+    (
+        1,
+        "control schema",
+        include_str!("../../../migrations/0001_control_schema.sql"),
+    ),
+    (
+        2,
+        "role and code claims",
+        include_str!("../../../migrations/0002_role_and_code_claims.sql"),
+    ),
+    (
+        3,
+        "control snapshot floors",
+        include_str!("../../../migrations/0003_control_snapshot_floors.sql"),
+    ),
+    (
+        4,
+        "control committed snapshot proof",
+        include_str!("../../../migrations/0004_control_committed_snapshot_proof.sql"),
+    ),
+    (
+        5,
+        "control write idempotency",
+        include_str!("../../../migrations/0005_control_write_idempotency.sql"),
+    ),
+    (
+        6,
+        "control ops and idempotency idx",
+        include_str!("../../../migrations/0006_control_ops_and_idempotency_idx.sql"),
+    ),
+    (
+        7,
+        "passkeys",
+        include_str!("../../../migrations/0007_passkeys.sql"),
+    ),
+    (
+        8,
+        "passkey redemptions",
+        include_str!("../../../migrations/0008_passkey_redemptions.sql"),
+    ),
+];
 
 #[derive(Clone)]
 pub struct PgStore {
@@ -113,15 +161,64 @@ impl PgStore {
         Ok(Self::new(pool))
     }
 
-    pub async fn migrate(&self, migrations_dir: &Path) -> Result<(), ControlError> {
-        let migrator = sqlx::migrate::Migrator::new(migrations_dir)
-            .await
-            .map_err(|err| {
-                tracing::warn!(error = %err, dir = %migrations_dir.display(), "failed to load migrations");
+    pub fn embedded_migrator() -> Migrator {
+        Migrator::with_migrations(
+            EMBEDDED_MIGRATIONS
+                .iter()
+                .map(|&(version, description, sql)| {
+                    Migration::new(
+                        version,
+                        Cow::Borrowed(description),
+                        MigrationType::Simple,
+                        sql.into_sql_str(),
+                        sql.starts_with("-- no-transaction"),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    pub async fn resolve_migrator(
+        explicit_dir: Option<&Path>,
+        default_dir: &Path,
+    ) -> Result<Migrator, ControlError> {
+        if let Some(dir) = explicit_dir {
+            return Migrator::new(dir).await.map_err(|err| {
+                tracing::warn!(error = %err, dir = %dir.display(), "failed to load migrations");
                 ControlError::internal("failed to load migrations")
-            })?;
+            });
+        }
+        if default_dir.is_dir() {
+            return Migrator::new(default_dir).await.map_err(|err| {
+                tracing::warn!(error = %err, dir = %default_dir.display(), "failed to load migrations");
+                ControlError::internal("failed to load migrations")
+            });
+        }
+        tracing::info!(
+            default_dir = %default_dir.display(),
+            "default migrations directory not found; using embedded migrations"
+        );
+        Ok(Self::embedded_migrator())
+    }
+
+    pub async fn migrate(&self, migrations_dir: &Path) -> Result<(), ControlError> {
+        let migrator = Migrator::new(migrations_dir).await.map_err(|err| {
+            tracing::warn!(error = %err, dir = %migrations_dir.display(), "failed to load migrations");
+            ControlError::internal("failed to load migrations")
+        })?;
         migrator.run(&self.pool).await.map_err(|err| {
             tracing::warn!(error = %err, dir = %migrations_dir.display(), "failed to execute migrations");
+            ControlError::internal("failed to execute migrations")
+        })
+    }
+
+    pub async fn migrate_or_embedded(
+        &self,
+        explicit_dir: Option<&Path>,
+    ) -> Result<(), ControlError> {
+        let migrator = Self::resolve_migrator(explicit_dir, Path::new("migrations")).await?;
+        migrator.run(&self.pool).await.map_err(|err| {
+            tracing::warn!(error = %err, "failed to execute migrations");
             ControlError::internal("failed to execute migrations")
         })
     }
@@ -399,7 +496,7 @@ impl PgStore {
                 "idempotency key already bound to missing device",
             ));
         }
-        if require_enrollment_passkey {
+        let enrollment_key_id = if require_enrollment_passkey {
             let secret = enrollment_secret.ok_or_else(|| {
                 ControlError::unauthenticated("enrollment passkey required to register new device")
             })?;
@@ -436,7 +533,10 @@ impl PgStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
-        }
+            Some(key_id)
+        } else {
+            None
+        };
         let nonce = random_bytes::<16>()?;
         sqlx::query(
             "INSERT INTO devices (peer_id, credential_nonce, display_name, registered_at_unix_secs)
@@ -449,6 +549,9 @@ impl PgStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if let Some(key_id) = enrollment_key_id {
+            record_passkey_redemption_tx(&mut tx, &key_id, peer_id, now_i64).await?;
+        }
 
         let token = compute_device_token(hmac_secret, peer_id, &nonce);
         let resp = RegisterDeviceResponse {
@@ -1877,7 +1980,6 @@ impl PgStore {
     ) -> Result<Option<SnapshotEnvelopeDto>, ControlError> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let room_meta = lock_room_and_check_member_tx(&mut tx, network_id, caller).await?;
-        let now_i64 = i64_from_u64(now)?;
         if caller == room_meta.owner_peer_id {
             let others: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM room_members
@@ -1903,28 +2005,17 @@ impl PgStore {
             tx.commit().await.map_err(db_err)?;
             return Ok(None);
         }
-        sqlx::query(
-            "UPDATE room_members
-             SET revoked_at_unix_secs = $3, allow_files = FALSE, file_grant_expires_at_unix_secs = NULL
-             WHERE network_id = $1 AND peer_id = $2 AND revoked_at_unix_secs IS NULL",
-        )
-        .bind(&network_id[..])
-        .bind(&caller.0[..])
-        .bind(now_i64)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        sqlx::query(
-            "UPDATE room_file_grants
-             SET allow_files = FALSE, expires_at_unix_secs = NULL, updated_at_unix_secs = $3
-             WHERE network_id = $1 AND target_peer_id = $2",
-        )
-        .bind(&network_id[..])
-        .bind(&caller.0[..])
-        .bind(now_i64)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        for sql in [
+            "DELETE FROM room_members WHERE network_id = $1 AND peer_id = $2",
+            "DELETE FROM room_file_grants WHERE network_id = $1 AND target_peer_id = $2",
+        ] {
+            sqlx::query(sql)
+                .bind(&network_id[..])
+                .bind(&caller.0[..])
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        }
         sqlx::query("DELETE FROM nat_candidate_leases WHERE network_id = $1 AND peer_id = $2")
             .bind(&network_id[..])
             .bind(&caller.0[..])
@@ -1956,6 +2047,27 @@ impl PgStore {
             &published,
             authority_key.peer_id(),
         )))
+    }
+
+    pub(crate) async fn remove_expired_rooms(
+        &self,
+        cutoff: u64,
+    ) -> Result<Vec<[u8; 16]>, ControlError> {
+        let ids: Vec<Vec<u8>> = sqlx::query_scalar(
+            "DELETE FROM rooms r USING room_snapshots s
+             WHERE s.network_id=r.network_id AND s.version=r.snapshot_version
+             AND s.expires_at_unix_secs <= $1 RETURNING r.network_id",
+        )
+        .bind(i64_from_u64(cutoff)?)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        ids.into_iter()
+            .map(|id| {
+                id.try_into()
+                    .map_err(|_| ControlError::internal("invalid network id"))
+            })
+            .collect()
     }
 
     pub async fn delete_room(
@@ -2289,8 +2401,10 @@ impl PgStore {
         caller: Option<PeerId>,
         network_id: Option<[u8; 16]>,
         key_id: [u8; PASSKEY_KEY_ID_LEN],
+        authority_key: &DeviceKey,
         now: u64,
-    ) -> Result<(), ControlError> {
+    ) -> Result<RevokePasskeyOutcome, ControlError> {
+        let now_i64 = i64_from_u64(now)?;
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         if let Some(nid) = network_id {
             let caller =
@@ -2299,34 +2413,105 @@ impl PgStore {
             if meta.owner_peer_id != caller {
                 return Err(ControlError::forbidden("room owner privilege required"));
             }
-        }
-        let res = if let Some(nid) = network_id {
-            sqlx::query(
+            let res = sqlx::query(
                 "UPDATE passkeys SET revoked_at_unix_secs = COALESCE(revoked_at_unix_secs, $3)
                  WHERE key_id = $1 AND network_id = $2",
             )
             .bind(&key_id[..])
             .bind(&nid[..])
-            .bind(i64_from_u64(now)?)
+            .bind(now_i64)
             .execute(&mut *tx)
             .await
-            .map_err(db_err)?
-        } else {
-            sqlx::query(
-                "UPDATE passkeys SET revoked_at_unix_secs = COALESCE(revoked_at_unix_secs, $2)
-                 WHERE key_id = $1 AND network_id IS NULL",
-            )
-            .bind(&key_id[..])
-            .bind(i64_from_u64(now)?)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?
-        };
+            .map_err(db_err)?;
+            if res.rows_affected() == 0 {
+                return Err(ControlError::not_found("passkey not found"));
+            }
+            let mut revoked_peers = load_passkey_redemptions_tx(&mut tx, key_id).await?;
+            revoked_peers.retain(|p| *p != meta.owner_peer_id);
+            let snapshots_bumped = if revoked_peers.is_empty() {
+                0
+            } else {
+                let peer_bytes: Vec<Vec<u8>> = revoked_peers.iter().map(|p| p.0.to_vec()).collect();
+                let bumped = revoke_room_peers_tx(
+                    &mut tx,
+                    nid,
+                    (meta.snapshot_version, meta.ttl_secs, meta.grace_secs),
+                    &peer_bytes,
+                    authority_key,
+                    now,
+                    now_i64,
+                )
+                .await?;
+                u64::from(bumped)
+            };
+            tx.commit().await.map_err(db_err)?;
+            return Ok(RevokePasskeyOutcome {
+                revoked_peers,
+                snapshots_bumped,
+            });
+        }
+
+        let res = sqlx::query(
+            "UPDATE passkeys SET revoked_at_unix_secs = COALESCE(revoked_at_unix_secs, $2)
+             WHERE key_id = $1 AND network_id IS NULL",
+        )
+        .bind(&key_id[..])
+        .bind(now_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
         if res.rows_affected() == 0 {
             return Err(ControlError::not_found("passkey not found"));
         }
+
+        let revoked_peers = load_passkey_redemptions_tx(&mut tx, key_id).await?;
+        let mut snapshots_bumped = 0u64;
+        if !revoked_peers.is_empty() {
+            let peer_bytes: Vec<Vec<u8>> = revoked_peers.iter().map(|p| p.0.to_vec()).collect();
+            // Lock affected rooms before updating devices to match rooms -> devices lock order.
+            let mut rooms = lock_affected_rooms_tx(&mut tx, &peer_bytes, &[]).await?;
+            sqlx::query(
+                "UPDATE devices
+                 SET revoked_at_unix_secs = COALESCE(revoked_at_unix_secs, GREATEST($2, registered_at_unix_secs))
+                 WHERE peer_id = ANY($1)",
+            )
+            .bind(&peer_bytes)
+            .bind(now_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            sqlx::query("DELETE FROM nat_candidate_leases WHERE peer_id = ANY($1)")
+                .bind(&peer_bytes)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+
+            let locked_nids: Vec<Vec<u8>> = rooms.iter().map(|r| r.network_id.to_vec()).collect();
+            let late_rooms = lock_affected_rooms_tx(&mut tx, &peer_bytes, &locked_nids).await?;
+            rooms.extend(late_rooms);
+            rooms.sort_by_key(|r| r.network_id);
+
+            for room in rooms {
+                if revoke_room_peers_tx(
+                    &mut tx,
+                    room.network_id,
+                    (room.snapshot_version, room.ttl_secs, room.grace_secs),
+                    &peer_bytes,
+                    authority_key,
+                    now,
+                    now_i64,
+                )
+                .await?
+                {
+                    snapshots_bumped += 1;
+                }
+            }
+        }
         tx.commit().await.map_err(db_err)?;
-        Ok(())
+        Ok(RevokePasskeyOutcome {
+            revoked_peers,
+            snapshots_bumped,
+        })
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -2335,7 +2520,7 @@ impl PgStore {
         peer_id: PeerId,
         display_name: &str,
         presented_token: Option<&[u8]>,
-        secret: &[u8; PASSKEY_SECRET_LEN],
+        secret: &[u8],
         authority_key: &DeviceKey,
         hmac_secret: &[u8; 32],
         restrict_new_device_to_enrollment: bool,
@@ -2560,6 +2745,7 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        record_passkey_redemption_tx(&mut tx, &key_id, peer_id, now_i64).await?;
         tx.commit().await.map_err(db_err)?;
 
         let token = compute_device_token(hmac_secret, peer_id, &nonce);
@@ -2579,6 +2765,182 @@ struct LockedRoomMeta {
     snapshot_version: u64,
     ttl_secs: u64,
     grace_secs: u64,
+}
+
+struct LockedRoomSnapshot {
+    network_id: [u8; 16],
+    snapshot_version: u64,
+    ttl_secs: u64,
+    grace_secs: u64,
+}
+
+async fn record_passkey_redemption_tx(
+    conn: &mut PgConnection,
+    key_id: &[u8],
+    peer_id: PeerId,
+    now_i64: i64,
+) -> Result<(), ControlError> {
+    sqlx::query(
+        "INSERT INTO passkey_redemptions (key_id, peer_id, redeemed_at_unix_secs)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (key_id, peer_id) DO NOTHING",
+    )
+    .bind(key_id)
+    .bind(&peer_id.0[..])
+    .bind(now_i64)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+async fn load_passkey_redemptions_tx(
+    conn: &mut PgConnection,
+    key_id: [u8; PASSKEY_KEY_ID_LEN],
+) -> Result<Vec<PeerId>, ControlError> {
+    let rows = sqlx::query(
+        "SELECT peer_id FROM passkey_redemptions WHERE key_id = $1 ORDER BY peer_id ASC",
+    )
+    .bind(&key_id[..])
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let pid_vec: Vec<u8> = row.try_get("peer_id").map_err(db_err)?;
+        let peer_id = PeerId(
+            pid_vec
+                .try_into()
+                .map_err(|_| ControlError::internal("corrupt redemption peer_id"))?,
+        );
+        out.push(peer_id);
+    }
+    Ok(out)
+}
+
+async fn lock_affected_rooms_tx(
+    conn: &mut PgConnection,
+    peer_bytes: &[Vec<u8>],
+    exclude_nids: &[Vec<u8>],
+) -> Result<Vec<LockedRoomSnapshot>, ControlError> {
+    let rows = if exclude_nids.is_empty() {
+        sqlx::query(
+            "SELECT r.network_id, r.snapshot_version, r.snapshot_ttl_secs, r.offline_grace_secs
+             FROM rooms r
+             WHERE EXISTS (
+                 SELECT 1 FROM room_members m
+                 WHERE m.network_id = r.network_id
+                   AND m.peer_id = ANY($1)
+                   AND m.revoked_at_unix_secs IS NULL
+             )
+             ORDER BY r.network_id ASC
+             FOR UPDATE",
+        )
+        .bind(peer_bytes)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?
+    } else {
+        sqlx::query(
+            "SELECT r.network_id, r.snapshot_version, r.snapshot_ttl_secs, r.offline_grace_secs
+             FROM rooms r
+             WHERE EXISTS (
+                 SELECT 1 FROM room_members m
+                 WHERE m.network_id = r.network_id
+                   AND m.peer_id = ANY($1)
+                   AND m.revoked_at_unix_secs IS NULL
+             )
+               AND NOT (r.network_id = ANY($2))
+             ORDER BY r.network_id ASC
+             FOR UPDATE",
+        )
+        .bind(peer_bytes)
+        .bind(exclude_nids)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let nid_vec: Vec<u8> = row.try_get("network_id").map_err(db_err)?;
+        let network_id: [u8; 16] = nid_vec
+            .try_into()
+            .map_err(|_| ControlError::internal("corrupt network_id"))?;
+        out.push(LockedRoomSnapshot {
+            network_id,
+            snapshot_version: u64_from_i64(row.try_get("snapshot_version").map_err(db_err)?)?,
+            ttl_secs: u64_from_i64(row.try_get("snapshot_ttl_secs").map_err(db_err)?)?,
+            grace_secs: u64_from_i64(row.try_get("offline_grace_secs").map_err(db_err)?)?,
+        });
+    }
+    Ok(out)
+}
+
+async fn revoke_room_peers_tx(
+    conn: &mut PgConnection,
+    network_id: [u8; 16],
+    (prev_ver, ttl_secs, grace_secs): (u64, u64, u64),
+    peer_bytes: &[Vec<u8>],
+    authority_key: &DeviceKey,
+    now: u64,
+    now_i64: i64,
+) -> Result<bool, ControlError> {
+    let updated = sqlx::query(
+        "UPDATE room_members
+         SET revoked_at_unix_secs = $3, allow_files = FALSE, file_grant_expires_at_unix_secs = NULL
+         WHERE network_id = $1 AND peer_id = ANY($2) AND revoked_at_unix_secs IS NULL",
+    )
+    .bind(&network_id[..])
+    .bind(peer_bytes)
+    .bind(now_i64)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    sqlx::query("DELETE FROM nat_candidate_leases WHERE network_id = $1 AND peer_id = ANY($2)")
+        .bind(&network_id[..])
+        .bind(peer_bytes)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+    if updated.rows_affected() == 0 {
+        return Ok(false);
+    }
+    sqlx::query(
+        "UPDATE room_file_grants
+         SET allow_files = FALSE, expires_at_unix_secs = NULL, updated_at_unix_secs = $3
+         WHERE network_id = $1 AND target_peer_id = ANY($2)",
+    )
+    .bind(&network_id[..])
+    .bind(peer_bytes)
+    .bind(now_i64)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    sqlx::query(
+        "DELETE FROM room_acl_rules
+         WHERE network_id = $1 AND (src_peer_id = ANY($2) OR dst_peer_id = ANY($2))",
+    )
+    .bind(&network_id[..])
+    .bind(peer_bytes)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    let members = load_active_members_tx(&mut *conn, network_id).await?;
+    let next_ver = prev_ver
+        .checked_add(1)
+        .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+    let published = mint_and_verify_snapshot(
+        authority_key,
+        network_id,
+        (prev_ver, next_ver),
+        now,
+        (ttl_secs, grace_secs),
+        members,
+    )?;
+    advance_room_version_tx(&mut *conn, network_id, prev_ver, next_ver).await?;
+    insert_snapshot_tx(&mut *conn, &published).await?;
+    Ok(true)
 }
 
 async fn acquire_pg_idem_lock(

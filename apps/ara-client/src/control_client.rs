@@ -225,6 +225,22 @@ impl ControlEndpoint {
     }
 }
 
+pub fn parse_enrollment_input(
+    raw: &str,
+    url: Option<&str>,
+    pin: Option<&str>,
+) -> Result<PasskeyToken, ErrorCode> {
+    if raw
+        .trim()
+        .starts_with(ara_proto::passkey::CREDENTIAL_PREFIX)
+    {
+        let authority = PeerId(parse_hex_fixed(pin.ok_or(ErrorCode::Unauthenticated)?)?);
+        PasskeyToken::from_credential(raw, url.ok_or(ErrorCode::InvalidFrame)?, authority)
+    } else {
+        ara_proto::passkey::parse_passkey_input(raw)
+    }
+}
+
 pub fn parse_hex_fixed<const N: usize>(input: &str) -> Result<[u8; N], ErrorCode> {
     let bytes = hex::decode(input.trim()).map_err(|_| ErrorCode::InvalidFrame)?;
     bytes.try_into().map_err(|_| ErrorCode::InvalidLength)
@@ -481,14 +497,14 @@ impl ServerCertVerifier for ControlServerVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if let Ok(ok) = self.webpki.verify_server_cert(
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        ) {
-            return Ok(ok);
+        if self.pinned_authority.is_none() {
+            return self.webpki.verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+            );
         }
         if let Some(expected) = self.pinned_authority
             && intermediates.is_empty()
@@ -764,6 +780,13 @@ async fn read_http_response_from_stream(
     }
 
     let mut body_buf = raw.split_off(header_end + 4);
+    // A 204 ends at the header boundary even when the server keeps the socket open.
+    if status == 204 {
+        if chunked || content_length.is_some_and(|len| len != 0) || !body_buf.is_empty() {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        content_length = Some(0);
+    }
     if body_buf.len() > MAX_HTTP_BODY_BYTES + if chunked { 8192 } else { 0 } {
         return Err(ErrorCode::InvalidLength);
     }
@@ -980,7 +1003,7 @@ struct UpsertRelayAllocReq {
 
 #[derive(Deserialize)]
 struct UpsertRelayAllocResp {
-    relay_udp_endpoint: String,
+    expires_at_unix_secs: u64,
 }
 
 #[derive(Serialize)]
@@ -1137,15 +1160,17 @@ struct UpsertCandidatesReq {
     candidates: Vec<CandidateEndpointReq>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct CandidateEndpointResp {
     addr: SocketAddr,
     transport: String,
     priority: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct CandidateLeaseResp {
+    #[serde(default)]
+    lease_expires_at_unix_secs: u64,
     peer_id: String,
     candidates: Vec<CandidateEndpointResp>,
 }
@@ -1169,6 +1194,7 @@ pub struct VerifiedRoomJoin {
     pub room_code: Option<String>,
     pub peers: Vec<PeerId>,
     signed_bytes: Vec<u8>,
+    owner: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1190,6 +1216,7 @@ pub enum PollOutcome {
 }
 
 struct ActiveRoom {
+    owner: bool,
     epoch: u64,
     network_id: [u8; 16],
     room_name: String,
@@ -1220,6 +1247,7 @@ pub struct ControlBridge {
     candidate_gen: AtomicU64,
     room_notify: Arc<Notify>,
     active_room: Mutex<Option<ActiveRoom>>,
+    candidates: Mutex<Vec<CandidateLeaseResp>>,
     snapshot_floors: Mutex<SnapshotFloorStore>,
     keepalive: tokio::sync::Mutex<Option<ControlStream>>,
     control_api_range: Option<ProtocolRange>,
@@ -1362,6 +1390,22 @@ impl ControlBridge {
             let sig = parse_hex_fixed::<64>(sig_hex)?;
             verify_peer_signature(expected_auth, CONTROL_NETCHECK_DOMAIN, &challenge, &sig)?;
         }
+        let (control_version, control_api_range) =
+            match http_request(&endpoint, effective_pin, "GET", "/v1/version", None, None).await {
+                Ok(vresp) if vresp.status == 200 => {
+                    let info: ControlVersionResp =
+                        serde_json::from_slice(&vresp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+                    let remote_range = ProtocolRange::new(info.api_min, info.api_max);
+                    CONTROL_API_RANGE
+                        .negotiate_named("control_api", remote_range)
+                        .map_err(|_| ErrorCode::UnsupportedVersion)?;
+                    (Some(info.version), Some(remote_range))
+                }
+                Ok(vresp) if vresp.status == 404 => (None, Some(CONTROL_API_RANGE)),
+                Ok(vresp) => return Err(map_http_error(&vresp)),
+                Err(err) => return Err(err),
+            };
+
         let cached_token_hex = cached_for_endpoint.map(|s| hex::encode(s.auth_token));
         let auth_hdr = cached_token_hex
             .as_deref()
@@ -1454,22 +1498,6 @@ impl ControlBridge {
             },
         )?;
 
-        let (control_version, control_api_range) =
-            match http_request(&endpoint, effective_pin, "GET", "/v1/version", None, None).await {
-                Ok(vresp) if vresp.status == 200 => {
-                    let info: ControlVersionResp =
-                        serde_json::from_slice(&vresp.body).map_err(|_| ErrorCode::InvalidFrame)?;
-                    let remote_range = ProtocolRange::new(info.api_min, info.api_max);
-                    CONTROL_API_RANGE
-                        .negotiate_named("control_api", remote_range)
-                        .map_err(|_| ErrorCode::UnsupportedVersion)?;
-                    (Some(info.version), Some(remote_range))
-                }
-                Ok(vresp) if vresp.status == 404 => (None, Some(CONTROL_API_RANGE)),
-                Ok(vresp) => return Err(map_http_error(&vresp)),
-                Err(err) => return Err(err),
-            };
-
         let candidate_gen = AtomicU64::new(unix_now_secs()?);
         let bridge = Self {
             endpoint,
@@ -1483,6 +1511,7 @@ impl ControlBridge {
             candidate_gen,
             room_notify: Arc::new(Notify::new()),
             active_room: Mutex::new(None),
+            candidates: Mutex::new(Vec::new()),
             snapshot_floors: Mutex::new(snapshot_floors),
             keepalive: tokio::sync::Mutex::new(None),
             control_api_range,
@@ -1663,6 +1692,7 @@ impl ControlBridge {
             epoch,
             network_id,
             room_name,
+            owner: room_code.is_some(),
             room_code,
             peers,
             signed_bytes,
@@ -1731,6 +1761,82 @@ impl ControlBridge {
         )
     }
 
+    fn remember_room(&self, network: Option<[u8; 16]>) -> Result<(), ErrorCode> {
+        let floors = self
+            .snapshot_floors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut bytes = self.authority_peer_id.0.to_vec();
+        if let Some(id) = network {
+            bytes.extend_from_slice(&id);
+        }
+        atomic_write_verified(&floors.state_dir, "last-room.bin", &bytes)
+    }
+
+    pub fn is_room_owner(&self) -> bool {
+        self.active_room
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|r| r.owner)
+    }
+
+    pub async fn restore_room(&self) -> Result<Option<VerifiedRoomJoin>, ErrorCode> {
+        #[derive(serde::Deserialize)]
+        struct Room {
+            network_id: String,
+            room_name: String,
+            role: String,
+        }
+        let path = self
+            .snapshot_floors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state_dir
+            .join("last-room.bin");
+        let Some(saved) = read_private_file_bounded(&path, 48)? else {
+            return Ok(None);
+        };
+        if saved.len() != 48 || saved[..32] != self.authority_peer_id.0 {
+            return Ok(None);
+        }
+        let id = hex::encode(&saved[32..]);
+        let auth = Some((self.self_peer_hex.as_str(), self.auth_token_hex.as_str()));
+        let resp = self
+            .send_pooled("GET", "/v1/rooms", auth, &[], None)
+            .await?;
+        if resp.status != 200 {
+            return Err(map_http_error(&resp));
+        }
+        let rooms: Vec<Room> =
+            serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+        let Some(room) = rooms.into_iter().find(|r| r.network_id == id) else {
+            self.remember_room(None)?;
+            return Ok(None);
+        };
+        let resp = self
+            .send_pooled(
+                "GET",
+                &format!("/v1/rooms/{id}/snapshots/latest"),
+                auth,
+                &[],
+                None,
+            )
+            .await?;
+        if matches!(resp.status, 404 | 410) {
+            self.remember_room(None)?;
+            return Ok(None);
+        }
+        if resp.status != 200 {
+            return Err(map_http_error(&resp));
+        }
+        let snapshot = serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+        let mut joined =
+            self.verify_envelope(self.begin_room_op(), &id, room.room_name, None, &snapshot)?;
+        joined.owner = room.role == "owner";
+        Ok(Some(joined))
+    }
+
     /// Commit a verified room state only if no newer room operation superseded `joined.epoch`.
     pub fn install_room(&self, joined: &VerifiedRoomJoin) -> Result<(), ErrorCode> {
         if self.room_op_epoch.load(Ordering::Acquire) != joined.epoch {
@@ -1751,7 +1857,13 @@ impl ControlBridge {
         }
         let (local_virtual_ip, peer_meta) =
             extract_peer_meta(snap, self.self_peer_id).unwrap_or((None, Vec::new()));
+        self.remember_room(Some(joined.network_id))?;
+        self.candidates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         *guard = Some(ActiveRoom {
+            owner: joined.owner,
             epoch: joined.epoch,
             network_id: joined.network_id,
             room_name: joined.room_name.clone(),
@@ -1767,7 +1879,64 @@ impl ControlBridge {
         Ok(())
     }
 
-    /// Notify `ara-control` (`POST /v1/rooms/{network_id}/leave`) when possible, then clear local room state.
+    pub async fn owner_action(
+        &self,
+        cmd: &ara_proto::ipc::v2::CommandV2,
+    ) -> Result<Option<String>, ErrorCode> {
+        use ara_proto::ipc::v2::CommandV2;
+        if !self.is_room_owner() {
+            return Err(ErrorCode::Forbidden);
+        }
+        let ctx = self.active_room_mesh_context().ok_or(ErrorCode::NotFound)?;
+        let base = format!("/v1/rooms/{}", hex::encode(ctx.network_id));
+        let (method, path) = match cmd {
+            CommandV2::RotateRoomCode(()) => ("POST", format!("{base}/room-code/rotate")),
+            CommandV2::KickMember(peer) if peer.len() == 32 => {
+                ("DELETE", format!("{base}/members/{}", hex::encode(peer)))
+            }
+            CommandV2::DeleteRoom(()) => ("DELETE", base),
+            _ => return Err(ErrorCode::InvalidFrame),
+        };
+        let resp = self
+            .send_pooled(
+                method,
+                &path,
+                Some((&self.self_peer_hex, &self.auth_token_hex)),
+                &[],
+                None,
+            )
+            .await?;
+        if !matches!(resp.status, 200 | 204) {
+            return Err(map_http_error(&resp));
+        }
+        let mut active = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
+        let room = active
+            .as_mut()
+            .filter(|r| r.epoch == ctx.epoch)
+            .ok_or(ErrorCode::Busy)?;
+        if matches!(cmd, CommandV2::RotateRoomCode(())) {
+            #[derive(Deserialize)]
+            struct Rotated {
+                room_code: String,
+            }
+            let v: Rotated =
+                serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+            if v.room_code.len() != 6 || !v.room_code.bytes().all(|c| c.is_ascii_digit()) {
+                return Err(ErrorCode::InvalidFrame);
+            }
+            room.room_code = Some(v.room_code.clone());
+            return Ok(Some(v.room_code));
+        }
+        if matches!(cmd, CommandV2::DeleteRoom(())) {
+            self.remember_room(None)?;
+            *active = None;
+        }
+        drop(active);
+        self.room_notify.notify_one();
+        Ok(None)
+    }
+
+    /// Keep the local room until the server confirms departure.
     pub async fn leave_room(&self, epoch: u64) -> Result<(), ErrorCode> {
         let nid_hex = {
             let guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
@@ -1778,8 +1947,7 @@ impl ControlBridge {
         };
         if let Some(nid_hex) = nid_hex {
             let path = format!("/v1/rooms/{nid_hex}/leave");
-            // Tolerate legacy/minimal control stubs (404/405/network errors) so local leave always completes.
-            let _ = self
+            let resp = self
                 .send_pooled(
                     "POST",
                     &path,
@@ -1787,12 +1955,16 @@ impl ControlBridge {
                     &[],
                     None,
                 )
-                .await;
+                .await?;
+            if !matches!(resp.status, 200 | 204 | 404 | 410) {
+                return Err(map_http_error(&resp));
+            }
         }
         let mut guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
         if self.room_op_epoch.load(Ordering::Acquire) != epoch {
             return Err(ErrorCode::Busy);
         }
+        self.remember_room(None)?;
         *guard = None;
         drop(guard);
         self.room_notify.notify_waiters();
@@ -2017,7 +2189,8 @@ impl ControlBridge {
         network_id: [u8; 16],
     ) -> Result<Vec<(PeerId, Vec<SocketAddr>)>, ErrorCode> {
         let path = format!("/v1/rooms/{}/candidates", hex::encode(network_id));
-        let resp = self
+        let epoch = self.active_room_epoch();
+        let response = self
             .send_pooled(
                 "GET",
                 &path,
@@ -2025,15 +2198,50 @@ impl ControlBridge {
                 &[],
                 None,
             )
-            .await?;
-        if resp.status != 200 {
-            return Err(map_http_error(&resp));
-        }
-        let leases: Vec<CandidateLeaseResp> =
-            serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+            .await;
+        let now = unix_now_secs()?;
+        let active = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
+        let same_room = active
+            .as_ref()
+            .is_some_and(|r| r.network_id == network_id && Some(r.epoch) == epoch);
+        let mut cache = self.candidates.lock().unwrap_or_else(|e| e.into_inner());
+        let leases = match response {
+            Ok(resp) if resp.status == 200 => {
+                let leases: Vec<CandidateLeaseResp> =
+                    serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+                if same_room {
+                    *cache = leases
+                        .iter()
+                        .filter(|l| {
+                            l.lease_expires_at_unix_secs > now
+                                && l.lease_expires_at_unix_secs <= now + 120
+                        })
+                        .take(MAX_CANDIDATE_PEERS)
+                        .cloned()
+                        .collect();
+                }
+                leases
+            }
+            Err(ErrorCode::Busy | ErrorCode::Unspecified | ErrorCode::NotFound) if same_room => {
+                cache.retain(|l| l.lease_expires_at_unix_secs > now);
+                cache.clone()
+            }
+            Ok(resp) => {
+                if same_room {
+                    cache.clear();
+                }
+                return Err(map_http_error(&resp));
+            }
+            Err(e) => return Err(e),
+        };
+        drop(cache);
+        drop(active);
         let require_loopback = !self.endpoint.is_tls() && self.endpoint.is_loopback();
         let mut by_peer: BTreeMap<[u8; 32], Vec<(u32, SocketAddr)>> = BTreeMap::new();
         for lease in leases {
+            if lease.lease_expires_at_unix_secs != 0 && lease.lease_expires_at_unix_secs <= now {
+                continue;
+            }
             let Ok(raw_peer) = parse_hex_fixed::<32>(&lease.peer_id) else {
                 continue;
             };
@@ -2079,7 +2287,10 @@ impl ControlBridge {
         epoch: u64,
         tok: &PasskeyToken,
     ) -> Result<Option<VerifiedRoomJoin>, ErrorCode> {
-        if tok.authority_peer_id != self.authority_peer_id {
+        if tok.authority_peer_id != self.authority_peer_id
+            || ControlEndpoint::parse(&tok.control_url)?.canonical_url
+                != self.endpoint.canonical_url
+        {
             return Err(ErrorCode::Unauthenticated);
         }
         let secret_hex = tok.secret_hex();
@@ -2125,7 +2336,7 @@ impl ControlBridge {
         relay_udp_endpoint: Option<SocketAddr>,
         ttl_secs: u64,
         proof: Option<([u8; 16], u64, [u8; 16])>,
-    ) -> Result<Option<SocketAddr>, ErrorCode> {
+    ) -> Result<u64, ErrorCode> {
         let path = format!("/v1/rooms/{}/relay-allocation", hex::encode(network_id));
         let (proof_boot_id_hex, proof_ttl_ms, proof_mac_hex) = match proof {
             Some((boot_id, ttl_ms, mac)) => (
@@ -2158,7 +2369,7 @@ impl ControlBridge {
         }
         let body: UpsertRelayAllocResp =
             serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
-        Ok(body.relay_udp_endpoint.parse().ok())
+        Ok(body.expires_at_unix_secs)
     }
 
     pub async fn request_relay_route(
@@ -2293,6 +2504,7 @@ impl ControlBridge {
         if resp.status == 403 || resp.status == 404 || resp.status == 410 {
             let mut guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
             if guard.as_ref().is_some_and(|r| r.epoch == target.epoch) {
+                self.remember_room(None)?;
                 *guard = None;
                 drop(guard);
                 self.room_notify.notify_waiters();
@@ -2500,4 +2712,35 @@ fn extract_remote_peers(
         return Err(ErrorCode::Forbidden);
     }
     Ok(peers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn no_content_finishes_without_eof_and_preserves_the_next_response() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut stream = ControlStream::Plain(client);
+        let (mut server, _) = listener.accept().await.unwrap();
+        for (wire, expected) in [
+            ("HTTP/1.1 204 No Content\r\n\r\n", 204),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", 200),
+        ] {
+            server.write_all(wire.as_bytes()).await.unwrap();
+            let (resp, reusable) = timeout(
+                std::time::Duration::from_secs(1),
+                read_http_response_from_stream(&mut stream, false),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(resp.status, expected);
+            assert_eq!(resp.body.is_empty(), expected == 204);
+            assert!(reusable);
+        }
+    }
 }

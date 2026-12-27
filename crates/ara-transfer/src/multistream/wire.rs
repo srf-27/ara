@@ -33,7 +33,7 @@ impl MultistreamTransport for Arc<BoundQuinnSession> {
     }
 
     fn require_v2(&self) -> Result<(), ErrorCode> {
-        self.require_peer_alpn()
+        self.require_file_alpn()
     }
 
     async fn open_stream(&self) -> Result<ReliableStream, ErrorCode> {
@@ -134,10 +134,14 @@ pub(super) fn handle_remote_cancel(
     code: i32,
     remote_cancel_flag: Option<&Arc<std::sync::atomic::AtomicBool>>,
 ) -> ErrorCode {
-    if let Some(flag) = remote_cancel_flag {
+    let err = ErrorCode::try_from(code).unwrap_or(ErrorCode::InvalidFrame);
+    // Only an explicit user cancellation or decline uses Unspecified.
+    if err == ErrorCode::Unspecified
+        && let Some(flag) = remote_cancel_flag
+    {
         flag.store(true, std::sync::atomic::Ordering::Release);
     }
-    ErrorCode::try_from(code).unwrap_or(ErrorCode::InvalidFrame)
+    err
 }
 
 pub(super) fn handle_remote_pause_action(

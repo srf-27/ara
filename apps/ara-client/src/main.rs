@@ -62,6 +62,13 @@ enum Command {
     /// Show live daemon status, room, virtual IPs, peers, and network path info.
     #[cfg(any(target_os = "linux", windows))]
     Status(StatusArgs),
+    /// Limit selected executables to the active virtual network. Omit paths to disable.
+    #[cfg(any(target_os = "linux", windows))]
+    AppRoutes {
+        #[command(flatten)]
+        attach: DaemonAttachArgs,
+        paths: Vec<String>,
+    },
     /// List queued, active, and completed file transfers from the running daemon.
     #[cfg(any(target_os = "linux", windows))]
     Transfers(TransfersArgs),
@@ -134,7 +141,7 @@ struct TransfersArgs {
 #[cfg(any(target_os = "linux", windows))]
 #[derive(Args)]
 struct UpArgs {
-    /// Single-line passkey string (`arakey1_...`) or read from `ARA_AUTH_KEY`.
+    /// Single-line passkey string (`arakey1_...` or `arakey-auth-...`) or read from `ARA_AUTH_KEY`.
     #[arg(long, conflicts_with = "auth_key_stdin")]
     auth_key: Option<String>,
     /// Read single-line passkey (`arakey1_...`) from stdin without touching argv/env.
@@ -274,7 +281,7 @@ struct DaemonArgs {
     display_name: String,
     #[arg(long, default_value_t = 0)]
     listen_port: u16,
-    /// Single-line passkey string (`arakey1_...`) or read from `ARA_AUTH_KEY`.
+    /// Single-line passkey string (`arakey1_...` or `arakey-auth-...`) or read from `ARA_AUTH_KEY`.
     #[arg(long, conflicts_with = "auth_key_stdin")]
     auth_key: Option<String>,
     /// Read single-line passkey (`arakey1_...`) from stdin without touching argv/env.
@@ -634,17 +641,15 @@ fn read_auth_key_input(
 #[cfg(any(target_os = "linux", windows))]
 fn parse_auth_key_token(
     raw: Option<String>,
+    url: Option<&str>,
+    pin: Option<&str>,
 ) -> io::Result<Option<ara_proto::passkey::PasskeyToken>> {
-    match raw {
-        Some(mut s) => {
-            let res = ara_proto::passkey::parse_passkey_input(&s).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidInput, format!("invalid passkey: {e}"))
-            });
-            zeroize::Zeroize::zeroize(&mut s);
-            res.map(Some)
-        }
-        None => Ok(None),
-    }
+    raw.map(|value| {
+        let value = zeroize::Zeroizing::new(value);
+        ara_client::control_client::parse_enrollment_input(&value,url,pin)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput,
+                format!("invalid passkey ({err}); arakey-auth- requires --control-url and --authority-peer-id")))
+    }).transpose()
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -653,7 +658,11 @@ fn run_up(args: UpArgs) -> io::Result<()> {
         .enable_io()
         .enable_time()
         .build()?;
-    let mut raw_key = read_auth_key_input(args.auth_key, args.auth_key_stdin)?;
+    let auth_key = parse_auth_key_token(
+        read_auth_key_input(args.auth_key, args.auth_key_stdin)?,
+        args.control_url.as_deref(),
+        args.authority_peer_id.as_deref(),
+    )?;
     let try_shared_attach = args.daemon_pid.is_none()
         && args.control_url.is_none()
         && args.state_dir.is_none()
@@ -669,7 +678,8 @@ fn run_up(args: UpArgs) -> io::Result<()> {
         let attach_res = runtime.block_on(async {
             let mut stream = connect_attach(&attach).await?;
             let mut req_id = fresh_cli_req_id()?;
-            if let Some(key) = raw_key.clone() {
+            if let Some(token) = auth_key.as_ref() {
+                let key = token.encode_token().map_err(io::Error::other)?;
                 let body = c7_v2_call(
                     &mut stream,
                     req_id,
@@ -707,12 +717,10 @@ fn run_up(args: UpArgs) -> io::Result<()> {
         });
         match attach_res {
             Ok(()) => {
-                zeroize::Zeroize::zeroize(&mut raw_key);
                 return Ok(());
             }
             Err(e) if try_shared_attach && e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => {
-                zeroize::Zeroize::zeroize(&mut raw_key);
                 return Err(e);
             }
         }
@@ -733,7 +741,6 @@ fn run_up(args: UpArgs) -> io::Result<()> {
         }
         std::env::temp_dir().join("ara-client-state")
     });
-    let auth_key = parse_auth_key_token(raw_key)?;
     let authority_peer_id = parse_authority_arg(args.authority_peer_id.as_deref())?;
     ara_client::daemon::run(ara_client::daemon::DaemonConfig {
         state_dir,
@@ -785,6 +792,9 @@ fn format_transfer_json(t: &ara_proto::ipc::TransferStatus, redacted: bool) -> s
     }
     let state = ara_proto::ipc::TransferState::try_from(t.state)
         .unwrap_or(ara_proto::ipc::TransferState::Offered);
+    if redacted {
+        return serde_json::json!({"transfer_id": t.transfer_id, "peer_id": peer_hex, "incoming":t.incoming, "state": format!("{state:?}")});
+    }
     serde_json::json!({
         "transfer_id": t.transfer_id,
         "peer_id": peer_hex,
@@ -877,6 +887,10 @@ fn run_status(args: StatusArgs) -> io::Result<()> {
                 "tun_active": n.tun_active,
                 "tun_status": n.tun_status,
                 "relay_connected": n.relay_connected,
+                "relay_configured":n.relay_configured,
+                "relay_probe_ok":n.relay_probe_ok,
+                "relay_lease_active":n.relay_lease_active,
+                "active_path":n.active_path_summary,
             });
             if !args.redacted {
                 obj["relay_addr"] = serde_json::json!(n.relay_addr);
@@ -1081,10 +1095,14 @@ fn run_netcheck(args: NetcheckArgs) -> io::Result<()> {
                 .await?
                 {
                     let mut d = serde_json::json!({
-                        "tun_active": n.tun_active,
-                        "tun_status": n.tun_status,
-                        "relay_connected": n.relay_connected,
-                    });
+                            "tun_active": n.tun_active,
+                            "tun_status": n.tun_status,
+                            "relay_connected": n.relay_connected,
+                    "relay_configured":n.relay_configured,
+                    "relay_probe_ok":n.relay_probe_ok,
+                    "relay_lease_active":n.relay_lease_active,
+                    "active_path":n.active_path_summary,
+                        });
                     if !args.redacted {
                         d["relay_addr"] = serde_json::json!(n.relay_addr);
                         d["public_addr"] = serde_json::json!(n.public_addr);
@@ -1186,6 +1204,14 @@ fn run_send(args: SendArgs) -> io::Result<()> {
                 Ok(ara_proto::ipc::TransferState::Complete) => {
                     println!("transfer_id={tid} state=Complete persisted={}", t.persisted);
                     return Ok(());
+                }
+                Ok(
+                    state @ (ara_proto::ipc::TransferState::Expired
+                    | ara_proto::ipc::TransferState::Declined),
+                ) => {
+                    return Err(io::Error::other(format!(
+                        "transfer_id={tid} state={state:?}"
+                    )));
                 }
                 Ok(ara_proto::ipc::TransferState::Failed) => {
                     return Err(io::Error::other(format!("transfer_id={tid} state=Failed")));
@@ -1341,7 +1367,13 @@ fn main() -> ExitCode {
         } => observe(args),
         #[cfg(any(target_os = "linux", windows))]
         Command::Daemon(args) => read_auth_key_input(args.auth_key, args.auth_key_stdin)
-            .and_then(parse_auth_key_token)
+            .and_then(|raw| {
+                parse_auth_key_token(
+                    raw,
+                    args.control_url.as_deref(),
+                    args.authority_peer_id.as_deref(),
+                )
+            })
             .and_then(|auth_key| {
                 parse_authority_arg(args.authority_peer_id.as_deref()).and_then(
                     |authority_peer_id| {
@@ -1383,6 +1415,37 @@ fn main() -> ExitCode {
         Command::Up(args) => run_up(args),
         #[cfg(any(target_os = "linux", windows))]
         Command::Status(args) => run_status(args),
+        #[cfg(any(target_os = "linux", windows))]
+        Command::AppRoutes { attach, paths } => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .and_then(|runtime| {
+                runtime.block_on(async move {
+                    use ara_proto::ipc::v2::{BodyV2, CommandV2, SetAppRoutes};
+                    let enabled = !paths.is_empty();
+                    let mut stream = connect_attach(&attach).await?;
+                    match c7_v2_call(
+                        &mut stream,
+                        fresh_cli_req_id()?,
+                        CommandV2::SetAppRoutes(SetAppRoutes {
+                            enabled,
+                            app_paths: paths,
+                        }),
+                    )
+                    .await?
+                    {
+                        BodyV2::AppRouteStatus(s) if s.active == enabled => {
+                            println!("{}", s.detail);
+                            Ok(())
+                        }
+                        BodyV2::AppRouteStatus(s) => Err(io::Error::other(s.detail)),
+                        BodyV2::Error(e) => {
+                            Err(io::Error::other(format!("app routing failed: {e}")))
+                        }
+                        _ => Err(io::Error::other("unexpected app routing reply")),
+                    }
+                })
+            }),
         #[cfg(any(target_os = "linux", windows))]
         Command::Transfers(args) => run_transfers(args),
         #[cfg(any(target_os = "linux", windows))]

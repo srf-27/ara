@@ -185,11 +185,16 @@ pub fn quinn_mesh_configs(
         .with_client_cert_verifier(verifier.clone())
         .with_single_cert(vec![cert.clone()], private_key.clone_key())
         .map_err(|_| ErrorCode::Crypto)?;
-    server_tls.alpn_protocols = if alpn == ara_proto::mux::ALPN_PEER_V2 {
-        vec![ara_proto::mux::ALPN_PEER_V3.to_vec(), alpn.to_vec()]
-    } else {
-        vec![alpn.to_vec()]
+    use ara_proto::mux::{ALPN_FILE, ALPN_PEER_QB, ALPN_PEER_V2, ALPN_PEER_V3};
+    let protocols = match alpn {
+        ALPN_PEER_QB => vec![alpn.to_vec(), ALPN_PEER_V3.to_vec(), ALPN_PEER_V2.to_vec()],
+        ALPN_PEER_V2 => vec![ALPN_PEER_V3.to_vec(), alpn.to_vec()],
+        _ => vec![alpn.to_vec()],
     };
+    server_tls.alpn_protocols = protocols.clone();
+    if alpn == ALPN_PEER_QB {
+        server_tls.alpn_protocols.push(ALPN_FILE.to_vec());
+    }
 
     let mut client_tls = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])
@@ -198,11 +203,7 @@ pub fn quinn_mesh_configs(
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(vec![cert], private_key)
         .map_err(|_| ErrorCode::Crypto)?;
-    client_tls.alpn_protocols = if alpn == ara_proto::mux::ALPN_PEER_V2 {
-        vec![ara_proto::mux::ALPN_PEER_V3.to_vec(), alpn.to_vec()]
-    } else {
-        vec![alpn.to_vec()]
-    };
+    client_tls.alpn_protocols = protocols;
 
     let transport = ara_transport_config()?;
 
@@ -239,10 +240,12 @@ pub fn ara_transport_config() -> Result<Arc<quinn::TransportConfig>, ErrorCode> 
     ack_cfg.ack_eliciting_threshold(quinn::VarInt::from_u32(4));
     ack_cfg.max_ack_delay(Some(Duration::from_millis(2)));
     transport.ack_frequency_config(Some(ack_cfg));
-    // 1432 B fits safely inside ara-relay::MAX_FRAME (28 + 1444 = 1472 B) and PPPoE 1492 MTU.
+    // 1400 B + 28 B RelayHeader + 28 B IPv4/UDP = 1456 B (<= 1468 B cloud PMTU);
+    // 1400 B + 28 B RelayHeader + 48 B IPv6/UDP = 1476 B (<= 1492 B PPPoE);
+    // still leaves max_datagram_size() >= 1351 B for TUN_MTU (1350 B).
     transport.initial_mtu(1200);
     let mut mtu_cfg = quinn::MtuDiscoveryConfig::default();
-    mtu_cfg.upper_bound(1432);
+    mtu_cfg.upper_bound(1400);
     transport.mtu_discovery_config(Some(mtu_cfg));
     Ok(Arc::new(transport))
 }
@@ -422,10 +425,20 @@ impl PeerQuinnEndpoint {
         remote: SocketAddr,
         timeout: Duration,
     ) -> Result<QuinnSession, ErrorCode> {
-        let connecting = self
-            .inner
-            .connect(remote, "peer.ara")
-            .map_err(|_| ErrorCode::NotFound)?;
+        self.connect_with_config(remote, timeout, None).await
+    }
+
+    pub async fn connect_with_config(
+        &self,
+        remote: SocketAddr,
+        timeout: Duration,
+        config: Option<quinn::ClientConfig>,
+    ) -> Result<QuinnSession, ErrorCode> {
+        let connecting = match config {
+            Some(cfg) => self.inner.connect_with(cfg, remote, "peer.ara"),
+            None => self.inner.connect(remote, "peer.ara"),
+        }
+        .map_err(|_| ErrorCode::NotFound)?;
         tokio::time::timeout(
             timeout.min(Duration::from_secs(30)),
             QuinnSession::establish(connecting),
@@ -880,12 +893,27 @@ impl BoundQuinnSession {
     }
 
     pub fn is_peer_v3(&self) -> bool {
-        self.alpn().as_deref() == Some(ara_proto::mux::ALPN_PEER_V3)
+        matches!(
+            self.alpn().as_deref(),
+            Some(ara_proto::mux::ALPN_PEER_QB | ara_proto::mux::ALPN_PEER_V3)
+        )
+    }
+
+    pub fn require_file_alpn(&self) -> Result<(), ErrorCode> {
+        if self.alpn().as_deref() == Some(ara_proto::mux::ALPN_FILE) {
+            Ok(())
+        } else {
+            self.require_peer_alpn()
+        }
     }
 
     pub fn require_peer_alpn(&self) -> Result<(), ErrorCode> {
         match self.alpn().as_deref() {
-            Some(ara_proto::mux::ALPN_PEER_V3) | Some(ara_proto::mux::ALPN_PEER_V2) => Ok(()),
+            Some(
+                ara_proto::mux::ALPN_PEER_QB
+                | ara_proto::mux::ALPN_PEER_V3
+                | ara_proto::mux::ALPN_PEER_V2,
+            ) => Ok(()),
             _ => Err(ErrorCode::UnsupportedVersion),
         }
     }
@@ -1052,5 +1080,47 @@ mod tests {
             ))
         ));
         assert!(PeerIdCertVerifier::check_tls13_scheme(SignatureScheme::ED25519).is_ok());
+    }
+
+    #[tokio::test]
+    async fn ara_transport_config_pmtud_fits_tun_mtu_and_caps_at_1400() {
+        let a_key = DeviceKey::generate().unwrap();
+        let b_key = DeviceKey::generate().unwrap();
+        let allow_a: PeerAllowlist = Arc::new(RwLock::new(HashSet::from([b_key.peer_id()])));
+        let allow_b: PeerAllowlist = Arc::new(RwLock::new(HashSet::from([a_key.peer_id()])));
+        let (_srv_a, cli_a) =
+            quinn_mesh_configs(&a_key, allow_a, ara_proto::mux::ALPN_PEER_V2).unwrap();
+        let (srv_b, _cli_b) =
+            quinn_mesh_configs(&b_key, allow_b, ara_proto::mux::ALPN_PEER_V2).unwrap();
+
+        let ep_b = PeerQuinnEndpoint::server("127.0.0.1:0".parse().unwrap(), srv_b).unwrap();
+        let ep_a = PeerQuinnEndpoint::client("127.0.0.1:0".parse().unwrap(), cli_a).unwrap();
+        let b_addr = ep_b.local_addr().unwrap();
+
+        let accept_task =
+            tokio::spawn(async move { ep_b.accept(Duration::from_secs(5)).await.unwrap() });
+        let sess_a = ep_a.connect(b_addr, Duration::from_secs(5)).await.unwrap();
+        let sess_b = accept_task.await.unwrap();
+        let conn_a = sess_a.connection();
+
+        let target = 1351usize; // peer_tun::TUN_MTU (1350) + 1
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if conn_a.max_datagram_size().is_some_and(|m| m >= target) {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "DPLPMTUD did not reach max_datagram_size >= {target}; got {:?} (mtu={})",
+                    conn_a.max_datagram_size(),
+                    conn_a.stats().path.current_mtu,
+                );
+            }
+            let _ = conn_a.send_datagram(Bytes::from_static(b"probe"));
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(conn_a.stats().path.current_mtu <= 1400);
+        conn_a.close(0u32.into(), b"done");
+        sess_b.connection().close(0u32.into(), b"done");
     }
 }

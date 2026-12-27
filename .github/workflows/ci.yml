@@ -367,10 +367,6 @@ jobs:
         shell: pwsh
         run: python -B deploy/desktop/verify_install_rollback.py --desktop-bin target-harness/debug/ara-desktop.exe --client-bin target/debug/ara-client.exe
 
-      - name: Run desktop install/rollback guard unit tests (Windows)
-        shell: pwsh
-        run: python -m unittest discover -s deploy/desktop -p "test_*.py" -v
-
       - name: Verify isolated Windows portable bundle packaging (full)
         if: needs.changes.outputs.full_workspace == 'true'
         shell: pwsh

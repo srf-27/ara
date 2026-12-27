@@ -49,7 +49,7 @@ mod file_continuity;
 #[path = "continuity/operator_probe.rs"]
 mod operator_probe;
 
-async fn lab_db() -> (String, PgStore) {
+async fn lab_db(isolated: bool) -> (String, PgStore) {
     let port: u16 = std::env::var("ARA_PROFILE_TEST_PORT")
         .unwrap()
         .parse()
@@ -57,6 +57,24 @@ async fn lab_db() -> (String, PgStore) {
     let password = std::env::var("ARA_PROFILE_TEST_PASSWORD").unwrap();
     assert!(password.len() >= 16 && password.bytes().all(|b| b.is_ascii_hexdigit()));
     let url = format!("postgres://ara_profile_lab:{password}@127.0.0.1:{port}/ara_profile_lab");
+    let url = if isolated {
+        let db = PgStore::connect(&url, 1).await.unwrap();
+        let schema = format!(
+            "lab_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(db.pool())
+            .await
+            .unwrap();
+        format!("{url}?options=-csearch_path%3D{schema}")
+    } else {
+        url
+    };
     let pg = PgStore::connect(&url, 2).await.unwrap();
     pg.migrate(
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -126,7 +144,7 @@ fn listener(proc: &mut Server) -> SocketAddr {
 #[tokio::test]
 #[ignore = "requires an explicitly supplied local disposable PostgreSQL port and password"]
 async fn binary_serves_prearranged_tls_with_durable_floor() {
-    let (url, pg) = lab_db().await;
+    let (url, pg) = lab_db(true).await;
     let (authority, server, client) = (
         DeviceKey::from_seed(&[1; 32]),
         DeviceKey::from_seed(&[2; 32]),
@@ -284,7 +302,7 @@ async fn binary_serves_prearranged_tls_with_durable_floor() {
 #[tokio::test]
 #[ignore = "requires an explicitly supplied local disposable PostgreSQL port and password"]
 async fn one_prearranged_process_authenticates_two_independent_peers() {
-    let (url, pg) = lab_db().await;
+    let (url, pg) = lab_db(true).await;
     let authority = DeviceKey::from_seed(&[1; 32]);
     let server = DeviceKey::from_seed(&[2; 32]);
     let clients = [10, 11, 12].map(|seed| DeviceKey::from_seed(&[seed; 32]));
@@ -421,7 +439,7 @@ async fn shared_floor_refreshes_two_live_ingresses_but_never_cold_replays() {
     use sha2::{Digest, Sha256};
     use tokio::io::{AsyncBufReadExt, BufStream};
 
-    let (url, pg) = lab_db().await;
+    let (url, pg) = lab_db(true).await;
     let (authority, client) = (
         DeviceKey::from_seed(&[1; 32]),
         DeviceKey::from_seed(&[14; 32]),

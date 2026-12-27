@@ -49,7 +49,8 @@ pub(super) enum PendingKind {
     IdentityInfo,
     RedeemDiagnostics,
     Subscribe(u64),
-    Unsubscribe,
+    OwnerAction,
+    AppRoutes(bool),
     Ack(u64),
     Range(u64),
     IssueGrantForSend { peer_id: [u8; 32] },
@@ -258,23 +259,7 @@ impl SessionState {
         &mut self,
         stream: &mut S,
     ) -> Result<(), String> {
-        if self.desired_hidden {
-            self.pending_resubscribe = false;
-            if self.tracker.active_sub_id.is_some()
-                && !self
-                    .pending
-                    .values()
-                    .any(|k| matches!(k, PendingKind::Unsubscribe))
-                && self.pending.len() < MAX_PENDING_OPS
-                && let Some(uid) = self.ids.take()
-            {
-                let f = encode_c7_request(uid, Command::UnsubscribeTelemetry(()))
-                    .map_err(|e| format!("encode Unsubscribe failed: {e}"))?;
-                send_frame(stream, &f).await?;
-                self.pending.insert(uid, PendingKind::Unsubscribe);
-            }
-            return Ok(());
-        }
+        // Keep the existing 1 Hz subscription alive for incoming offers while minimized.
         let sub_in_flight = self
             .pending
             .values()
@@ -409,6 +394,29 @@ async fn dispatch_command<S: AsyncWrite + Unpin>(
             state
                 .pending
                 .insert(id, PendingKind::IssueGrantForAccept { transfer_id });
+        }
+        LiveCommand::SetAppRoutes(app_paths) => {
+            let enabled = !app_paths.is_empty();
+            let request =
+                CommandV2::SetAppRoutes(ara_proto::ipc::v2::SetAppRoutes { enabled, app_paths });
+            let Ok(frame) = encode_c7_v2_request(id, request) else {
+                enqueue_reply(&state.reply_tx, id, Some("应用列表过大或路径无效".into()));
+                state.slot.wake_saved();
+                return Ok(());
+            };
+            send_frame(stream, &frame).await?;
+            state.pending.insert(id, PendingKind::AppRoutes(enabled));
+        }
+        LiveCommand::RotateRoomCode | LiveCommand::DeleteRoom | LiveCommand::KickMember(_) => {
+            let request = match cmd {
+                LiveCommand::RotateRoomCode => CommandV2::RotateRoomCode(()),
+                LiveCommand::DeleteRoom => CommandV2::DeleteRoom(()),
+                LiveCommand::KickMember(peer) => CommandV2::KickMember(peer.to_vec().into()),
+                _ => unreachable!(),
+            };
+            let f = encode_c7_v2_request(id, request).map_err(|e| format!("room command: {e}"))?;
+            send_frame(stream, &f).await?;
+            state.pending.insert(id, PendingKind::OwnerAction);
         }
         LiveCommand::SetPeerFileGrant {
             peer_id,

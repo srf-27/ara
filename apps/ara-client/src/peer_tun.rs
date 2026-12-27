@@ -2,16 +2,20 @@
 //! and graceful degradation to user-space mode when unprivileged or Wintun is unavailable.
 
 use std::{
+    io::ErrorKind,
     net::IpAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use ara_platform::{DesiredNetwork, DeviceGeneration, OsTunDevice, TunDevice};
+use ara_platform::{
+    DesiredNetwork, DeviceGeneration, OsTunDevice, TunDevice,
+    app_routing::{AppRoutingSession, normalize_app_paths},
+};
 use ara_proto::PacketBuffer;
 use etherparse::SlicedPacket;
 use ipnet::IpNet;
@@ -36,10 +40,33 @@ impl TunStatus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppRouteSummary {
+    pub active: bool,
+    pub app_paths: Vec<String>,
+    pub detail: String,
+}
+
+impl AppRouteSummary {
+    fn disabled(detail: impl Into<String>) -> Self {
+        Self {
+            active: false,
+            app_paths: Vec::new(),
+            detail: detail.into(),
+        }
+    }
+}
+
+struct AppRouteState {
+    session: Option<AppRoutingSession>,
+    summary: AppRouteSummary,
+}
+
 pub struct OptionalTunBridge {
     tun: Arc<OsTunDevice>,
     local_ip: IpAddr,
     last_inject_warn_sec: AtomicU64,
+    app_routing: Mutex<AppRouteState>,
 }
 
 /// Extract `(src_ip, dst_ip)` from a raw L3 IPv4/IPv6 packet.
@@ -149,6 +176,10 @@ impl OptionalTunBridge {
                     tun: dev,
                     local_ip,
                     last_inject_warn_sec: AtomicU64::new(0),
+                    app_routing: Mutex::new(AppRouteState {
+                        session: None,
+                        summary: AppRouteSummary::disabled("未启用按程序路由"),
+                    }),
                 },
                 rx,
             )),
@@ -162,6 +193,111 @@ impl OptionalTunBridge {
 
     pub fn local_ip(&self) -> IpAddr {
         self.local_ip
+    }
+
+    /// Apply or tear down OS-level per-process forced routing for `app_paths` on this TUN device.
+    ///
+    /// Never panics and degrades gracefully when unprivileged (Administrator / `CAP_NET_ADMIN`).
+    pub fn apply_app_routes(&self, enabled: bool, app_paths: &[String]) -> AppRouteSummary {
+        let mut state = self.app_routing.lock().unwrap_or_else(|e| e.into_inner());
+
+        if !enabled || app_paths.is_empty() {
+            state.session = None;
+            state.summary = AppRouteSummary::disabled(if !enabled {
+                "未启用按程序路由"
+            } else {
+                "未选择需要强制路由的程序"
+            });
+            return state.summary.clone();
+        }
+
+        let normalized = match normalize_app_paths(app_paths) {
+            Ok(paths) => paths,
+            Err(err) => {
+                return AppRouteSummary {
+                    active: false,
+                    app_paths: app_paths.to_vec(),
+                    detail: format!("按程序路由路径无效，原设置不变：{err}"),
+                };
+            }
+        };
+
+        if let Some(existing) = &state.session
+            && existing.app_paths() == normalized.as_slice()
+        {
+            return AppRouteSummary {
+                active: true,
+                app_paths: existing.app_path_strings(),
+                detail: existing.summary_detail(),
+            };
+        }
+
+        let previous = state
+            .session
+            .as_ref()
+            .map(AppRoutingSession::app_path_strings);
+        // Tear down any previous session before installing the updated set.
+        state.session = None;
+
+        let normalized_strings: Vec<String> = normalized
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+
+        match AppRoutingSession::for_tun_device(&self.tun, self.local_ip, app_paths) {
+            Ok(session) => {
+                let summary = AppRouteSummary {
+                    active: true,
+                    app_paths: session.app_path_strings(),
+                    detail: session.summary_detail(),
+                };
+                state.summary = summary.clone();
+                state.session = Some(session);
+                summary
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to apply OS per-app routing; degrading gracefully");
+                let mut detail = match err.kind() {
+                    ErrorKind::PermissionDenied => {
+                        format!("按程序路由需要管理员/CAP_NET_ADMIN 权限（已降级）：{err}")
+                    }
+                    ErrorKind::Unsupported => format!("当前平台不支持按程序路由：{err}"),
+                    _ => format!("按程序路由未能启用（已降级）：{err}"),
+                };
+                if let Some(paths) = previous {
+                    match AppRoutingSession::for_tun_device(&self.tun, self.local_ip, &paths) {
+                        Ok(session) => {
+                            state.session = Some(session);
+                            detail.push_str("。已恢复原设置");
+                            return AppRouteSummary {
+                                active: false,
+                                app_paths: normalized_strings,
+                                detail,
+                            };
+                        }
+                        Err(rollback) => {
+                            tracing::error!(%rollback,"failed to restore prior app routing rules");
+                            detail.push_str("。恢复原设置失败，路由已关闭");
+                        }
+                    }
+                }
+                let summary = AppRouteSummary {
+                    active: false,
+                    app_paths: normalized_strings,
+                    detail,
+                };
+                state.summary = summary.clone();
+                summary
+            }
+        }
+    }
+
+    pub fn app_route_status(&self) -> AppRouteSummary {
+        self.app_routing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .summary
+            .clone()
     }
 
     /// Inject a verified remote IP packet into the local TUN device.
@@ -197,6 +333,9 @@ impl OptionalTunBridge {
 
 impl Drop for OptionalTunBridge {
     fn drop(&mut self) {
+        if let Ok(state) = self.app_routing.get_mut() {
+            state.session = None;
+        }
         let _ = self.tun.interrupt();
     }
 }

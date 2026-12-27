@@ -38,6 +38,14 @@ use tokio::{
     task::JoinSet,
 };
 
+fn wire_failure_code(err: ErrorCode) -> ErrorCode {
+    // Reserve ErrorCode::Unspecified on File::Cancel strictly for explicit user cancel/decline.
+    match err {
+        ErrorCode::Unspecified => ErrorCode::Busy,
+        other => other,
+    }
+}
+
 pub struct MultistreamReceiver {
     budget: Arc<DeviceTransferBudget>,
     config: MultistreamConfig,
@@ -113,7 +121,8 @@ impl MultistreamReceiver {
         let _task_slot = match self.budget.try_admit_task(target.task_key) {
             Ok(slot) => slot,
             Err(err) => {
-                send_pre_accept_cancel(&mut coord_tx, hdr.transfer_id, err).await;
+                send_pre_accept_cancel(&mut coord_tx, hdr.transfer_id, wire_failure_code(err))
+                    .await;
                 return Err(err);
             }
         };
@@ -129,7 +138,8 @@ impl MultistreamReceiver {
         ) {
             Ok(s) => s,
             Err(err) => {
-                send_pre_accept_cancel(&mut coord_tx, hdr.transfer_id, err).await;
+                send_pre_accept_cancel(&mut coord_tx, hdr.transfer_id, wire_failure_code(err))
+                    .await;
                 return Err(err);
             }
         };
@@ -137,7 +147,8 @@ impl MultistreamReceiver {
         match store.reconcile_on_open(&target.dest_path)? {
             StoreRecoveryState::Published(_) => {
                 if let Err(err) = authorize() {
-                    send_pre_accept_cancel(&mut coord_tx, hdr.transfer_id, err).await;
+                    send_pre_accept_cancel(&mut coord_tx, hdr.transfer_id, wire_failure_code(err))
+                        .await;
                     return Err(err);
                 }
                 coord_tx
@@ -153,6 +164,9 @@ impl MultistreamReceiver {
                 )
                 .await?;
                 coord_tx.shutdown().await.map_err(|_| ErrorCode::NotFound)?;
+                if let Some(counter) = &self.progress_bytes {
+                    counter.store(target.size, std::sync::atomic::Ordering::Release);
+                }
                 return Ok(ReceiveOutcome::AlreadyPublished);
             }
             StoreRecoveryState::PublishConflict => {
@@ -173,7 +187,8 @@ impl MultistreamReceiver {
         let _stream_guard = match self.budget.try_reserve_streams(needed_streams) {
             Ok(g) => g,
             Err(err) => {
-                send_pre_accept_cancel(&mut coord_tx, hdr.transfer_id, err).await;
+                send_pre_accept_cancel(&mut coord_tx, hdr.transfer_id, wire_failure_code(err))
+                    .await;
                 return Err(err);
             }
         };
@@ -184,7 +199,8 @@ impl MultistreamReceiver {
         let _disk_guard = match self.budget.try_reserve_disk_quota(disk_needed) {
             Ok(g) => g,
             Err(err) => {
-                send_pre_accept_cancel(&mut coord_tx, hdr.transfer_id, err).await;
+                send_pre_accept_cancel(&mut coord_tx, hdr.transfer_id, wire_failure_code(err))
+                    .await;
                 return Err(err);
             }
         };
@@ -226,6 +242,8 @@ impl MultistreamReceiver {
         let mut store_opt = Some(store);
 
         let mut shared_opt: Option<Arc<Mutex<SharedPageState>>> = None;
+        let mut local_cancelled = false;
+        let mut remote_cancelled = false;
         let result: Result<ReceiveOutcome, ErrorCode> = async {
             let pages = total_pages(target.size);
         for page_index in 0..pages {
@@ -236,6 +254,9 @@ impl MultistreamReceiver {
                 tokio::select! {
                     biased;
                     sig = recv_ctrl(&mut ctrl_rx) => {
+                        if matches!(sig, Some(ControlSignal::Cancel)) {
+                            local_cancelled = true;
+                        }
                         handle_local_ctrl_signal(
                             sig,
                             false,
@@ -269,6 +290,7 @@ impl MultistreamReceiver {
                                 break p;
                             }
                             CoordFrame::V1(FileMessage { body: Some(File::Cancel(code)), .. }) => {
+                                remote_cancelled = true;
                                 return Err(handle_remote_cancel(code, self.remote_cancel_flag.as_ref()));
                             }
                             CoordFrame::V2 { record, .. } => {
@@ -392,6 +414,7 @@ impl MultistreamReceiver {
                     st.hashes = page.hashes.to_vec();
                     st.first_chunk = first_chunk;
                     st.transferred = 0;
+                    st.persisted_transferred = 0;
                     st.progress_bytes = self.progress_bytes.clone();
                     st.progress_base = reused_total.saturating_add(transferred_total);
                     existing.clone()
@@ -409,6 +432,7 @@ impl MultistreamReceiver {
                         hashes: page.hashes.to_vec(),
                         first_chunk,
                         transferred: 0,
+                        persisted_transferred: 0,
                         progress_bytes: self.progress_bytes.clone(),
                         progress_base: reused_total.saturating_add(transferred_total),
                     }));
@@ -446,6 +470,9 @@ impl MultistreamReceiver {
                 tokio::select! {
                     biased;
                     sig = recv_ctrl(&mut ctrl_rx) => {
+                        if matches!(sig, Some(ControlSignal::Cancel)) {
+                            local_cancelled = true;
+                        }
                         handle_local_ctrl_signal(
                             sig,
                             false,
@@ -502,6 +529,7 @@ impl MultistreamReceiver {
                         None => coord_fin = true,
                         Some(f) if f.transfer_id() != hdr.transfer_id => return Err(ErrorCode::InvalidFrame),
                         Some(CoordFrame::V1(FileMessage { body: Some(File::Cancel(code)), .. })) => {
+                            remote_cancelled = true;
                             return Err(handle_remote_cancel(code, self.remote_cancel_flag.as_ref()));
                         }
                         Some(CoordFrame::V2 { record, .. }) => {
@@ -542,6 +570,9 @@ impl MultistreamReceiver {
             tokio::select! {
                 biased;
                 sig = recv_ctrl(&mut ctrl_rx) => {
+                    if matches!(sig, Some(ControlSignal::Cancel)) {
+                        local_cancelled = true;
+                    }
                     handle_local_ctrl_signal(
                         sig,
                         false,
@@ -577,6 +608,7 @@ impl MultistreamReceiver {
                         )?;
                     }
                     Some(CoordFrame::V1(FileMessage { body: Some(File::Cancel(code)), .. })) => {
+                        remote_cancelled = true;
                         return Err(handle_remote_cancel(code, self.remote_cancel_flag.as_ref()));
                     }
                     Some(_) => return Err(ErrorCode::InvalidFrame),
@@ -590,7 +622,6 @@ impl MultistreamReceiver {
                 tokio::select! {
                     biased;
                     _ = tokio::time::sleep_until(tokio::time::Instant::from_std(hard)) => {
-                        let _ = coord_tx.shutdown().await;
                         return Err(ErrorCode::Expired);
                     }
                     sig = recv_ctrl_or_closed(&mut ctrl_rx) => sig,
@@ -613,6 +644,7 @@ impl MultistreamReceiver {
                     .await;
                 }
                 Some(ControlSignal::Cancel) | None => {
+                    local_cancelled = true;
                     let _ = write_coord_frame(
                         &mut coord_tx,
                         &CoordFrame::V1(FileMessage {
@@ -682,6 +714,9 @@ impl MultistreamReceiver {
         };
         match publish_res {
             Ok(_receipt) => {
+                if let Some(counter) = &self.progress_bytes {
+                    counter.store(target.size, std::sync::atomic::Ordering::Release);
+                }
                 write_coord_frame(
                     &mut coord_tx,
                     &CoordFrame::V1(FileMessage {
@@ -697,22 +732,28 @@ impl MultistreamReceiver {
                 }))
             }
             Err(err) => {
-                let _ = write_coord_frame(
-                    &mut coord_tx,
-                    &CoordFrame::V1(FileMessage {
-                        transfer_id: hdr.transfer_id,
-                        body: Some(File::Cancel(err as i32)),
-                    }),
-                )
-                .await;
-                let _ = coord_tx.shutdown().await;
+                // Destination file was never published; never leave progress at 100%.
+                if let Some(counter) = &self.progress_bytes {
+                    counter.store(0, std::sync::atomic::Ordering::Release);
+                }
                 Err(err)
             }
         }
         }
         .await;
-        if result.is_err() {
+        if let Err(err) = result {
             let _ = cancel_tx.send(true);
+            if !local_cancelled && !remote_cancelled && err != ErrorCode::NotFound {
+                let _ = write_coord_frame(
+                    &mut coord_tx,
+                    &CoordFrame::V1(FileMessage {
+                        transfer_id: hdr.transfer_id,
+                        body: Some(File::Cancel(wire_failure_code(err) as i32)),
+                    }),
+                )
+                .await;
+                let _ = coord_tx.shutdown().await;
+            }
         }
         while workers.join_next().await.is_some() {}
         result

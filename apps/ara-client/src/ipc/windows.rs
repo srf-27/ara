@@ -666,6 +666,71 @@ pub fn watch_process_exit(pid: u32) -> io::Result<tokio::sync::oneshot::Receiver
     watch_handle(handle)
 }
 
+/// Same-session, per-instance installer IPC. Never attach to a pre-created event.
+pub fn on_installer_exit(exit: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        System::Threading::CreateEventW,
+    };
+    let name: Vec<_> = format!("Local\\Ara.Stop.{}\0", std::process::id())
+        .encode_utf16()
+        .collect();
+    // SAFETY: the terminated name is live across the call. The default DACL comes from our token.
+    let raw = unsafe { CreateEventW(ptr::null(), 1, 0, name.as_ptr()) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    // SAFETY: successful CreateEventW returned a new owned handle even if the object existed.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if exists {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    std::thread::Builder::new()
+        .name("ara-installer-exit".into())
+        .spawn(move || {
+            // SAFETY: this thread retains the event handle until the wait completes.
+            if unsafe { WaitForSingleObject(handle.as_raw_handle(), INFINITE) } == 0 {
+                exit();
+            }
+        })?;
+    Ok(())
+}
+
+/// Signal a same-user daemon (via its per-instance `Local\Ara.Stop.<pid>` event) to exit cleanly.
+pub fn signal_daemon_stop(pid: u32) -> io::Result<()> {
+    use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    if pid == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid daemon PID",
+        ));
+    }
+    let name: Vec<_> = format!("Local\\Ara.Stop.{pid}\0").encode_utf16().collect();
+    // SAFETY: `name` is NUL-terminated and live across the call; returned handle is owned.
+    let raw = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful OpenEventW returned an owned handle valid for SetEvent.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    // SAFETY: `handle` stays open across the synchronous SetEvent call.
+    if unsafe { SetEvent(handle.as_raw_handle()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[test]
+fn installer_event_targets_only_this_instance() {
+    assert!(signal_daemon_stop(0).is_err());
+    let (tx, rx) = std::sync::mpsc::channel();
+    on_installer_exit(move || tx.send(()).unwrap()).unwrap();
+    assert!(on_installer_exit(|| {}).is_err());
+    signal_daemon_stop(std::process::id()).unwrap();
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+}
+
 fn watch_handle(handle: OwnedHandle) -> io::Result<tokio::sync::oneshot::Receiver<()>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()

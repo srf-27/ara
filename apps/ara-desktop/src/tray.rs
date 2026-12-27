@@ -93,7 +93,35 @@ fn build_tray_icon(online: bool) -> Option<Icon> {
     Icon::from_rgba(icon_data.rgba, icon_data.width, icon_data.height).ok()
 }
 
+const TRAY_GUID: u128 = 0x90c14233_2125_42b1_ba5d_cfa180dc2ab9;
+
 impl AraTray {
+    pub fn notify_offer(&self, text: &str) -> bool {
+        use windows_sys::{
+            Win32::UI::Shell::{
+                NIF_GUID, NIF_INFO, NIIF_INFO, NIIF_NOSOUND, NIM_MODIFY, NOTIFYICONDATAW,
+                Shell_NotifyIconW,
+            },
+            core::GUID,
+        };
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.tray_icon.window_handle(),
+            guidItem: GUID::from_u128(TRAY_GUID),
+            uFlags: NIF_INFO | NIF_GUID,
+            dwInfoFlags: NIIF_INFO | NIIF_NOSOUND,
+            ..Default::default()
+        };
+        for (dst, src) in data.szInfoTitle.iter_mut().zip("Ara".encode_utf16()) {
+            *dst = src;
+        }
+        for (dst, src) in data.szInfo.iter_mut().take(255).zip(text.encode_utf16()) {
+            *dst = src;
+        }
+        // SAFETY: the tray and both terminated buffers outlive the synchronous shell call.
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
+    }
+
     pub fn new(ctx: egui::Context) -> Option<Self> {
         let icon = build_tray_icon(false)?;
 
@@ -250,9 +278,7 @@ impl AraTray {
                         ctx_menu.send_viewport_cmd(ViewportCommand::Minimized(false));
                         ctx_menu.send_viewport_cmd(ViewportCommand::Focus);
                     }
-                    TrayAction::Quit => {
-                        ctx_menu.send_viewport_cmd(ViewportCommand::Close);
-                    }
+                    TrayAction::Quit => {}
                     TrayAction::ToggleConnection
                     | TrayAction::CopyLocalId
                     | TrayAction::CopyRoomCode
@@ -265,6 +291,7 @@ impl AraTray {
         })));
 
         let tray_icon = TrayIconBuilder::new()
+            .with_guid(TRAY_GUID)
             .with_menu(Box::new(menu))
             .with_tooltip("Ara")
             .with_icon(icon)

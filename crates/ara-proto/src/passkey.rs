@@ -10,10 +10,12 @@ use crate::{ErrorCode, PeerId};
 
 pub const PASSKEY_VERSION: u32 = 1;
 pub const PASSKEY_PREFIX: &str = "arakey1_";
+pub const CREDENTIAL_PREFIX: &str = "arakey-auth-";
 pub const MAX_PASSKEY_INPUT_BYTES: usize = 16 * 1024;
 pub const MAX_PASSKEY_URL_LEN: usize = 256;
 pub const MAX_PASSKEY_LABEL_LEN: usize = 128;
-pub const PASSKEY_SECRET_LEN: usize = 24;
+pub const PASSKEY_SECRET_LEN: usize = 16;
+pub const PASSKEY_LEGACY_SECRET_LEN: usize = 24;
 pub const PASSKEY_KEY_ID_LEN: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
@@ -52,7 +54,7 @@ pub struct PasskeyToken {
     pub kind: PasskeyKind,
     pub control_url: String,
     pub authority_peer_id: PeerId,
-    pub secret: [u8; PASSKEY_SECRET_LEN],
+    pub secret: Vec<u8>,
     pub key_id: [u8; PASSKEY_KEY_ID_LEN],
     pub label: String,
     pub expires_at_unix_secs: Option<u64>,
@@ -238,6 +240,12 @@ impl PasskeyToken {
         if self.expires_at_unix_secs == Some(0) || self.max_uses == Some(0) {
             return Err(ErrorCode::InvalidFrame);
         }
+        if !matches!(
+            self.secret.len(),
+            PASSKEY_SECRET_LEN | PASSKEY_LEGACY_SECRET_LEN
+        ) {
+            return Err(ErrorCode::InvalidLength);
+        }
         Ok(())
     }
 
@@ -249,6 +257,46 @@ impl PasskeyToken {
         encode_hex(&self.secret)
     }
 
+    pub fn encode_credential(&self) -> Result<String, ErrorCode> {
+        self.validate()?;
+        let mut bytes = zeroize::Zeroizing::new(self.key_id.to_vec());
+        bytes.extend_from_slice(&self.secret);
+        Ok(format!("{CREDENTIAL_PREFIX}{}", base64url_encode(&bytes)))
+    }
+
+    pub fn from_credential(
+        raw: &str,
+        control_url: &str,
+        authority_peer_id: PeerId,
+    ) -> Result<Self, ErrorCode> {
+        let payload = raw
+            .trim()
+            .strip_prefix(CREDENTIAL_PREFIX)
+            .ok_or(ErrorCode::InvalidFrame)?;
+        let short_len = ((PASSKEY_KEY_ID_LEN + PASSKEY_SECRET_LEN) * 8).div_ceil(6);
+        let legacy_len = ((PASSKEY_KEY_ID_LEN + PASSKEY_LEGACY_SECRET_LEN) * 8).div_ceil(6);
+        if payload.len() != short_len && payload.len() != legacy_len {
+            return Err(ErrorCode::InvalidLength);
+        }
+        let bytes = zeroize::Zeroizing::new(base64url_decode(payload)?);
+        let (id, secret) = bytes
+            .split_at_checked(PASSKEY_KEY_ID_LEN)
+            .ok_or(ErrorCode::InvalidLength)?;
+        let token = Self {
+            version: PASSKEY_VERSION,
+            kind: PasskeyKind::Enrollment,
+            control_url: control_url.to_owned(),
+            authority_peer_id,
+            key_id: id.try_into().map_err(|_| ErrorCode::InvalidLength)?,
+            secret: secret.to_vec(),
+            label: String::new(),
+            expires_at_unix_secs: None,
+            max_uses: None,
+        };
+        token.validate()?;
+        Ok(token)
+    }
+
     pub fn encode_token(&self) -> Result<String, ErrorCode> {
         self.validate()?;
         let wire = WirePasskey {
@@ -256,7 +304,7 @@ impl PasskeyToken {
             kind: self.kind as i32,
             control_url: self.control_url.clone(),
             authority_peer_id: self.authority_peer_id.0.to_vec(),
-            secret: self.secret.to_vec(),
+            secret: self.secret.clone(),
             key_id: self.key_id.to_vec(),
             label: self.label.clone(),
             expires_at_unix_secs: self.expires_at_unix_secs,
@@ -287,10 +335,12 @@ impl PasskeyToken {
             .authority_peer_id
             .try_into()
             .map_err(|_| ErrorCode::InvalidLength)?;
-        let secret: [u8; PASSKEY_SECRET_LEN] = wire
-            .secret
-            .try_into()
-            .map_err(|_| ErrorCode::InvalidLength)?;
+        if !matches!(
+            wire.secret.len(),
+            PASSKEY_SECRET_LEN | PASSKEY_LEGACY_SECRET_LEN
+        ) {
+            return Err(ErrorCode::InvalidLength);
+        }
         let key_id: [u8; PASSKEY_KEY_ID_LEN] = wire
             .key_id
             .try_into()
@@ -300,7 +350,7 @@ impl PasskeyToken {
             kind,
             control_url: wire.control_url,
             authority_peer_id: PeerId(auth),
-            secret,
+            secret: wire.secret,
             key_id,
             label: wire.label,
             expires_at_unix_secs: wire.expires_at_unix_secs,
@@ -338,17 +388,79 @@ pub fn parse_passkey_input(raw: &str) -> Result<PasskeyToken, ErrorCode> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn credential_does_not_encode_server_or_policy() {
+        let mut tok = sample(PasskeyKind::Enrollment, Some(100), Some(1));
+        let credential = tok.encode_credential().unwrap();
+        tok.control_url = "https://different.example".into();
+        tok.authority_peer_id = PeerId([5; 32]);
+        tok.label.clear();
+        tok.expires_at_unix_secs = None;
+        tok.max_uses = None;
+        assert_eq!(credential, tok.encode_credential().unwrap());
+        assert_eq!(
+            PasskeyToken::from_credential(&credential, &tok.control_url, tok.authority_peer_id),
+            Ok(tok.clone())
+        );
+        assert!(PasskeyToken::from_credential(&credential, "", tok.authority_peer_id).is_err());
+        assert!(
+            PasskeyToken::from_credential(
+                &credential[1..],
+                &tok.control_url,
+                tok.authority_peer_id
+            )
+            .is_err()
+        );
+    }
+
     fn sample(kind: PasskeyKind, exp: Option<u64>, max_uses: Option<u32>) -> PasskeyToken {
         PasskeyToken {
             version: PASSKEY_VERSION,
             kind,
             control_url: "https://ara.example.com:8443".to_owned(),
             authority_peer_id: PeerId([0xab; 32]),
-            secret: [0xcd; PASSKEY_SECRET_LEN],
+            secret: vec![0xcd; PASSKEY_SECRET_LEN],
             key_id: [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0],
             label: "team-invite".to_owned(),
             expires_at_unix_secs: exp,
             max_uses,
+        }
+    }
+
+    #[test]
+    fn short_128bit_credential_and_legacy_24byte_compat() {
+        let short = sample(PasskeyKind::Enrollment, None, Some(1));
+        let short_cred = short.encode_credential().unwrap();
+        assert_eq!(short_cred.len(), 44);
+        assert!(short_cred.starts_with(CREDENTIAL_PREFIX));
+        assert_eq!(
+            PasskeyToken::from_credential(&short_cred, &short.control_url, short.authority_peer_id)
+                .unwrap()
+                .secret,
+            short.secret
+        );
+
+        let mut legacy = sample(PasskeyKind::Enrollment, None, Some(1));
+        legacy.secret = vec![0xef; PASSKEY_LEGACY_SECRET_LEN];
+        let legacy_cred = legacy.encode_credential().unwrap();
+        assert_eq!(legacy_cred.len(), 55);
+        assert_eq!(
+            PasskeyToken::from_credential(
+                &legacy_cred,
+                &legacy.control_url,
+                legacy.authority_peer_id
+            )
+            .unwrap()
+            .secret,
+            legacy.secret
+        );
+        let legacy_tok = legacy.encode_token().unwrap();
+        assert_eq!(PasskeyToken::decode_token(&legacy_tok), Ok(legacy));
+
+        for bad_len in [0usize, 15, 17] {
+            let mut bad = sample(PasskeyKind::Enrollment, None, Some(1));
+            bad.secret = vec![0x11; bad_len];
+            assert_eq!(bad.validate(), Err(ErrorCode::InvalidLength));
         }
     }
 

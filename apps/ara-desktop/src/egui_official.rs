@@ -97,6 +97,35 @@ pub fn status_dot(ui: &mut Ui, color: Color32, radius: f32) -> Response {
     response
 }
 
+/// Throttled ~15 Hz rotating arc spinner (avoids `egui::Spinner`'s zero-delay repaint loop).
+pub fn spinner(ui: &mut Ui) -> Response {
+    let size = ui.spacing().interact_size.y;
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let time = ui.input(|i| i.time);
+        let radius = (rect.height().min(rect.width()) * 0.5) - 2.0;
+        let start = time * std::f64::consts::TAU;
+        let sweep = 0.72 * std::f64::consts::TAU;
+        const SEGMENTS: usize = 16;
+        let points: Vec<Pos2> = (0..=SEGMENTS)
+            .map(|i| {
+                let angle = start + sweep * (i as f64 / SEGMENTS as f64);
+                pos2(
+                    rect.center().x + radius * angle.cos() as f32,
+                    rect.center().y + radius * angle.sin() as f32,
+                )
+            })
+            .collect();
+        ui.painter().add(egui::Shape::line(
+            points,
+            Stroke::new(2.0, ui.visuals().strong_text_color()),
+        ));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(125));
+    }
+    response
+}
+
 /// Interactive click-to-copy monospace value with hover highlight, pointing hand cursor,
 /// and brief inline confirmation checkmark (replaces redundant adjacent Copy buttons).
 pub fn click_to_copy(
@@ -337,4 +366,50 @@ pub fn path_bar(ui: &mut Ui, label: &str, count: usize, total: usize, color: Col
         }
         ui.monospace(format!("{count:>4}"));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn throttled_spinner_schedules_delayed_repaint() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(120.0, 40.0));
+        // Settle egui's initial layout frames before checking the spinner's repaint delay.
+        for t in [0.0, 0.5] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |ui| {
+                    spinner(ui);
+                },
+            );
+            out.textures_delta.clear();
+        }
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ui| {
+                spinner(ui);
+            },
+        );
+        out.textures_delta.clear();
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .repaint_delay;
+        assert!(delay > std::time::Duration::ZERO, "delay was {delay:?}");
+        assert!(
+            delay <= std::time::Duration::from_millis(150),
+            "delay was {delay:?}"
+        );
+    }
 }

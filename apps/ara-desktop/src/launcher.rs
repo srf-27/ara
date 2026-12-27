@@ -1,9 +1,9 @@
 //! Owned local `ara-client daemon` launcher for standalone `ara-desktop --start-daemon`.
 //!
 //! Launches a matching sibling `ara-client` (`ara-client.exe` on Windows) pinned to this
-//! desktop process (`--parent-pid` and `--allowed-client-pid`), waits for the `0x01` readiness
-//! byte with a 10 s deadline, and tears down only the child process it started on drop.
-//! Pre-existing external daemons attached via `--daemon-pid` are never stopped.
+//! desktop process (`--parent-pid`, and `--allowed-client-pid` for private instances), waits for
+//! the `0x01` readiness byte with a 10 s deadline, and tears down the child cleanly on drop.
+//! Minimizing to tray/MiniBar keeps both running; exiting or crashing the UI stops the daemon.
 
 #![cfg(any(target_os = "linux", windows))]
 
@@ -71,8 +71,18 @@ impl OwnedDaemon {
         }
         self.stopped = true;
         if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            let _ = ara_client::ipc::signal_daemon_stop(self.child.id());
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                match self.child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => thread::sleep(Duration::from_millis(25)),
+                }
+            }
+            if let Ok(None) = self.child.try_wait() {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
         }
         #[cfg(target_os = "linux")]
         {
@@ -96,6 +106,27 @@ impl Drop for OwnedDaemon {
     fn drop(&mut self) {
         self.stop_child();
     }
+}
+
+fn configure_supervision(cmd: &mut Command, shared: bool, pid: u32) {
+    cmd.arg("--parent-pid").arg(pid.to_string());
+    if !shared {
+        cmd.arg("--allowed-client-pid").arg(pid.to_string());
+    }
+}
+
+#[test]
+fn shared_daemon_is_parent_bound_without_client_pid_lock() {
+    let mut cmd = Command::new("ara-client");
+    configure_supervision(&mut cmd, true, 37);
+    assert!(cmd.get_args().eq(["--parent-pid", "37"]));
+    let mut priv_cmd = Command::new("ara-client");
+    configure_supervision(&mut priv_cmd, false, 37);
+    assert!(
+        priv_cmd
+            .get_args()
+            .eq(["--parent-pid", "37", "--allowed-client-pid", "37"])
+    );
 }
 
 pub fn default_state_dir() -> io::Result<PathBuf> {
@@ -384,12 +415,7 @@ fn start_daemon_inner(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    if !shared {
-        cmd.arg("--parent-pid")
-            .arg(self_pid.to_string())
-            .arg("--allowed-client-pid")
-            .arg(self_pid.to_string());
-    }
+    configure_supervision(&mut cmd, shared, self_pid);
 
     if let Some(url) = control_url {
         cmd.arg("--control-url").arg(url);
@@ -454,13 +480,6 @@ fn start_daemon_inner(
     if let Err(err) = wait_ready_byte(&mut child, READY_TIMEOUT) {
         let _ = child.kill();
         let _ = child.wait();
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::FileTypeExt;
-            if fs::symlink_metadata(&socket_path).is_ok_and(|m| m.file_type().is_socket()) {
-                let _ = fs::remove_file(&socket_path);
-            }
-        }
         return Err(err);
     }
     #[cfg(target_os = "linux")]

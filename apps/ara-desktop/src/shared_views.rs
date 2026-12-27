@@ -118,7 +118,7 @@ pub fn frozen_banner_ui(ui: &mut Ui, backend: &mut AppBackend) {
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if backend.scene == AppScene::Reconnecting {
-                    ui.spinner();
+                    crate::egui_official::spinner(ui);
                     ui.colored_label(
                         color,
                         lang.tr(

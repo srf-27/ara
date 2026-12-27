@@ -175,8 +175,8 @@ async fn dual_region_relay_pair_end_to_end() {
         .unwrap();
     let ctrl_a = Arc::new(ctrl_a);
     let ctrl_b = Arc::new(ctrl_b);
-    let (svc_a, _) = open_daemon_service(&dir_a).unwrap();
-    let (svc_b, _) = open_daemon_service(&dir_b).unwrap();
+    let (svc_a, p_a) = open_daemon_service(&dir_a).unwrap();
+    let (svc_b, p_b) = open_daemon_service(&dir_b).unwrap();
 
     let mesh_a =
         PeerMesh::bind_for_control_with_opts(&ctrl_a, 0, Some(r1_udp), None, false).unwrap();
@@ -215,8 +215,16 @@ async fn dual_region_relay_pair_end_to_end() {
     let t_xf_b = tokio::spawn(coord_b.run_event_loop(xfer_rx_b));
     let t_acc_a = tokio::spawn(run_mesh_accept_loop(mesh_a.clone(), ctrl_a.clone()));
     let t_acc_b = tokio::spawn(run_mesh_accept_loop(mesh_b.clone(), ctrl_b.clone()));
-    let t_sync_a = tokio::spawn(run_control_sync_loop(svc_a, ctrl_a.clone(), mesh_a.clone()));
-    let t_sync_b = tokio::spawn(run_control_sync_loop(svc_b, ctrl_b.clone(), mesh_b.clone()));
+    let t_sync_a = tokio::spawn(run_control_sync_loop(
+        svc_a.clone(),
+        ctrl_a.clone(),
+        mesh_a.clone(),
+    ));
+    let t_sync_b = tokio::spawn(run_control_sync_loop(
+        svc_b.clone(),
+        ctrl_b.clone(),
+        mesh_b.clone(),
+    ));
 
     let joined_a = ctrl_a
         .create_room(ctrl_a.begin_room_op(), "pair-room")
@@ -251,6 +259,21 @@ async fn dual_region_relay_pair_end_to_end() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+
+    verify_mesh_file_transfer(
+        &svc_a,
+        &svc_b,
+        &ctrl_a,
+        &ctrl_b,
+        &mesh_a,
+        &mesh_b,
+        p_a,
+        p_b,
+        &dir_a,
+        &dir_b,
+        "pair-qb.bin",
+    )
+    .await;
 
     t_xf_a.abort();
     t_xf_b.abort();
@@ -296,8 +319,8 @@ async fn paired_tcp_bridge_automatic_fallback_end_to_end() {
         .unwrap();
     let ctrl_a = Arc::new(ctrl_a);
     let ctrl_b = Arc::new(ctrl_b);
-    let (svc_a, _) = open_daemon_service(&dir_a).unwrap();
-    let (svc_b, _) = open_daemon_service(&dir_b).unwrap();
+    let (svc_a, p_a) = open_daemon_service(&dir_a).unwrap();
+    let (svc_b, p_b) = open_daemon_service(&dir_b).unwrap();
 
     let mesh_a = PeerMesh::bind_for_control_with_opts(&ctrl_a, 0, None, None, false).unwrap();
     let mesh_b = PeerMesh::bind_for_control_with_opts(&ctrl_b, 0, None, None, false).unwrap();
@@ -336,8 +359,16 @@ async fn paired_tcp_bridge_automatic_fallback_end_to_end() {
     let t_xf_b = tokio::spawn(coord_b.run_event_loop(xfer_rx_b));
     let t_acc_a = tokio::spawn(run_mesh_accept_loop(mesh_a.clone(), ctrl_a.clone()));
     let t_acc_b = tokio::spawn(run_mesh_accept_loop(mesh_b.clone(), ctrl_b.clone()));
-    let t_sync_a = tokio::spawn(run_control_sync_loop(svc_a, ctrl_a.clone(), mesh_a.clone()));
-    let t_sync_b = tokio::spawn(run_control_sync_loop(svc_b, ctrl_b.clone(), mesh_b.clone()));
+    let t_sync_a = tokio::spawn(run_control_sync_loop(
+        svc_a.clone(),
+        ctrl_a.clone(),
+        mesh_a.clone(),
+    ));
+    let t_sync_b = tokio::spawn(run_control_sync_loop(
+        svc_b.clone(),
+        ctrl_b.clone(),
+        mesh_b.clone(),
+    ));
 
     let joined_a = ctrl_a
         .create_room(ctrl_a.begin_room_op(), "tcp-room")
@@ -373,6 +404,21 @@ async fn paired_tcp_bridge_automatic_fallback_end_to_end() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
+    verify_mesh_file_transfer(
+        &svc_a,
+        &svc_b,
+        &ctrl_a,
+        &ctrl_b,
+        &mesh_a,
+        &mesh_b,
+        p_a,
+        p_b,
+        &dir_a,
+        &dir_b,
+        "tcp-qb.bin",
+    )
+    .await;
+
     t_xf_a.abort();
     t_xf_b.abort();
     t_sync_a.abort();
@@ -386,6 +432,193 @@ async fn paired_tcp_bridge_automatic_fallback_end_to_end() {
     let _ = bridge_task.await;
     let _ = fs::remove_dir_all(&dir_a);
     let _ = fs::remove_dir_all(&dir_b);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_mesh_file_transfer(
+    svc_a: &ara_client::daemon::SharedDaemonService,
+    svc_b: &ara_client::daemon::SharedDaemonService,
+    ctrl_a: &Arc<ControlBridge>,
+    ctrl_b: &Arc<ControlBridge>,
+    mesh_a: &Arc<PeerMesh>,
+    mesh_b: &Arc<PeerMesh>,
+    principal_a: [u8; 32],
+    principal_b: [u8; 32],
+    dir_a: &Path,
+    dir_b: &Path,
+    filename: &str,
+) {
+    use ara_client::daemon::serve_daemon_connection;
+    use ara_client::ipc::{C7Backend, FileGrantPurpose, read_c7_response};
+    use ara_proto::SessionId;
+    use ara_proto::ipc::{AcceptFile, SendFile, TransferState};
+    use bytes::Bytes;
+
+    let peer_b = ctrl_b.self_peer_id();
+    let _ = ctrl_a.poll_latest_snapshot().await;
+    let _ = ctrl_b.poll_latest_snapshot().await;
+    let ctx_a = ctrl_a.active_room_mesh_context().unwrap();
+    let ctx_b = ctrl_b.active_room_mesh_context().unwrap();
+    svc_a
+        .lock()
+        .await
+        .backend_mut()
+        .set_verified_room(ctx_a.room_name.clone(), None, ctx_a.peers.clone())
+        .unwrap();
+    svc_b
+        .lock()
+        .await
+        .backend_mut()
+        .set_verified_room(ctx_b.room_name.clone(), None, ctx_b.peers.clone())
+        .unwrap();
+    ctrl_a
+        .set_file_grant(ctrl_a.self_peer_id(), true, 3600)
+        .await
+        .unwrap();
+    ctrl_a.set_file_grant(peer_b, true, 3600).await.unwrap();
+    let _ = ctrl_a.poll_latest_snapshot().await;
+    let _ = ctrl_b.poll_latest_snapshot().await;
+
+    let (mut ipc_a, srv_a) = tokio::io::duplex(64 * 1024);
+    let (mut ipc_b, srv_b) = tokio::io::duplex(64 * 1024);
+    let sess_a = SessionId([0x51; 16]);
+    let sess_b = SessionId([0x52; 16]);
+    let ta = tokio::spawn(serve_daemon_connection(
+        srv_a,
+        svc_a.clone(),
+        principal_a,
+        sess_a,
+        1,
+        ctrl_a.clone(),
+        mesh_a.clone(),
+    ));
+    let tb = tokio::spawn(serve_daemon_connection(
+        srv_b,
+        svc_b.clone(),
+        principal_b,
+        sess_b,
+        1,
+        ctrl_b.clone(),
+        mesh_b.clone(),
+    ));
+
+    let payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i * 31) as u8).collect();
+    let src = dir_a.join(filename);
+    let dst = dir_b.join(format!("recv-{filename}"));
+    fs::write(&src, &payload).unwrap();
+    let gs = svc_a
+        .lock()
+        .await
+        .grants_mut()
+        .issue(
+            principal_a,
+            sess_a,
+            FileGrantPurpose::SendSource,
+            src,
+            Duration::from_secs(30),
+            Instant::now(),
+        )
+        .unwrap();
+    write_c7_frame(
+        &mut ipc_a,
+        &encode_c7_request(
+            1,
+            C7Cmd::SendFile(SendFile {
+                peer_id: Bytes::copy_from_slice(&peer_b.0),
+                source_grant: Bytes::copy_from_slice(&gs.token),
+            }),
+        )
+        .unwrap(),
+        MAX_REQUEST_LEN,
+    )
+    .await
+    .unwrap();
+    let resp_send = read_c7_response(&mut ipc_a).await.unwrap();
+    let (_, Body::TransferId(send_tid)) = resp_send else {
+        panic!("expected TransferId for {filename}, got {resp_send:?}");
+    };
+    let offer_dl = Instant::now() + Duration::from_secs(10);
+    let recv_tid = loop {
+        let sb = svc_b.lock().await.backend_mut().snapshot();
+        if let Some(t) = sb.transfers.iter().find(|t| {
+            t.incoming && t.display_name == filename && t.state == TransferState::Offered as i32
+        }) {
+            break t.transfer_id;
+        }
+        assert!(Instant::now() < offer_dl, "missing offer for {filename}");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+    assert_eq!(
+        mesh_a.file_session_count(),
+        1,
+        "expected dedicated ALPN_FILE session for {filename}"
+    );
+    let gr = svc_b
+        .lock()
+        .await
+        .grants_mut()
+        .issue(
+            principal_b,
+            sess_b,
+            FileGrantPurpose::ReceiveDestination,
+            dst.clone(),
+            Duration::from_secs(30),
+            Instant::now(),
+        )
+        .unwrap();
+    write_c7_frame(
+        &mut ipc_b,
+        &encode_c7_request(
+            1,
+            C7Cmd::AcceptFile(AcceptFile {
+                transfer_id: recv_tid,
+                destination_grant: Bytes::copy_from_slice(&gr.token),
+            }),
+        )
+        .unwrap(),
+        MAX_REQUEST_LEN,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_c7_response(&mut ipc_b).await.unwrap(),
+        (1, Body::Success(()))
+    );
+    let done_dl = Instant::now() + Duration::from_secs(15);
+    loop {
+        let sa = svc_a.lock().await.backend_mut().snapshot();
+        let sb = svc_b.lock().await.backend_mut().snapshot();
+        let ta_s = sa
+            .transfers
+            .iter()
+            .find(|t| t.transfer_id == send_tid)
+            .unwrap();
+        let tb_s = sb
+            .transfers
+            .iter()
+            .find(|t| t.transfer_id == recv_tid)
+            .unwrap();
+        if ta_s.state == TransferState::Complete as i32
+            && tb_s.state == TransferState::Complete as i32
+        {
+            break;
+        }
+        assert!(
+            ta_s.state != TransferState::Failed as i32
+                && tb_s.state != TransferState::Failed as i32,
+            "transfer failed for {filename}: A={ta_s:?} B={tb_s:?}"
+        );
+        assert!(
+            Instant::now() < done_dl,
+            "timeout for {filename}: A={ta_s:?} B={tb_s:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert_eq!(fs::read(&dst).unwrap(), payload);
+    drop(ipc_a);
+    drop(ipc_b);
+    ta.abort();
+    tb.abort();
 }
 
 #[cfg(target_os = "linux")]

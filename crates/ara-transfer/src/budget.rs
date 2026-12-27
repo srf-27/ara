@@ -118,6 +118,7 @@ impl BudgetState {
 }
 
 pub struct DeviceTransferBudget {
+    next_send: tokio::sync::Mutex<tokio::time::Instant>,
     config: BudgetConfig,
     state: Mutex<BudgetState>,
     notify: Notify,
@@ -127,6 +128,7 @@ impl DeviceTransferBudget {
     pub fn new(config: BudgetConfig) -> Arc<Self> {
         Arc::new(Self {
             config,
+            next_send: tokio::sync::Mutex::new(tokio::time::Instant::now()),
             state: Mutex::new(BudgetState {
                 active_tasks: HashSet::new(),
                 next_scheduler_task_id: 1,
@@ -140,6 +142,29 @@ impl DeviceTransferBudget {
             }),
             notify: Notify::new(),
         })
+    }
+
+    pub(crate) async fn pace(&self, bytes: usize, limit: &std::sync::atomic::AtomicU64) {
+        use std::sync::atomic::Ordering;
+        if limit.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        // FIFO reservation across every lane and transfer. Cancellation releases the slot.
+        let mut next = self.next_send.lock().await;
+        loop {
+            let speed = limit.load(Ordering::Relaxed);
+            if speed == 0 {
+                *next = tokio::time::Instant::now();
+                return;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= *next {
+                *next = now + std::time::Duration::from_secs_f64(bytes as f64 / speed as f64);
+                return;
+            }
+            tokio::time::sleep_until((*next).min(now + std::time::Duration::from_millis(100)))
+                .await;
+        }
     }
 
     pub fn memory_used(&self) -> u64 {
@@ -789,4 +814,17 @@ impl FairCreditScheduler {
         }
         grants
     }
+}
+
+#[tokio::test]
+async fn concurrent_lanes_share_one_device_rate() {
+    let budget = DeviceTransferBudget::new(BudgetConfig::default());
+    let rate = std::sync::atomic::AtomicU64::new(100_000);
+    let start = tokio::time::Instant::now();
+    tokio::join!(
+        budget.pace(4000, &rate),
+        budget.pace(4000, &rate),
+        budget.pace(4000, &rate)
+    );
+    assert!(start.elapsed() >= std::time::Duration::from_millis(80));
 }

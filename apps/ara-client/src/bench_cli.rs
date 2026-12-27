@@ -13,7 +13,10 @@ use std::{
 use ara_client::{
     control_client::{ControlBridge, ControlEndpoint},
     daemon::{PeerMesh, open_daemon_service, run_control_sync_loop, run_mesh_accept_loop},
-    daemon_transfer::{DaemonTransferCoordinator, PersistentControlProbe, ping_bound_session},
+    daemon_transfer::{
+        DaemonTransferCoordinator, MAX_BULK_STREAM_BYTES, PersistentControlProbe,
+        ping_bound_session,
+    },
     ipc::{C7Backend, FileGrantPurpose, FileGrantStore, grants::current_user_id_hash},
 };
 use ara_proto::{
@@ -640,14 +643,6 @@ async fn run_async(args: BenchArgs) -> io::Result<()> {
             let rate_mbps = args.rate_mbps.filter(|r| r.is_finite() && *r > 0.0);
             let bulk = tokio::spawn(async move {
                 static TX_BUF: [u8; 64 * 1024] = [0x77u8; 64 * 1024];
-                let stream = sess_bulk
-                    .open_stream_with_priority(0)
-                    .await
-                    .map_err(|e| io::Error::other(format!("s6 bulk open_stream: {e:?}")))?;
-                let (mut rx, mut tx) = stream.into_inner();
-                tx.write_all(&[StreamHeader::BulkStream.encode(), 0x01])
-                    .await
-                    .map_err(|e| io::Error::other(format!("s6 bulk header: {e}")))?;
                 let slice_len = if rate_mbps.is_some() {
                     16 * 1024
                 } else {
@@ -656,28 +651,45 @@ async fn run_async(args: BenchArgs) -> io::Result<()> {
                 let mut sent = 0u64;
                 let t_start = Instant::now();
                 while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
-                    if tx.write_all(&TX_BUF[..slice_len]).await.is_err() {
-                        break;
-                    }
-                    sent += slice_len as u64;
-                    if let Some(mbps) = rate_mbps {
-                        let target_secs = (sent as f64 * 8.0) / (mbps * 1_000_000.0);
-                        let elapsed = t_start.elapsed().as_secs_f64();
-                        if target_secs > elapsed {
-                            tokio::time::sleep(Duration::from_secs_f64(target_secs - elapsed))
-                                .await;
+                    let start = sent;
+                    let stream = sess_bulk
+                        .open_stream_with_priority(0)
+                        .await
+                        .map_err(|e| io::Error::other(format!("s6 bulk open_stream: {e:?}")))?;
+                    let (mut rx, mut tx) = stream.into_inner();
+                    tx.write_all(&[StreamHeader::BulkStream.encode(), 0x01])
+                        .await
+                        .map_err(|e| io::Error::other(format!("s6 bulk header: {e}")))?;
+                    while sent - start < MAX_BULK_STREAM_BYTES
+                        && !stop_c.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        tx.write_all(&TX_BUF[..slice_len]).await?;
+                        sent += slice_len as u64;
+                        if let Some(mbps) = rate_mbps {
+                            let target_secs = (sent as f64 * 8.0) / (mbps * 1_000_000.0);
+                            let elapsed = t_start.elapsed().as_secs_f64();
+                            if target_secs > elapsed {
+                                tokio::time::sleep(Duration::from_secs_f64(target_secs - elapsed))
+                                    .await;
+                            }
                         }
                     }
+                    tx.flush()
+                        .await
+                        .map_err(|e| io::Error::other(format!("s6 bulk flush: {e}")))?;
+                    tx.shutdown().await?;
+                    let mut ack = [0u8; 8];
+                    rx.read_exact(&mut ack)
+                        .await
+                        .map_err(|e| io::Error::other(format!("s6 bulk ack read: {e}")))?;
+                    if u64::from_be_bytes(ack) != sent - start {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "s6 bulk byte mismatch",
+                        ));
+                    }
                 }
-                tx.flush()
-                    .await
-                    .map_err(|e| io::Error::other(format!("s6 bulk flush: {e}")))?;
-                let _ = tx.shutdown().await;
-                let mut ack = [0u8; 8];
-                rx.read_exact(&mut ack)
-                    .await
-                    .map_err(|e| io::Error::other(format!("s6 bulk ack read: {e}")))?;
-                Ok::<(u64, u64), io::Error>((sent, u64::from_be_bytes(ack)))
+                Ok::<u64, io::Error>(sent)
             });
             tokio::time::sleep(Duration::from_millis(250)).await;
             let mut loaded_samples = Vec::new();
@@ -701,13 +713,7 @@ async fn run_async(args: BenchArgs) -> io::Result<()> {
             }
             let elapsed_secs = probe_start.elapsed().as_secs_f64().max(1e-6);
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            let (sent, acked) = bulk.await.map_err(io::Error::other)??;
-            if acked < sent {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!("s6-loaded bulk short ack: acked {acked} < sent {sent}"),
-                ));
-            }
+            let sent = bulk.await.map_err(io::Error::other)??;
             indexed_samples.sort_by(|a, b| b.1.total_cmp(&a.1));
             let top5_samples: Vec<_> = indexed_samples
                 .into_iter()
@@ -738,7 +744,7 @@ async fn run_async(args: BenchArgs) -> io::Result<()> {
                 "inflation_p95_ms": (loaded_p95 - idle_p50).max(0.0),
                 "top5_samples": top5_samples,
                 "bulk_bytes_sent": sent,
-                "bulk_bytes_acked": acked,
+                "bulk_bytes_acked": sent,
                 "wire_tx_bytes": after.udp_tx_bytes.saturating_sub(before.udp_tx_bytes),
                 "wire_rx_bytes": after.udp_rx_bytes.saturating_sub(before.udp_rx_bytes),
                 "lost_packets": after.lost_packets.saturating_sub(before.lost_packets),

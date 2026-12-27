@@ -55,13 +55,14 @@
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
 | Windows x86_64 | `ara-vX.Y.Z-windows-x86_64-setup.exe` | 当前用户安装器（默认免 UAC，可选加入 `PATH`） |
-| Windows x86_64 | `ara-vX.Y.Z-windows-x86_64-portable.zip` | 绿色便携包（`ara-desktop.exe` + `ara-client.exe`） |
 | Linux x86_64 | `ara-vX.Y.Z-linux-x86_64.tar.gz` | 客户端包（`ara-desktop` + `ara-client`，要求 `glibc >= 2.35`） |
 | Linux x86_64 | `ara-vX.Y.Z-server-linux-x86_64.tar.gz` | 服务端包（`ara-control` + `ara-relayd` + `ara-tcp-bridge`） |
 
 ### 2. 使用单行通行密钥接入（`arakey1_...`）
 
 向服务端管理员获取单行 `arakey1_...` 通行密钥。桌面端与 CLI 均不会将通行密钥写入磁盘文件。
+
+管理员也可用 `ara-control passkey create --credential-only` 签发不含服务器信息的 `arakey-auth-...` 凭证。请另行获取 HTTPS 服务器地址和可信的签发方公钥标识，在桌面端设置中填写，或在命令行中同时指定 `--control-url`、`--authority-peer-id` 和 `--auth-key-stdin`。
 
 **桌面端**
 
@@ -75,8 +76,8 @@ printf '%s\n' "$ARA_PASSKEY" | ara-client up --auth-key-stdin
 
 # 自动发现本机共享守护进程（免填 PID）
 ara-client status
-ara-client ping <PEER_ID_OR_VIP>
-ara-client send <PEER_ID_OR_VIP> ./file.bin --wait
+ara-client ping "$PEER_ID_OR_VIP"
+ara-client send "$PEER_ID_OR_VIP" ./file.bin --wait
 ```
 
 ---
@@ -98,6 +99,12 @@ ara-client send <PEER_ID_OR_VIP> ./file.bin --wait
 启动 HTTPS 控制面并将一次性引导通行密钥写入属主只读文件：
 
 ```bash
+export DATABASE_URL="postgres://ara:<password>@127.0.0.1:5432/ara"
+export ARA_CONTROL_AUTHORITY_SEED_HEX="<64-hex>"
+export ARA_CONTROL_HMAC_SECRET_HEX="<different-64-hex>"
+export ARA_CONTROL_ADMIN_TOKEN="<random-admin-token>"
+export ARA_CONTROL_METRICS_TOKEN="<different-random-token>"
+./ara-control --migrate-only
 ./ara-control \
   --tls-self-signed \
   --bind 0.0.0.0:8443 \
@@ -108,11 +115,15 @@ ara-client send <PEER_ID_OR_VIP> ./file.bin --wait
 
 在本机回环或 SSH 隧道下按需签发单行 `arakey1_...` 密钥，并启动动态 UDP 中继：
 
+先替换配置占位符，持久保存种子、HMAC 密钥及两个独立随机令牌。管理终端须使用相同的 ARA_CONTROL_ADMIN_TOKEN，并将可信启动日志中的 authority_peer_id 设为 ARA_AUTHORITY_PEER_ID。撤销时将 KEY_ID 设为列表中的密钥编号。
+
 ```bash
 ./ara-control passkey create \
   --control-url https://127.0.0.1:8443 \
-  --authority-peer-id <AUTHORITY_PEER_ID_HEX> \
+  --authority-peer-id "$ARA_AUTHORITY_PEER_ID" \
   --once
+./ara-control passkey list --control-url https://127.0.0.1:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID"
+# ./ara-control passkey revoke --control-url https://127.0.0.1:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID" --key-id "$KEY_ID"
 
 ./ara-relayd --dynamic \
   --bind 0.0.0.0:51820 \

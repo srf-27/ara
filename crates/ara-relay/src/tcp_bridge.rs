@@ -199,7 +199,9 @@ impl TcpBridgeServer {
                     continue;
                 }
             };
+            metrics::counter!("ara_tcp_bridge_connections_total").increment(1);
             if !self.limiter.check_key(peer_addr.ip(), Instant::now()) {
+                metrics::counter!("ara_tcp_bridge_errors_total").increment(1);
                 self.stats
                     .rejected_rate_limit
                     .fetch_add(1, Ordering::Relaxed);
@@ -229,6 +231,7 @@ impl TcpBridgeServer {
                 {
                     Ok(Ok(stream)) => stream,
                     Ok(Err(_)) | Err(_) => {
+                        metrics::counter!("ara_tcp_bridge_errors_total").increment(1);
                         stats
                             .upstream_connect_errors
                             .fetch_add(1, Ordering::Relaxed);
@@ -282,7 +285,9 @@ async fn bridge_pair(
         &stats.write_timeouts,
     );
 
-    let _ = tokio::try_join!(c2u, u2c);
+    if tokio::try_join!(c2u, u2c).is_err() {
+        metrics::counter!("ara_tcp_bridge_errors_total").increment(1);
+    }
 }
 
 async fn copy_with_write_timeout<R, W>(
@@ -320,6 +325,7 @@ where
                 Ok(Ok(w)) => {
                     written += w;
                     byte_counter.fetch_add(w as u64, Ordering::Relaxed);
+                    metrics::counter!("ara_tcp_bridge_bytes_total").increment(w as u64);
                 }
                 Ok(Err(err)) => return Err(err),
                 Err(_) => {
@@ -874,7 +880,9 @@ impl PairedTcpBridgeServer {
                     continue;
                 }
             };
+            metrics::counter!("ara_tcp_bridge_connections_total").increment(1);
             if !self.limiter.check_key(peer_addr.ip(), Instant::now()) {
+                metrics::counter!("ara_tcp_bridge_errors_total").increment(1);
                 self.stats
                     .rejected_handshake_cap
                     .fetch_add(1, Ordering::Relaxed);
@@ -905,6 +913,7 @@ impl PairedTcpBridgeServer {
                     timeout(config.handshake_timeout, stream.read_exact(&mut ticket_buf)).await;
                 let Ok(Ok(_)) = read_res else {
                     stats.rejected_ticket.fetch_add(1, Ordering::Relaxed);
+                    metrics::counter!("ara_tcp_bridge_errors_total").increment(1);
                     drop(hs_guard.take());
                     drop(hs_permit);
                     return;
@@ -915,6 +924,7 @@ impl PairedTcpBridgeServer {
                         Ok(t) => t,
                         Err(ErrorCode::Expired) => {
                             stats.rejected_ticket.fetch_add(1, Ordering::Relaxed);
+                            metrics::counter!("ara_tcp_bridge_errors_total").increment(1);
                             let _ = timeout(
                                 Duration::from_millis(250),
                                 stream.write_all(&[STATUS_EXPIRED]),
@@ -926,6 +936,7 @@ impl PairedTcpBridgeServer {
                         }
                         Err(_) => {
                             stats.rejected_ticket.fetch_add(1, Ordering::Relaxed);
+                            metrics::counter!("ara_tcp_bridge_errors_total").increment(1);
                             drop(hs_guard.take());
                             drop(hs_permit);
                             return;
@@ -1073,7 +1084,7 @@ impl PairedTcpBridgeServer {
                                     &stats.write_timeouts,
                                 );
                                 tokio::select! {
-                                    _ = async { let _ = tokio::try_join!(a2b, b2a); } => {}
+                                    _ = async { if tokio::try_join!(a2b,b2a).is_err(){metrics::counter!("ara_tcp_bridge_errors_total").increment(1);} } => {}
                                     _ = async {
                                         while !*conn_shutdown.borrow() {
                                             if conn_shutdown.changed().await.is_err() {

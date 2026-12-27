@@ -66,7 +66,7 @@ impl LabControl {
         Self::with_subnet(None).await
     }
     async fn with_subnet(subnet_cidr: Option<String>) -> Self {
-        let (url, pg) = lab_db().await;
+        let (url, pg) = lab_db(true).await;
         let authority = DeviceKey::from_seed(&[1; 32]);
         let server = DeviceKey::from_seed(&[2; 32]);
         let user = DeviceKey::from_seed(&[3; 32]);

@@ -1,10 +1,13 @@
 [package]
 name = "ara-web"
-version = "0.2.6"
+version = "0.2.7-rc.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 publish = false
+
+[features]
+test-harness = []
 
 [lib]
 crate-type = ["cdylib", "rlib"]

@@ -682,14 +682,30 @@ impl RequestRangeAllocator {
         client_id: impl Into<String>,
         count: u64,
     ) -> Result<RequestIdRange, ErrorCode> {
+        self.allocate_avoiding(client_id, count, |_, _| None)
+    }
+
+    pub(crate) fn allocate_avoiding(
+        &mut self,
+        client_id: impl Into<String>,
+        count: u64,
+        mut max_conflict: impl FnMut(u64, u64) -> Option<u64>,
+    ) -> Result<RequestIdRange, ErrorCode> {
         let client_id = client_id.into();
         if client_id.trim().is_empty() || count == 0 {
             return Err(ErrorCode::InvalidFrame);
         }
-        let start = self.next_free_id;
-        let end_inclusive = start
-            .checked_add(count - 1)
-            .ok_or(ErrorCode::InvalidLength)?;
+        let mut start = self.next_free_id;
+        let end_inclusive = loop {
+            let end = start
+                .checked_add(count - 1)
+                .ok_or(ErrorCode::InvalidLength)?;
+            if let Some(conflict) = max_conflict(start, end) {
+                start = conflict.checked_add(1).ok_or(ErrorCode::InvalidLength)?;
+            } else {
+                break end;
+            }
+        };
         let new_next = end_inclusive
             .checked_add(1)
             .ok_or(ErrorCode::InvalidLength)?;
@@ -1049,6 +1065,20 @@ impl WriteDedupeTable {
 
     pub fn contains_key(&self, principal: [u8; 32], request_id: u64) -> bool {
         self.entries.contains_key(&(principal, request_id))
+    }
+
+    pub fn max_key_in_range(
+        &self,
+        principal: [u8; 32],
+        start: u64,
+        end_inclusive: u64,
+    ) -> Option<u64> {
+        self.entries
+            .keys()
+            .filter_map(|&(p, id)| {
+                (p == principal && id >= start && id <= end_inclusive).then_some(id)
+            })
+            .max()
     }
 
     fn persist(&self) -> Result<(), ErrorCode> {
@@ -1437,6 +1467,9 @@ pub trait C7Backend: Send {
     fn resume_transfer(&mut self, transfer_id: u64) -> Result<(), ErrorCode>;
     fn cancel_transfer(&mut self, transfer_id: u64) -> Result<(), ErrorCode>;
     fn apply_policy(&mut self, next: Policy) -> Result<Policy, ErrorCode>;
+    fn live_effective_policy(&self) -> Option<&Policy> {
+        None
+    }
     fn repair_network(&mut self) -> Result<(), ErrorCode>;
     fn export_diagnostics(&mut self, policy_revision: u64)
     -> Result<(PathBuf, Vec<u8>), ErrorCode>;
@@ -1519,6 +1552,7 @@ impl<B: C7Backend> C7Service<B> {
                 local_virtual_ip: None,
                 room_code: None,
                 peer_meta: Vec::new(),
+                is_room_owner: false,
             },
             backend,
         }
@@ -1553,7 +1587,10 @@ impl<B: C7Backend> C7Service<B> {
     }
 
     pub fn effective_policy(&self) -> Policy {
-        self.effective_policy.clone()
+        self.backend
+            .live_effective_policy()
+            .unwrap_or(&self.effective_policy)
+            .clone()
     }
 
     pub fn grants_mut(&mut self) -> &mut FileGrantStore {
@@ -1787,6 +1824,12 @@ impl<B: C7Backend> C7Service<B> {
             conn.generation,
         )? {
             None => Ok(None),
+            Some((
+                CachedWriteOutcome::RoomCode {
+                    live_code: Some(code),
+                },
+                _,
+            )) => Ok(Some(BodyV2::RoomCode(code))),
             Some((CachedWriteOutcome::Success, _)) => Ok(Some(BodyV2::Success(()))),
             Some((CachedWriteOutcome::Error(code), _)) => Ok(Some(BodyV2::Error(code as i32))),
             Some(_) => Ok(Some(BodyV2::Error(ErrorCode::Unspecified as i32))),
@@ -1801,6 +1844,9 @@ impl<B: C7Backend> C7Service<B> {
     ) -> BodyV2 {
         match self.writes.finish(principal, request_id, outcome.clone()) {
             Ok(_) => match outcome {
+                CachedWriteOutcome::RoomCode {
+                    live_code: Some(code),
+                } => BodyV2::RoomCode(code),
                 CachedWriteOutcome::Success => BodyV2::Success(()),
                 CachedWriteOutcome::Error(code) => BodyV2::Error(code as i32),
                 _ => BodyV2::Error(ErrorCode::Unspecified as i32),
@@ -1912,7 +1958,7 @@ impl<B: C7Backend> C7Service<B> {
                             BodyV2::PolicyState(PolicyState {
                                 revision: self.policy_store.revision(),
                                 preferred: Some(self.preferred_policy.clone()),
-                                effective: Some(self.effective_policy.clone()),
+                                effective: Some(self.effective_policy()),
                             })
                         }
                     }
@@ -2013,7 +2059,11 @@ impl<B: C7Backend> C7Service<B> {
                             BodyV2::Error(ErrorCode::Forbidden as i32)
                         } else {
                             let client_id = format!("gen:{}", conn.generation);
-                            match self.range_allocator.allocate(client_id, u64::from(count)) {
+                            match self.range_allocator.allocate_avoiding(
+                                client_id,
+                                u64::from(count),
+                                |start, end| self.writes.max_key_in_range(principal, start, end),
+                            ) {
                                 Ok(r) => BodyV2::RequestRange(RequestRange {
                                     start: r.start,
                                     end_inclusive: r.end_inclusive,
@@ -2074,7 +2124,11 @@ impl<B: C7Backend> C7Service<B> {
                     CommandV2::SetPeerFileGrant(_)
                     | CommandV2::RedeemPasskey(_)
                     | CommandV2::PingPeer(_)
-                    | CommandV2::GetNetStatus(()) => BodyV2::Error(ErrorCode::NotFound as i32),
+                    | CommandV2::GetNetStatus(())
+                    | CommandV2::RotateRoomCode(())
+                    | CommandV2::KickMember(_)
+                    | CommandV2::DeleteRoom(())
+                    | CommandV2::SetAppRoutes(_) => BodyV2::Error(ErrorCode::NotFound as i32),
                     CommandV2::SetPolicyCas(_) => unreachable!(),
                 };
                 conn.record_v2_ctrl(request_id, digest, body.clone());

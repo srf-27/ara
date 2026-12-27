@@ -55,13 +55,14 @@ Grab the latest binaries from [GitHub Releases](https://github.com/srf-27/ara/re
 | Platform | Package | Contents |
 | --- | --- | --- |
 | Windows x86_64 | `ara-vX.Y.Z-windows-x86_64-setup.exe` | Per-user installer (no UAC by default, optional `PATH` setup) |
-| Windows x86_64 | `ara-vX.Y.Z-windows-x86_64-portable.zip` | Portable client (`ara-desktop.exe` + `ara-client.exe`) |
 | Linux x86_64 | `ara-vX.Y.Z-linux-x86_64.tar.gz` | Client archive (`ara-desktop` + `ara-client`, `glibc >= 2.35`) |
 | Linux x86_64 | `ara-vX.Y.Z-server-linux-x86_64.tar.gz` | Server archive (`ara-control` + `ara-relayd` + `ara-tcp-bridge`) |
 
 ### 2. Connect with a Single-Line Passkey (`arakey1_...`)
 
 Ask your server operator for a single-line `arakey1_...` enrollment passkey. Neither the desktop app nor the CLI writes passkey files to disk.
+
+Operators can also issue a credential without server details using `ara-control passkey create --credential-only`. For `arakey-auth-...`, obtain the HTTPS server URL and trusted authority ID separately. Enter both in desktop settings or pass `--control-url` and `--authority-peer-id` alongside `--auth-key-stdin`.
 
 **Desktop**
 
@@ -75,8 +76,8 @@ printf '%s\n' "$ARA_PASSKEY" | ara-client up --auth-key-stdin
 
 # Inspect the shared daemon (auto-discovered, no PID flag needed)
 ara-client status
-ara-client ping <PEER_ID_OR_VIP>
-ara-client send <PEER_ID_OR_VIP> ./file.bin --wait
+ara-client ping "$PEER_ID_OR_VIP"
+ara-client send "$PEER_ID_OR_VIP" ./file.bin --wait
 ```
 
 ---
@@ -98,6 +99,12 @@ ara-client send <PEER_ID_OR_VIP> ./file.bin --wait
 Start an HTTPS control plane and mint a single-line bootstrap passkey into an owner-only file:
 
 ```bash
+export DATABASE_URL="postgres://ara:<password>@127.0.0.1:5432/ara"
+export ARA_CONTROL_AUTHORITY_SEED_HEX="<64-hex>"
+export ARA_CONTROL_HMAC_SECRET_HEX="<different-64-hex>"
+export ARA_CONTROL_ADMIN_TOKEN="<random-admin-token>"
+export ARA_CONTROL_METRICS_TOKEN="<different-random-token>"
+./ara-control --migrate-only
 ./ara-control \
   --tls-self-signed \
   --bind 0.0.0.0:8443 \
@@ -108,11 +115,15 @@ Start an HTTPS control plane and mint a single-line bootstrap passkey into an ow
 
 Issue additional single-line `arakey1_...` tokens on demand over loopback or an SSH tunnel, and start a dynamic UDP relay:
 
+Replace the placeholders and persist the seeds, HMAC secret and two independent random tokens. In the operator shell use the same ARA_CONTROL_ADMIN_TOKEN and set ARA_AUTHORITY_PEER_ID from authority_peer_id in the trusted startup log. For revocation set KEY_ID from the list.
+
 ```bash
 ./ara-control passkey create \
   --control-url https://127.0.0.1:8443 \
-  --authority-peer-id <AUTHORITY_PEER_ID_HEX> \
+  --authority-peer-id "$ARA_AUTHORITY_PEER_ID" \
   --once
+./ara-control passkey list --control-url https://127.0.0.1:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID"
+# ./ara-control passkey revoke --control-url https://127.0.0.1:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID" --key-id "$KEY_ID"
 
 ./ara-relayd --dynamic \
   --bind 0.0.0.0:51820 \

@@ -1,0 +1,16 @@
+[Unit]
+Description=Ara control
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ara-control
+NoNewPrivileges=yes
+EnvironmentFile=/etc/ara/ara-control.env
+ExecStart=/usr/local/bin/ara-control $ARA_ARGS
+Restart=always
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -46,6 +46,39 @@ impl AraWorkbenchApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 room_code_pill_ui(ui, &mut self.backend);
+                #[cfg(any(target_os = "linux", windows))]
+                if self.backend.is_room_owner && self.backend.room_name.is_some() {
+                    use crate::live_driver::LiveCommand;
+                    ui.menu_button(lang.tr("房主管理", "Manage"), |ui| {
+                        if ui.button(lang.tr("更换房间码", "Rotate code")).clicked() {
+                            self.backend
+                                .send_owner_action(LiveCommand::RotateRoomCode, now);
+                            ui.close();
+                        }
+                        let mut kick = None;
+                        ui.menu_button(lang.tr("移除成员", "Remove member"), |ui| {
+                            for peer in &self.backend.peers {
+                                if ui.button(&peer.label).clicked() {
+                                    kick = Some(peer.peer_id);
+                                    ui.close();
+                                }
+                            }
+                        });
+                        if let Some(id) = kick {
+                            self.backend
+                                .send_owner_action(LiveCommand::KickMember(id), now);
+                        }
+                        ui.menu_button(lang.tr("解散房间", "Delete room"), |ui| {
+                            if ui
+                                .button(lang.tr("确认永久解散", "Confirm permanent deletion"))
+                                .clicked()
+                            {
+                                self.backend.send_owner_action(LiveCommand::DeleteRoom, now);
+                                ui.close();
+                            }
+                        });
+                    });
+                }
                 if let UpdateUiState::Available { version, .. } = self.backend.update_snapshot() {
                     ui.separator();
                     if ui

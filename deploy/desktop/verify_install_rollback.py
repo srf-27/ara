@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -99,6 +100,19 @@ def verify_manifest(version_dir: Path) -> dict:
     return manifest
 
 
+def _remove_versions(path: Path) -> None:
+    # Windows may hold a sharing lock on the smoke binary briefly after process exit.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            shutil.rmtree(path)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) != 32 or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 def install_version(
     install_root: Path,
     version: str,
@@ -114,7 +128,7 @@ def install_version(
     if vdir.is_symlink():
         raise ValueError("version directory must not be a symlink")
     if vdir.exists():
-        shutil.rmtree(vdir)
+        _remove_versions(vdir)
     desktop_dst = vdir / desktop_bin.name
     client_dst = vdir / client_bin.name
     copy_executable(desktop_bin, desktop_dst)
@@ -184,7 +198,7 @@ def uninstall_owned(install_root: Path) -> None:
     if versions.is_symlink():
         raise ValueError("versions directory must not be a symlink")
     if versions.exists():
-        shutil.rmtree(versions)
+        _remove_versions(versions)
     active = install_root / ACTIVE_NAME
     if active.is_symlink():
         raise ValueError("active version pointer must not be a symlink")

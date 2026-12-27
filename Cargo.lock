@@ -231,7 +231,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "ara-client"
-version = "0.2.6"
+version = "0.2.7-rc.1"
 dependencies = [
  "ara-control",
  "ara-core",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "ara-control"
-version = "0.2.6"
+version = "0.2.7-rc.1"
 dependencies = [
  "ara-core",
  "ara-identity",
@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "ara-core"
-version = "0.2.6"
+version = "0.2.7-rc.1"
 dependencies = [
  "ara-identity",
  "ara-proto",
@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "ara-desktop"
-version = "0.2.6"
+version = "0.2.7-rc.1"
 dependencies = [
  "ara-client",
  "ara-proto",
@@ -350,11 +350,12 @@ dependencies = [
  "tokio",
  "tray-icon",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "ara-identity"
-version = "0.2.6"
+version = "0.2.7-rc.1"
 dependencies = [
  "ara-proto",
  "blake3",
@@ -370,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "ara-platform"
-version = "0.2.6"
+version = "0.2.7-rc.1"
 dependencies = [
  "ara-proto",
  "bytes",
@@ -386,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "ara-proto"
-version = "0.2.6"
+version = "0.2.7-rc.1"
 dependencies = [
  "bytes",
  "prost",
@@ -395,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "ara-proxy"
-version = "0.2.6"
+version = "0.2.7-rc.1"
 dependencies = [
  "ara-core",
  "ara-identity",
@@ -418,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "ara-relay"
-version = "0.2.6"
+version = "0.2.7-rc.1"
 dependencies = [
  "ara-identity",
  "ara-proto",
@@ -442,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "ara-relayd"
-version = "0.2.6"
+version = "0.2.7-rc.1"
 dependencies = [
  "ara-identity",
  "ara-proto",
@@ -462,7 +463,7 @@ dependencies = [
 
 [[package]]
 name = "ara-transfer"
-version = "0.2.6"
+version = "0.2.7-rc.1"
 dependencies = [
  "ara-core",
  "ara-identity",
@@ -482,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "ara-transport"
-version = "0.2.6"
+version = "0.2.7-rc.1"
 dependencies = [
  "ara-identity",
  "ara-proto",
@@ -502,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "ara-update"
-version = "0.2.6"
+version = "0.2.7-rc.1"
 dependencies = [
  "ara-proto",
  "clap",
@@ -516,6 +517,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "webpki-roots",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

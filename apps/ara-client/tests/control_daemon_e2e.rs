@@ -963,7 +963,18 @@ async fn spawn_mesh_stub(
                                             )
                                         }
                                     }
-                                    ("GET", p) if p.ends_with("/snapshots/latest.pb") => {
+                                    ("GET", "/v1/rooms") => {
+                                        let rooms = serde_json::json!([{"network_id":hex::encode(g.network_id),"room_name":g.room_name,"role":if caller_peer==g.members.first().copied() {"owner"} else {"member"}}]);
+                                        (
+                                            200u16,
+                                            "application/json",
+                                            serde_json::to_vec(&rooms).unwrap(),
+                                        )
+                                    }
+                                    ("GET", p)
+                                        if p.ends_with("/snapshots/latest.pb")
+                                            || p.ends_with("/snapshots/latest") =>
+                                    {
                                         let caller = caller_peer.unwrap();
                                         if !g.members.contains(&caller) && !g.allow_revoked_poll {
                                             (403u16, "application/json", b"{}".to_vec())
@@ -982,7 +993,16 @@ async fn spawn_mesh_stub(
                                                 members,
                                                 g.allow_files,
                                             );
-                                            (200u16, "application/octet-stream", frame)
+                                            if p.ends_with(".pb") {
+                                                (200u16, "application/octet-stream", frame)
+                                            } else {
+                                                let payload = serde_json::json!({"network_id":hex::encode(g.network_id),"authority_peer_id":hex::encode(auth_id.0),"signed_snapshot_hex":hex::encode(frame)});
+                                                (
+                                                    200u16,
+                                                    "application/json",
+                                                    serde_json::to_vec(&payload).unwrap(),
+                                                )
+                                            }
                                         }
                                     }
                                     ("PUT", p) if p.ends_with("/candidates") => {
@@ -1100,6 +1120,19 @@ async fn two_daemons_establish_direct_quic_mesh_and_handle_revocation_and_leave(
     let ea = bridge_a.begin_room_op();
     let joined_a = bridge_a.create_room(ea, "Mesh Room").await.unwrap();
     bridge_a.install_room(&joined_a).unwrap();
+    let restored = ControlBridge::connect(
+        &dir_a,
+        ControlEndpoint::parse(&format!("http://{addr}")).unwrap(),
+        "node-a",
+        Some(authority_id),
+    )
+    .await
+    .unwrap();
+    let room = restored.restore_room().await.unwrap().unwrap();
+    assert_eq!(room.room_name, "Mesh Room");
+    assert!(room.room_code.is_none());
+    restored.install_room(&room).unwrap();
+    assert!(restored.is_room_owner());
     svc_a
         .lock()
         .await
@@ -1129,7 +1162,17 @@ async fn two_daemons_establish_direct_quic_mesh_and_handle_revocation_and_leave(
         {
             pid_a = snap_a.peers[0].path_id;
             pid_b = snap_b.peers[0].path_id;
-            break;
+            if pid_a != 0
+                && pid_a == pid_b
+                && mesh_a
+                    .session(&peer_b)
+                    .is_some_and(|s| s.peer().context().path_id.0 == pid_a)
+                && mesh_b
+                    .session(&peer_a)
+                    .is_some_and(|s| s.peer().context().path_id.0 == pid_b)
+            {
+                break;
+            }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -1141,6 +1184,8 @@ async fn two_daemons_establish_direct_quic_mesh_and_handle_revocation_and_leave(
     // 2. Live QUIC stream echo across mesh_a <-> mesh_b on ALPN_PEER_V2.
     let sess_a = mesh_a.session(&peer_b).expect("live session A->B");
     let sess_b = mesh_b.session(&peer_a).expect("live session B->A");
+    assert_eq!(sess_a.peer().context().path_id.0, pid_a);
+    assert_eq!(sess_b.peer().context().path_id.0, pid_b);
     assert_eq!(sess_a.require_peer_alpn(), Ok(()));
     assert_eq!(sess_b.require_peer_alpn(), Ok(()));
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1416,6 +1461,13 @@ async fn two_daemons_transfer_decline_and_enforce_acl_over_live_quic_mesh() {
     {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let sess_ab = mesh_a.session(&peer_b).unwrap();
+        let mut probes = ara_client::daemon_transfer::PersistentControlProbe::open(&sess_ab)
+            .await
+            .unwrap();
+        for _ in 0..257 {
+            probes.probe(Duration::from_secs(3)).await.unwrap();
+        }
+        drop(probes);
         let bulk = sess_ab.open_stream_with_priority(0).await.unwrap();
         let (mut brx, mut btx) = bulk.into_inner();
         let _ = btx
@@ -1490,6 +1542,20 @@ async fn two_daemons_transfer_decline_and_enforce_acl_over_live_quic_mesh() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
 
+    assert_eq!(mesh_a.file_session_count(), 1);
+    assert_eq!(mesh_b.file_session_count(), 1);
+    let primary = mesh_a.session(&peer_b).unwrap();
+    assert_eq!(
+        primary.alpn().as_deref(),
+        Some(ara_proto::mux::ALPN_PEER_QB)
+    );
+    ara_client::daemon_transfer::ping_bound_session(&primary, Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(
+        primary.peer().context().path_id,
+        mesh_b.session(&peer_a).unwrap().peer().context().path_id
+    );
     let grant_recv_1 = svc_b
         .lock()
         .await
@@ -1622,8 +1688,8 @@ async fn two_daemons_transfer_decline_and_enforce_acl_over_live_quic_mesh() {
             .unwrap();
         if matches!(
             TransferState::try_from(ta.state),
-            Ok(TransferState::Cancelled | TransferState::Failed)
-        ) && tb.state == TransferState::Cancelled as i32
+            Ok(TransferState::Declined)
+        ) && tb.state == TransferState::Declined as i32
         {
             break;
         }
@@ -1704,7 +1770,7 @@ async fn two_daemons_transfer_decline_and_enforce_acl_over_live_quic_mesh() {
             .unwrap();
         if matches!(
             TransferState::try_from(ta.state),
-            Ok(TransferState::Cancelled | TransferState::Failed)
+            Ok(TransferState::Declined)
         ) && tb.state == TransferState::Cancelled as i32
         {
             break;
@@ -3444,7 +3510,7 @@ async fn https_self_signed_control_passkeys_ping_and_file_transfer() {
         kind: PasskeyKind::Enrollment,
         control_url: url.clone(),
         authority_peer_id: authority_id,
-        secret: enroll_secret,
+        secret: enroll_secret.to_vec(),
         key_id: [0x01; 8],
         label: "bootstrap".to_owned(),
         expires_at_unix_secs: None,
@@ -3519,7 +3585,7 @@ async fn https_self_signed_control_passkeys_ping_and_file_transfer() {
         kind: PasskeyKind::Enrollment,
         control_url: url.clone(),
         authority_peer_id: authority_id,
-        secret: enroll_b_secret,
+        secret: enroll_b_secret.to_vec(),
         key_id: [0x42; 8],
         label: "enroll-b".to_owned(),
         expires_at_unix_secs: Some(unix_now() + 300),
@@ -3805,7 +3871,7 @@ async fn two_daemons_fallback_to_udp_relay_and_transfer_file() {
         kind: PasskeyKind::Enrollment,
         control_url: url,
         authority_peer_id: authority_id,
-        secret: enroll_secret,
+        secret: enroll_secret.to_vec(),
         key_id: [0x02; 8],
         label: "relay-enroll".to_owned(),
         expires_at_unix_secs: None,
@@ -4054,6 +4120,331 @@ async fn two_daemons_fallback_to_udp_relay_and_transfer_file() {
     mesh_b.shutdown();
     stub_task.abort();
     drop(relay);
+    for d in [dir_a, dir_b, files_a, files_b] {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+#[tokio::test]
+async fn qb_client_interoperates_with_legacy_v2_peer_for_file_transfer() {
+    use ara_client::daemon::{PeerMesh, run_control_sync_loop, run_mesh_accept_loop};
+    use ara_client::daemon_transfer::{DaemonTransferCoordinator, TRANSFER_EVENT_QUEUE_CAP};
+    use ara_client::ipc::{FileGrantPurpose, read_c7_response};
+    use ara_proto::ipc::{AcceptFile, SendFile, TransferState};
+    use ara_proto::mux::ALPN_PEER_V2;
+    use ara_transport::{PeerQuinnEndpoint, quinn_mesh_configs};
+    use std::collections::HashSet;
+    use std::sync::RwLock;
+    use std::time::{Duration, Instant};
+
+    let dir_a = temp_state_dir("qb-v2-a");
+    let dir_b = temp_state_dir("qb-v2-b");
+    let files_a = temp_state_dir("qb-v2-fa");
+    let files_b = temp_state_dir("qb-v2-fb");
+    let authority = DeviceKey::from_seed(&[0x39; 32]);
+    let authority_id = authority.peer_id();
+    let net_id = [0x99; 16];
+    let stub = Arc::new(Mutex::new(MeshStubState {
+        authority: Some(authority),
+        network_id: net_id,
+        room_code: "776655".to_owned(),
+        allow_revoked_poll: true,
+        allow_files: true,
+        ..Default::default()
+    }));
+    let (addr, stub_task) = spawn_mesh_stub(stub).await;
+    let endpoint = ControlEndpoint::parse(&format!("http://{addr}")).unwrap();
+
+    let ctrl_a = Arc::new(
+        ControlBridge::connect(&dir_a, endpoint.clone(), "qb-a", Some(authority_id))
+            .await
+            .unwrap(),
+    );
+    let ctrl_b = Arc::new(
+        ControlBridge::connect(&dir_b, endpoint, "v2-b", Some(authority_id))
+            .await
+            .unwrap(),
+    );
+    let peer_a = ctrl_a.self_peer_id();
+    let peer_b = ctrl_b.self_peer_id();
+
+    let joined_a = ctrl_a
+        .create_room(ctrl_a.begin_room_op(), "QB Legacy Room")
+        .await
+        .unwrap();
+    ctrl_a.install_room(&joined_a).unwrap();
+    let joined_b = ctrl_b
+        .join_room(ctrl_b.begin_room_op(), "776655")
+        .await
+        .unwrap();
+    ctrl_b.install_room(&joined_b).unwrap();
+    let _ = ctrl_a.poll_latest_snapshot().await;
+    let _ = ctrl_b.poll_latest_snapshot().await;
+
+    let (svc_a, principal_a) = open_daemon_service(&dir_a).unwrap();
+    let (svc_b, principal_b) = open_daemon_service(&dir_b).unwrap();
+    let mesh_a = PeerMesh::bind_for_control(&ctrl_a).unwrap();
+    let mesh_b = PeerMesh::bind_for_control(&ctrl_b).unwrap();
+
+    // Verify PeerMesh::file_session works cleanly against a legacy ALPN_PEER_V2-only endpoint.
+    let allow_b: HashSet<PeerId> = [peer_a].into_iter().collect();
+    let (srv_b, cli_b) = quinn_mesh_configs(
+        &ctrl_b.device_key(),
+        Arc::new(RwLock::new(allow_b)),
+        ALPN_PEER_V2,
+    )
+    .unwrap();
+    let legacy_ep = PeerQuinnEndpoint::dual("127.0.0.1:0".parse().unwrap(), srv_b, cli_b).unwrap();
+    let legacy_addr = legacy_ep.local_addr().unwrap();
+    let ctx_a = ctrl_a.active_room_mesh_context().unwrap();
+    let ctx_b = ctrl_b.active_room_mesh_context().unwrap();
+    let dev_a = ctrl_a.device_key();
+    let dev_b = ctrl_b.device_key();
+    let recv_legacy = tokio::spawn(async move {
+        let sess = legacy_ep.accept(Duration::from_secs(5)).await.unwrap();
+        let bind_ctx = sess.room_bind_context(peer_b, ctx_b.network_id).unwrap();
+        let bound = sess
+            .authorize_with_lock(&dev_b, bind_ctx, &ctx_b.verifier, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(bound.alpn().as_deref(), Some(ara_proto::mux::ALPN_PEER_V3));
+        assert_ne!(bound.alpn().as_deref(), Some(ara_proto::mux::ALPN_PEER_QB));
+        bound.require_peer_alpn().unwrap();
+        // Keep connection open while sender calls `ping_bound_session` over downgraded non-QB session.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        legacy_ep.close(ErrorCode::Unspecified);
+    });
+    let allow_a: HashSet<PeerId> = [peer_b].into_iter().collect();
+    let (srv_a, cli_a) = quinn_mesh_configs(
+        &dev_a,
+        Arc::new(RwLock::new(allow_a)),
+        ara_proto::mux::ALPN_PEER_QB,
+    )
+    .unwrap();
+    let qb_ep = PeerQuinnEndpoint::dual("127.0.0.1:0".parse().unwrap(), srv_a, cli_a).unwrap();
+    let sess_a = qb_ep
+        .connect(legacy_addr, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let bind_ctx_a = sess_a.room_bind_context(peer_a, ctx_a.network_id).unwrap();
+    let bound_a = sess_a
+        .authorize_with_lock(&dev_a, bind_ctx_a, &ctx_a.verifier, Duration::from_secs(5))
+        .await
+        .unwrap();
+    // QB client talking to legacy V2/V3 server must negotiate non-QB (ALPN_PEER_V3) and remain usable.
+    assert_eq!(
+        bound_a.alpn().as_deref(),
+        Some(ara_proto::mux::ALPN_PEER_V3)
+    );
+    assert_ne!(
+        bound_a.alpn().as_deref(),
+        Some(ara_proto::mux::ALPN_PEER_QB)
+    );
+    bound_a.require_peer_alpn().unwrap();
+    bound_a.close(ErrorCode::Unspecified);
+    qb_ep.close(ErrorCode::Unspecified);
+    recv_legacy.await.unwrap();
+
+    // Also verify end-to-end file transfer over mesh_a <-> mesh_b with dedicated ALPN_FILE.
+    let (tx_a, rx_a) = tokio::sync::mpsc::channel(TRANSFER_EVENT_QUEUE_CAP);
+    let (tx_b, rx_b) = tokio::sync::mpsc::channel(TRANSFER_EVENT_QUEUE_CAP);
+    svc_a
+        .lock()
+        .await
+        .backend_mut()
+        .attach_transfer_events(tx_a);
+    svc_b
+        .lock()
+        .await
+        .backend_mut()
+        .attach_transfer_events(tx_b);
+    let coord_a = DaemonTransferCoordinator::new(
+        svc_a.clone(),
+        ctrl_a.clone(),
+        mesh_a.clone(),
+        dir_a.join("transfers"),
+    );
+    let coord_b = DaemonTransferCoordinator::new(
+        svc_b.clone(),
+        ctrl_b.clone(),
+        mesh_b.clone(),
+        dir_b.join("transfers"),
+    );
+    coord_a.attach_to_mesh();
+    coord_b.attach_to_mesh();
+    let tasks = vec![
+        tokio::spawn(coord_a.run_event_loop(rx_a)),
+        tokio::spawn(coord_b.run_event_loop(rx_b)),
+        tokio::spawn(run_mesh_accept_loop(mesh_a.clone(), ctrl_a.clone())),
+        tokio::spawn(run_mesh_accept_loop(mesh_b.clone(), ctrl_b.clone())),
+        tokio::spawn(run_control_sync_loop(
+            svc_a.clone(),
+            ctrl_a.clone(),
+            mesh_a.clone(),
+        )),
+        tokio::spawn(run_control_sync_loop(
+            svc_b.clone(),
+            ctrl_b.clone(),
+            mesh_b.clone(),
+        )),
+    ];
+    let (mut ipc_a, srv_ipc_a) = tokio::io::duplex(64 * 1024);
+    let (mut ipc_b, srv_ipc_b) = tokio::io::duplex(64 * 1024);
+    let sess_a_id = SessionId([0x41; 16]);
+    let sess_b_id = SessionId([0x42; 16]);
+    let tasks_ipc = vec![
+        tokio::spawn(serve_daemon_connection(
+            srv_ipc_a,
+            svc_a.clone(),
+            principal_a,
+            sess_a_id,
+            1,
+            ctrl_a.clone(),
+            mesh_a.clone(),
+        )),
+        tokio::spawn(serve_daemon_connection(
+            srv_ipc_b,
+            svc_b.clone(),
+            principal_b,
+            sess_b_id,
+            1,
+            ctrl_b.clone(),
+            mesh_b.clone(),
+        )),
+    ];
+
+    let ready = tokio::time::Instant::now() + Duration::from_secs(12);
+    while mesh_a.session(&peer_b).is_none() || mesh_b.session(&peer_a).is_none() {
+        assert!(tokio::time::Instant::now() < ready, "mesh did not connect");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let ctx_a_live = ctrl_a.active_room_mesh_context().unwrap();
+    let ctx_b_live = ctrl_b.active_room_mesh_context().unwrap();
+    svc_a
+        .lock()
+        .await
+        .backend_mut()
+        .set_verified_room(ctx_a_live.room_name.clone(), None, ctx_a_live.peers.clone())
+        .unwrap();
+    svc_b
+        .lock()
+        .await
+        .backend_mut()
+        .set_verified_room(ctx_b_live.room_name.clone(), None, ctx_b_live.peers.clone())
+        .unwrap();
+
+    let payload = vec![0x42u8; 192 * 1024];
+    let src = files_a.join("qb-interop.bin");
+    let dst = files_b.join("qb-interop-out.bin");
+    fs::write(&src, &payload).unwrap();
+    let gs = svc_a
+        .lock()
+        .await
+        .grants_mut()
+        .issue(
+            principal_a,
+            sess_a_id,
+            FileGrantPurpose::SendSource,
+            src,
+            Duration::from_secs(30),
+            Instant::now(),
+        )
+        .unwrap();
+    write_c7_frame(
+        &mut ipc_a,
+        &encode_c7_request(
+            1,
+            Command::SendFile(SendFile {
+                peer_id: Bytes::copy_from_slice(&peer_b.0),
+                source_grant: Bytes::copy_from_slice(&gs.token),
+            }),
+        )
+        .unwrap(),
+        MAX_REQUEST_LEN,
+    )
+    .await
+    .unwrap();
+    let (_, Body::TransferId(send_tid)) = read_c7_response(&mut ipc_a).await.unwrap() else {
+        panic!("expected TransferId");
+    };
+    let offer_dl = tokio::time::Instant::now() + Duration::from_secs(10);
+    let recv_tid = loop {
+        let sb = svc_b.lock().await.backend_mut().snapshot();
+        if let Some(t) = sb.transfers.iter().find(|t| {
+            t.incoming
+                && t.display_name == "qb-interop.bin"
+                && t.state == TransferState::Offered as i32
+        }) {
+            break t.transfer_id;
+        }
+        assert!(tokio::time::Instant::now() < offer_dl);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+    let gr = svc_b
+        .lock()
+        .await
+        .grants_mut()
+        .issue(
+            principal_b,
+            sess_b_id,
+            FileGrantPurpose::ReceiveDestination,
+            dst.clone(),
+            Duration::from_secs(30),
+            Instant::now(),
+        )
+        .unwrap();
+    write_c7_frame(
+        &mut ipc_b,
+        &encode_c7_request(
+            1,
+            Command::AcceptFile(AcceptFile {
+                transfer_id: recv_tid,
+                destination_grant: Bytes::copy_from_slice(&gr.token),
+            }),
+        )
+        .unwrap(),
+        MAX_REQUEST_LEN,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_c7_response(&mut ipc_b).await.unwrap(),
+        (1, Body::Success(()))
+    );
+    let done_dl = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let sa = svc_a.lock().await.backend_mut().snapshot();
+        let sb = svc_b.lock().await.backend_mut().snapshot();
+        let ta = sa
+            .transfers
+            .iter()
+            .find(|t| t.transfer_id == send_tid)
+            .unwrap();
+        let tb = sb
+            .transfers
+            .iter()
+            .find(|t| t.transfer_id == recv_tid)
+            .unwrap();
+        if ta.state == TransferState::Complete as i32 && tb.state == TransferState::Complete as i32
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < done_dl, "A={ta:?} B={tb:?}");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert_eq!(fs::read(&dst).unwrap(), payload);
+
+    drop(ipc_a);
+    drop(ipc_b);
+    for t in tasks {
+        t.abort();
+    }
+    for t in tasks_ipc {
+        t.abort();
+    }
+    mesh_a.shutdown();
+    mesh_b.shutdown();
+    stub_task.abort();
     for d in [dir_a, dir_b, files_a, files_b] {
         let _ = fs::remove_dir_all(d);
     }

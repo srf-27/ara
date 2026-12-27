@@ -36,6 +36,7 @@ use tower::ServiceExt;
 use tracing_subscriber::fmt::MakeWriter;
 
 struct TestHarness {
+    state: ControlState,
     app: Router,
     authority_key: DeviceKey,
     now: Arc<AtomicU64>,
@@ -67,7 +68,8 @@ impl TestHarness {
         cfg.clock = Arc::new(move || clock_now.load(Ordering::SeqCst));
         let state = ControlState::new(store, cfg);
         Self {
-            app: build_router(state),
+            app: build_router(state.clone()),
+            state,
             authority_key: verifier_copy,
             now,
         }
@@ -900,6 +902,35 @@ async fn unauthorized_access_and_privilege_escalation_rejected() {
         .await;
     assert_eq!(st_kick, StatusCode::FORBIDDEN);
 
+    let leave = format!("/v1/rooms/{}/leave", room.network_id);
+    let (status, _, _) = harness
+        .call_json::<()>(
+            Method::POST,
+            &leave,
+            Some((&owner.peer_id, &owner.auth_token)),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _, _) = harness
+        .call_json::<()>(
+            Method::POST,
+            &leave,
+            Some((&member.peer_id, &member.auth_token)),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = harness
+        .call_json(
+            Method::POST,
+            "/v1/rooms/join",
+            Some((&member.peer_id, &member.auth_token)),
+            Some(&serde_json::json!({"room_code":room.room_code})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
     // 7. Owner revokes member -> member is excluded from new snapshot and loses all room access.
     let kick_member_uri = format!("/v1/rooms/{}/members/{}", room.network_id, member.peer_id);
     let (st_revoke, _, rev_bytes) = harness
@@ -959,6 +990,11 @@ async fn unauthorized_access_and_privilege_escalation_rejected() {
         )
         .await;
     assert_eq!(st_rejoin, StatusCode::FORBIDDEN);
+    assert_eq!(harness.state.collect_idle_rooms(60).await.unwrap(), 0);
+    harness.advance_secs(365 * 86400);
+    assert_eq!(harness.state.collect_idle_rooms(0).await.unwrap(), 0);
+    assert!(harness.state.collect_idle_rooms(60).await.unwrap() > 0);
+    assert_eq!(harness.state.collect_idle_rooms(60).await.unwrap(), 0);
 }
 
 #[derive(Clone, Default)]
@@ -1328,7 +1364,14 @@ async fn multi_region_single_instance_failover_nat_lease_rebuild_and_directory()
     // Simulate single-instance crash of Region A (`ara-control-a`)!
     let _ = shutdown_a_tx.send(());
     server_a.await.unwrap();
-    assert!(tokio::net::TcpStream::connect(addr_a).await.is_err());
+    // A refused loopback connect can take over two seconds on Windows.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while tokio::net::TcpStream::connect(addr_a).await.is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("region A listener remained reachable after shutdown");
 
     // Advance beyond the NAT lease, but within the signed snapshot grace period.
     let t_failover = now.fetch_add(30, Ordering::SeqCst) + 30;
@@ -1624,6 +1667,24 @@ async fn optional_live_postgres_parity_when_configured() {
     pg.register_device(reader, "reader", None, auth.peer_id(), secret, now)
         .await
         .unwrap();
+    assert_eq!(
+        pg.leave_room(owner_id, net, auth, now)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Busy
+    );
+    let initial = pg
+        .join_room(reader, &code, auth, secret, now)
+        .await
+        .unwrap();
+    let left = pg
+        .leave_room(reader, net, auth, now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(left.version, initial.snapshot.version + 1);
+    assert!(pg.list_rooms(reader).await.unwrap().is_empty());
     let reader_ip = pg
         .join_room(reader, &code, auth, secret, now)
         .await
@@ -1709,6 +1770,13 @@ async fn optional_live_postgres_parity_when_configured() {
         .unwrap();
     assert_eq!(revoked.version, grant.version + 1);
     assert_eq!(
+        pg.join_room(reader, &code, auth, secret, now)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Forbidden
+    );
+    assert_eq!(
         pg.revoke_member(owner_id, net, reader, auth, now)
             .await
             .unwrap_err()
@@ -1784,6 +1852,120 @@ async fn optional_live_postgres_parity_when_configured() {
         .unwrap();
     assert_eq!(reused.network_id, hex::encode(targets[usize::from(right)]));
     assert_ne!(reused.network_id, room.network_id);
+
+    // F15 parity: revoking an enrollment passkey cascades to derived devices & bumps snapshots.
+    let pk = pg
+        .create_passkey(
+            None,
+            None,
+            ara_control::model::CreatePasskeyRequest {
+                label: "pg-cascade".to_owned(),
+                ttl_secs: Some(300),
+                max_uses: Some(2),
+            },
+            "https://ctrl.example.com:8443",
+            auth.peer_id(),
+            secret,
+            expires,
+        )
+        .await
+        .unwrap();
+    let pk_tok = ara_proto::passkey::PasskeyToken::decode_token(&pk.passkey_token).unwrap();
+    let derived_redeem = DeviceKey::from_seed(&[71; 32]).peer_id();
+    let derived_reg = DeviceKey::from_seed(&[72; 32]).peer_id();
+    pg.redeem_passkey_with_policy(
+        derived_redeem,
+        "pg-derived-redeem",
+        None,
+        &pk_tok.secret,
+        auth,
+        secret,
+        true,
+        expires,
+    )
+    .await
+    .unwrap();
+    pg.register_device_with_passkey(
+        derived_reg,
+        "pg-derived-reg",
+        None,
+        true,
+        Some(&pk_tok.secret),
+        auth.peer_id(),
+        secret,
+        expires,
+        None,
+    )
+    .await
+    .unwrap();
+    let pg_room = pg
+        .create_room(
+            owner_id,
+            CreateRoomRequest {
+                room_name: "pg-pk-revoke".into(),
+                subnet_cidr: Some("100.64.210.0/28".into()),
+                snapshot_ttl_secs: Some(120),
+                offline_grace_secs: Some(300),
+                room_code_ttl_secs: None,
+            },
+            auth,
+            secret,
+            expires,
+        )
+        .await
+        .unwrap();
+    let pg_net = parse_network_id(&pg_room.network_id).unwrap();
+    let pg_code = RedactedRoomCode::parse(pg_room.room_code).unwrap();
+    pg.join_room(derived_redeem, &pg_code, auth, secret, expires)
+        .await
+        .unwrap();
+    let joined_reg = pg
+        .join_room(derived_reg, &pg_code, auth, secret, expires)
+        .await
+        .unwrap();
+    assert_eq!(joined_reg.snapshot.version, 3);
+    let outcome = pg
+        .revoke_passkey(None, None, pk_tok.key_id, auth, expires + 1)
+        .await
+        .unwrap();
+    assert_eq!(outcome.snapshots_bumped, 1);
+    assert!(outcome.revoked_peers.contains(&derived_redeem));
+    assert!(outcome.revoked_peers.contains(&derived_reg));
+    for revoked_peer in [derived_redeem, derived_reg] {
+        assert_eq!(
+            pg.list_rooms(revoked_peer).await.unwrap_err().code,
+            ErrorCode::Forbidden
+        );
+    }
+    let after_revoke = pg
+        .get_latest_snapshot(owner_id, pg_net, auth, expires + 1)
+        .await
+        .unwrap();
+    assert_eq!(after_revoke.version, 4);
+    let mut verifier = SnapshotVerifier::new(auth.peer_id(), pg_net, 3).unwrap();
+    let verified = verifier.apply(&after_revoke.signed, expires + 1).unwrap();
+    assert_eq!(verified.members.len(), 1);
+    assert_eq!(verified.members[0].peer_id.as_ref(), &owner_id.0[..]);
+    let repeat_outcome = pg
+        .revoke_passkey(None, None, pk_tok.key_id, auth, expires + 2)
+        .await
+        .unwrap();
+    assert_eq!(repeat_outcome.snapshots_bumped, 0);
+
+    let latest_expiry: i64 =
+        sqlx::query_scalar("SELECT MAX(expires_at_unix_secs) FROM room_snapshots")
+            .fetch_one(pg.pool())
+            .await
+            .unwrap();
+    harness
+        .now
+        .store(latest_expiry as u64 + 60, Ordering::SeqCst);
+    assert_eq!(harness.state.collect_idle_rooms(0).await.unwrap(), 0);
+    let removed = harness.state.collect_idle_rooms(60).await.unwrap();
+    assert!(removed >= 2);
+    assert!(pg.list_rooms(owner_id).await.unwrap().is_empty());
+    assert_eq!(harness.state.collect_idle_rooms(60).await.unwrap(), 0);
+
     pg.pool().close().await;
     // Scope cleanup strictly to the new random schema created by this test.
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
@@ -2786,6 +2968,14 @@ async fn public_https_readiness_gate() {
     assert_eq!(resp_plain.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
+struct ControlChild(std::process::Child);
+impl Drop for ControlChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[tokio::test]
 async fn bootstrap_passkey_cli_defaults_and_no_secret_in_logs() {
     use std::process::{Command, Stdio};
@@ -2815,27 +3005,31 @@ async fn bootstrap_passkey_cli_defaults_and_no_secret_in_logs() {
         .unwrap();
     assert!(!bad.status.success());
 
-    let mut child = Command::new(bin)
-        .args([
-            "--bind",
-            "127.0.0.1:0",
-            "--bootstrap-passkey-file",
-            pk_path.to_str().unwrap(),
-            "--update-check-interval-secs",
-            "0",
-        ])
-        .env("NO_COLOR", "1")
-        .env("ARA_CONTROL_MODE", "isolated-development")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = ControlChild(
+        Command::new(bin)
+            .arg("--signal-ready")
+            .env("RUST_LOG", "warn")
+            .args([
+                "--bind",
+                "127.0.0.1:0",
+                "--bootstrap-passkey-file",
+                pk_path.to_str().unwrap(),
+                "--update-check-interval-secs",
+                "0",
+            ])
+            .env("NO_COLOR", "1")
+            .env("ARA_CONTROL_MODE", "isolated-development")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
 
     let (_bind, _auth) = {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut logs = String::new();
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
+        let stdout = child.0.stdout.take().unwrap();
+        let stderr = child.0.stderr.take().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
         for stream in [
             Box::new(stdout) as Box<dyn std::io::Read + Send>,
@@ -2859,7 +3053,7 @@ async fn bootstrap_passkey_cli_defaults_and_no_secret_in_logs() {
             {
                 logs.push_str(&line);
                 logs.push('\n');
-                if line.contains("ara-control listening")
+                if line.contains("ARA_READY")
                     && let Some(b) = line
                         .split("bind=")
                         .nth(1)
@@ -2880,7 +3074,7 @@ async fn bootstrap_passkey_cli_defaults_and_no_secret_in_logs() {
             !logs.contains("arakey1_"),
             "bootstrap logs leaked passkey token: {logs}"
         );
-        found.expect("ara-control listening log")
+        found.expect("ARA_READY log")
     };
 
     let raw_pk = std::fs::read_to_string(&pk_path).unwrap();
@@ -2893,8 +3087,7 @@ async fn bootstrap_passkey_cli_defaults_and_no_secret_in_logs() {
     assert!(tok.expires_at_unix_secs.is_some());
     assert_eq!(tok.max_uses, Some(1));
 
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2905,25 +3098,29 @@ async fn operator_passkey_create_loopback_https_pin_enforcement() {
     let bin = env!("CARGO_BIN_EXE_ara-control");
     let admin_tok = "0123456789abcdef0123456789abcdef";
 
-    let mut child = Command::new(bin)
-        .args([
-            "--bind",
-            "127.0.0.1:0",
-            "--tls-self-signed",
-            "--update-check-interval-secs",
-            "0",
-        ])
-        .env("NO_COLOR", "1")
-        .env("ARA_CONTROL_ADMIN_TOKEN", admin_tok)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = ControlChild(
+        Command::new(bin)
+            .arg("--signal-ready")
+            .env("RUST_LOG", "warn")
+            .args([
+                "--bind",
+                "127.0.0.1:0",
+                "--tls-self-signed",
+                "--update-check-interval-secs",
+                "0",
+            ])
+            .env("NO_COLOR", "1")
+            .env("ARA_CONTROL_ADMIN_TOKEN", admin_tok)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
 
     let (bind, auth) = {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
+        let stdout = child.0.stdout.take().unwrap();
+        let stderr = child.0.stderr.take().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
         for stream in [
             Box::new(stdout) as Box<dyn std::io::Read + Send>,
@@ -2944,7 +3141,7 @@ async fn operator_passkey_create_loopback_https_pin_enforcement() {
         while tokio::time::Instant::now() < deadline {
             if let Ok(Some(line)) =
                 tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
-                && line.contains("ara-control listening")
+                && line.contains("ARA_READY")
                 && let Some(b) = line
                     .split("bind=")
                     .nth(1)
@@ -2958,7 +3155,7 @@ async fn operator_passkey_create_loopback_https_pin_enforcement() {
                 break;
             }
         }
-        found.expect("ara-control TLS listening log")
+        found.expect("ARA_READY log")
     };
     let url = format!("https://{bind}");
 
@@ -3008,8 +3205,584 @@ async fn operator_passkey_create_loopback_https_pin_enforcement() {
     );
     let tok_str = stdout.trim();
     assert!(tok_str.starts_with(ara_proto::passkey::PASSKEY_PREFIX));
-    assert!(ara_proto::passkey::PasskeyToken::decode_token(tok_str).is_ok());
+    let token = ara_proto::passkey::PasskeyToken::decode_token(tok_str).unwrap();
+    for action in ["list", "revoke"] {
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "passkey",
+            action,
+            "--control-url",
+            &url,
+            "--authority-peer-id",
+            &auth,
+        ])
+        .env("ARA_CONTROL_ADMIN_TOKEN", admin_tok);
+        if action == "revoke" {
+            cmd.args(["--key-id", &hex::encode(token.key_id)]);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{:?}", out);
+        if action == "list" {
+            assert!(String::from_utf8_lossy(&out.stdout).contains(&hex::encode(token.key_id)));
+        }
+    }
 
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
+}
+
+#[tokio::test]
+async fn embedded_migrations_match_workspace_and_fallback_when_default_dir_absent() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let migrations_dir = workspace_root.join("migrations");
+    let disk = load_migrator(&migrations_dir)
+        .await
+        .expect("load disk migrations");
+    let embedded = PgStore::embedded_migrator();
+
+    assert_eq!(
+        embedded.migrations.len(),
+        disk.migrations.len(),
+        "embedded migration count must match workspace migrations/"
+    );
+    assert!(
+        disk.migrations.len() >= 8,
+        "expected at least 8 migrations including 0008_passkey_redemptions.sql"
+    );
+    for (emb, dsk) in embedded.migrations.iter().zip(disk.migrations.iter()) {
+        assert_eq!(emb.version, dsk.version);
+        assert_eq!(emb.description, dsk.description);
+        assert_eq!(emb.migration_type, dsk.migration_type);
+        assert_eq!(emb.sql.as_ref(), dsk.sql.as_ref());
+        assert_eq!(emb.checksum.as_ref(), dsk.checksum.as_ref());
+        assert_eq!(emb.no_tx, dsk.no_tx);
+    }
+
+    let mig8 = embedded
+        .migrations
+        .iter()
+        .find(|m| m.version == 8)
+        .expect("migration 0008_passkey_redemptions");
+    for clause in [
+        "CREATE TABLE IF NOT EXISTS passkey_redemptions",
+        "REFERENCES passkeys(key_id) ON DELETE CASCADE",
+        "PRIMARY KEY (key_id, peer_id)",
+        "idx_passkey_redemptions_key_id",
+    ] {
+        assert!(
+            mig8.sql.as_ref().contains(clause),
+            "migration 8 missing clause: {clause}"
+        );
+    }
+
+    let missing_dir = std::env::temp_dir().join(format!(
+        "ara-nonexistent-migrations-{}-{}",
+        std::process::id(),
+        ara_control::model::random_bytes::<4>().unwrap()[0]
+    ));
+    let _ = std::fs::remove_dir_all(&missing_dir);
+
+    // Default dir absent + no explicit dir -> automatic fallback to embedded migrations.
+    let fallback = PgStore::resolve_migrator(None, &missing_dir)
+        .await
+        .expect("fallback to embedded migrations");
+    assert_eq!(fallback.migrations.len(), disk.migrations.len());
+
+    // Explicit --migrations-dir absent -> strict failure (never silently falls back).
+    assert!(
+        PgStore::resolve_migrator(Some(&missing_dir), &migrations_dir)
+            .await
+            .is_err()
+    );
+
+    // Default dir present -> loads from disk and matches embedded.
+    let from_default = PgStore::resolve_migrator(None, &migrations_dir)
+        .await
+        .expect("load from existing default migrations dir");
+    assert_eq!(from_default.migrations.len(), disk.migrations.len());
+}
+
+#[tokio::test]
+async fn revoking_enrollment_passkey_revokes_derived_devices_and_bumps_room_snapshots() {
+    use ara_control::model::{
+        CreatePasskeyRequest, CreatePasskeyResponse, FileGrantEntryDto, RedeemPasskeyResponse,
+    };
+    use ara_proto::passkey::{PasskeyToken, encode_hex};
+
+    let authority_key = DeviceKey::from_seed(&[0xE1; 32]);
+    let authority_id = authority_key.peer_id();
+    let hmac_secret = [0xE2; 32];
+    let now = Arc::new(AtomicU64::new(1_700_000_000));
+    let clock_now = Arc::clone(&now);
+    let mut cfg = ControlConfig::new("region-f15", authority_key, hmac_secret);
+    cfg.isolated_development = true;
+    cfg.public_https = true;
+    cfg.require_passkey = true;
+    cfg.public_url = Some("https://ctrl.example.com:8443".to_owned());
+    cfg.clock = Arc::new(move || clock_now.load(Ordering::SeqCst));
+    cfg.rate_limit = RateLimitConfig {
+        api_per_second: NonZeroU32::new(1_000).unwrap(),
+        api_burst: NonZeroU32::new(2_000).unwrap(),
+        join_per_minute: NonZeroU32::new(1_000).unwrap(),
+        join_burst: NonZeroU32::new(1_000).unwrap(),
+    };
+    let state = ControlState::new(Store::Memory(MemStore::new()), cfg);
+    let app = build_router(state.clone());
+
+    let seed_key = |seed_byte: u8| {
+        let mut seed = [0u8; 32];
+        seed[0] = seed_byte;
+        seed[31] = seed_byte ^ 0x33;
+        DeviceKey::from_seed(&seed)
+    };
+    let peer_a = seed_key(1);
+    let peer_b = seed_key(2);
+    let peer_c = seed_key(3);
+    let peer_d = seed_key(4);
+    let peer_a_hex = encode_hex(&peer_a.peer_id().0);
+    let peer_b_hex = encode_hex(&peer_b.peer_id().0);
+    let peer_c_hex = encode_hex(&peer_c.peer_id().0);
+    let peer_d_hex = encode_hex(&peer_d.peer_id().0);
+
+    let call =
+        |method: Method, uri: String, auth: Option<(String, String)>, body: Option<Vec<u8>>| {
+            let app = app.clone();
+            let now_val = now.load(Ordering::SeqCst);
+            async move {
+                let mut b = Request::builder().method(method.clone()).uri(&uri);
+                if let Some((pid, tok)) = auth {
+                    b = b
+                        .header("x-ara-peer-id", pid)
+                        .header(header::AUTHORIZATION, format!("Bearer {tok}"));
+                }
+                let req_body = match body {
+                    Some(bytes) => {
+                        if matches!(uri.as_str(), "/v1/devices" | "/v1/passkeys/redeem")
+                            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                            && let Some(peer_hex) = v.get("peer_id").and_then(|x| x.as_str())
+                        {
+                            let signer = (1u8..=4u8).find_map(|sb| {
+                                let mut s = [0u8; 32];
+                                s[0] = sb;
+                                s[31] = sb ^ 0x33;
+                                let dk = DeviceKey::from_seed(&s);
+                                (encode_hex(&dk.peer_id().0) == peer_hex).then_some(dk)
+                            });
+                            if let Some(dk) = signer {
+                                let msg = format!(
+                                    "{}\n{}\n{now_val}\n{}",
+                                    method.as_str(),
+                                    uri,
+                                    blake3::hash(&bytes).to_hex()
+                                );
+                                let sig =
+                                    dk.sign_domain_message(b"Ara-Control-Pop-v1\0", msg.as_bytes());
+                                b = b
+                                    .header("x-ara-pop-ts", now_val.to_string())
+                                    .header("x-ara-pop-sig", encode_hex(&sig));
+                            }
+                        }
+                        b = b.header(header::CONTENT_TYPE, "application/json");
+                        Body::from(bytes)
+                    }
+                    None => Body::empty(),
+                };
+                let resp = app.oneshot(b.body(req_body).unwrap()).await.unwrap();
+                let status = resp.status();
+                let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+                (status, bytes)
+            }
+        };
+
+    // Mint 3 enrollment passkeys: pk1 (2 uses for A + D), pk2 (1 use for B), pk3 (1 use for C).
+    let create_pk = |label: &str, max_uses: u32| {
+        let fut = call(
+            Method::POST,
+            "/v1/passkeys".to_owned(),
+            None,
+            Some(
+                serde_json::to_vec(&CreatePasskeyRequest {
+                    label: label.to_owned(),
+                    ttl_secs: Some(600),
+                    max_uses: Some(max_uses),
+                })
+                .unwrap(),
+            ),
+        );
+        async move {
+            let (st, bytes) = fut.await;
+            assert_eq!(st, StatusCode::CREATED);
+            let resp: CreatePasskeyResponse = decode_json(&bytes);
+            let tok = PasskeyToken::decode_token(&resp.passkey_token).unwrap();
+            (resp, tok)
+        }
+    };
+    let (pk1, pk1_tok) = create_pk("pk-ad", 2).await;
+    let (pk2, pk2_tok) = create_pk("pk-owner-b", 1).await;
+    let (pk3, pk3_tok) = create_pk("pk-c", 1).await;
+
+    // Enroll A via /v1/passkeys/redeem, D via /v1/devices with passkey_secret_hex, and B via /v1/passkeys/redeem.
+    let (st, a_bytes) = call(
+        Method::POST,
+        "/v1/passkeys/redeem".to_owned(),
+        None,
+        Some(
+            serde_json::to_vec(&serde_json::json!({
+                "peer_id": peer_a_hex,
+                "display_name": "alpha",
+                "passkey_secret_hex": pk1_tok.secret_hex(),
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tok_a = decode_json::<RedeemPasskeyResponse>(&a_bytes)
+        .auth_token
+        .expect("tok_a");
+
+    let (st, d_bytes) = call(
+        Method::POST,
+        "/v1/devices".to_owned(),
+        None,
+        Some(
+            serde_json::to_vec(&RegisterDeviceRequest {
+                peer_id: peer_d_hex.clone(),
+                display_name: "delta".to_owned(),
+                passkey_secret_hex: Some(pk1_tok.secret_hex()),
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tok_d = decode_json::<RegisterDeviceResponse>(&d_bytes).auth_token;
+
+    let (st, b_bytes) = call(
+        Method::POST,
+        "/v1/passkeys/redeem".to_owned(),
+        None,
+        Some(
+            serde_json::to_vec(&serde_json::json!({
+                "peer_id": peer_b_hex,
+                "display_name": "beta",
+                "passkey_secret_hex": pk2_tok.secret_hex(),
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tok_b = decode_json::<RedeemPasskeyResponse>(&b_bytes)
+        .auth_token
+        .expect("tok_b");
+
+    let auth_a = (peer_a_hex.clone(), tok_a);
+    let auth_b = (peer_b_hex.clone(), tok_b);
+    let auth_d = (peer_d_hex.clone(), tok_d);
+
+    // Device B creates a room; Device A and Device D join it.
+    let (st, room_bytes) = call(
+        Method::POST,
+        "/v1/rooms".to_owned(),
+        Some(auth_b.clone()),
+        Some(
+            serde_json::to_vec(&CreateRoomRequest {
+                room_name: "f15-room".to_owned(),
+                subnet_cidr: Some("100.64.220.0/28".to_owned()),
+                snapshot_ttl_secs: Some(300),
+                offline_grace_secs: Some(600),
+                room_code_ttl_secs: None,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room: CreateRoomResponse = decode_json(&room_bytes);
+    let nid = room.network_id.clone();
+    let net_id = parse_network_id(&nid).unwrap();
+
+    for auth in [&auth_a, &auth_d] {
+        let (st, _) = call(
+            Method::POST,
+            "/v1/rooms/join".to_owned(),
+            Some(auth.clone()),
+            Some(serde_json::to_vec(&serde_json::json!({ "room_code": room.room_code })).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // Device A publishes NAT candidates; Device B adds an ACL rule and file grant for A.
+    let (st, _) = call(
+        Method::PUT,
+        format!("/v1/rooms/{nid}/candidates"),
+        Some(auth_a.clone()),
+        Some(
+            serde_json::to_vec(&UpsertCandidatesRequest {
+                generation: 1,
+                ttl_secs: 60,
+                candidates: vec![CandidateEndpoint {
+                    addr: "203.0.113.10:51820".parse().unwrap(),
+                    transport: NatTransport::Quic,
+                    priority: 100,
+                }],
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(
+        Method::PUT,
+        format!("/v1/rooms/{nid}/acl"),
+        Some(auth_b.clone()),
+        Some(
+            serde_json::to_vec(&AclRuleDto {
+                src_peer_id: peer_b_hex.clone(),
+                dst_peer_id: peer_a_hex.clone(),
+                allow_network: false,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, grant_bytes) = call(
+        Method::PUT,
+        format!("/v1/rooms/{nid}/file-grants"),
+        Some(auth_b.clone()),
+        Some(
+            serde_json::to_vec(&FileGrantRequest {
+                target_peer_id: peer_a_hex.clone(),
+                allow_files: true,
+                expires_at_unix_secs: Some(now.load(Ordering::SeqCst) + 300),
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pre_revoke_snap: SnapshotEnvelopeDto = decode_json(&grant_bytes);
+    assert_eq!(pre_revoke_snap.version, 4);
+
+    // Revoke pk1 -> must immediately revoke BOTH Device A and Device D, clean room artifacts, and bump snapshot once.
+    now.fetch_add(1, Ordering::SeqCst);
+    let (st, _) = call(
+        Method::DELETE,
+        format!("/v1/passkeys/{}", pk1.key_id),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // Device A and Device D are immediately rejected on authenticated endpoints.
+    for revoked_auth in [&auth_a, &auth_d] {
+        let (st, _) = call(
+            Method::GET,
+            "/v1/rooms".to_owned(),
+            Some(revoked_auth.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = call(
+            Method::GET,
+            format!("/v1/rooms/{nid}/snapshots/latest"),
+            Some(revoked_auth.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    // Device B immediately observes bumped snapshot v5 containing ONLY Device B.
+    let (st, snap_bytes) = call(
+        Method::GET,
+        format!("/v1/rooms/{nid}/snapshots/latest"),
+        Some(auth_b.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let post_revoke_snap: SnapshotEnvelopeDto = decode_json(&snap_bytes);
+    assert_eq!(post_revoke_snap.version, 5);
+    let signed = SignedSnapshot::decode_frame(Bytes::from(
+        hex::decode(&post_revoke_snap.signed_snapshot_hex).unwrap(),
+    ))
+    .unwrap();
+    let mut verifier = SnapshotVerifier::new(authority_id, net_id, 4).unwrap();
+    let verified = verifier.apply(&signed, now.load(Ordering::SeqCst)).unwrap();
+    assert_eq!(verified.members.len(), 1);
+    assert_eq!(
+        verified.members[0].peer_id.as_ref(),
+        &peer_b.peer_id().0[..]
+    );
+
+    // Device A's NAT candidates, ACL rules, and file grants are cleaned up.
+    let (st, cand_bytes) = call(
+        Method::GET,
+        format!("/v1/rooms/{nid}/candidates"),
+        Some(auth_b.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cands: Vec<CandidateLeaseDto> = decode_json(&cand_bytes);
+    assert!(cands.is_empty());
+
+    let (st, acl_bytes) = call(
+        Method::GET,
+        format!("/v1/rooms/{nid}/acl"),
+        Some(auth_b.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let acls: Vec<AclRuleDto> = decode_json(&acl_bytes);
+    assert!(acls.is_empty());
+
+    let (st, fg_bytes) = call(
+        Method::GET,
+        format!("/v1/rooms/{nid}/file-grants"),
+        Some(auth_b.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let fgs: Vec<FileGrantEntryDto> = decode_json(&fg_bytes);
+    assert!(!fgs.iter().any(|g| g.target_peer_id == peer_a_hex));
+
+    // Repeat DELETE /v1/passkeys/{pk1} is idempotent and does not bump snapshot version again.
+    let (st, _) = call(
+        Method::DELETE,
+        format!("/v1/passkeys/{}", pk1.key_id),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, snap_bytes_repeat) = call(
+        Method::GET,
+        format!("/v1/rooms/{nid}/snapshots/latest"),
+        Some(auth_b.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        decode_json::<SnapshotEnvelopeDto>(&snap_bytes_repeat).version,
+        5
+    );
+
+    // Revoking the room owner's enrollment passkey also evicts the owner and bumps the snapshot for remaining members.
+    let (st, c_bytes) = call(
+        Method::POST,
+        "/v1/passkeys/redeem".to_owned(),
+        None,
+        Some(
+            serde_json::to_vec(&serde_json::json!({
+                "peer_id": peer_c_hex,
+                "display_name": "gamma",
+                "passkey_secret_hex": pk3_tok.secret_hex(),
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tok_c = decode_json::<RedeemPasskeyResponse>(&c_bytes)
+        .auth_token
+        .expect("tok_c");
+    let auth_c = (peer_c_hex.clone(), tok_c);
+    let (st, _) = call(
+        Method::POST,
+        "/v1/rooms/join".to_owned(),
+        Some(auth_c.clone()),
+        Some(serde_json::to_vec(&serde_json::json!({ "room_code": room.room_code })).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    now.fetch_add(1, Ordering::SeqCst);
+    let (st, _) = call(
+        Method::DELETE,
+        format!("/v1/passkeys/{}", pk2.key_id),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let (st, _) = call(
+        Method::GET,
+        "/v1/rooms".to_owned(),
+        Some(auth_b.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, c_snap_bytes) = call(
+        Method::GET,
+        format!("/v1/rooms/{nid}/snapshots/latest"),
+        Some(auth_c.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let c_snap: SnapshotEnvelopeDto = decode_json(&c_snap_bytes);
+    assert_eq!(c_snap.version, 7);
+    let signed_c = SignedSnapshot::decode_frame(Bytes::from(
+        hex::decode(&c_snap.signed_snapshot_hex).unwrap(),
+    ))
+    .unwrap();
+    let mut verifier_c = SnapshotVerifier::new(authority_id, net_id, 6).unwrap();
+    let verified_c = verifier_c
+        .apply(&signed_c, now.load(Ordering::SeqCst))
+        .unwrap();
+    assert_eq!(verified_c.members.len(), 1);
+    assert_eq!(
+        verified_c.members[0].peer_id.as_ref(),
+        &peer_c.peer_id().0[..]
+    );
+
+    // Revoking the final remaining member's passkey directly returns RevokePasskeyOutcome and bumps to an empty snapshot cleanly.
+    let authority_for_direct = DeviceKey::from_seed(&[0xE1; 32]);
+    let pk3_id = ara_control::model::parse_hex_fixed::<8>(
+        &pk3.key_id,
+        ara_control::ControlError::internal("key_id"),
+    )
+    .unwrap();
+    let outcome = state
+        .store()
+        .revoke_passkey(
+            None,
+            None,
+            pk3_id,
+            &authority_for_direct,
+            now.load(Ordering::SeqCst) + 1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.revoked_peers, vec![peer_c.peer_id()]);
+    assert_eq!(outcome.snapshots_bumped, 1);
+
+    let repeat = state
+        .store()
+        .revoke_passkey(
+            None,
+            None,
+            pk3_id,
+            &authority_for_direct,
+            now.load(Ordering::SeqCst) + 2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(repeat.revoked_peers, vec![peer_c.peer_id()]);
+    assert_eq!(repeat.snapshots_bumped, 0);
 }

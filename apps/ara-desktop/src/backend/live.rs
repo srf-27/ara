@@ -38,6 +38,7 @@ impl AppBackend {
             self.last_valid_control_url = url;
         }
         self.external_daemon = false;
+        self.stop_shared_on_exit = false;
         self.owned_daemon = Some(owned);
         self.connect_live_driver(pid, ep, 0.0);
     }
@@ -45,6 +46,7 @@ impl AppBackend {
     #[cfg(any(target_os = "linux", windows))]
     pub fn attach_live_daemon(&mut self, pid: u64, endpoint: LiveEndpoint) {
         self.external_daemon = true;
+        self.stop_shared_on_exit = matches!(endpoint, LiveEndpoint::DefaultUser);
         self.connect_live_driver(pid, endpoint, 0.0);
     }
 
@@ -54,6 +56,11 @@ impl AppBackend {
         {
             self.demo_mode = false;
         }
+        self.auto_accepted_transfers.clear();
+        self.saved_transfer_paths.clear();
+        self.pending_cancel_transfer = None;
+        self.transfers.clear();
+        self.is_room_owner = false;
         self.last_live_target = Some((pid, endpoint.clone()));
         self.connection_generation = self.connection_generation.saturating_add(1);
         match LiveC7Driver::connect(pid, endpoint, self.connection_generation, None) {
@@ -100,8 +107,17 @@ impl AppBackend {
         start_msg: &'static str,
         now: f64,
     ) {
+        if self.daemon_launch_rx.is_some() {
+            return;
+        }
         self.stop_live_backend();
         let use_shared = self.custom_state_dir.is_none();
+        if use_shared && self.stop_attached_shared_daemon() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline && probe_running_shared_daemon().is_some() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         let dir = match &self.custom_state_dir {
             Some(d) => d.clone(),
             None => match default_state_dir() {
@@ -178,6 +194,7 @@ impl AppBackend {
                 && let Some((pid, ep)) = probe_running_shared_daemon()
             {
                 self.external_daemon = true;
+                self.stop_shared_on_exit = matches!(ep, LiveEndpoint::DefaultUser);
                 self.connect_live_driver(pid, ep, now);
                 return;
             }
@@ -195,6 +212,10 @@ impl AppBackend {
 
     pub fn disconnect(&mut self, now: f64) {
         self.stop_live_backend();
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            self.stop_attached_shared_daemon();
+        }
         #[cfg(feature = "test-harness")]
         {
             self.demo_mode = false;
@@ -212,6 +233,7 @@ impl AppBackend {
         self.peers.clear();
         self.peer_cache_gen = self.peer_cache_gen.wrapping_add(1);
         self.transfers.clear();
+        self.offer_first_seen.clear();
         self.p99_history.clear();
         self.path_changes.clear();
         self.last_error = None;
@@ -229,6 +251,35 @@ impl AppBackend {
                 owned.shutdown();
             }
         }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub(super) fn stop_attached_shared_daemon(&mut self) -> bool {
+        if !self.stop_shared_on_exit {
+            return false;
+        }
+        self.stop_shared_on_exit = false;
+        if let Some((pid, LiveEndpoint::DefaultUser)) = self.last_live_target.take()
+            && let Ok(pid32) = u32::try_from(pid)
+        {
+            let _ = ara_client::ipc::signal_daemon_stop(pid32);
+            return true;
+        }
+        false
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn new_offers(&mut self, transfers: &[crate::model::TransferStatus]) -> usize {
+        self.notified_offers
+            .retain(|id| transfers.iter().any(|t| t.transfer_id == *id));
+        transfers
+            .iter()
+            .filter(|t| {
+                t.incoming
+                    && t.state == TransferState::Offered
+                    && self.notified_offers.insert(t.transfer_id)
+            })
+            .count()
     }
 
     pub fn poll(&mut self, ctx: &egui::Context, now: f64) {
@@ -346,9 +397,8 @@ impl AppBackend {
                 if meta.local_virtual_ip.is_some() || self.room_name.is_none() {
                     self.local_virtual_ip = meta.local_virtual_ip;
                 }
-                if let Some(code) = meta.room_code
-                    && self.room_code.is_empty()
-                {
+                self.is_room_owner = meta.is_room_owner;
+                if let Some(code) = meta.room_code {
                     self.room_code = code;
                 }
                 if !meta.peer_virtual_ips.is_empty() || self.peers.is_empty() {
@@ -421,7 +471,18 @@ impl AppBackend {
             }
 
             if let Some((_gen, snap)) = snap_update {
+                let incoming = self.new_offers(&snap.transfers);
                 self.apply_live_snapshot(snap, now);
+                if incoming > 0 {
+                    let text = if self.language().is_en() {
+                        format!("New file requests: {incoming}")
+                    } else {
+                        format!("收到 {incoming} 个文件请求")
+                    };
+                    self.notify(text.clone(), now);
+                    self.pending_offer_alert = Some(text);
+                    crate::win_platform::play_offer_alert(self.prefs.alert_volume, incoming);
+                }
             }
 
             // Optional auto-reconnect last room once on entering Lobby
@@ -488,6 +549,29 @@ impl AppBackend {
         self.peers = snap.peers;
         self.peer_cache_gen = self.peer_cache_gen.wrapping_add(1);
         self.transfers = snap.transfers;
+        self.offer_first_seen.retain(|id, _| {
+            self.transfers
+                .iter()
+                .any(|t| t.transfer_id == *id && t.incoming && t.state == TransferState::Offered)
+        });
+        for t in &self.transfers {
+            if t.incoming && t.state == TransferState::Offered {
+                self.offer_first_seen.entry(t.transfer_id).or_insert(now);
+            }
+        }
+        self.auto_accepted_transfers
+            .retain(|id| self.transfers.iter().any(|t| t.transfer_id == *id));
+        self.saved_transfer_paths
+            .retain(|id, _| self.transfers.iter().any(|t| t.transfer_id == *id));
+        self.peer_switch_notes
+            .retain(|id, _| self.peers.iter().any(|p| p.peer_id == *id));
+        self.peer_ping_results
+            .retain(|id, _| self.peers.iter().any(|p| p.peer_id == *id));
+        if snap.room_name.is_none() {
+            self.room_code.clear();
+            self.is_room_owner = false;
+            self.local_virtual_ip = None;
+        }
         self.room_name = snap.room_name;
 
         if self.room_name.is_some() {
@@ -537,4 +621,25 @@ impl AppBackend {
             let _ = driver.send(LiveCommand::SetHidden(hidden));
         }
     }
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[test]
+fn offer_notifications_deduplicate_replayed_snapshots() {
+    let mut backend = AppBackend::new(false);
+    let offer = |id, incoming| crate::model::TransferStatus {
+        transfer_id: id,
+        peer_hex: String::new(),
+        display_name: String::new(),
+        size: 1,
+        persisted: 0,
+        incoming,
+        state: TransferState::Offered,
+        bytes_per_sec: 0,
+    };
+    let pending = [offer(1, true), offer(2, true), offer(3, false)];
+    assert_eq!(backend.new_offers(&pending), 2);
+    assert_eq!(backend.new_offers(&pending), 0);
+    assert_eq!(backend.new_offers(&[offer(2, true), offer(4, true)]), 1);
+    assert_eq!(backend.notified_offers.len(), 2);
 }

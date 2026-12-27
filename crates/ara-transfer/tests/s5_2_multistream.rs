@@ -35,7 +35,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -1742,4 +1742,434 @@ fn device_budget_fair_credit_prevents_starvation_and_returns_dropped_credit() {
     assert_eq!(other_budget.memory_used(), seg);
     drop(w_other);
     assert_eq!(other_budget.memory_used(), 0);
+}
+
+#[tokio::test]
+async fn publish_failure_resets_progress_and_sender_distinguishes_failure_from_cancel() {
+    let tmp = TempDir::new("publish-fail-classify");
+    let cs = CHUNK_SIZE as usize;
+    let size = 4 * cs;
+    let data = synthetic_bytes(size, 83);
+    let digest = sha256_of(&data);
+    let src_path = tmp.path().join("src.bin");
+    fs::write(&src_path, &data).unwrap();
+
+    let pair = make_bound_pair(ALPN_PEER_V2).await;
+
+    // A. Destination conflict (AlreadyExists -> Forbidden): receiver resets progress to 0,
+    //    sender receives Err(Forbidden) with remote_cancel = false (Failed, not Cancelled).
+    {
+        let dst_path = tmp.path().join("conflict.bin");
+        let existing = b"DO NOT OVERWRITE";
+        fs::write(&dst_path, existing).unwrap();
+        let state_dir = tmp.path().join("state-conflict");
+        let key = TransferTaskKey {
+            network_id: pair.network_id,
+            sender: pair.sender_id,
+            receiver: pair.receiver_id,
+            transfer_id: 940,
+        };
+        let sender_remote_cancel = Arc::new(AtomicBool::new(false));
+        let recv_remote_cancel = Arc::new(AtomicBool::new(false));
+        let recv_progress = Arc::new(AtomicU64::new(0));
+        let sender = MultistreamSender::new(
+            DeviceTransferBudget::new(BudgetConfig::default()),
+            MultistreamConfig::default(),
+        )
+        .with_remote_cancel_flag(sender_remote_cancel.clone());
+        let receiver = MultistreamReceiver::new(
+            DeviceTransferBudget::new(BudgetConfig::default()),
+            MultistreamConfig::default(),
+        )
+        .with_progress_counter(recv_progress.clone())
+        .with_remote_cancel_flag(recv_remote_cancel.clone());
+
+        let (s_res, r_res) = timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                sender.send_attempt(
+                    &pair.client,
+                    MultistreamSource {
+                        task_key: key,
+                        attempt: 1,
+                        offer: Offer {
+                            display_name: "conflict.bin".into(),
+                            size: size as u64,
+                            sha256: Bytes::copy_from_slice(&digest),
+                        },
+                        source_path: src_path.clone(),
+                        allow_receipt_shortcut: false,
+                        lane_pref: LanePreference::default(),
+                    },
+                    live_auth(pair.client_trust.clone(), &pair.client),
+                    None,
+                ),
+                receiver.receive_attempt(
+                    &pair.server,
+                    MultistreamTarget {
+                        task_key: key,
+                        size: size as u64,
+                        sha256: digest,
+                        principal: make_principal(31),
+                        state_dir,
+                        dest_path: dst_path.clone(),
+                        lane_pref: LanePreference::default(),
+                    },
+                    live_auth(pair.server_trust.clone(), &pair.server),
+                    None,
+                    None,
+                )
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(s_res, Err(ErrorCode::Forbidden));
+        assert_eq!(r_res, Err(ErrorCode::Forbidden));
+        assert_eq!(
+            recv_progress.load(Ordering::Acquire),
+            0,
+            "failed publish must not report 100% persisted"
+        );
+        assert!(
+            !sender_remote_cancel.load(Ordering::Acquire),
+            "destination conflict must report Failed, not Cancelled"
+        );
+        assert!(!recv_remote_cancel.load(Ordering::Acquire));
+        assert_eq!(fs::read(&dst_path).unwrap(), existing);
+    }
+
+    // B. Publish IO failure (invalid parent path): receiver resets progress to 0 and never sends
+    //    ErrorCode::Unspecified, so sender sees peer failure (remote_cancel = false).
+    {
+        let blocker_file = tmp.path().join("not-a-dir");
+        fs::write(&blocker_file, b"file").unwrap();
+        let bad_dst = blocker_file.join("out.bin");
+        let state_dir = tmp.path().join("state-bad-dst");
+        let key = TransferTaskKey {
+            network_id: pair.network_id,
+            sender: pair.sender_id,
+            receiver: pair.receiver_id,
+            transfer_id: 941,
+        };
+        let sender_remote_cancel = Arc::new(AtomicBool::new(false));
+        let recv_progress = Arc::new(AtomicU64::new(0));
+        let sender = MultistreamSender::new(
+            DeviceTransferBudget::new(BudgetConfig::default()),
+            MultistreamConfig::default(),
+        )
+        .with_remote_cancel_flag(sender_remote_cancel.clone());
+        let receiver = MultistreamReceiver::new(
+            DeviceTransferBudget::new(BudgetConfig::default()),
+            MultistreamConfig::default(),
+        )
+        .with_progress_counter(recv_progress.clone());
+
+        let (s_res, r_res) = timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                sender.send_attempt(
+                    &pair.client,
+                    MultistreamSource {
+                        task_key: key,
+                        attempt: 1,
+                        offer: Offer {
+                            display_name: "out.bin".into(),
+                            size: size as u64,
+                            sha256: Bytes::copy_from_slice(&digest),
+                        },
+                        source_path: src_path.clone(),
+                        allow_receipt_shortcut: false,
+                        lane_pref: LanePreference::default(),
+                    },
+                    live_auth(pair.client_trust.clone(), &pair.client),
+                    None,
+                ),
+                receiver.receive_attempt(
+                    &pair.server,
+                    MultistreamTarget {
+                        task_key: key,
+                        size: size as u64,
+                        sha256: digest,
+                        principal: make_principal(32),
+                        state_dir,
+                        dest_path: bad_dst,
+                        lane_pref: LanePreference::default(),
+                    },
+                    live_auth(pair.server_trust.clone(), &pair.server),
+                    None,
+                    None,
+                )
+            )
+        })
+        .await
+        .unwrap();
+        assert!(r_res.is_err());
+        assert!(s_res.is_err());
+        assert_ne!(
+            s_res,
+            Err(ErrorCode::Unspecified),
+            "publish IO failure must not map to user-cancel ErrorCode::Unspecified"
+        );
+        assert_eq!(recv_progress.load(Ordering::Acquire), 0);
+        assert!(!sender_remote_cancel.load(Ordering::Acquire));
+    }
+
+    // C. Explicit receiver user cancel (MultistreamHandle::cancel) sets sender remote_cancel = true.
+    {
+        let dst_path = tmp.path().join("cancelled.bin");
+        let state_dir = tmp.path().join("state-user-cancel");
+        let key = TransferTaskKey {
+            network_id: pair.network_id,
+            sender: pair.sender_id,
+            receiver: pair.receiver_id,
+            transfer_id: 942,
+        };
+        let (hold_tx, hold_rx) = watch::channel(true);
+        let (r_handle, r_ctrl) = MultistreamHandle::new(4);
+        let sender_remote_cancel = Arc::new(AtomicBool::new(false));
+        let sender = MultistreamSender::new(
+            DeviceTransferBudget::new(BudgetConfig::default()),
+            MultistreamConfig::default(),
+        )
+        .with_remote_cancel_flag(sender_remote_cancel.clone());
+        let receiver = MultistreamReceiver::new(
+            DeviceTransferBudget::new(BudgetConfig::default()),
+            MultistreamConfig::default(),
+        );
+        let watch_dir = state_dir.clone();
+        let canceller = tokio::spawn(async move {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !watch_dir.join("page-0.bmp").exists() {
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = r_handle.cancel().await;
+            let _ = hold_tx.send(false);
+        });
+        let (s_res, r_res) = timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                sender.send_attempt(
+                    &pair.client,
+                    MultistreamSource {
+                        task_key: key,
+                        attempt: 1,
+                        offer: Offer {
+                            display_name: "cancelled.bin".into(),
+                            size: size as u64,
+                            sha256: Bytes::copy_from_slice(&digest),
+                        },
+                        source_path: src_path.clone(),
+                        allow_receipt_shortcut: false,
+                        lane_pref: LanePreference::default(),
+                    },
+                    live_auth(pair.client_trust.clone(), &pair.client),
+                    None,
+                ),
+                receiver.receive_attempt(
+                    &pair.server,
+                    MultistreamTarget {
+                        task_key: key,
+                        size: size as u64,
+                        sha256: digest,
+                        principal: make_principal(33),
+                        state_dir,
+                        dest_path: dst_path.clone(),
+                        lane_pref: LanePreference::default(),
+                    },
+                    live_auth(pair.server_trust.clone(), &pair.server),
+                    Some(r_ctrl),
+                    Some(Arc::new(hold_rx)),
+                )
+            )
+        })
+        .await
+        .unwrap();
+        canceller.await.unwrap();
+        assert_eq!(s_res, Err(ErrorCode::Unspecified));
+        assert_eq!(r_res, Err(ErrorCode::Unspecified));
+        assert!(
+            sender_remote_cancel.load(Ordering::Acquire),
+            "explicit peer cancel must set remote_cancel_flag"
+        );
+        assert!(!dst_path.exists());
+    }
+
+    // D. Pre-accept File::Cancel classification: only Unspecified sets remote_cancel_flag.
+    let pre_pair = make_bound_pair(ALPN_PEER_V2).await;
+    for (idx, (code, expect_cancel)) in [
+        (ErrorCode::Unspecified, true),
+        (ErrorCode::Busy, false),
+        (ErrorCode::Forbidden, false),
+        (ErrorCode::Expired, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tid = 950 + idx as u64;
+        let key = TransferTaskKey {
+            network_id: pre_pair.network_id,
+            sender: pre_pair.sender_id,
+            receiver: pre_pair.receiver_id,
+            transfer_id: tid,
+        };
+        let remote_cancel = Arc::new(AtomicBool::new(false));
+        let sender = MultistreamSender::new(
+            DeviceTransferBudget::new(BudgetConfig::default()),
+            MultistreamConfig::default(),
+        )
+        .with_remote_cancel_flag(remote_cancel.clone());
+        let srv = pre_pair.server.clone();
+        let mock_recv = tokio::spawn(async move {
+            let (mut rx, mut tx) = srv.accept_stream().await.unwrap().into_inner();
+            let mut hdr = [0u8; 18];
+            rx.read_exact(&mut hdr).await.unwrap();
+            let len = rx.read_u32().await.unwrap() as usize;
+            let mut body = vec![0u8; len];
+            rx.read_exact(&mut body).await.unwrap();
+            tx.write_all(&[0u8]).await.unwrap();
+            let cancel = CoordFrame::V1(FileMessage {
+                transfer_id: tid,
+                body: Some(File::Cancel(code as i32)),
+            })
+            .encode_prefixed()
+            .unwrap();
+            tx.write_all(&cancel).await.unwrap();
+            tx.flush().await.unwrap();
+            tx.shutdown().await.unwrap();
+        });
+        let s_res = timeout(
+            Duration::from_secs(10),
+            sender.send_attempt(
+                &pre_pair.client,
+                MultistreamSource {
+                    task_key: key,
+                    attempt: 1,
+                    offer: Offer {
+                        display_name: "pre-cancel.bin".into(),
+                        size: size as u64,
+                        sha256: Bytes::copy_from_slice(&digest),
+                    },
+                    source_path: src_path.clone(),
+                    allow_receipt_shortcut: false,
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pre_pair.client_trust.clone(), &pre_pair.client),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        mock_recv.await.unwrap();
+        assert_eq!(s_res, Err(code));
+        assert_eq!(
+            remote_cancel.load(Ordering::Acquire),
+            expect_cancel,
+            "code {code:?} remote_cancel mismatch"
+        );
+    }
+}
+
+#[tokio::test]
+async fn batched_checkpoint_progress_never_exceeds_persisted_on_checkpoint_failure() {
+    let tmp = TempDir::new("checkpoint-fail-progress");
+    let cs = CHUNK_SIZE as usize;
+    let size = 6 * cs;
+    let data = synthetic_bytes(size, 91);
+    let digest = sha256_of(&data);
+    let src_path = tmp.path().join("src.bin");
+    let dst_path = tmp.path().join("dst.bin");
+    let state_dir = tmp.path().join("state");
+    fs::write(&src_path, &data).unwrap();
+
+    let pair = make_bound_pair(ALPN_PEER_V2).await;
+    let key = TransferTaskKey {
+        network_id: pair.network_id,
+        sender: pair.sender_id,
+        receiver: pair.receiver_id,
+        transfer_id: 960,
+    };
+    let (hold_tx, hold_rx) = watch::channel(true);
+    let recv_progress = Arc::new(AtomicU64::new(0));
+    let sender_remote_cancel = Arc::new(AtomicBool::new(false));
+    let sender = MultistreamSender::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        MultistreamConfig::default(),
+    )
+    .with_remote_cancel_flag(sender_remote_cancel.clone());
+    let receiver = MultistreamReceiver::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        MultistreamConfig::default(),
+    )
+    .with_progress_counter(recv_progress.clone());
+
+    let watch_dir = state_dir.clone();
+    let fault_injector = tokio::spawn(async move {
+        let bmp_path = watch_dir.join("page-0.bmp");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !bmp_path.exists() {
+            assert!(Instant::now() < deadline, "page-0.bmp was not created");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Snapshot actually persisted bytes on disk before replacing page-0.bmp with a directory
+        // so the subsequent atomic bitmap checkpoint fails cleanly on both Windows and Linux.
+        let persisted_before = fs::read(&bmp_path)
+            .ok()
+            .and_then(|raw| PageBitmap::decode(&raw).ok())
+            .map_or(0, |bmp| bmp.persisted_bytes(size as u64));
+        fs::remove_file(&bmp_path).unwrap();
+        fs::create_dir(&bmp_path).unwrap();
+        let _ = hold_tx.send(false);
+        persisted_before
+    });
+
+    let (s_res, r_res) = timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            sender.send_attempt(
+                &pair.client,
+                MultistreamSource {
+                    task_key: key,
+                    attempt: 1,
+                    offer: Offer {
+                        display_name: "checkpoint-fail.bin".into(),
+                        size: size as u64,
+                        sha256: Bytes::copy_from_slice(&digest),
+                    },
+                    source_path: src_path,
+                    allow_receipt_shortcut: false,
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair.client_trust.clone(), &pair.client),
+                None,
+            ),
+            receiver.receive_attempt(
+                &pair.server,
+                MultistreamTarget {
+                    task_key: key,
+                    size: size as u64,
+                    sha256: digest,
+                    principal: make_principal(34),
+                    state_dir,
+                    dest_path: dst_path.clone(),
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair.server_trust.clone(), &pair.server),
+                None,
+                Some(Arc::new(hold_rx)),
+            )
+        )
+    })
+    .await
+    .unwrap();
+    let persisted_before = fault_injector.await.unwrap();
+
+    assert!(r_res.is_err(), "checkpoint failure must fail receive");
+    assert!(s_res.is_err(), "checkpoint failure must fail send");
+    assert!(
+        !sender_remote_cancel.load(Ordering::Acquire),
+        "checkpoint persistence failure must not report Cancelled on sender"
+    );
+    let reported = recv_progress.load(Ordering::Acquire);
+    assert!(
+        reported <= persisted_before && reported < size as u64,
+        "receiver progress ({reported}) exceeded persisted bytes ({persisted_before}) on failed checkpoint (size={size})"
+    );
+    assert!(!dst_path.exists());
 }

@@ -2,10 +2,7 @@ use super::state::BATCH_CHECKPOINT_BYTES;
 use crate::{
     budget::{DeviceTransferBudget, LaneCreditLedger},
     receive_frame,
-    storage::{
-        CommitPolicy, PageBitmap, ReceiverTaskStore, StagingWriter, block_len, chunk_len,
-        write_chunk_positional,
-    },
+    storage::{CommitPolicy, PageBitmap, ReceiverTaskStore, StagingWriter, block_len, chunk_len},
     write_file_frame,
 };
 use ara_proto::{
@@ -31,6 +28,7 @@ pub(super) struct SharedPageState {
     pub(super) hashes: Vec<u8>,
     pub(super) first_chunk: u64,
     pub(super) transferred: u64,
+    pub(super) persisted_transferred: u64,
     pub(super) progress_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
     pub(super) progress_base: u64,
 }
@@ -58,12 +56,19 @@ pub(super) async fn checkpoint_if_dirty(
     .map_err(|_| ErrorCode::Unspecified)?;
     let mut st = shared.lock().map_err(|_| ErrorCode::Busy)?;
     st.store = Some(store);
+    res?;
     if let Some(bmp) = st.bitmap.as_mut() {
         bmp.commit_seq = bmp_snapshot.commit_seq;
     }
-    res?;
     st.dirty_chunks = st.dirty_chunks.saturating_sub(snap_chunks);
     st.dirty_bytes = st.dirty_bytes.saturating_sub(snap_bytes);
+    st.persisted_transferred = st.persisted_transferred.saturating_add(snap_bytes);
+    if let Some(counter) = &st.progress_bytes {
+        counter.store(
+            st.progress_base.saturating_add(st.persisted_transferred),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
     Ok(())
 }
 
@@ -362,7 +367,13 @@ pub(super) async fn receive_lane_worker(
                 st.staging_writer.clone().ok_or(ErrorCode::InvalidFrame)?
             };
             let n = tokio::task::spawn_blocking(move || {
-                write_chunk_positional(&writer, expected_size, chunk, &expected_hash, &chunk_data)
+                ReceiverTaskStore::write_chunk_positional_mapped(
+                    &writer,
+                    expected_size,
+                    chunk,
+                    &expected_hash,
+                    &chunk_data,
+                )
             })
             .await
             .map_err(|_| ErrorCode::Unspecified)??;
@@ -378,12 +389,6 @@ pub(super) async fn receive_lane_worker(
                 st.dirty_bytes = st.dirty_bytes.saturating_add(n as u64);
                 st.dirty_chunks = st.dirty_chunks.saturating_add(1);
                 st.transferred = st.transferred.saturating_add(n as u64);
-                if let Some(counter) = &st.progress_bytes {
-                    counter.store(
-                        st.progress_base.saturating_add(st.transferred),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                }
                 st.dirty_bytes >= BATCH_CHECKPOINT_BYTES
             };
             if need_cp {
@@ -418,10 +423,11 @@ pub(super) async fn receive_lane_worker(
                 st.bitmap = Some(bitmap);
                 let n = commit_res?;
                 st.transferred = st.transferred.saturating_add(n as u64);
+                st.persisted_transferred = st.persisted_transferred.saturating_add(n as u64);
                 if let Some(counter) = &st.progress_bytes {
                     counter.store(
-                        st.progress_base.saturating_add(st.transferred),
-                        std::sync::atomic::Ordering::Relaxed,
+                        st.progress_base.saturating_add(st.persisted_transferred),
+                        std::sync::atomic::Ordering::Release,
                     );
                 }
                 n

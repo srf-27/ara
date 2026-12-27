@@ -78,7 +78,7 @@ impl AraWorkbenchApp {
                                 }
                                 ControlProbeState::Checking => {
                                     ui.horizontal(|ui| {
-                                        ui.spinner();
+                                        crate::egui_official::spinner(ui);
                                         ui.weak(lang.tr(
                                             "正在探测 TCP 连通性…",
                                             "Probing TCP reachability…",

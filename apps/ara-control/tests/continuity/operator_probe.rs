@@ -47,7 +47,7 @@ async fn actual_operator_probe_uses_verified_current_floor() {
         .map(|link| link.unwrap().file_name())
         .collect();
     assert_eq!(links, ["lo"]);
-    let (url, pg) = lab_db().await;
+    let (url, pg) = lab_db(false).await;
     let ca = std::fs::read_to_string("/fixture-ca/ca.crt").unwrap();
     let other_ca = std::fs::read_to_string("/fixture-ca/wrong-ca.crt").unwrap();
     let [authority, server, client] = [1, 2, 15].map(|byte| DeviceKey::from_seed(&[byte; 32]));

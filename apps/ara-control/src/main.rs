@@ -64,6 +64,14 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     migrate_only: bool,
 
+    /// Retire rooms this many seconds after the final signed offline lease expires. Zero disables cleanup.
+    #[arg(long, default_value_t = 3600)]
+    room_idle_ttl_secs: u64,
+
+    /// Emit the bound address and public authority ID on stdout once initialized.
+    #[arg(long)]
+    signal_ready: bool,
+
     #[arg(long)]
     bootstrap_json: Option<PathBuf>,
 
@@ -218,6 +226,20 @@ enum Operator {
 
 #[derive(Subcommand)]
 enum PasskeyOperatorAction {
+    List {
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        control_url: String,
+        #[arg(long)]
+        authority_peer_id: Option<String>,
+    },
+    Revoke {
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        control_url: String,
+        #[arg(long)]
+        authority_peer_id: Option<String>,
+        #[arg(long)]
+        key_id: String,
+    },
     /// Request a new enrollment passkey from a running `ara-control` instance and print `arakey1_...`.
     Create {
         #[arg(long, default_value = "http://127.0.0.1:8080")]
@@ -237,6 +259,9 @@ enum PasskeyOperatorAction {
         once: bool,
         #[arg(long)]
         unlimited: bool,
+        /// Print a credential without server URL, public identity or policy metadata.
+        #[arg(long)]
+        credential_only: bool,
     },
 }
 
@@ -256,14 +281,14 @@ impl rustls::client::danger::ServerCertVerifier for OperatorTlsVerifier {
         ocsp_response: &[u8],
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if let Ok(ok) = self.webpki.verify_server_cert(
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        ) {
-            return Ok(ok);
+        if self.pinned_authority.is_none() {
+            return self.webpki.verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+            );
         }
         if let Some(expected) = self.pinned_authority
             && intermediates.is_empty()
@@ -351,7 +376,40 @@ fn parse_loopback_operator_url(
 async fn run_passkey_operator_cli(
     action: PasskeyOperatorAction,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    match action {
+    let credential_only = matches!(
+        &action,
+        PasskeyOperatorAction::Create {
+            credential_only: true,
+            ..
+        }
+    );
+    let (control_url, authority_peer_id, method, suffix, payload) = match action {
+        PasskeyOperatorAction::List {
+            control_url,
+            authority_peer_id,
+        } => (
+            control_url,
+            authority_peer_id,
+            "GET",
+            String::new(),
+            Vec::new(),
+        ),
+        PasskeyOperatorAction::Revoke {
+            control_url,
+            authority_peer_id,
+            key_id,
+        } => {
+            if key_id.len() != 16 || !key_id.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return Err("expected 16 hex digits for key-id".into());
+            }
+            (
+                control_url,
+                authority_peer_id,
+                "DELETE",
+                format!("/{key_id}"),
+                Vec::new(),
+            )
+        }
         PasskeyOperatorAction::Create {
             control_url,
             authority_peer_id,
@@ -361,12 +419,8 @@ async fn run_passkey_operator_cli(
             max_uses,
             once,
             unlimited,
+            ..
         } => {
-            let (is_tls, host, port, path) = parse_loopback_operator_url(&control_url)?;
-            let pinned_authority = authority_peer_id
-                .as_deref()
-                .map(|s| parse_peer_id(s.trim()))
-                .transpose()?;
             let body = CreatePasskeyRequest {
                 label,
                 ttl_secs: if permanent { None } else { ttl_secs },
@@ -378,92 +432,116 @@ async fn run_passkey_operator_cli(
                     max_uses
                 },
             };
-            let payload = serde_json::to_vec(&body)?;
-            let admin_token = env::var("ARA_CONTROL_ADMIN_TOKEN").ok();
-            let target_addrs: Vec<SocketAddr> = if host.eq_ignore_ascii_case("localhost") {
-                vec![
-                    SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port),
-                    SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port),
-                ]
-            } else {
-                vec![SocketAddr::new(host.parse()?, port)]
-            };
-            let mut tcp_opt = None;
-            let mut last_err = None;
-            for addr in target_addrs {
-                match TcpStream::connect(addr).await {
-                    Ok(s) => {
-                        tcp_opt = Some(s);
-                        break;
-                    }
-                    Err(e) => last_err = Some(e),
-                }
+            (
+                control_url,
+                authority_peer_id,
+                "POST",
+                String::new(),
+                serde_json::to_vec(&body)?,
+            )
+        }
+    };
+    let (is_tls, host, port, path) = parse_loopback_operator_url(&control_url)?;
+    let pinned_authority = authority_peer_id
+        .as_deref()
+        .map(|s| parse_peer_id(s.trim()))
+        .transpose()?;
+    if !is_tls && pinned_authority.is_some() {
+        return Err("authority pin requires HTTPS".into());
+    }
+    let admin_token = env::var("ARA_CONTROL_ADMIN_TOKEN").ok();
+    let target_addrs: Vec<SocketAddr> = if host.eq_ignore_ascii_case("localhost") {
+        vec![
+            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port),
+            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port),
+        ]
+    } else {
+        vec![SocketAddr::new(host.parse()?, port)]
+    };
+    let mut tcp_opt = None;
+    let mut last_err = None;
+    for addr in target_addrs {
+        match TcpStream::connect(addr).await {
+            Ok(s) => {
+                tcp_opt = Some(s);
+                break;
             }
-            let tcp = match tcp_opt {
-                Some(s) => s,
-                None => return Err(last_err.unwrap().into()),
-            };
-            let host_header = if host.contains(':') {
-                format!("[{host}]:{port}")
-            } else {
-                format!("{host}:{port}")
-            };
-            let mut req = format!(
-                "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-                payload.len()
-            );
-            if let Some(tok) = admin_token.as_deref().filter(|s| !s.is_empty()) {
-                req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
-            }
-            req.push_str("\r\n");
-            let mut resp_bytes = Vec::new();
-            if is_tls {
-                let roots = Arc::new(rustls::RootCertStore::from_iter(
-                    webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-                ));
-                #[expect(deprecated, reason = "workspace pins rustls to ring")]
-                let provider = Arc::new(rustls::crypto::ring::default_provider());
-                let webpki = rustls::client::WebPkiServerVerifier::builder_with_provider(
-                    roots,
-                    provider.clone(),
-                )
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let tcp = match tcp_opt {
+        Some(s) => s,
+        None => return Err(last_err.unwrap().into()),
+    };
+    let host_header = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut req = format!(
+        "{method} {path}{suffix} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        payload.len()
+    );
+    if let Some(tok) = admin_token.as_deref().filter(|s| !s.is_empty()) {
+        if !tok.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("invalid admin token".into());
+        }
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+    let mut resp_bytes = Vec::new();
+    if is_tls {
+        let roots = Arc::new(rustls::RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        ));
+        #[expect(deprecated, reason = "workspace pins rustls to ring")]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let webpki =
+            rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
                 .build()?;
-                let verifier = Arc::new(OperatorTlsVerifier {
-                    webpki,
-                    pinned_authority,
-                    algorithms: provider.signature_verification_algorithms,
-                });
-                let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
-                    .with_protocol_versions(&[&rustls::version::TLS13])?
-                    .dangerous()
-                    .with_custom_certificate_verifier(verifier)
-                    .with_no_client_auth();
-                let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
-                let server_name = rustls::pki_types::ServerName::try_from(host.clone())?;
-                let mut tls = connector.connect(server_name, tcp).await?;
-                tokio::io::AsyncWriteExt::write_all(&mut tls, req.as_bytes()).await?;
-                tokio::io::AsyncWriteExt::write_all(&mut tls, &payload).await?;
-                tokio::io::AsyncReadExt::read_to_end(&mut tls, &mut resp_bytes).await?;
-            } else {
-                let mut stream = tcp;
-                tokio::io::AsyncWriteExt::write_all(&mut stream, req.as_bytes()).await?;
-                tokio::io::AsyncWriteExt::write_all(&mut stream, &payload).await?;
-                tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp_bytes).await?;
-            }
-            let resp_text = String::from_utf8_lossy(&resp_bytes);
-            let (head, resp_body) = resp_text
-                .split_once("\r\n\r\n")
-                .ok_or("malformed HTTP response from ara-control")?;
-            let status_line = head.lines().next().unwrap_or("");
-            if !status_line.contains(" 201 ") {
-                return Err(
-                    format!("ara-control rejected request: {status_line} {resp_body}").into(),
-                );
-            }
+        let verifier = Arc::new(OperatorTlsVerifier {
+            webpki,
+            pinned_authority,
+            algorithms: provider.signature_verification_algorithms,
+        });
+        let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+        let server_name = rustls::pki_types::ServerName::try_from(host.clone())?;
+        let mut tls = connector.connect(server_name, tcp).await?;
+        tokio::io::AsyncWriteExt::write_all(&mut tls, req.as_bytes()).await?;
+        tokio::io::AsyncWriteExt::write_all(&mut tls, &payload).await?;
+        tokio::io::AsyncReadExt::read_to_end(&mut tls, &mut resp_bytes).await?;
+    } else {
+        let mut stream = tcp;
+        tokio::io::AsyncWriteExt::write_all(&mut stream, req.as_bytes()).await?;
+        tokio::io::AsyncWriteExt::write_all(&mut stream, &payload).await?;
+        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp_bytes).await?;
+    }
+    let resp_text = String::from_utf8_lossy(&resp_bytes);
+    let (head, resp_body) = resp_text
+        .split_once("\r\n\r\n")
+        .ok_or("malformed HTTP response from ara-control")?;
+    let status_line = head.lines().next().unwrap_or("");
+    match (method, status_line.split_whitespace().nth(1)) {
+        ("POST", Some("201")) => {
             let created: ara_control::model::CreatePasskeyResponse =
                 serde_json::from_str(resp_body)?;
-            println!("{}", created.passkey_token);
+            if credential_only {
+                let key = ara_proto::passkey::PasskeyToken::decode_token(&created.passkey_token)?;
+                println!("{}", key.encode_credential()?);
+            } else {
+                println!("{}", created.passkey_token);
+            }
         }
+        ("GET", Some("200")) => {
+            println!("{}", serde_json::from_str::<serde_json::Value>(resp_body)?)
+        }
+        ("DELETE", Some("204")) => {}
+        _ => return Err(format!("ara-control rejected request: {status_line}").into()),
     }
     Ok(())
 }
@@ -780,7 +858,11 @@ fn write_secret_file(path: &Path, content: &str) -> io::Result<()> {
         // Apply and verify owner-only ACL BEFORE writing any secret bytes.
         let acl_out = std::process::Command::new("icacls")
             .arg(&tmp)
-            .args(["/inheritance:r", "/grant:r", &format!("{user_spec}:(R,W)")])
+            .args([
+                "/inheritance:r",
+                "/grant:r",
+                &format!("{user_spec}:(R,W,D)"),
+            ])
             .output();
         let acl_ok = acl_out.is_ok_and(|o| o.status.success());
         if !acl_ok {
@@ -810,6 +892,18 @@ fn write_secret_file(path: &Path, content: &str) -> io::Result<()> {
             let err = io::Error::last_os_error();
             let _ = std::fs::remove_file(&tmp);
             return Err(err);
+        }
+        if !std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/grant:r", &format!("{user_spec}:(R,W)")])
+            .output()?
+            .status
+            .success()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "failed to finalize secret file ACL",
+            ));
         }
         Ok(())
     }
@@ -1192,11 +1286,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "isolated-development: test-only plaintext API; do not expose or use production credentials"
         );
     }
-    let migrations_dir = cli.migrations_dir.unwrap_or_else(|| {
-        opt_or_env(None, "ARA_CONTROL_MIGRATIONS_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("migrations"))
-    });
+    let explicit_migrations_dir = cli
+        .migrations_dir
+        .or_else(|| opt_or_env(None, "ARA_CONTROL_MIGRATIONS_DIR").map(PathBuf::from));
     if cli.prearranged_profile
         && (bind.ip() != std::net::Ipv4Addr::LOCALHOST
             || isolated
@@ -1223,6 +1315,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let ephemeral_identity = authority_seed_hex.is_none();
     let persistent_store = database_url.is_some();
+    if cli.auto_update && !persistent_store {
+        return Err(
+            "--auto-update requires DATABASE_URL to preserve control state across restarts".into(),
+        );
+    }
     if !cli.migrate_only {
         if authority_seed_hex.is_none() {
             tracing::warn!(
@@ -1279,7 +1376,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(url) => {
             let pg = connect_ready(url, cli.max_db_conns).await?;
             if profile.is_none() {
-                pg.migrate(&migrations_dir).await?;
+                pg.migrate_or_embedded(explicit_migrations_dir.as_deref())
+                    .await?;
             }
             Store::Postgres(pg)
         }
@@ -1469,10 +1567,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    if cli.room_idle_ttl_secs != 0 && profile.is_none() {
+        let gc = state.clone();
+        let ttl = cli.room_idle_ttl_secs;
+        tokio::spawn(async move {
+            loop {
+                if let Err(err) = gc.collect_idle_rooms(ttl).await {
+                    tracing::warn!(?err, "room cleanup failed");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(ttl.min(60))).await;
+            }
+        });
+    }
     let app = build_router(state.clone());
     if let Ok(exe) = std::env::current_exe() {
         cleanup_stale_backup(&exe);
     }
+    let restart_path = if cli.auto_update {
+        Some(std::env::current_exe()?)
+    } else {
+        None
+    };
+    let updated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let shutdown_notify = std::sync::Arc::new(tokio::sync::Notify::new());
     let update_task = if cli.update_check_interval_secs > 0
         && let Ok(public_key) = resolve_pinned_public_key(None)
@@ -1480,6 +1596,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let st = state.clone();
         let notify = shutdown_notify.clone();
+        let updated = updated.clone();
         let auto_update = cli.auto_update;
         let interval = std::time::Duration::from_secs(cli.update_check_interval_secs);
         Some(tokio::spawn(async move {
@@ -1496,7 +1613,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             match check_and_apply(&cfg, &exe).await {
                                 Ok(ApplyOutcome::Updated { from, to, .. }) => {
                                     info!(from = %from, to = %to, "ara-control self-updated; shutting down for restart");
-                                    notify.notify_waiters();
+                                    updated.store(true, std::sync::atomic::Ordering::Release);
+                                    notify.notify_one();
                                     break;
                                 }
                                 Ok(_) => {}
@@ -1534,6 +1652,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "ara-control listening"
     );
 
+    if cli.signal_ready {
+        println!(
+            "ARA_READY bind={bound_addr} authority_peer_id={}",
+            hex::encode(state.authority_peer_id().0)
+        );
+    }
     let shutdown_wait = async move {
         #[cfg(unix)]
         {
@@ -1584,6 +1708,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         task.abort();
     }
 
+    if updated.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(exe) = restart_path
+    {
+        ara_update::restart_updated(&exe, Vec::new())?;
+    }
     Ok(())
 }
 
@@ -1629,6 +1758,18 @@ fn provisioning_is_a_separate_command_without_a_network_id_arg() {
             .unwrap()
             .operator
             .is_none()
+    );
+    assert_eq!(
+        Cli::try_parse_from(["ara-control"])
+            .unwrap()
+            .room_idle_ttl_secs,
+        3600
+    );
+    assert_eq!(
+        Cli::try_parse_from(["ara-control", "--room-idle-ttl-secs", "0"])
+            .unwrap()
+            .room_idle_ttl_secs,
+        0
     );
 }
 

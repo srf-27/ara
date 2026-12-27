@@ -109,6 +109,7 @@ pub struct AppBackend {
     pub policy_revision: Option<u64>,
     pub room_name: Option<String>,
     pub room_code: String,
+    pub is_room_owner: bool,
     pub game_p99_ms: u32,
     pub tx_bytes_per_sec: u64,
     pub preferred: Policy,
@@ -125,9 +126,13 @@ pub struct AppBackend {
     #[cfg(any(target_os = "linux", windows))]
     last_live_target: Option<(u64, LiveEndpoint)>,
     external_daemon: bool,
+    stop_shared_on_exit: bool,
     connection_generation: u64,
     auto_reconnect_attempted: bool,
     auto_accepted_transfers: HashSet<u64>,
+    notified_offers: HashSet<u64>,
+    pub offer_first_seen: HashMap<u64, f64>,
+    pub pending_offer_alert: Option<String>,
 
     // Peers & Transfers
     pub peers: Vec<PeerStatus>,
@@ -175,7 +180,7 @@ pub struct AppBackend {
     pub diagnostics: DiagnosticsState,
     pub update_state: Arc<Mutex<UpdateUiState>>,
     pub auto_update_checked: bool,
-    relaunch_ready: Arc<AtomicBool>,
+    pub(crate) exit_requested: Arc<AtomicBool>,
 
     // Server enrollment passkey quick-connect, Ping & live NetStatus
     pub passkey_input: String,
@@ -247,6 +252,7 @@ impl AppBackend {
             policy_revision: None,
             room_name: None,
             room_code: String::new(),
+            is_room_owner: false,
             game_p99_ms: 0,
             tx_bytes_per_sec: 0,
             preferred,
@@ -261,9 +267,13 @@ impl AppBackend {
             #[cfg(any(target_os = "linux", windows))]
             last_live_target: None,
             external_daemon: false,
+            stop_shared_on_exit: false,
             connection_generation: 0,
             auto_reconnect_attempted: false,
             auto_accepted_transfers: HashSet::new(),
+            notified_offers: HashSet::new(),
+            offer_first_seen: HashMap::new(),
+            pending_offer_alert: None,
             peers: Vec::new(),
             peer_acl: HashMap::new(),
             peer_switch_notes: HashMap::new(),
@@ -301,7 +311,7 @@ impl AppBackend {
             diagnostics: DiagnosticsState::new(),
             update_state: Arc::new(Mutex::new(UpdateUiState::Idle)),
             auto_update_checked: false,
-            relaunch_ready: Arc::new(AtomicBool::new(false)),
+            exit_requested: Arc::new(AtomicBool::new(false)),
             passkey_input: String::new(),
             passkey_preview: None,
             passkey_error: None,
@@ -625,6 +635,10 @@ impl AppBackend {
 impl Drop for AppBackend {
     fn drop(&mut self) {
         self.stop_live_backend();
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            self.stop_attached_shared_daemon();
+        }
     }
 }
 
@@ -727,7 +741,7 @@ mod tests {
             kind: ara_proto::passkey::PasskeyKind::Enrollment,
             control_url: "https://ctrl.example.com".to_owned(),
             authority_peer_id: auth,
-            secret: [0x9a; 24],
+            secret: vec![0x9a; ara_proto::passkey::PASSKEY_SECRET_LEN],
             key_id: [0x12; 8],
             label: "friend".to_owned(),
             expires_at_unix_secs: None,
@@ -751,6 +765,25 @@ mod tests {
         let prefs_json = serde_json::to_string(&backend.prefs).unwrap();
         assert!(!prefs_json.contains(&tok.secret_hex()));
         assert!(!prefs_json.contains(&encoded));
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            backend.passkey_input = tok.encode_credential().unwrap();
+            backend.control_url = tok.control_url.clone();
+            backend.authority_peer_id_input.clear();
+            backend.preview_passkey_input();
+            assert!(backend.passkey_error.is_some());
+            backend.authority_peer_id_input = ara_proto::passkey::encode_hex(&auth.0);
+            backend.preview_passkey_input();
+            assert_eq!(
+                backend.passkey_preview.as_ref().unwrap().control_url,
+                tok.control_url
+            );
+            assert!(
+                !serde_json::to_string(&backend.prefs)
+                    .unwrap()
+                    .contains(&backend.passkey_input)
+            );
+        }
     }
 
     #[test]
@@ -762,7 +795,7 @@ mod tests {
         backend.push_log(
             LogLevel::Info,
             "ara::test",
-            "passkey=arakey1_ABCDEF123456 url=https://ctrl.example.com/a room_code=123456 win=C:\\Users\\Alice\\state nix=/home/bob/.local",
+            "passkey=arakey1_ABCDEF123456 arakey-auth-SecretTest123 url=https://ctrl.example.com/a room_code=123456 win=C:\\Users\\Alice\\state nix=/home/bob/.local",
             1.0,
         );
         let diag = backend.format_diagnostics_report();
@@ -772,6 +805,7 @@ mod tests {
 
         let logs = backend.export_logs_text();
         assert!(!logs.contains("arakey1_ABCDEF123456"));
+        assert!(!logs.contains("SecretTest123"));
         assert!(!logs.contains("ctrl.example.com"));
         assert!(!logs.contains("123456"));
         assert!(!logs.contains("Alice"));
@@ -780,5 +814,25 @@ mod tests {
         assert!(logs.contains("room_code=[redacted]"));
         assert!(logs.contains("C:\\Users\\[user]"));
         assert!(logs.contains("/home/[user]"));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn stop_shared_on_exit_targets_only_default_user_endpoint() {
+        let mut backend = AppBackend::new(false);
+        backend.last_live_target = Some((0, LiveEndpoint::DefaultUser));
+        backend.stop_shared_on_exit = true;
+        assert!(backend.stop_attached_shared_daemon());
+        assert!(!backend.stop_shared_on_exit);
+        assert!(backend.last_live_target.is_none());
+
+        #[cfg(windows)]
+        let custom_ep = LiveEndpoint::NamedPipe(r"\\.\pipe\ara-isolated-test".to_owned());
+        #[cfg(target_os = "linux")]
+        let custom_ep = LiveEndpoint::UnixSocket(PathBuf::from("/tmp/ara-isolated-test.sock"));
+        backend.last_live_target = Some((0, custom_ep));
+        backend.stop_shared_on_exit = false;
+        assert!(!backend.stop_attached_shared_daemon());
+        assert!(backend.last_live_target.is_some());
     }
 }

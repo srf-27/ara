@@ -1,0 +1,14 @@
+[Unit]
+Description=Ara client
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/ara/ara-client.env
+ExecStart=/usr/local/bin/ara-client daemon $ARA_ARGS
+Restart=always
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -31,6 +31,7 @@ url = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
 ara-client = { path = "../ara-client" }

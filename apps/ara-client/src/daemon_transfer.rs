@@ -5,9 +5,13 @@
 //! live `SnapshotVerifier::authorize_file` checks, source `FileIdentity` anti-TOCTOU verification,
 //! and fail-closed teardown on decline, cancel, room leave, or ACL revocation.
 
+const MAX_PROBES_PER_STREAM: u16 = 256;
+pub const MAX_BULK_STREAM_BYTES: u64 = 256 * 1024 * 1024;
+
 use std::{
     collections::{HashMap, VecDeque},
     io,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{
         Arc, Mutex as StdMutex,
@@ -16,7 +20,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use ara_identity::AuthenticatedPeer;
+use ara_identity::{AuthenticatedPeer, fill_secure_random};
 use ara_proto::{
     ErrorCode, PeerId,
     file::{File, FileMessage, Offer},
@@ -24,6 +28,7 @@ use ara_proto::{
     ipc::{TransferState, TransferStatus},
     mux::{ControlRecord, StreamHeader, decode_record_len},
 };
+use ara_proxy::split::{RemoteSplitConnector, is_valid_remote_target};
 use ara_transfer::{
     LanePreference, MultistreamConfig, MultistreamReceiver, MultistreamSender, MultistreamSource,
     MultistreamTarget, ReceiveOutcome,
@@ -49,6 +54,9 @@ pub const MAX_CONCURRENT_DAEMON_TRANSFERS: usize = 4;
 pub const MAX_PENDING_INCOMING_OFFERS: usize = 32;
 pub const MAX_STREAM_PEEK_TASKS: usize = 32;
 pub const MAX_PER_PEER_PEEK_TASKS: usize = 8;
+pub const MAX_CONCURRENT_SPLIT_STREAMS: usize = 256;
+pub const MAX_PER_PEER_SPLIT_STREAMS: usize = 64;
+pub const SPLIT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const STREAM_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 pub const INCOMING_OFFER_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_DAEMON_LANES: u8 = 4;
@@ -63,23 +71,11 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn deterministic_wire_transfer_id(
-    sender: PeerId,
-    receiver: PeerId,
-    path: &std::path::Path,
-    size: u64,
-    sha256: &[u8; 32],
-) -> u64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"ara-c6-v2-wire-tid:");
-    hasher.update(&sender.0);
-    hasher.update(&receiver.0);
-    hasher.update(path.to_string_lossy().as_bytes());
-    hasher.update(&size.to_le_bytes());
-    hasher.update(sha256);
-    let digest = hasher.finalize();
-    let raw = u64::from_be_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"));
-    (raw & 0x7fff_ffff_ffff_ffff).max(1)
+pub(crate) fn fresh_wire_transfer_id() -> Result<u64, ErrorCode> {
+    let mut buf = [0u8; 8];
+    fill_secure_random(&mut buf)?;
+    let raw = u64::from_be_bytes(buf) & 0x7fff_ffff_ffff_ffff;
+    Ok(raw.max(1))
 }
 
 async fn write_coord_cancel<W: tokio::io::AsyncWrite + Unpin>(
@@ -205,7 +201,7 @@ impl MultistreamTransport for PreopenedSessionTransport {
     }
 
     fn require_v2(&self) -> Result<(), ErrorCode> {
-        self.session.require_peer_alpn()
+        self.session.require_file_alpn()
     }
 
     async fn open_stream(&self) -> Result<ReliableStream, ErrorCode> {
@@ -235,10 +231,30 @@ impl MultistreamTransport for PreopenedSessionTransport {
     }
 }
 
+/// Strict anti-SSRF authorization for incoming `StreamHeader::Split` streams:
+/// only allow authorized room peers to connect to this node's own active TUN virtual IP.
+pub(crate) fn authorize_split_target(
+    local_vip: Option<IpAddr>,
+    peer_authorized: bool,
+    dst: SocketAddr,
+) -> Result<(), ErrorCode> {
+    if !peer_authorized || !is_valid_remote_target(dst) {
+        return Err(ErrorCode::Forbidden);
+    }
+    let Some(vip) = local_vip else {
+        return Err(ErrorCode::Forbidden);
+    };
+    if dst.ip() != vip {
+        return Err(ErrorCode::Forbidden);
+    }
+    Ok(())
+}
+
 struct SessionStreamRouter {
     data_routes: StdMutex<HashMap<(u64, u64), Arc<BoundedStreamQueue>>>,
     peek_sem: Arc<Semaphore>,
     bulk_sem: Arc<Semaphore>,
+    split_sem: Arc<Semaphore>,
 }
 
 impl SessionStreamRouter {
@@ -247,6 +263,7 @@ impl SessionStreamRouter {
             data_routes: StdMutex::new(HashMap::new()),
             peek_sem: Arc::new(Semaphore::new(MAX_PER_PEER_PEEK_TASKS)),
             bulk_sem: Arc::new(Semaphore::new(4)),
+            split_sem: Arc::new(Semaphore::new(MAX_PER_PEER_SPLIT_STREAMS)),
         })
     }
 
@@ -355,10 +372,11 @@ pub struct DaemonTransferCoordinator {
     budget: Arc<DeviceTransferBudget>,
     transfers_state_dir: PathBuf,
     transfer_sem: Arc<Semaphore>,
+    receive_queue: Semaphore,
     peek_sem: Arc<Semaphore>,
+    split_sem: Arc<Semaphore>,
     pending_offers: Arc<StdMutex<HashMap<u64, oneshot::Sender<IncomingOfferDecision>>>>,
     routers: RouterMap,
-    attempts: Arc<StdMutex<HashMap<u64, u64>>>,
     rate_limit_bytes_per_sec: Arc<AtomicU64>,
     allow_bulk_stream: bool,
 }
@@ -376,11 +394,12 @@ impl DaemonTransferCoordinator {
             mesh,
             budget: DeviceTransferBudget::new(BudgetConfig::default()),
             transfers_state_dir,
+            receive_queue: Semaphore::new(1),
             transfer_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_TRANSFERS)),
             peek_sem: Arc::new(Semaphore::new(MAX_STREAM_PEEK_TASKS)),
+            split_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_SPLIT_STREAMS)),
             pending_offers: Arc::new(StdMutex::new(HashMap::new())),
             routers: Arc::new(StdMutex::new(HashMap::new())),
-            attempts: Arc::new(StdMutex::new(HashMap::new())),
             rate_limit_bytes_per_sec: Arc::new(AtomicU64::new(0)),
             allow_bulk_stream: false,
         })
@@ -483,6 +502,7 @@ impl DaemonTransferCoordinator {
         enum ParsedIncoming {
             ControlProbe(u64),
             BulkStream(u8),
+            Split([u8; 1]),
             FileData([u8; 18]),
             FileCoord {
                 hdr_bytes: [u8; 18],
@@ -503,7 +523,13 @@ impl DaemonTransferCoordinator {
             if rx.read_exact(&mut lead).await.is_err() {
                 return ParsedIncoming::Ignore;
             }
-            match StreamHeader::decode(lead[0]) {
+            let header = StreamHeader::decode(lead[0]);
+            if session.alpn().as_deref() == Some(ara_proto::mux::ALPN_FILE)
+                && !matches!(header, Ok(StreamHeader::FileData | StreamHeader::FileCoord))
+            {
+                return ParsedIncoming::Ignore;
+            }
+            match header {
                 Ok(StreamHeader::Control) => {
                     let mut len_buf = [0u8; 4];
                     if rx.read_exact(&mut len_buf).await.is_err() {
@@ -531,6 +557,7 @@ impl DaemonTransferCoordinator {
                     }
                     ParsedIncoming::BulkStream(mode[0])
                 }
+                Ok(StreamHeader::Split) => ParsedIncoming::Split(lead),
                 Ok(StreamHeader::FileData) => {
                     let mut rest = [0u8; 17];
                     if rx.read_exact(&mut rest).await.is_err() {
@@ -598,7 +625,7 @@ impl DaemonTransferCoordinator {
                     .unwrap_or(false);
                     if ok {
                         // Reuse the same priority-200 control stream for subsequent probes (up to 256).
-                        for _ in 1..256 {
+                        for _ in 1..MAX_PROBES_PER_STREAM {
                             let next = tokio::time::timeout(STREAM_HEADER_READ_TIMEOUT, async {
                                 let mut len_buf = [0u8; 4];
                                 if rx.read_exact(&mut len_buf).await.is_err() {
@@ -660,7 +687,6 @@ impl DaemonTransferCoordinator {
                     let _ = tx.shutdown().await;
                     return;
                 }
-                const MAX_BULK_STREAM_BYTES: u64 = 256 * 1024 * 1024;
                 static BULK_TX_BUF: [u8; 64 * 1024] = [0xA5u8; 64 * 1024];
                 match mode {
                     0x01 => {
@@ -743,6 +769,44 @@ impl DaemonTransferCoordinator {
                         let _ = tx.shutdown().await;
                     }
                 }
+            }
+            ParsedIncoming::Split(lead) => {
+                let Ok(_peer_split_permit) = router.split_sem.clone().try_acquire_owned() else {
+                    let _ = tx.shutdown().await;
+                    return;
+                };
+                let Ok(_global_split_permit) = self.split_sem.clone().try_acquire_owned() else {
+                    let _ = tx.shutdown().await;
+                    return;
+                };
+                let chained_rx: Box<dyn AsyncRead + Send + Unpin> =
+                    Box::new(io::Cursor::new(lead.to_vec()).chain(rx));
+                let split_stream = join(chained_rx, tx);
+                let control = self.control.clone();
+                let sess_auth = session.clone();
+                let _ = RemoteSplitConnector::serve_split_stream(
+                    split_stream,
+                    peer_id,
+                    move |_pid, dst| {
+                        let peer_authorized = control
+                            .active_room_mesh_context()
+                            .filter(|c| c.epoch == room_epoch)
+                            .is_some_and(|ctx| {
+                                ctx.verifier
+                                    .read()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .bound_snapshot_version(sess_auth.peer(), unix_now_secs())
+                                    .is_ok()
+                            });
+                        let local_vip = control
+                            .identity_snapshot()
+                            .0
+                            .and_then(|s| s.parse::<IpAddr>().ok());
+                        authorize_split_target(local_vip, peer_authorized, dst)
+                    },
+                    SPLIT_CONNECT_TIMEOUT,
+                )
+                .await;
             }
             ParsedIncoming::FileData(dhdr_bytes) => {
                 let Ok(dhdr) = DataStreamHeader::decode(&dhdr_bytes) else {
@@ -857,25 +921,75 @@ impl DaemonTransferCoordinator {
                     local_id,
                 };
 
+                enum OfferWaitOutcome {
+                    Accept {
+                        grant: RedeemedGrant,
+                        ctrl_rx: mpsc::Receiver<ControlSignal>,
+                    },
+                    Decline,
+                    Expired,
+                    SessionClosed,
+                }
                 let decision = tokio::select! {
                     biased;
-                    res = decision_rx => res.unwrap_or(IncomingOfferDecision::Decline),
-                    _ = session.closed() => IncomingOfferDecision::Decline,
-                    _ = tokio::time::sleep(INCOMING_OFFER_TIMEOUT) => IncomingOfferDecision::Decline,
+                    res = decision_rx => match res {
+                        Ok(IncomingOfferDecision::Accept { grant, ctrl_rx }) => {
+                            OfferWaitOutcome::Accept { grant, ctrl_rx }
+                        }
+                        Ok(IncomingOfferDecision::Decline) | Err(_) => OfferWaitOutcome::Decline,
+                    },
+                    _ = session.closed() => OfferWaitOutcome::SessionClosed,
+                    _ = tokio::time::sleep(INCOMING_OFFER_TIMEOUT) => OfferWaitOutcome::Expired,
                 };
                 drop(_offer_guard);
 
-                let (grant, ctrl_rx) = match decision {
-                    IncomingOfferDecision::Accept { grant, ctrl_rx } => (grant, ctrl_rx),
-                    IncomingOfferDecision::Decline => {
-                        write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Forbidden).await;
+                let (grant, mut ctrl_rx) = match decision {
+                    OfferWaitOutcome::Accept { grant, ctrl_rx } => (grant, ctrl_rx),
+                    OfferWaitOutcome::Decline => {
+                        // ErrorCode::Unspecified signals explicit user decline/cancel on File::Cancel.
+                        write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Unspecified).await;
                         let mut svc = self.service.lock().await;
                         svc.backend_mut()
-                            .finish_transfer(local_id, 0, TransferState::Cancelled);
+                            .finish_transfer(local_id, 0, TransferState::Declined);
+                        return;
+                    }
+                    OfferWaitOutcome::Expired => {
+                        write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Expired).await;
+                        let mut svc = self.service.lock().await;
+                        svc.backend_mut()
+                            .finish_transfer(local_id, 0, TransferState::Expired);
+                        return;
+                    }
+                    OfferWaitOutcome::SessionClosed => {
+                        let mut svc = self.service.lock().await;
+                        svc.backend_mut()
+                            .finish_transfer(local_id, 0, TransferState::Failed);
                         return;
                     }
                 };
 
+                let _turn = tokio::select! {
+                    biased;
+                    _ = ctrl_rx.recv() => {
+                        write_coord_cancel(&mut tx,hdr.transfer_id,ErrorCode::Unspecified).await;
+                        return;
+                    }
+                    _ = session.closed() => {
+                        self.service.lock().await.backend_mut().finish_transfer(local_id,0,TransferState::Failed);
+                        return;
+                    }
+                    turn=self.receive_queue.acquire()=>turn.expect("receive queue stays open"),
+                };
+                if !self
+                    .service
+                    .lock()
+                    .await
+                    .backend_mut()
+                    .mark_transfer_active_if_offered(local_id)
+                {
+                    write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Unspecified).await;
+                    return;
+                }
                 let Ok(_permit) = self.transfer_sem.clone().try_acquire_owned() else {
                     write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Busy).await;
                     let mut svc = self.service.lock().await;
@@ -915,7 +1029,11 @@ impl DaemonTransferCoordinator {
                     hdr.transfer_id
                 ));
                 if let Err(err) = crate::ipc::service::ensure_private_dir(&xfer_state_dir) {
-                    write_coord_cancel(&mut tx, hdr.transfer_id, err).await;
+                    let wire_code = match err {
+                        ErrorCode::Unspecified => ErrorCode::Busy,
+                        other => other,
+                    };
+                    write_coord_cancel(&mut tx, hdr.transfer_id, wire_code).await;
                     let mut svc = self.service.lock().await;
                     svc.backend_mut()
                         .finish_transfer(local_id, 0, TransferState::Failed);
@@ -1025,7 +1143,7 @@ impl DaemonTransferCoordinator {
                     }
                     Err(err) => {
                         tracing::debug!(local_id, code = ?err, "daemon receive failed");
-                        let cur = progress.load(Ordering::Relaxed).min(offer.size);
+                        let cur = progress.load(Ordering::Acquire).min(offer.size);
                         let state = if remote_cancel.load(Ordering::Acquire) {
                             TransferState::Cancelled
                         } else {
@@ -1162,27 +1280,28 @@ impl DaemonTransferCoordinator {
             return;
         };
 
-        let wire_transfer_id = deterministic_wire_transfer_id(
-            self.control.self_peer_id(),
-            peer_id,
-            &grant.path,
-            size,
-            &sha256,
-        );
-        let attempt = {
-            let mut map = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
-            let next = map.entry(wire_transfer_id).or_insert(0);
-            *next = next.saturating_add(1);
-            *next
-        };
-
-        let activated = {
-            let mut svc = self.service.lock().await;
-            svc.backend_mut().mark_transfer_active_if_offered(local_id)
-        };
-        if !activated {
+        let Ok(bound) = self.mesh.file_session(&self.control, &ctx, peer_id).await else {
+            self.service.lock().await.backend_mut().finish_transfer(
+                local_id,
+                0,
+                TransferState::Failed,
+            );
             return;
-        }
+        };
+        let (wire_transfer_id, attempt) = {
+            let mut svc = self.service.lock().await;
+            match svc
+                .backend_mut()
+                .begin_send_attempt(local_id, ctx.network_id, sha256)
+            {
+                Ok(ids) => ids,
+                Err(_) => {
+                    svc.backend_mut()
+                        .finish_transfer(local_id, 0, TransferState::Failed);
+                    return;
+                }
+            }
+        };
 
         let task_key = TransferTaskKey {
             network_id: ctx.network_id,
@@ -1204,6 +1323,7 @@ impl DaemonTransferCoordinator {
                     .set_transfer_paused(local_id, paused);
             });
         });
+        let waiting = Arc::new(AtomicBool::new(true));
         let sender = MultistreamSender::new(
             self.budget.clone(),
             MultistreamConfig {
@@ -1219,6 +1339,7 @@ impl DaemonTransferCoordinator {
         .with_expected_source_identity(expected_id)
         .with_precomputed_chunk_hashes(chunk_hashes)
         .with_rate_limit(self.rate_limit_bytes_per_sec.clone())
+        .with_offer_pending(waiting.clone())
         .with_remote_cancel_flag(remote_cancel.clone())
         .with_remote_pause_hook(pause_hook);
         let verifier = ctx.verifier.clone();
@@ -1259,8 +1380,12 @@ impl DaemonTransferCoordinator {
             }
             Err(err) => {
                 tracing::debug!(local_id, code = ?err, "daemon send failed");
-                let cur = progress.load(Ordering::Relaxed).min(size);
-                let state = if remote_cancel.load(Ordering::Acquire) {
+                let cur = progress.load(Ordering::Acquire).min(size);
+                let state = if waiting.load(Ordering::Acquire) && err == ErrorCode::Expired {
+                    TransferState::Expired
+                } else if waiting.load(Ordering::Acquire) && remote_cancel.load(Ordering::Acquire) {
+                    TransferState::Declined
+                } else if remote_cancel.load(Ordering::Acquire) {
                     TransferState::Cancelled
                 } else {
                     TransferState::Failed
@@ -1274,14 +1399,16 @@ impl DaemonTransferCoordinator {
 static NEXT_PING_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Persistent priority-200 control echo stream matching Tailscale's persistent echo socket.
-pub struct PersistentControlProbe {
+pub struct PersistentControlProbe<'a> {
+    session: &'a BoundQuinnSession,
+    remaining: u16,
     rx: Box<dyn AsyncRead + Send + Unpin>,
     tx: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
     header_read: bool,
 }
 
-impl PersistentControlProbe {
-    pub async fn open(session: &BoundQuinnSession) -> Result<Self, ErrorCode> {
+impl<'a> PersistentControlProbe<'a> {
+    pub async fn open(session: &'a BoundQuinnSession) -> Result<Self, ErrorCode> {
         let stream = session
             .open_stream_with_priority(200)
             .await
@@ -1290,15 +1417,21 @@ impl PersistentControlProbe {
         Ok(Self {
             rx,
             tx,
+            session,
+            remaining: MAX_PROBES_PER_STREAM,
             header_read: false,
         })
     }
 
     pub async fn probe(&mut self, timeout_dur: Duration) -> Result<f64, ErrorCode> {
-        let nonce = NEXT_PING_NONCE.fetch_add(1, Ordering::Relaxed).max(1);
-        let req_rec = ControlRecord::Probe(nonce).encode_record()?;
         let start = Instant::now();
-        tokio::time::timeout(timeout_dur, async {
+        let result = tokio::time::timeout(timeout_dur, async {
+            if self.remaining == 0 {
+                *self = Self::open(self.session).await?;
+            }
+            self.remaining -= 1;
+            let nonce = NEXT_PING_NONCE.fetch_add(1, Ordering::Relaxed).max(1);
+            let req_rec = ControlRecord::Probe(nonce).encode_record()?;
             let mut pkt = Vec::with_capacity(1 + req_rec.len());
             if !self.header_read {
                 pkt.push(StreamHeader::Control.encode());
@@ -1339,7 +1472,12 @@ impl PersistentControlProbe {
             }
         })
         .await
-        .map_err(|_| ErrorCode::Expired)?
+        .unwrap_or(Err(ErrorCode::Expired));
+        // A cancelled partial read leaves the old stream out of frame alignment.
+        if result.is_err() {
+            self.remaining = 0;
+        }
+        result
     }
 }
 
@@ -1390,4 +1528,58 @@ pub async fn ping_bound_session(
     })
     .await
     .map_err(|_| ErrorCode::Expired)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn fresh_wire_transfer_ids_are_nonzero_63bit_and_unique_across_sends() {
+        let mut seen = HashSet::with_capacity(64);
+        for _ in 0..64 {
+            let tid = fresh_wire_transfer_id().expect("secure random wire transfer id");
+            assert_ne!(tid, 0);
+            assert_eq!(tid >> 63, 0, "wire transfer_id must fit in 63 bits");
+            assert!(
+                seen.insert(tid),
+                "independent sends must not collide on wire transfer_id"
+            );
+        }
+    }
+
+    #[test]
+    fn authorize_split_target_enforces_strict_local_vip_and_peer_auth() {
+        let local_vip: IpAddr = "100.64.0.7".parse().unwrap();
+        // Authorized peer targeting this node's own TUN VIP succeeds.
+        assert_eq!(
+            authorize_split_target(Some(local_vip), true, "100.64.0.7:8080".parse().unwrap()),
+            Ok(())
+        );
+        // Loopback, LAN, another peer's VIP, port 0, missing VIP, or revoked peer must be rejected.
+        for bad in [
+            "127.0.0.1:8080",
+            "[::1]:8080",
+            "192.168.1.10:80",
+            "100.64.0.8:8080",
+            "100.64.0.7:0",
+            "0.0.0.0:8080",
+        ] {
+            let dst: SocketAddr = bad.parse().unwrap();
+            assert_eq!(
+                authorize_split_target(Some(local_vip), true, dst),
+                Err(ErrorCode::Forbidden),
+                "target {bad} must be rejected"
+            );
+        }
+        assert_eq!(
+            authorize_split_target(Some(local_vip), false, "100.64.0.7:8080".parse().unwrap()),
+            Err(ErrorCode::Forbidden)
+        );
+        assert_eq!(
+            authorize_split_target(None, true, "100.64.0.7:8080".parse().unwrap()),
+            Err(ErrorCode::Forbidden)
+        );
+    }
 }

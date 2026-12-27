@@ -356,7 +356,7 @@ fn ipc_snapshot_nested_fields_have_distinct_wire_values() {
     reject(|s| s.transfers[0].transfer_id = 0);
     reject(|s| s.transfers[0].peer_id.truncate(31));
     reject(|s| s.transfers[0].persisted = 101);
-    reject(|s| s.transfers[0].state = 6);
+    reject(|s| s.transfers[0].state = 9);
     reject(|s| s.preferred.as_mut().unwrap().mode = 3);
     reject(|s| s.effective.as_mut().unwrap().mode = 3);
 }

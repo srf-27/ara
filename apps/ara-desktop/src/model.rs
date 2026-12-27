@@ -183,6 +183,9 @@ pub enum TransferState {
     Complete,
     Cancelled,
     Failed,
+    Expired,
+    Declined,
+    Queued,
 }
 
 impl TransferState {
@@ -194,12 +197,18 @@ impl TransferState {
             (crate::i18n::Language::ZhCn, Self::Complete) => "已完成",
             (crate::i18n::Language::ZhCn, Self::Cancelled) => "已取消",
             (crate::i18n::Language::ZhCn, Self::Failed) => "失败",
+            (crate::i18n::Language::ZhCn, Self::Expired) => "已过期",
+            (crate::i18n::Language::ZhCn, Self::Declined) => "已拒绝",
+            (crate::i18n::Language::ZhCn, Self::Queued) => "排队中",
             (crate::i18n::Language::EnUs, Self::Offered) => "Incoming",
             (crate::i18n::Language::EnUs, Self::Active) => "Active",
             (crate::i18n::Language::EnUs, Self::Paused) => "Paused",
             (crate::i18n::Language::EnUs, Self::Complete) => "Done",
             (crate::i18n::Language::EnUs, Self::Cancelled) => "Cancelled",
             (crate::i18n::Language::EnUs, Self::Failed) => "Failed",
+            (crate::i18n::Language::EnUs, Self::Expired) => "Expired",
+            (crate::i18n::Language::EnUs, Self::Declined) => "Declined",
+            (crate::i18n::Language::EnUs, Self::Queued) => "Queued",
         }
     }
 }

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use ara_proto::passkey::{PasskeyToken, parse_passkey_input};
+use ara_proto::passkey::PasskeyToken;
 
 #[cfg(any(target_os = "linux", windows))]
 use crate::live_driver::LiveCommand;
@@ -153,6 +153,41 @@ impl AppBackend {
         false
     }
 
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn set_app_routes(&mut self, paths: Vec<std::path::PathBuf>, now: f64) {
+        let Some(paths) = paths
+            .into_iter()
+            .map(|p| p.into_os_string().into_string().ok())
+            .collect::<Option<Vec<_>>>()
+        else {
+            self.notify("应用路径必须是有效的 Unicode", now);
+            return;
+        };
+        if let Err(err) = self
+            .live_driver
+            .as_ref()
+            .ok_or("请先连接守护进程并启用 TUN")
+            .and_then(|driver| driver.send(LiveCommand::SetAppRoutes(paths)))
+        {
+            self.notify(err, now);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn last_app_route_result(&self) -> Option<ara_proto::ipc::v2::AppRouteStatus> {
+        self.live_driver.as_ref()?.meta().app_routes
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn send_owner_action(&mut self, command: LiveCommand, now: f64) {
+        if self.is_room_owner
+            && let Some(driver) = &self.live_driver
+            && let Err(e) = driver.send(command)
+        {
+            self.notify(e, now);
+        }
+    }
+
     pub fn leave_room(&mut self, now: f64) {
         #[cfg(feature = "test-harness")]
         if self.demo_mode {
@@ -172,9 +207,6 @@ impl AppBackend {
         if let Some(driver) = &self.live_driver {
             match driver.send(LiveCommand::LeaveRoom) {
                 Ok(()) => {
-                    self.room_code.clear();
-                    self.local_virtual_ip = None;
-                    self.peer_virtual_ips.clear();
                     self.push_log(LogLevel::Info, "ara::room", "正在退出当前房间…", now);
                 }
                 Err(e) => self.notify(e, now),
@@ -437,6 +469,17 @@ impl AppBackend {
         *self.peer_acl.get(peer_id).unwrap_or(&false)
     }
 
+    fn enrollment_token(&self, raw: &str) -> Result<PasskeyToken, ara_proto::ErrorCode> {
+        #[cfg(any(target_os = "linux", windows))]
+        return ara_client::control_client::parse_enrollment_input(
+            raw,
+            Some(self.control_url.trim()),
+            Some(self.authority_peer_id_input.trim()),
+        );
+        #[cfg(not(any(target_os = "linux", windows)))]
+        ara_proto::passkey::parse_passkey_input(raw)
+    }
+
     pub fn preview_passkey_input(&mut self) {
         let trimmed = self.passkey_input.trim();
         if trimmed.is_empty() {
@@ -444,21 +487,22 @@ impl AppBackend {
             self.passkey_error = None;
             return;
         }
-        match parse_passkey_input(trimmed) {
+        match self.enrollment_token(trimmed) {
             Ok(tok) => {
                 self.passkey_preview = Some(PasskeyPreview::from(&tok));
                 self.passkey_error = None;
             }
             Err(_) => {
                 self.passkey_preview = None;
-                self.passkey_error = Some("通行密钥格式无效（需单行 arakey1_...）".to_owned());
+                self.passkey_error =
+                    Some("请检查密钥。arakey-auth- 需先设置服务器地址和可信公钥。".to_owned());
             }
         }
     }
 
     pub fn connect_with_passkey(&mut self, now: f64) {
         let raw = self.passkey_input.trim().to_owned();
-        let tok = match parse_passkey_input(&raw) {
+        let tok = match self.enrollment_token(&raw) {
             Ok(t) => t,
             Err(_) => {
                 self.passkey_preview = None;

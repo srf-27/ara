@@ -23,6 +23,9 @@ thread_local! {
 use tokio::sync::broadcast;
 use tun_rs::{DeviceBuilder, InterruptEvent, Layer, SyncDevice};
 
+#[cfg(any(windows, target_os = "linux"))]
+pub mod app_routing;
+
 /// Experimental, not a new frozen device contract.
 pub mod batch_bench;
 pub mod coordinator;

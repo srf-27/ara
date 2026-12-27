@@ -219,6 +219,66 @@ fn persisted_request_id_ranges_never_overlap_or_wrap() {
 }
 
 #[test]
+fn allocate_request_range_skips_existing_writes_without_wasting_high_ids() {
+    use ara_proto::ipc::v2::{BodyV2, CommandV2, RequestRange};
+
+    let dir = temp_dir("range-skip");
+    let principal = [0x44; 32];
+    let session = SessionId([0x55; 16]);
+    let backend = FakeBackend::new(dir.clone());
+    let initial_policy = backend.policy.clone();
+    let mut service = C7Service::with_stores(
+        ServiceCapabilities::full(),
+        PolicyRevisionStore::in_memory(),
+        RequestRangeAllocator::in_memory(),
+        WriteDedupeTable::in_memory(16),
+        FileGrantStore::default(),
+        initial_policy,
+        backend,
+    );
+    let mut conn = ConnectionState::new(1);
+    let now = Instant::now();
+
+    assert!(matches!(
+        service.dispatch(
+            &mut conn,
+            principal,
+            session,
+            11,
+            Command::RepairNetwork(()),
+            now,
+        ),
+        Body::Success(())
+    ));
+    assert!(matches!(
+        service.dispatch(
+            &mut conn,
+            principal,
+            session,
+            1_000_000,
+            Command::RepairNetwork(()),
+            now,
+        ),
+        Body::Success(())
+    ));
+    assert_eq!(
+        service.dispatch_v2(
+            &mut conn,
+            principal,
+            session,
+            1,
+            CommandV2::AllocateRequestRange(64),
+            now,
+        ),
+        BodyV2::RequestRange(RequestRange {
+            start: 12,
+            end_inclusive: 75,
+        })
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn separate_read_ack_write_tables_and_idempotent_writes_and_policy_cas() {
     let dir = temp_dir("tables");
     let principal = [0x11; 32];

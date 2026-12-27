@@ -197,6 +197,9 @@ pub enum TransferState {
     Complete = 3,
     Cancelled = 4,
     Failed = 5,
+    Expired = 6,
+    Declined = 7,
+    Queued = 8,
 }
 
 fn room_code(code: &str) -> bool {

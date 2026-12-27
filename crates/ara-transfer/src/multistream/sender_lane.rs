@@ -288,7 +288,6 @@ pub(super) async fn send_lane_worker(
     hard_deadline: Option<Instant>,
     mut paused_rx: watch::Receiver<bool>,
     rate_limit_bytes_per_sec: Option<Arc<std::sync::atomic::AtomicU64>>,
-    agreed_lanes: u8,
     remote_cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<(), ErrorCode> {
     let hdr = DataStreamHeader {
@@ -536,31 +535,16 @@ pub(super) async fn send_lane_worker(
                     data: Bytes::copy_from_slice(&chunk_buf[offset..offset + blen]),
                 })),
             };
+            if let Some(limit) = &rate_limit_bytes_per_sec {
+                tokio::select! {
+                    _=cancel_rx.changed()=>return Err(ErrorCode::Unspecified),
+                    _=budget.pace(blen,limit)=>{}
+                }
+            }
             write_file_frame_no_flush(&mut tx, &block).await?;
             lane_sent = required_high_water;
             offset += blen;
             watchdog.record_progress(Instant::now());
-            if let Some(limit_ref) = &rate_limit_bytes_per_sec {
-                let total_limit = limit_ref.load(std::sync::atomic::Ordering::Relaxed);
-                if total_limit > 0 {
-                    let per_lane = (total_limit / u64::from(agreed_lanes)).max(1);
-                    let delay_ns = ((blen as u128).saturating_mul(1_000_000_000)
-                        / u128::from(per_lane))
-                    .min(5_000_000_000) as u64;
-                    if delay_ns > 0 {
-                        tokio::select! {
-                            biased;
-                            _ = cancel_rx.changed() => {
-                                if *cancel_rx.borrow_and_update() {
-                                    let _ = tx.shutdown().await;
-                                    return Err(ErrorCode::Unspecified);
-                                }
-                            }
-                            _ = tokio::time::sleep(Duration::from_nanos(delay_ns)) => {}
-                        }
-                    }
-                }
-            }
         }
 
         pending_acks.push_back((next_chunk, clen));

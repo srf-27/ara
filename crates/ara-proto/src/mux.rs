@@ -12,6 +12,9 @@ use crate::{
 
 pub const ALPN_PEER_V2: &[u8] = b"ara-peer/2";
 pub const ALPN_PEER_V3: &[u8] = b"ara-peer/3";
+/// v3 framing with support for a separately authenticated file connection.
+pub const ALPN_PEER_QB: &[u8] = b"ara-peer/3+qb";
+pub const ALPN_FILE: &[u8] = b"ara-file/1";
 pub const ALPN_TR_V2: &[u8] = b"ara-tr/2";
 pub const ALPN_TB_V2: &[u8] = b"ara-tb/2";
 

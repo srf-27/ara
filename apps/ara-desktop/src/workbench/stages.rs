@@ -27,7 +27,7 @@ impl AraWorkbenchApp {
                         if self.backend.scene == AppScene::StartingDaemon {
                             ui.add_space(16.0);
                             ui.vertical_centered(|ui| {
-                                ui.spinner();
+                                crate::egui_official::spinner(ui);
                                 ui.add_space(8.0);
                                 ui.strong(
                                     lang.tr("正在连接本机服务…", "Connecting to local service…"),
@@ -427,10 +427,7 @@ impl AraWorkbenchApp {
                 egui::TextEdit::singleline(&mut self.backend.passkey_input)
                     .desired_width(250.0)
                     .password(true)
-                    .hint_text(lang.tr(
-                        "🔑 粘贴单行通行密钥 (arakey1_...)",
-                        "🔑 Paste passkey (arakey1_...)",
-                    ))
+                    .hint_text(lang.tr("🔑 粘贴单行通行密钥", "🔑 Paste a passkey"))
                     .font(egui::TextStyle::Monospace),
             );
             if resp.changed() {
@@ -446,6 +443,19 @@ impl AraWorkbenchApp {
         if let Some(err) = &self.backend.passkey_error {
             ui.colored_label(ui.visuals().error_fg_color, err);
         } else if let Some(tok) = &self.backend.passkey_preview {
+            if self
+                .backend
+                .passkey_input
+                .trim()
+                .starts_with(ara_proto::passkey::CREDENTIAL_PREFIX)
+            {
+                ui.weak(format!(
+                    "{} · {}",
+                    tok.control_url,
+                    lang.tr("有效期和次数由服务器决定", "Limits are set by the server")
+                ));
+                return;
+            }
             let uses_lbl = match tok.max_uses {
                 Some(1) => lang.tr("单次", "1 use").to_owned(),
                 Some(m) => {

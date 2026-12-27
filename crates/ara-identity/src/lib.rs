@@ -76,7 +76,20 @@ impl DeviceKey {
         let pair = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&key, &rcgen::PKCS_ED25519)
             .map_err(|_| ErrorCode::Crypto)?;
         let cert = rcgen::CertificateParams::new(names)
-            .and_then(|params| params.self_signed(&pair))
+            .and_then(|mut params| {
+                // Prearranged TLS peers pin the exact DER across independent process starts.
+                let now = std::time::SystemTime::now();
+                let epoch = 90 * 86400;
+                let elapsed = now
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let issued =
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(elapsed / epoch * epoch);
+                params.not_before = (issued - std::time::Duration::from_secs(300)).into();
+                params.not_after = (issued + std::time::Duration::from_secs(365 * 86400)).into();
+                params.self_signed(&pair)
+            })
             .map_err(|_| ErrorCode::Crypto)?;
         Ok((cert.der().clone(), key.into()))
     }

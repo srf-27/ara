@@ -208,34 +208,39 @@ fn quote_win_arg(arg: &str) -> String {
 }
 
 #[cfg(windows)]
+fn relaunch_params(args: impl Iterator<Item = String>) -> String {
+    args.filter(|a| a != "--wait-relaunch")
+        .map(|a| quote_win_arg(&a))
+        .chain(std::iter::once("--wait-relaunch".into()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn relaunch_preserves_live_mode() {
+    use clap::Parser;
+    let args = [
+        "--connect-live",
+        "--daemon-pid",
+        "23",
+        "--pipe-name",
+        r"\\.\pipe\ara",
+    ];
+    let cli = crate::Cli::try_parse_from(
+        std::iter::once("ara-desktop")
+            .chain(args)
+            .chain(["--wait-relaunch"]),
+    )
+    .unwrap();
+    assert!(cli.connect_live && cli.wait_relaunch);
+    assert!(relaunch_params(args.into_iter().map(String::from)).contains("--connect-live"));
+}
+
+#[cfg(windows)]
 pub fn restart_as_admin() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
-    const ALLOWED_VAL_FLAGS: &[&str] = &[
-        "--daemon-pid",
-        "--pipe-name",
-        "--control-url",
-        "--state-dir",
-    ];
-    const ALLOWED_BARE_FLAGS: &[&str] = &["--start-daemon", "--enable-tun", "--hidden"];
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let mut args = Vec::new();
-    let mut i = 0usize;
-    while i < raw_args.len() {
-        let a = &raw_args[i];
-        if ALLOWED_BARE_FLAGS.contains(&a.as_str()) {
-            args.push(quote_win_arg(a));
-        } else if ALLOWED_VAL_FLAGS.contains(&a.as_str())
-            && let Some(val) = raw_args.get(i + 1)
-            && !val.chars().any(|c| c.is_control())
-        {
-            args.push(quote_win_arg(a));
-            args.push(quote_win_arg(val));
-            i += 1;
-        }
-        i += 1;
-    }
-    args.push("--wait-relaunch".to_owned());
-    let params = args.join(" ");
+    let params = relaunch_params(std::env::args().skip(1));
     let verb = to_wide("runas");
     let file = to_wide(&exe.to_string_lossy());
     let params_w = to_wide(&params);
@@ -377,4 +382,56 @@ pub fn default_downloads_dir() -> PathBuf {
         }
     }
     std::env::temp_dir()
+}
+
+#[cfg(any(target_os = "linux", windows))]
+pub fn play_offer_alert(volume: u8, count: usize) {
+    if volume == 0 {
+        return;
+    }
+    std::thread::spawn(move || {
+        for _ in 0..count {
+            play_one_offer(volume);
+        }
+    });
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn play_one_offer(volume: u8) {
+    let samples: Vec<u8> = (0..1600)
+        .map(|i| {
+            let envelope = (1.0 - i as f32 / 1600.0) * volume.min(100) as f32;
+            (128.0 + envelope * (i as f32 * 0.58).sin()) as u8
+        })
+        .collect();
+    #[cfg(windows)]
+    {
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn PlaySoundW(sound: *const u16, module: usize, flags: u32) -> i32;
+        }
+        let mut wav=b"RIFF\x64\x06\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x40\x1f\x00\x00\x01\x00\x08\x00data\x40\x06\x00\x00".to_vec();
+        wav.extend(samples);
+        // Synchronous SND_MEMORY keeps the private buffer alive until playback finishes.
+        unsafe {
+            PlaySoundW(wav.as_ptr().cast(), 0, 0x0004 | 0x0002);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        if let Ok(mut child) = Command::new("paplay")
+            .args(["--raw", "--format=u8", "--rate=8000", "--channels=1"])
+            .stdin(Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&samples);
+            }
+            let _ = child.wait();
+        }
+    }
 }

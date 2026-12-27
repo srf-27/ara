@@ -203,6 +203,9 @@ impl AraWorkbenchApp {
                             ui.weak(lang.tr("版本", "Version"));
                             ui.horizontal_wrapped(|ui| {
                                 ui.monospace(format!("v{}", env!("CARGO_PKG_VERSION")));
+                                if self.backend.major_update_available() {
+                                    ui.colored_label(ui.visuals().warn_fg_color, lang.tr("大版本升级可能导致数据丢失，请先备份。", "Major upgrade may cause data loss. Back up first."));
+                                }
                                 let update_state = self.backend.update_snapshot();
                                 let busy = matches!(
                                     update_state,
@@ -221,7 +224,7 @@ impl AraWorkbenchApp {
                                 match update_state {
                                     UpdateUiState::Idle => {}
                                     UpdateUiState::Checking => {
-                                        ui.spinner();
+                                        crate::egui_official::spinner(ui);
                                         ui.weak(lang.tr("正在检查…", "Checking…"));
                                     }
                                     UpdateUiState::UpToDate => {
@@ -255,7 +258,7 @@ impl AraWorkbenchApp {
                                         .on_hover_text(reason);
                                     }
                                     UpdateUiState::Downloading { version } => {
-                                        ui.spinner();
+                                        crate::egui_official::spinner(ui);
                                         ui.weak(if lang.is_en() {
                                             format!("Updating to v{version}…")
                                         } else {

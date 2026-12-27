@@ -12,7 +12,7 @@ use crate::sim::{ActivePath, NetSim};
 
 const GITHUB_URL: &str = "https://github.com/srf-27/ara";
 const RELEASES_URL: &str = "https://github.com/srf-27/ara/releases/latest";
-const NARROW_BREAKPOINT: f32 = 640.0;
+const NARROW_BREAKPOINT: f32 = 1200.0;
 const FULL_THEME_BUTTONS_BREAKPOINT: f32 = 860.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,7 +143,7 @@ impl DataPreset {
         }
     }
 
-    #[cfg(any(target_arch = "wasm32", test))]
+    #[cfg(any(all(target_arch = "wasm32", feature = "test-harness"), test))]
     fn parse_query(search: &str) -> Option<Self> {
         let mut enabled = false;
         let mut preset = Self::Demo;
@@ -288,12 +288,12 @@ fn truncate_middle(s: &str, max_chars: usize) -> String {
 }
 
 fn detect_break_ui_query() -> Option<DataPreset> {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "test-harness"))]
     {
         let search = web_sys::window()?.location().search().ok()?;
         DataPreset::parse_query(&search)
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", feature = "test-harness")))]
     {
         None
     }
@@ -516,6 +516,10 @@ impl AraWebApp {
 
         let screen = ui.max_rect();
         let narrow = screen.width() < NARROW_BREAKPOINT;
+        if narrow {
+            self.last_window_rects = [None; 5];
+            self.organize_windows_pending = true;
+        }
 
         let animating = if narrow {
             matches!(
@@ -537,7 +541,7 @@ impl AraWebApp {
         self.last_topbar_height = top_resp.response.rect.height();
 
         if !narrow && self.side_panel_open {
-            let side_w = if screen.width() < 760.0 { 196.0 } else { 236.0 };
+            let side_w = 236.0;
             egui::Panel::left("ara_web_side_panel")
                 .resizable(false)
                 .exact_size(side_w)
@@ -1718,6 +1722,11 @@ mod tests {
             (375.0, 812.0),
             (430.0, 932.0),
             (639.0, 800.0),
+            (640.0, 800.0),
+            (768.0, 1024.0),
+            (900.0, 700.0),
+            (1024.0, 768.0),
+            (1199.0, 800.0),
         ];
         for (w, h) in narrow_viewports {
             let ctx = egui::Context::default();
@@ -1774,12 +1783,7 @@ mod tests {
             }
         }
 
-        let wide_viewports = [
-            (640.0_f32, 800.0_f32),
-            (768.0, 1024.0),
-            (900.0, 700.0),
-            (1280.0, 800.0),
-        ];
+        let wide_viewports = [(1200.0_f32, 800.0_f32), (1280.0, 800.0), (1440.0, 900.0)];
         for (w, h) in wide_viewports {
             let ctx = egui::Context::default();
             let mut app = AraWebApp::new(&ctx);
@@ -1845,8 +1849,33 @@ mod tests {
     }
 
     #[test]
+    fn default_panels_do_not_overlap() {
+        for w in [640., 768., 1024., 1200., 1280.] {
+            let ctx = egui::Context::default();
+            let mut app = AraWebApp::new(&ctx);
+            for _ in 0..4 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, 800.))),
+                        ..Default::default()
+                    },
+                    |ui| app.draw_ui(ui),
+                );
+                out.textures_delta.clear();
+            }
+            let panes: Vec<_> = app.last_window_rects.into_iter().flatten().collect();
+            if w < NARROW_BREAKPOINT {
+                assert!(panes.is_empty());
+            } else {
+                assert_eq!(panes.len(), 2);
+                assert!(!panes[0].intersects(panes[1]), "overlap at {w}: {panes:?}");
+            }
+        }
+    }
+
+    #[test]
     fn sixty_frame_window_and_topbar_stability() {
-        for (w, h) in [(1280.0_f32, 800.0_f32), (768.0, 1024.0)] {
+        for (w, h) in [(1280.0_f32, 800.0_f32), (768.0, 1024.0), (1200.0, 800.0)] {
             for lang in [Lang::Zh, Lang::En] {
                 for dark in [true, false] {
                     let ctx = egui::Context::default();
@@ -1897,8 +1926,8 @@ mod tests {
                             "topbar overlap at {w}x{h} frame={frame} lang={lang:?} dark={dark}"
                         );
                         assert!(
-                            app.last_topbar_height <= 38.0,
-                            "wide topbar too tall at {w}x{h} frame={frame} lang={lang:?} dark={dark}: {}",
+                            app.last_topbar_height <= if w < NARROW_BREAKPOINT { 72. } else { 38. },
+                            "topbar too tall at {w}x{h} frame={frame} lang={lang:?} dark={dark}: {}",
                             app.last_topbar_height
                         );
                         let used = ctx.globally_used_rect();
@@ -1908,6 +1937,10 @@ mod tests {
                             used.right(),
                             screen.right()
                         );
+                        if w < NARROW_BREAKPOINT {
+                            assert!(app.last_window_rects.iter().all(Option::is_none));
+                            continue;
+                        }
                         if frame == 2 {
                             let rects = app
                                 .last_window_rects

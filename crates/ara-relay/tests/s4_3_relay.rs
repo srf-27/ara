@@ -191,6 +191,19 @@ fn static_region_pair_forwards_r1_to_r2_and_forbids_third_hop_chaining() {
         )
         .unwrap();
 
+    let generation = r1_bridge.route_generation(11);
+    let renewal = t0 + std::time::Duration::from_secs(30);
+    let cap = renewal + std::time::Duration::from_secs(50);
+    assert_eq!(
+        r1_bridge.renew_route(&r1_engine, 11, Some(cap), renewal),
+        Ok(cap)
+    );
+    assert_eq!(
+        r2_bridge.renew_route(&r2_engine, 22, Some(cap), renewal),
+        Ok(cap)
+    );
+    assert_eq!(r1_bridge.route_generation(11), generation);
+    let t0 = renewal + std::time::Duration::from_secs(35);
     // Forward frame A -> R1 -> R2 -> B.
     let mut frame = build_frame(&key_a_r1, 11, 0, b"cross-region-hello");
     let next_hop = r1_bridge

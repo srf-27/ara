@@ -22,7 +22,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{
     FullUnixServer, MAX_CONCURRENT_C7_CLIENTS, SnapshotClient, connect_daemon_stream,
-    connect_default_daemon_stream, default_shared_socket_path, get_snapshot,
+    connect_default_daemon_stream, default_shared_socket_path, get_snapshot, signal_daemon_stop,
 };
 
 #[cfg(windows)]
@@ -31,5 +31,5 @@ mod windows;
 pub use windows::{
     FullPipeServer, MAX_CONCURRENT_C7_CLIENTS, ReadonlyPipeServer, SnapshotClient,
     connect_daemon_stream, connect_default_daemon_stream, current_user_sid_string, get_snapshot,
-    pipe_name_for_current_user, watch_process_exit,
+    on_installer_exit, pipe_name_for_current_user, signal_daemon_stop, watch_process_exit,
 };
