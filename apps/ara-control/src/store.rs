@@ -24,11 +24,11 @@ use crate::{
         AclRuleDto, BootstrapDirectoryConfig, CandidateEndpoint, CandidateLeaseDto, ControlError,
         CreatePasskeyRequest, CreatePasskeyResponse, CreateRoomRequest, CreateRoomResponse,
         DEFAULT_OFFLINE_GRACE_SECS, DEFAULT_ROOM_CODE_TTL_SECS, DEFAULT_SNAPSHOT_TTL_SECS,
-        DeleteAclRuleRequest, DirectoryResponse, FileGrantEntryDto, FileGrantRequest,
-        IngressEndpoint, JoinRoomResponse, MAX_CANDIDATE_LEASE_SECS, MAX_CANDIDATES_PER_PEER,
-        MAX_ROOM_CODE_ATTEMPTS, MIN_CANDIDATE_LEASE_SECS, PasskeySummaryDto,
-        PublishSnapshotRequest, PublishedSnapshot, RedactedRoomCode, RedeemPasskeyResponse,
-        RegisterDeviceResponse, RelayDirectoryEntry, RelayHeartbeatRequest,
+        DeleteAclRuleRequest, DeviceSummaryDto, DirectoryResponse, FileGrantEntryDto,
+        FileGrantRequest, IngressEndpoint, JoinRoomResponse, MAX_CANDIDATE_LEASE_SECS,
+        MAX_CANDIDATES_PER_PEER, MAX_ROOM_CODE_ATTEMPTS, MIN_CANDIDATE_LEASE_SECS,
+        PasskeySummaryDto, PublishSnapshotRequest, PublishedSnapshot, RedactedRoomCode,
+        RedeemPasskeyResponse, RegisterDeviceResponse, RelayDirectoryEntry, RelayHeartbeatRequest,
         RelayInterconnectPolicy, RoomSummaryDto, RotateRoomCodeResponse, SnapshotEnvelopeDto,
         SnapshotMemberInput, UpsertCandidatesRequest, allocate_virtual_ip, compute_device_token,
         compute_passkey_mac, compute_room_code_mac, default_room_subnet, format_virtual_ip,
@@ -48,6 +48,7 @@ pub const MAX_MEM_ROOMS: usize = 4_096;
 pub struct RevokePasskeyOutcome {
     pub revoked_peers: Vec<PeerId>,
     pub snapshots_bumped: u64,
+    pub untracked_redemptions: u32,
 }
 
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -494,10 +495,22 @@ impl Store {
         }
     }
 
-    pub async fn revoke_device(&self, target: PeerId, now: u64) -> Result<(), ControlError> {
+    pub async fn list_devices(&self) -> Result<Vec<DeviceSummaryDto>, ControlError> {
         match self {
-            Self::Memory(mem) => mem.revoke_device(target, now),
-            Self::Postgres(pg) => pg.revoke_device(target, now).await,
+            Self::Memory(mem) => Ok(mem.list_devices()),
+            Self::Postgres(pg) => pg.list_devices().await,
+        }
+    }
+
+    pub async fn revoke_device(
+        &self,
+        target: PeerId,
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<u64, ControlError> {
+        match self {
+            Self::Memory(mem) => mem.revoke_device(target, authority_key, now),
+            Self::Postgres(pg) => pg.revoke_device(target, authority_key, now).await,
         }
     }
 
@@ -2435,19 +2448,98 @@ impl MemStore {
         }
     }
 
-    pub fn revoke_device(&self, target: PeerId, now: u64) -> Result<(), ControlError> {
-        let mut guard = self.lock();
-        let dev = guard
+    pub fn list_devices(&self) -> Vec<DeviceSummaryDto> {
+        let guard = self.lock();
+        let mut out: Vec<DeviceSummaryDto> = guard
             .devices
-            .get_mut(&target)
-            .ok_or_else(|| ControlError::not_found("device not found"))?;
-        if dev.revoked_at_unix_secs.is_none() {
-            dev.revoked_at_unix_secs = Some(now);
+            .iter()
+            .map(|(peer_id, dev)| DeviceSummaryDto {
+                peer_id: hex::encode(peer_id.0),
+                display_name: dev.display_name.clone(),
+                registered_at_unix_secs: dev.registered_at_unix_secs,
+                revoked_at_unix_secs: dev.revoked_at_unix_secs,
+                tracked_by_passkey: guard
+                    .passkey_redemptions
+                    .values()
+                    .any(|peers| peers.contains(peer_id)),
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.registered_at_unix_secs
+                .cmp(&b.registered_at_unix_secs)
+                .then_with(|| a.peer_id.cmp(&b.peer_id))
+        });
+        out
+    }
+
+    pub fn revoke_device(
+        &self,
+        target: PeerId,
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<u64, ControlError> {
+        i64_from_u64(now)?;
+        let mut guard = self.lock();
+        if !guard.devices.contains_key(&target) {
+            return Err(ControlError::not_found("device not found"));
+        }
+        let mut affected_nids: Vec<[u8; 16]> = guard
+            .rooms
+            .iter()
+            .filter(|(_, room)| {
+                room.members
+                    .get(&target)
+                    .is_some_and(|m| m.revoked_at_unix_secs.is_none())
+            })
+            .map(|(nid, _)| *nid)
+            .collect();
+        affected_nids.sort();
+
+        // Mint and verify all affected snapshots before mutating in-memory state.
+        let mut staged_snapshots = Vec::with_capacity(affected_nids.len());
+        for nid in &affected_nids {
+            let room = &guard.rooms[nid];
+            let mut inputs = room.active_member_inputs(&guard.devices);
+            inputs.retain(|m| m.peer_id != target);
+            let next_ver = room
+                .snapshot_version
+                .checked_add(1)
+                .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+            let published = mint_and_verify_snapshot(
+                authority_key,
+                *nid,
+                (room.snapshot_version, next_ver),
+                now,
+                (room.snapshot_ttl_secs, room.offline_grace_secs),
+                inputs,
+            )?;
+            staged_snapshots.push((*nid, published));
+        }
+
+        if let Some(dev) = guard.devices.get_mut(&target)
+            && dev.revoked_at_unix_secs.is_none()
+        {
+            dev.revoked_at_unix_secs = Some(now.max(dev.registered_at_unix_secs));
         }
         for room in guard.rooms.values_mut() {
             room.candidates.remove(&target);
         }
-        Ok(())
+        let snapshots_bumped = staged_snapshots.len() as u64;
+        for (nid, published) in staged_snapshots {
+            let room = guard.rooms.get_mut(&nid).expect("staged room");
+            if let Some(m) = room.members.get_mut(&target)
+                && m.revoked_at_unix_secs.is_none()
+            {
+                m.revoked_at_unix_secs = Some(now);
+                m.allow_files = false;
+                m.file_grant_expires_at_unix_secs = None;
+            }
+            room.acl_rules
+                .retain(|(src, dst), _| *src != target.0 && *dst != target.0);
+            room.snapshot_version = published.version;
+            room.latest_snapshot = published;
+        }
+        Ok(snapshots_bumped)
     }
 
     pub fn list_rooms(&self, caller: PeerId) -> Result<Vec<RoomSummaryDto>, ControlError> {
@@ -2779,7 +2871,7 @@ impl MemStore {
                 .ok_or_else(|| ControlError::not_found("room not found"))?;
             room.ensure_owner(&guard.devices, caller)?;
         }
-        {
+        let use_count = {
             let row = guard
                 .passkeys
                 .get(&key_id)
@@ -2787,7 +2879,8 @@ impl MemStore {
             if row.network_id != network_id {
                 return Err(ControlError::not_found("passkey not found"));
             }
-        }
+            row.use_count
+        };
 
         let mut derived_peers: Vec<PeerId> = guard
             .passkey_redemptions
@@ -2795,6 +2888,7 @@ impl MemStore {
             .map(|peers| peers.iter().copied().collect())
             .unwrap_or_default();
         derived_peers.sort_by_key(|p| p.0);
+        let untracked_redemptions = use_count.saturating_sub(derived_peers.len() as u32);
 
         if let Some(nid) = network_id {
             let room = guard
@@ -2856,6 +2950,7 @@ impl MemStore {
             return Ok(RevokePasskeyOutcome {
                 revoked_peers: derived_peers,
                 snapshots_bumped,
+                untracked_redemptions,
             });
         }
 
@@ -2936,6 +3031,7 @@ impl MemStore {
         Ok(RevokePasskeyOutcome {
             revoked_peers: derived_peers,
             snapshots_bumped,
+            untracked_redemptions,
         })
     }
 

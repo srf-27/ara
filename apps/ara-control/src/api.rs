@@ -315,7 +315,7 @@ pub fn build_router(state: ControlState) -> Router {
         ));
 
     let v1_routes = Router::new()
-        .route("/v1/devices", post(register_device))
+        .route("/v1/devices", post(register_device).get(list_devices))
         .route("/v1/devices/{peer_id}", delete(revoke_device))
         .route(
             "/v1/passkeys",
@@ -1379,6 +1379,14 @@ async fn get_directory(
     Ok(Json(dir))
 }
 
+async fn list_devices(
+    State(state): State<ControlState>,
+    credentials: Credentials,
+) -> Result<Json<Vec<crate::model::DeviceSummaryDto>>, ControlError> {
+    require_admin(&state, &credentials.headers)?;
+    Ok(Json(state.inner.store.list_devices().await?))
+}
+
 async fn revoke_device(
     State(state): State<ControlState>,
     credentials: Credentials,
@@ -1396,7 +1404,14 @@ async fn revoke_device(
         }
     }
     let now = state.now();
-    state.inner.store.revoke_device(target, now).await?;
+    let bumped = state
+        .inner
+        .store
+        .revoke_device(target, &state.inner.authority_key, now)
+        .await?;
+    if bumped > 0 {
+        counter!("ara_control_snapshots_published_total").increment(bumped);
+    }
     if let Some(broker) = &state.inner.relay_broker {
         broker.revoke_device_routes(target).await;
     }
@@ -1645,7 +1660,7 @@ async fn revoke_enrollment_passkey(
     State(state): State<ControlState>,
     credentials: Credentials,
     Path(key_id_hex): Path<String>,
-) -> Result<StatusCode, ControlError> {
+) -> Result<Response, ControlError> {
     require_admin(&state, &credentials.headers)?;
     let key_id = parse_passkey_id(&key_id_hex)?;
     let outcome = state
@@ -1661,7 +1676,19 @@ async fn revoke_enrollment_passkey(
             broker.revoke_device_routes(*peer_id).await;
         }
     }
-    Ok(StatusCode::NO_CONTENT)
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    if outcome.untracked_redemptions > 0 {
+        warn!(
+            key_id = %key_id_hex,
+            untracked_redemptions = outcome.untracked_redemptions,
+            "revoked passkey has untracked pre-0008 redemptions; inspect via `ara-control device list --legacy-untracked` and revoke affected devices via `ara-control device revoke`"
+        );
+        if let Ok(val) = HeaderValue::from_str(&outcome.untracked_redemptions.to_string()) {
+            resp.headers_mut()
+                .insert("x-ara-untracked-redemptions", val);
+        }
+    }
+    Ok(resp)
 }
 
 async fn redeem_passkey(

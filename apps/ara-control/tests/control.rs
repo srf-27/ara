@@ -3786,3 +3786,312 @@ async fn revoking_enrollment_passkey_revokes_derived_devices_and_bumps_room_snap
     assert_eq!(repeat.revoked_peers, vec![peer_c.peer_id()]);
     assert_eq!(repeat.snapshots_bumped, 0);
 }
+
+#[tokio::test]
+async fn revoke_device_immediately_removes_peer_from_rooms_and_bumps_snapshots() {
+    use ara_control::model::{CreateRoomResponse, JoinRoomResponse};
+    use ara_proto::passkey::encode_hex;
+
+    let authority_key = DeviceKey::from_seed(&[0xF1; 32]);
+    let authority_id = authority_key.peer_id();
+    let hmac_secret = [0xF2; 32];
+    let now = Arc::new(AtomicU64::new(1_700_000_000));
+    let clock_now = Arc::clone(&now);
+    let mut cfg = ControlConfig::new("region-devrev", authority_key, hmac_secret);
+    cfg.isolated_development = true;
+    cfg.clock = Arc::new(move || clock_now.load(Ordering::SeqCst));
+    let state = ControlState::new(Store::Memory(MemStore::new()), cfg);
+    let app = build_router(state.clone());
+
+    let owner = DeviceKey::from_seed(&[0x11; 32]);
+    let member = DeviceKey::from_seed(&[0x22; 32]);
+    let owner_hex = encode_hex(&owner.peer_id().0);
+    let member_hex = encode_hex(&member.peer_id().0);
+
+    let call =
+        |method: Method, uri: String, auth: Option<(String, String)>, body: Option<Vec<u8>>| {
+            let app = app.clone();
+            let now_val = now.load(Ordering::SeqCst);
+            async move {
+                let mut b = Request::builder().method(method.clone()).uri(&uri);
+                if let Some((pid, tok)) = auth {
+                    b = b
+                        .header("x-ara-peer-id", pid)
+                        .header(header::AUTHORIZATION, format!("Bearer {tok}"));
+                }
+                let req_body = match body {
+                    Some(bytes) => {
+                        if uri == "/v1/devices"
+                            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                            && let Some(peer_hex) = v.get("peer_id").and_then(|x| x.as_str())
+                        {
+                            let signer = [
+                                DeviceKey::from_seed(&[0x11; 32]),
+                                DeviceKey::from_seed(&[0x22; 32]),
+                            ]
+                            .into_iter()
+                            .find(|dk| encode_hex(&dk.peer_id().0) == peer_hex);
+                            if let Some(dk) = signer {
+                                let msg = format!(
+                                    "{}\n{}\n{now_val}\n{}",
+                                    method.as_str(),
+                                    uri,
+                                    blake3::hash(&bytes).to_hex()
+                                );
+                                let sig =
+                                    dk.sign_domain_message(b"Ara-Control-Pop-v1\0", msg.as_bytes());
+                                b = b
+                                    .header("x-ara-pop-ts", now_val.to_string())
+                                    .header("x-ara-pop-sig", encode_hex(&sig));
+                            }
+                        }
+                        b = b.header(header::CONTENT_TYPE, "application/json");
+                        Body::from(bytes)
+                    }
+                    None => Body::empty(),
+                };
+                let resp = app.oneshot(b.body(req_body).unwrap()).await.unwrap();
+                let status = resp.status();
+                let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+                (status, bytes)
+            }
+        };
+
+    let (st, o_bytes) = call(
+        Method::POST,
+        "/v1/devices".to_owned(),
+        None,
+        Some(
+            serde_json::to_vec(&serde_json::json!({"peer_id": owner_hex, "display_name": "owner"}))
+                .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let owner_reg: RegisterDeviceResponse = decode_json(&o_bytes);
+    let auth_owner = (owner_hex.clone(), owner_reg.auth_token);
+
+    let (st, m_bytes) = call(
+        Method::POST,
+        "/v1/devices".to_owned(),
+        None,
+        Some(
+            serde_json::to_vec(
+                &serde_json::json!({"peer_id": member_hex, "display_name": "member"}),
+            )
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let member_reg: RegisterDeviceResponse = decode_json(&m_bytes);
+    let auth_member = (member_hex.clone(), member_reg.auth_token);
+
+    let (st, c_bytes) = call(
+        Method::POST,
+        "/v1/rooms".to_owned(),
+        Some(auth_owner.clone()),
+        Some(serde_json::to_vec(&serde_json::json!({"room_name": "devrev"})).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let created: CreateRoomResponse = decode_json(&c_bytes);
+    let nid = created.network_id.clone();
+    let net_id: [u8; 16] = hex::decode(&nid).unwrap().try_into().unwrap();
+
+    let (st, j_bytes) = call(
+        Method::POST,
+        "/v1/rooms/join".to_owned(),
+        Some(auth_member.clone()),
+        Some(serde_json::to_vec(&serde_json::json!({"room_code": created.room_code})).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let joined: JoinRoomResponse = decode_json(&j_bytes);
+    let v1 = joined.snapshot.version;
+
+    now.fetch_add(1, Ordering::SeqCst);
+    let (st, _) = call(
+        Method::DELETE,
+        format!("/v1/devices/{member_hex}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let (st, s_bytes) = call(
+        Method::GET,
+        format!("/v1/rooms/{nid}/snapshots/latest"),
+        Some(auth_owner),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let after: SnapshotEnvelopeDto = decode_json(&s_bytes);
+    assert!(
+        after.version > v1,
+        "expected snapshot bump after revoke_device"
+    );
+    let signed = SignedSnapshot::decode_frame(Bytes::from(
+        hex::decode(&after.signed_snapshot_hex).unwrap(),
+    ))
+    .unwrap();
+    let mut verifier = SnapshotVerifier::new(authority_id, net_id, v1).unwrap();
+    let verified = verifier.apply(&signed, now.load(Ordering::SeqCst)).unwrap();
+    assert_eq!(verified.members.len(), 1);
+    assert_eq!(verified.members[0].peer_id.as_ref(), &owner.peer_id().0[..]);
+
+    let (st, _) = call(
+        Method::GET,
+        format!("/v1/rooms/{nid}/snapshots/latest"),
+        Some(auth_member),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn admin_device_list_tracks_passkey_provenance_and_flags_legacy_untracked() {
+    use ara_control::model::{CreatePasskeyRequest, CreatePasskeyResponse, DeviceSummaryDto};
+    use ara_proto::passkey::{PasskeyToken, encode_hex};
+
+    let authority_key = DeviceKey::from_seed(&[0xF3; 32]);
+    let hmac_secret = [0xF4; 32];
+    let now = Arc::new(AtomicU64::new(1_700_000_000));
+    let clock_now = Arc::clone(&now);
+
+    // Non-isolated control must reject unauthenticated GET /v1/devices.
+    let mut strict_cfg = ControlConfig::new(
+        "region-strict",
+        DeviceKey::from_seed(&[0xF3; 32]),
+        hmac_secret,
+    );
+    strict_cfg.isolated_development = false;
+    strict_cfg.public_https = true;
+    strict_cfg.require_passkey = true;
+    strict_cfg.clock = Arc::new(move || clock_now.load(Ordering::SeqCst));
+    let strict_app = build_router(ControlState::new(
+        Store::Memory(MemStore::new()),
+        strict_cfg,
+    ));
+    let unauth = strict_app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/devices")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            unauth.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ),
+        "unexpected unauth GET /v1/devices status: {}",
+        unauth.status()
+    );
+
+    let clock_now2 = Arc::clone(&now);
+    let mut cfg = ControlConfig::new("region-list", authority_key, hmac_secret);
+    cfg.isolated_development = true;
+    cfg.public_https = true;
+    cfg.require_passkey = false;
+    cfg.public_url = Some("https://ctrl.example.com:8443".to_owned());
+    cfg.clock = Arc::new(move || clock_now2.load(Ordering::SeqCst));
+    let app = build_router(ControlState::new(Store::Memory(MemStore::new()), cfg));
+
+    let legacy = DeviceKey::from_seed(&[0x31; 32]);
+    let tracked = DeviceKey::from_seed(&[0x32; 32]);
+    let legacy_hex = encode_hex(&legacy.peer_id().0);
+    let tracked_hex = encode_hex(&tracked.peer_id().0);
+
+    let sign_post = |uri: &str, signer: &DeviceKey, body: Vec<u8>| {
+        let now_val = now.load(Ordering::SeqCst);
+        let msg = format!("POST\n{uri}\n{now_val}\n{}", blake3::hash(&body).to_hex());
+        let sig = signer.sign_domain_message(b"Ara-Control-Pop-v1\0", msg.as_bytes());
+        Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-ara-pop-ts", now_val.to_string())
+            .header("x-ara-pop-sig", encode_hex(&sig))
+            .body(Body::from(body))
+            .unwrap()
+    };
+
+    let reg_resp = app
+        .clone()
+        .oneshot(sign_post(
+            "/v1/devices",
+            &legacy,
+            serde_json::to_vec(
+                &serde_json::json!({"peer_id": legacy_hex, "display_name": "legacy"}),
+            )
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reg_resp.status(), StatusCode::CREATED);
+
+    let pk_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/passkeys")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&CreatePasskeyRequest {
+                        label: "tracked".to_owned(),
+                        ttl_secs: Some(3600),
+                        max_uses: Some(1),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pk_resp.status(), StatusCode::CREATED);
+    let pk: CreatePasskeyResponse =
+        decode_json(&to_bytes(pk_resp.into_body(), 1024 * 1024).await.unwrap());
+    let pk_tok = PasskeyToken::decode_token(&pk.passkey_token).unwrap();
+
+    let redeem_resp = app
+        .clone()
+        .oneshot(sign_post(
+            "/v1/passkeys/redeem",
+            &tracked,
+            serde_json::to_vec(&serde_json::json!({
+                "peer_id": tracked_hex,
+                "display_name": "tracked",
+                "passkey_secret_hex": encode_hex(&pk_tok.secret),
+            }))
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(redeem_resp.status(), StatusCode::OK);
+
+    let list_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/devices")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let devices: Vec<DeviceSummaryDto> =
+        decode_json(&to_bytes(list_resp.into_body(), 1024 * 1024).await.unwrap());
+    let d_legacy = devices.iter().find(|d| d.peer_id == legacy_hex).unwrap();
+    let d_tracked = devices.iter().find(|d| d.peer_id == tracked_hex).unwrap();
+    assert!(!d_legacy.tracked_by_passkey);
+    assert!(d_tracked.tracked_by_passkey);
+}

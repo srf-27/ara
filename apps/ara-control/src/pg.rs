@@ -24,10 +24,10 @@ use crate::{
         AclRuleDto, BootstrapDirectoryConfig, CandidateEndpoint, CandidateLeaseDto, ControlError,
         CreatePasskeyRequest, CreatePasskeyResponse, CreateRoomRequest, CreateRoomResponse,
         DEFAULT_OFFLINE_GRACE_SECS, DEFAULT_ROOM_CODE_TTL_SECS, DEFAULT_SNAPSHOT_TTL_SECS,
-        DeleteAclRuleRequest, DirectoryResponse, FileGrantEntryDto, FileGrantRequest,
-        IngressEndpoint, JoinRoomResponse, MAX_ROOM_CODE_ATTEMPTS, PasskeySummaryDto,
-        PublishSnapshotRequest, PublishedSnapshot, RedactedRoomCode, RedeemPasskeyResponse,
-        RegisterDeviceResponse, RelayDirectoryEntry, RelayHeartbeatRequest,
+        DeleteAclRuleRequest, DeviceSummaryDto, DirectoryResponse, FileGrantEntryDto,
+        FileGrantRequest, IngressEndpoint, JoinRoomResponse, MAX_ROOM_CODE_ATTEMPTS,
+        PasskeySummaryDto, PublishSnapshotRequest, PublishedSnapshot, RedactedRoomCode,
+        RedeemPasskeyResponse, RegisterDeviceResponse, RelayDirectoryEntry, RelayHeartbeatRequest,
         RelayInterconnectPolicy, RoomSummaryDto, RotateRoomCodeResponse, SnapshotEnvelopeDto,
         SnapshotMemberInput, UpsertCandidatesRequest, allocate_virtual_ip, compute_device_token,
         compute_passkey_mac, compute_room_code_mac, default_room_subnet, format_virtual_ip,
@@ -1909,11 +1909,87 @@ impl PgStore {
         })
     }
 
-    pub async fn revoke_device(&self, target: PeerId, now: u64) -> Result<(), ControlError> {
-        let now_i64 = i64_from_u64(now)?;
+    pub async fn list_devices(&self) -> Result<Vec<DeviceSummaryDto>, ControlError> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::raw_sql("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let rows = sqlx::query(
+            "SELECT d.peer_id, d.display_name, d.registered_at_unix_secs, d.revoked_at_unix_secs,
+                    EXISTS (SELECT 1 FROM passkey_redemptions r WHERE r.peer_id = d.peer_id) AS tracked_by_passkey
+             FROM devices d
+             ORDER BY d.registered_at_unix_secs ASC, d.peer_id ASC",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let pid: Vec<u8> = r.try_get("peer_id").map_err(db_err)?;
+            let revoked: Option<i64> = r.try_get("revoked_at_unix_secs").map_err(db_err)?;
+            out.push(DeviceSummaryDto {
+                peer_id: hex::encode(pid),
+                display_name: r.try_get("display_name").map_err(db_err)?,
+                registered_at_unix_secs: u64_from_i64(
+                    r.try_get("registered_at_unix_secs").map_err(db_err)?,
+                )?,
+                revoked_at_unix_secs: revoked.map(u64_from_i64).transpose()?,
+                tracked_by_passkey: r.try_get("tracked_by_passkey").map_err(db_err)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn legacy_untracked_redemption_counts(&self) -> Result<(i64, i64), ControlError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::raw_sql("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let row = sqlx::query(
+            "SELECT
+                COALESCE((
+                    SELECT SUM(GREATEST(p.use_count - (
+                        SELECT COUNT(*) FROM passkey_redemptions r WHERE r.key_id = p.key_id
+                    ), 0))::BIGINT
+                    FROM passkeys p
+                ), 0) AS untracked_uses,
+                (
+                    SELECT COUNT(*)::BIGINT
+                    FROM devices d
+                    WHERE d.revoked_at_unix_secs IS NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM passkey_redemptions r WHERE r.peer_id = d.peer_id
+                      )
+                ) AS untracked_active_devices",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        let untracked_uses: i64 = row.try_get("untracked_uses").map_err(db_err)?;
+        let untracked_active_devices: i64 =
+            row.try_get("untracked_active_devices").map_err(db_err)?;
+        Ok((untracked_uses, untracked_active_devices))
+    }
+
+    pub async fn revoke_device(
+        &self,
+        target: PeerId,
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<u64, ControlError> {
+        let now_i64 = i64_from_u64(now)?;
+        let peer_bytes = vec![target.0.to_vec()];
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // Lock affected rooms before updating devices to match rooms -> devices lock order.
+        let mut rooms = lock_affected_rooms_tx(&mut tx, &peer_bytes, &[]).await?;
         let updated = sqlx::query(
-            "UPDATE devices SET revoked_at_unix_secs = COALESCE(revoked_at_unix_secs, $2) WHERE peer_id = $1",
+            "UPDATE devices
+             SET revoked_at_unix_secs = COALESCE(revoked_at_unix_secs, GREATEST($2, registered_at_unix_secs))
+             WHERE peer_id = $1",
         )
         .bind(&target.0[..])
         .bind(now_i64)
@@ -1928,8 +2004,29 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        let locked_nids: Vec<Vec<u8>> = rooms.iter().map(|r| r.network_id.to_vec()).collect();
+        let late_rooms = lock_affected_rooms_tx(&mut tx, &peer_bytes, &locked_nids).await?;
+        rooms.extend(late_rooms);
+        rooms.sort_by_key(|r| r.network_id);
+
+        let mut snapshots_bumped = 0u64;
+        for room in rooms {
+            if revoke_room_peers_tx(
+                &mut tx,
+                room.network_id,
+                (room.snapshot_version, room.ttl_secs, room.grace_secs),
+                &peer_bytes,
+                authority_key,
+                now,
+                now_i64,
+            )
+            .await?
+            {
+                snapshots_bumped += 1;
+            }
+        }
         tx.commit().await.map_err(db_err)?;
-        Ok(())
+        Ok(snapshots_bumped)
     }
 
     pub async fn list_rooms(&self, caller: PeerId) -> Result<Vec<RoomSummaryDto>, ControlError> {
@@ -2413,20 +2510,23 @@ impl PgStore {
             if meta.owner_peer_id != caller {
                 return Err(ControlError::forbidden("room owner privilege required"));
             }
-            let res = sqlx::query(
+            let pk_row = sqlx::query(
                 "UPDATE passkeys SET revoked_at_unix_secs = COALESCE(revoked_at_unix_secs, $3)
-                 WHERE key_id = $1 AND network_id = $2",
+                 WHERE key_id = $1 AND network_id = $2
+                 RETURNING use_count",
             )
             .bind(&key_id[..])
             .bind(&nid[..])
             .bind(now_i64)
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await
-            .map_err(db_err)?;
-            if res.rows_affected() == 0 {
-                return Err(ControlError::not_found("passkey not found"));
-            }
+            .map_err(db_err)?
+            .ok_or_else(|| ControlError::not_found("passkey not found"))?;
+            let use_count: i32 = pk_row.try_get("use_count").map_err(db_err)?;
             let mut revoked_peers = load_passkey_redemptions_tx(&mut tx, key_id).await?;
+            let untracked_redemptions = u32::try_from(use_count.max(0))
+                .unwrap_or(u32::MAX)
+                .saturating_sub(revoked_peers.len() as u32);
             revoked_peers.retain(|p| *p != meta.owner_peer_id);
             let snapshots_bumped = if revoked_peers.is_empty() {
                 0
@@ -2448,23 +2548,27 @@ impl PgStore {
             return Ok(RevokePasskeyOutcome {
                 revoked_peers,
                 snapshots_bumped,
+                untracked_redemptions,
             });
         }
 
-        let res = sqlx::query(
+        let pk_row = sqlx::query(
             "UPDATE passkeys SET revoked_at_unix_secs = COALESCE(revoked_at_unix_secs, $2)
-             WHERE key_id = $1 AND network_id IS NULL",
+             WHERE key_id = $1 AND network_id IS NULL
+             RETURNING use_count",
         )
         .bind(&key_id[..])
         .bind(now_i64)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(db_err)?;
-        if res.rows_affected() == 0 {
-            return Err(ControlError::not_found("passkey not found"));
-        }
+        .map_err(db_err)?
+        .ok_or_else(|| ControlError::not_found("passkey not found"))?;
+        let use_count: i32 = pk_row.try_get("use_count").map_err(db_err)?;
 
         let revoked_peers = load_passkey_redemptions_tx(&mut tx, key_id).await?;
+        let untracked_redemptions = u32::try_from(use_count.max(0))
+            .unwrap_or(u32::MAX)
+            .saturating_sub(revoked_peers.len() as u32);
         let mut snapshots_bumped = 0u64;
         if !revoked_peers.is_empty() {
             let peer_bytes: Vec<Vec<u8>> = revoked_peers.iter().map(|p| p.0.to_vec()).collect();
@@ -2511,6 +2615,7 @@ impl PgStore {
         Ok(RevokePasskeyOutcome {
             revoked_peers,
             snapshots_bumped,
+            untracked_redemptions,
         })
     }
 

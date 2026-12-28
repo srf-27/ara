@@ -222,6 +222,32 @@ enum Operator {
         #[command(subcommand)]
         action: PasskeyOperatorAction,
     },
+    /// List or revoke registered devices via `ara-control`.
+    Device {
+        #[command(subcommand)]
+        action: DeviceOperatorAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum DeviceOperatorAction {
+    List {
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        control_url: String,
+        #[arg(long)]
+        authority_peer_id: Option<String>,
+        /// Show only active devices with no passkey redemption provenance row (pre-0008 legacy).
+        #[arg(long)]
+        legacy_untracked: bool,
+    },
+    Revoke {
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        control_url: String,
+        #[arg(long)]
+        authority_peer_id: Option<String>,
+        #[arg(long)]
+        peer_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -333,6 +359,7 @@ impl rustls::client::danger::ServerCertVerifier for OperatorTlsVerifier {
 
 fn parse_loopback_operator_url(
     url: &str,
+    api_path: &str,
 ) -> Result<(bool, String, u16, String), Box<dyn std::error::Error>> {
     let trimmed = url.trim().trim_end_matches('/');
     let (is_tls, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
@@ -361,16 +388,109 @@ fn parse_loopback_operator_url(
     let is_loopback = host.eq_ignore_ascii_case("localhost")
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
     if !is_loopback {
-        return Err(
-            "operator passkey CLI only permits loopback http:// or https:// addresses".into(),
-        );
+        return Err("operator CLI only permits loopback http:// or https:// addresses".into());
     }
     let full_path = if path.is_empty() {
-        "/v1/passkeys".to_owned()
+        api_path.to_owned()
     } else {
-        format!("/{path}/v1/passkeys")
+        format!("/{path}{api_path}")
     };
     Ok((is_tls, host, port, full_path))
+}
+
+async fn send_loopback_operator_request(
+    control_url: &str,
+    api_path: &str,
+    authority_peer_id: Option<&str>,
+    method: &str,
+    suffix: &str,
+    payload: &[u8],
+) -> Result<(String, String, String), Box<dyn std::error::Error>> {
+    let (is_tls, host, port, path) = parse_loopback_operator_url(control_url, api_path)?;
+    let pinned_authority = authority_peer_id
+        .map(|s| parse_peer_id(s.trim()))
+        .transpose()?;
+    if !is_tls && pinned_authority.is_some() {
+        return Err("authority pin requires HTTPS".into());
+    }
+    let admin_token = env::var("ARA_CONTROL_ADMIN_TOKEN").ok();
+    let target_addrs: Vec<SocketAddr> = if host.eq_ignore_ascii_case("localhost") {
+        vec![
+            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port),
+            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port),
+        ]
+    } else {
+        vec![SocketAddr::new(host.parse()?, port)]
+    };
+    let mut tcp_opt = None;
+    let mut last_err = None;
+    for addr in target_addrs {
+        match TcpStream::connect(addr).await {
+            Ok(s) => {
+                tcp_opt = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let tcp = match tcp_opt {
+        Some(s) => s,
+        None => return Err(last_err.unwrap().into()),
+    };
+    let host_header = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut req = format!(
+        "{method} {path}{suffix} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        payload.len()
+    );
+    if let Some(tok) = admin_token.as_deref().filter(|s| !s.is_empty()) {
+        if !tok.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("invalid admin token".into());
+        }
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+    let mut resp_bytes = Vec::new();
+    if is_tls {
+        let roots = Arc::new(rustls::RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        ));
+        #[expect(deprecated, reason = "workspace pins rustls to ring")]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let webpki =
+            rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
+                .build()?;
+        let verifier = Arc::new(OperatorTlsVerifier {
+            webpki,
+            pinned_authority,
+            algorithms: provider.signature_verification_algorithms,
+        });
+        let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+        let server_name = rustls::pki_types::ServerName::try_from(host.clone())?;
+        let mut tls = connector.connect(server_name, tcp).await?;
+        tokio::io::AsyncWriteExt::write_all(&mut tls, req.as_bytes()).await?;
+        tokio::io::AsyncWriteExt::write_all(&mut tls, payload).await?;
+        tokio::io::AsyncReadExt::read_to_end(&mut tls, &mut resp_bytes).await?;
+    } else {
+        let mut stream = tcp;
+        tokio::io::AsyncWriteExt::write_all(&mut stream, req.as_bytes()).await?;
+        tokio::io::AsyncWriteExt::write_all(&mut stream, payload).await?;
+        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp_bytes).await?;
+    }
+    let resp_text = String::from_utf8_lossy(&resp_bytes);
+    let (head, resp_body) = resp_text
+        .split_once("\r\n\r\n")
+        .ok_or("malformed HTTP response from ara-control")?;
+    let status_line = head.lines().next().unwrap_or("").to_owned();
+    Ok((status_line, head.to_owned(), resp_body.to_owned()))
 }
 
 async fn run_passkey_operator_cli(
@@ -441,95 +561,19 @@ async fn run_passkey_operator_cli(
             )
         }
     };
-    let (is_tls, host, port, path) = parse_loopback_operator_url(&control_url)?;
-    let pinned_authority = authority_peer_id
-        .as_deref()
-        .map(|s| parse_peer_id(s.trim()))
-        .transpose()?;
-    if !is_tls && pinned_authority.is_some() {
-        return Err("authority pin requires HTTPS".into());
-    }
-    let admin_token = env::var("ARA_CONTROL_ADMIN_TOKEN").ok();
-    let target_addrs: Vec<SocketAddr> = if host.eq_ignore_ascii_case("localhost") {
-        vec![
-            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port),
-            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port),
-        ]
-    } else {
-        vec![SocketAddr::new(host.parse()?, port)]
-    };
-    let mut tcp_opt = None;
-    let mut last_err = None;
-    for addr in target_addrs {
-        match TcpStream::connect(addr).await {
-            Ok(s) => {
-                tcp_opt = Some(s);
-                break;
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    let tcp = match tcp_opt {
-        Some(s) => s,
-        None => return Err(last_err.unwrap().into()),
-    };
-    let host_header = if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
-    let mut req = format!(
-        "{method} {path}{suffix} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-        payload.len()
-    );
-    if let Some(tok) = admin_token.as_deref().filter(|s| !s.is_empty()) {
-        if !tok.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err("invalid admin token".into());
-        }
-        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
-    }
-    req.push_str("\r\n");
-    let mut resp_bytes = Vec::new();
-    if is_tls {
-        let roots = Arc::new(rustls::RootCertStore::from_iter(
-            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-        ));
-        #[expect(deprecated, reason = "workspace pins rustls to ring")]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let webpki =
-            rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
-                .build()?;
-        let verifier = Arc::new(OperatorTlsVerifier {
-            webpki,
-            pinned_authority,
-            algorithms: provider.signature_verification_algorithms,
-        });
-        let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth();
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
-        let server_name = rustls::pki_types::ServerName::try_from(host.clone())?;
-        let mut tls = connector.connect(server_name, tcp).await?;
-        tokio::io::AsyncWriteExt::write_all(&mut tls, req.as_bytes()).await?;
-        tokio::io::AsyncWriteExt::write_all(&mut tls, &payload).await?;
-        tokio::io::AsyncReadExt::read_to_end(&mut tls, &mut resp_bytes).await?;
-    } else {
-        let mut stream = tcp;
-        tokio::io::AsyncWriteExt::write_all(&mut stream, req.as_bytes()).await?;
-        tokio::io::AsyncWriteExt::write_all(&mut stream, &payload).await?;
-        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp_bytes).await?;
-    }
-    let resp_text = String::from_utf8_lossy(&resp_bytes);
-    let (head, resp_body) = resp_text
-        .split_once("\r\n\r\n")
-        .ok_or("malformed HTTP response from ara-control")?;
-    let status_line = head.lines().next().unwrap_or("");
+    let (status_line, head, resp_body) = send_loopback_operator_request(
+        &control_url,
+        "/v1/passkeys",
+        authority_peer_id.as_deref(),
+        method,
+        &suffix,
+        &payload,
+    )
+    .await?;
     match (method, status_line.split_whitespace().nth(1)) {
         ("POST", Some("201")) => {
             let created: ara_control::model::CreatePasskeyResponse =
-                serde_json::from_str(resp_body)?;
+                serde_json::from_str(&resp_body)?;
             if credential_only {
                 let key = ara_proto::passkey::PasskeyToken::decode_token(&created.passkey_token)?;
                 println!("{}", key.encode_credential()?);
@@ -538,10 +582,75 @@ async fn run_passkey_operator_cli(
             }
         }
         ("GET", Some("200")) => {
-            println!("{}", serde_json::from_str::<serde_json::Value>(resp_body)?)
+            println!("{}", serde_json::from_str::<serde_json::Value>(&resp_body)?)
         }
-        ("DELETE", Some("204")) => {}
+        ("DELETE", Some("204")) => {
+            if let Some(count) = head.lines().find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("x-ara-untracked-redemptions")
+                    .then(|| val.trim().parse::<u32>().ok())
+                    .flatten()
+            }) && count > 0
+            {
+                eprintln!(
+                    "warning: {count} pre-0008 passkey redemption(s) lack provenance rows and were not auto-revoked; inspect with `ara-control device list --legacy-untracked` and revoke affected devices with `ara-control device revoke --peer-id <PEER_ID>`"
+                );
+            }
+        }
         _ => return Err(format!("ara-control rejected request: {status_line}").into()),
+    }
+    Ok(())
+}
+
+async fn run_device_operator_cli(
+    action: DeviceOperatorAction,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        DeviceOperatorAction::List {
+            control_url,
+            authority_peer_id,
+            legacy_untracked,
+        } => {
+            let (status_line, _head, resp_body) = send_loopback_operator_request(
+                &control_url,
+                "/v1/devices",
+                authority_peer_id.as_deref(),
+                "GET",
+                "",
+                &[],
+            )
+            .await?;
+            if status_line.split_whitespace().nth(1) != Some("200") {
+                return Err(format!("ara-control rejected request: {status_line}").into());
+            }
+            let mut devices: Vec<ara_control::model::DeviceSummaryDto> =
+                serde_json::from_str(&resp_body)?;
+            if legacy_untracked {
+                devices.retain(|d| !d.tracked_by_passkey && d.revoked_at_unix_secs.is_none());
+            }
+            println!("{}", serde_json::to_string(&devices)?);
+        }
+        DeviceOperatorAction::Revoke {
+            control_url,
+            authority_peer_id,
+            peer_id,
+        } => {
+            let parsed = parse_peer_id(&peer_id)?;
+            let hex_id = hex::encode(parsed.0);
+            let (status_line, _head, _resp_body) = send_loopback_operator_request(
+                &control_url,
+                "/v1/devices",
+                authority_peer_id.as_deref(),
+                "DELETE",
+                &format!("/{hex_id}"),
+                &[],
+            )
+            .await?;
+            if status_line.split_whitespace().nth(1) != Some("204") {
+                return Err(format!("ara-control rejected request: {status_line}").into());
+            }
+        }
     }
     Ok(())
 }
@@ -1253,6 +1362,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Operator::Passkey { action }) => {
             return run_passkey_operator_cli(action).await;
         }
+        Some(Operator::Device { action }) => {
+            return run_device_operator_cli(action).await;
+        }
         None => {}
     }
 
@@ -1378,6 +1490,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if profile.is_none() {
                 pg.migrate_or_embedded(explicit_migrations_dir.as_deref())
                     .await?;
+                if !cli.migrate_only
+                    && let Ok((untracked_uses, untracked_active_devices)) =
+                        pg.legacy_untracked_redemption_counts().await
+                    && untracked_uses > 0
+                {
+                    tracing::warn!(
+                        untracked_uses,
+                        untracked_active_devices,
+                        "detected pre-0008 passkey redemptions without provenance rows; revoking those legacy passkeys will not cascade automatically—inspect via `ara-control device list --legacy-untracked` and revoke affected devices via `ara-control device revoke`"
+                    );
+                }
             }
             Store::Postgres(pg)
         }

@@ -959,6 +959,15 @@ pub struct PasskeySummaryDto {
     pub revoked_at_unix_secs: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSummaryDto {
+    pub peer_id: String,
+    pub display_name: String,
+    pub registered_at_unix_secs: u64,
+    pub revoked_at_unix_secs: Option<u64>,
+    pub tracked_by_passkey: bool,
+}
+
 #[derive(Clone, Deserialize)]
 pub struct RedeemPasskeyRequest {
     pub peer_id: String,

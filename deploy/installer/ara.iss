@@ -2,7 +2,7 @@
 ; Defaults to per-user install (no UAC required); user may choose All Users if desired.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.7-rc.2"
+  #define MyAppVersion "0.2.7-rc.3"
 #endif
 #ifndef ReleaseDir
   #define ReleaseDir "..\..\target\x86_64-pc-windows-msvc\release"
