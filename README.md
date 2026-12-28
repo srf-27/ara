@@ -62,7 +62,7 @@ Grab the latest binaries from [GitHub Releases](https://github.com/srf-27/ara/re
 
 Ask your server operator for a single-line `arakey1_...` enrollment passkey. Neither the desktop app nor the CLI writes passkey files to disk.
 
-Operators can also issue a credential without server details using `ara-control passkey create --credential-only`. For `arakey-auth-...`, obtain the HTTPS server URL and trusted authority ID separately. Enter both in desktop settings or pass `--control-url` and `--authority-peer-id` alongside `--auth-key-stdin`.
+Operators can also issue a credential without server details using `ara-control passkey create --credential-only`, producing a compact 44-character 128-bit `arakey-auth-...` token. For `arakey-auth-...`, obtain the HTTPS server URL and trusted authority ID separately. Enter both in desktop settings or pass `--control-url` and `--authority-peer-id` alongside `--auth-key-stdin`.
 
 **Desktop**
 
@@ -86,9 +86,9 @@ ara-client send "$PEER_ID_OR_VIP" ./file.bin --wait
 
 | Binary | Role | Highlights |
 | --- | --- | --- |
-| `ara-desktop` | Native desktop UI | Zero-WebView `eframe + egui`, live ZH/EN switch, light/dark themes, click-to-copy, 1,024+ peer virtualized table |
-| `ara-client` | Shared daemon & CLI | Auto-discovered local IPC kernel for desktop + CLI, `status`, `ping`, `netcheck`, resumable multi-stream SHA-256 transfers |
-| `ara-control` | Control plane | Device enrollment, 6-digit room codes, Ed25519-signed snapshots, file ACLs, single-line `arakey1_...` passkey issuance |
+| `ara-desktop` | Native desktop UI | Zero-WebView `eframe + egui`, live ZH/EN switch, light/dark themes, click-to-copy, per-app routing, UI-bound shared daemon lifecycle (stops on exit; keeps running in tray/mini-bar), 1,024+ peer virtualized table |
+| `ara-client` | Shared daemon & CLI | Auto-discovered local IPC kernel for desktop + CLI, `status`, `ping`, `netcheck`, `transfers`, `app-routes`, resumable multi-stream SHA-256 transfers |
+| `ara-control` | Control plane | Device enrollment, 6-digit room codes, Ed25519-signed snapshots, file ACLs, single-line `arakey1_...` / `arakey-auth-...` passkey issuance, `device list/revoke` with cascading revocation |
 | `ara-relayd` | UDP relay | Dynamic encrypted UDP forwarding with optional cross-region dual-hop (`R1 -> R2`) |
 | `ara-tcp-bridge` | TCP 443 bridge | Paired transparent byte bridge for networks that block UDP/QUIC (does not terminate business TLS) |
 
@@ -110,7 +110,7 @@ export ARA_CONTROL_METRICS_TOKEN="<different-random-token>"
   --bind 0.0.0.0:8443 \
   --tls-san ctrl.example.com \
   --public-url https://ctrl.example.com:8443 \
-  --bootstrap-passkey-file /etc/ara/bootstrap.key
+  --bootstrap-passkey-file /etc/ara/bootstrap.arakey
 ```
 
 Issue additional single-line `arakey1_...` tokens on demand over loopback or an SSH tunnel, and start a dynamic UDP relay:
@@ -124,11 +124,13 @@ Replace the placeholders and persist the seeds, HMAC secret and two independent 
   --once
 ./ara-control passkey list --control-url https://127.0.0.1:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID"
 # ./ara-control passkey revoke --control-url https://127.0.0.1:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID" --key-id "$KEY_ID"
+./ara-control device list --control-url https://127.0.0.1:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID"
+# ./ara-control device revoke --control-url https://127.0.0.1:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID" --peer-id "$PEER_ID"
 
 ./ara-relayd --dynamic \
   --bind 0.0.0.0:51820 \
   --control-bind 127.0.0.1:19001 \
-  --admin-key-file /etc/ara/admin.key
+  --admin-key-file /etc/ara/relay-admin.key
 ```
 
 For PostgreSQL persistence, cross-region dual-hop relays, TCP 443 bridging, packaging, and building from source (`Rust 1.95.0`), see **[docs/guide.md](docs/guide.md)**.

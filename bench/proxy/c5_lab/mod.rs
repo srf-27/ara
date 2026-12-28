@@ -7,7 +7,6 @@ mod offset;
 mod tcp;
 #[cfg(target_os = "linux")]
 mod veth;
-mod wan;
 mod wire;
 
 use crate::{link, quic};

@@ -10,3 +10,5 @@
 *.key
 *.pem
 /tmp-bench-data/
+/AGENTS.md
+/bench/*/README.md

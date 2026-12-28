@@ -1118,6 +1118,7 @@ pub(super) async fn kernel_exchange(
 }
 
 // Reuse the original measurement window, byte verifier, Raw/Split routing, and threshold.
+#[cfg(target_os = "linux")]
 pub(super) fn veth_credit(cfg: &mut quinn::TransportConfig) {
     Trial::Screen {
         seed: 36053030,

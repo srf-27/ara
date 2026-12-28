@@ -62,7 +62,7 @@
 
 向服务端管理员获取单行 `arakey1_...` 通行密钥。桌面端与 CLI 均不会将通行密钥写入磁盘文件。
 
-管理员也可用 `ara-control passkey create --credential-only` 签发不含服务器信息的 `arakey-auth-...` 凭证。请另行获取 HTTPS 服务器地址和可信的签发方公钥标识，在桌面端设置中填写，或在命令行中同时指定 `--control-url`、`--authority-peer-id` 和 `--auth-key-stdin`。
+管理员也可用 `ara-control passkey create --credential-only` 签发不含服务器信息的 44 字符 128 位 `arakey-auth-...` 凭证。请另行获取 HTTPS 服务器地址和可信的签发方公钥标识，在桌面端设置中填写，或在命令行中同时指定 `--control-url`、`--authority-peer-id` 和 `--auth-key-stdin`。
 
 **桌面端**
 
@@ -86,9 +86,9 @@ ara-client send "$PEER_ID_OR_VIP" ./file.bin --wait
 
 | 二进制 | 角色 | 核心能力 |
 | --- | --- | --- |
-| `ara-desktop` | 原生桌面客户端 | 零 WebView `eframe + egui`，中/英热切换，深浅主题，点击即复制，1,024+ 成员虚拟化列表 |
-| `ara-client` | 共享守护进程与 CLI | 桌面与命令行共享同一本机 IPC 内核，支持 `status`、`ping`、`netcheck` 及断点续传 SHA-256 多流传输 |
-| `ara-control` | 控制面服务 | 设备注册、6 位房间码、Ed25519 签名快照、文件 ACL、单行 `arakey1_...` 通行密钥签发 |
+| `ara-desktop` | 原生桌面客户端 | 零 WebView `eframe + egui`，中/英热切换，深浅主题，点击即复制，按程序分流，退出 UI 即停共享内核（托盘/迷你条保持运行），1,024+ 成员虚拟化列表 |
+| `ara-client` | 共享守护进程与 CLI | 桌面与命令行共享同一本机 IPC 内核，支持 `status`、`ping`、`netcheck`、`transfers`、`app-routes` 及断点续传 SHA-256 多流传输 |
+| `ara-control` | 控制面服务 | 设备注册、6 位房间码、Ed25519 签名快照、文件 ACL、单行 `arakey1_...` / `arakey-auth-...` 通行密钥签发，`device list/revoke` 联动撤销 |
 | `ara-relayd` | UDP 加密中继 | 动态分配转发，支持跨区双跳（`R1 -> R2`） |
 | `ara-tcp-bridge` | TCP 443 透明桥 | 面向封锁 UDP/QUIC 网络的配对字节桥（不终止业务 TLS） |
 
@@ -110,7 +110,7 @@ export ARA_CONTROL_METRICS_TOKEN="<different-random-token>"
   --bind 0.0.0.0:8443 \
   --tls-san ctrl.example.com \
   --public-url https://ctrl.example.com:8443 \
-  --bootstrap-passkey-file /etc/ara/bootstrap.key
+  --bootstrap-passkey-file /etc/ara/bootstrap.arakey
 ```
 
 在本机回环或 SSH 隧道下按需签发单行 `arakey1_...` 密钥，并启动动态 UDP 中继：
@@ -124,11 +124,13 @@ export ARA_CONTROL_METRICS_TOKEN="<different-random-token>"
   --once
 ./ara-control passkey list --control-url https://127.0.0.1:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID"
 # ./ara-control passkey revoke --control-url https://127.0.0.1:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID" --key-id "$KEY_ID"
+./ara-control device list --control-url https://127.0.0.1:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID"
+# ./ara-control device revoke --control-url https://127.0.0.1:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID" --peer-id "$PEER_ID"
 
 ./ara-relayd --dynamic \
   --bind 0.0.0.0:51820 \
   --control-bind 127.0.0.1:19001 \
-  --admin-key-file /etc/ara/admin.key
+  --admin-key-file /etc/ara/relay-admin.key
 ```
 
 PostgreSQL 持久化、跨区双跳中继、TCP 443 桥接、打包以及源码构建（`Rust 1.95.0`）的完整步骤请参阅 **[docs/guide.md](docs/guide.md)**。

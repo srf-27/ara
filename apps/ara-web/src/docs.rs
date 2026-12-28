@@ -380,7 +380,7 @@ printf '%s\\n' \"$ARA_PASSKEY\" | ara-client up --auth-key-stdin",
             );
             doc_h2(
                 ui,
-                lang.tr("3. 共享内核 IPC 路径与快捷键", "3. IPC Socket & Shortcuts"),
+                lang.tr("3. 共享内核 IPC 路径与交互", "3. IPC Socket & UX"),
             );
             doc_p(
                 ui,
@@ -392,8 +392,15 @@ printf '%s\\n' \"$ARA_PASSKEY\" | ara-client up --auth-key-stdin",
             doc_p(
                 ui,
                 lang.tr(
-                    "文件名、房间码、节点 ID、虚拟 IP 与地址均支持点击即复制。",
-                    "Click file names to copy them. IDs, room codes, and IPs copy on click.",
+                    "文件名、房间码、节点 ID、虚拟 IP 与地址均支持点击即复制；彻底退出桌面端即自动停止本机共享内核（隐藏到托盘或迷你条时继续运行）。",
+                    "Click file names, IDs, room codes, and IPs to copy. Exiting the desktop app stops the local daemon (hiding to tray/mini-bar keeps it running).",
+                ),
+            );
+            doc_p(
+                ui,
+                lang.tr(
+                    "若使用 ara-control passkey create --credential-only 签发的 44 字符 128 位 arakey-auth-... 凭证，请另行填入控制面 HTTPS 地址与签发方公钥标识。",
+                    "For compact 44-char 128-bit arakey-auth-... tokens minted with --credential-only, supply the HTTPS control URL and authority ID separately.",
                 ),
             );
         }
@@ -440,7 +447,10 @@ ara-client netcheck --control-url https://ctrl.example.com:8443 --authority-peer
                 ui,
                 "doc_cli_send",
                 "ara-client send \"$PEER_ID_OR_VIP\" ./archive.zip --wait --timeout-secs 300\n\
-ara-client transfers",
+ara-client transfers\n\
+\n\
+# 按程序路由（无路径参数时关闭）\n\
+ara-client app-routes /absolute/path/to/app",
                 lang,
                 inner_w,
             );
@@ -497,10 +507,10 @@ ara-control \\\n\
   --bind 0.0.0.0:8443 \\\n\
   --tls-san ctrl.example.com \\\n\
   --public-url https://ctrl.example.com:8443 \\\n\
-  --bootstrap-passkey-file /etc/ara/bootstrap.key \\\n\
+  --bootstrap-passkey-file /etc/ara/bootstrap.arakey \\\n\
   --relay-udp-endpoint \"$PUBLIC_IP\":51820 \\\n\
   --relay-control-addr 127.0.0.1:19001 \\\n\
-  --relay-admin-key-file /etc/ara/admin.key",
+  --relay-admin-key-file /etc/ara/relay-admin.key",
                 lang,
                 inner_w,
             );
@@ -524,8 +534,11 @@ ara-control \\\n\
   --label node-peer \\\n\
   --ttl-secs 86400 \\\n\
   --once\n\
+# 如需分离服务器信息，可追加 --credential-only 生成 arakey-auth-...\n\
 ara-control passkey list --control-url https://127.0.0.1:8443 --authority-peer-id \"$ARA_AUTHORITY_PEER_ID\"\n\
-# ara-control passkey revoke --control-url https://127.0.0.1:8443 --authority-peer-id \"$ARA_AUTHORITY_PEER_ID\" --key-id \"$KEY_ID\"",
+# ara-control passkey revoke --control-url https://127.0.0.1:8443 --authority-peer-id \"$ARA_AUTHORITY_PEER_ID\" --key-id \"$KEY_ID\"\n\
+ara-control device list --control-url https://127.0.0.1:8443 --authority-peer-id \"$ARA_AUTHORITY_PEER_ID\"\n\
+# ara-control device revoke --control-url https://127.0.0.1:8443 --authority-peer-id \"$ARA_AUTHORITY_PEER_ID\" --peer-id \"$PEER_ID\"",
                 lang,
                 inner_w,
             );
@@ -549,13 +562,13 @@ ara-control passkey list --control-url https://127.0.0.1:8443 --authority-peer-i
 ara-relayd --dynamic \\\n\
   --bind 0.0.0.0:51820 \\\n\
   --control-bind 127.0.0.1:19001 \\\n\
-  --admin-key-file /etc/ara/admin.key\n\
+  --admin-key-file /etc/ara/relay-admin.key\n\
 \n\
 # 跨区双跳入口节点（R1 -> R2）\n\
 ara-relayd --dynamic \\\n\
   --bind 0.0.0.0:51820 \\\n\
   --control-bind 127.0.0.1:19001 \\\n\
-  --admin-key-file /etc/ara/admin.key \\\n\
+  --admin-key-file /etc/ara/relay-admin.key \\\n\
   --region r1 \\\n\
   --peer-region r2=\"$R2_PUBLIC_IP\":51820",
                 lang,
