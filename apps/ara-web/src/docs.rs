@@ -1,6 +1,8 @@
 //! Deployment & access guide and desktop-parity About page for `ara-web`.
 
-use egui::{Align, Align2, Color32, CursorIcon, Layout, RichText, Sense, Stroke, Ui, pos2, vec2};
+use egui::{
+    Align, Align2, Color32, CursorIcon, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
+};
 
 use crate::i18n::Lang;
 use crate::logo::paint_emblem;
@@ -115,9 +117,19 @@ pub(crate) fn hover_easter_label(
     }
 }
 
-pub(crate) fn docs_page(ui: &mut Ui, chapter: &mut DocChapter, lang: Lang, content_w: f32) {
+pub(crate) fn docs_page(
+    ui: &mut Ui,
+    chapter: &mut DocChapter,
+    drawer_open: &mut bool,
+    pull_progress: f32,
+    drawer_bounds: Option<Rect>,
+    lang: Lang,
+    content_w: f32,
+) -> bool {
+    let mut chapter_changed = false;
     let avail = ui.available_width().floor().min(content_w).max(120.0);
     if avail >= 720.0 {
+        *drawer_open = false;
         let nav_w = 216.0;
         let gap = 12.0;
         let nav_frame = egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(10));
@@ -142,8 +154,9 @@ pub(crate) fn docs_page(ui: &mut Ui, chapter: &mut DocChapter, lang: Lang, conte
                         let btn = egui::Button::selectable(selected, ch.title(lang))
                             .wrap()
                             .min_size(vec2(nav_inner, 28.0));
-                        if ui.add(btn).clicked() {
+                        if ui.add(btn).clicked() && !selected {
                             *chapter = ch;
+                            chapter_changed = true;
                         }
                     }
                 });
@@ -152,34 +165,143 @@ pub(crate) fn docs_page(ui: &mut Ui, chapter: &mut DocChapter, lang: Lang, conte
                 ui.vertical(|ui| {
                     ui.set_width(body_inner);
                     ui.set_max_width(body_inner);
-                    render_chapter(ui, chapter, lang, body_inner);
+                    if render_chapter(ui, chapter, lang, body_inner, 0.0, false) {
+                        chapter_changed = true;
+                    }
                 });
             });
         });
     } else {
         egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(10))
+            .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 let w = ui.available_width().floor().max(80.0);
                 ui.set_width(w);
                 ui.set_max_width(w);
-                ui.strong(lang.tr("教程目录", "Guide Chapters"));
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                ui.horizontal(|ui| {
+                    let toggle_lbl = format!("☰ {}", lang.tr("教程目录", "Chapters"));
+                    if ui
+                        .add(egui::Button::selectable(*drawer_open, toggle_lbl))
+                        .clicked()
+                    {
+                        *drawer_open = !*drawer_open;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} / {}",
+                                chapter.index() + 1,
+                                DocChapter::ALL.len()
+                            ))
+                            .weak(),
+                        );
+                    });
+                });
+                if *drawer_open && drawer_bounds.is_none() {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
                     for ch in DocChapter::ALL {
+                        let selected = *chapter == ch;
                         if ui
                             .add(
-                                egui::Button::selectable(*chapter == ch, ch.title(lang))
-                                    .min_size(vec2(0.0, 26.0)),
+                                egui::Button::selectable(selected, ch.title(lang))
+                                    .wrap()
+                                    .min_size(vec2(w, 28.0)),
                             )
                             .clicked()
                         {
-                            *chapter = ch;
+                            if !selected {
+                                *chapter = ch;
+                                chapter_changed = true;
+                            }
+                            *drawer_open = false;
                         }
                     }
-                });
+                }
             });
+
+        if *drawer_open && let Some(bounds) = drawer_bounds {
+            let dark = ui.visuals().dark_mode;
+            let scrim = Color32::from_black_alpha(if dark { 120 } else { 70 });
+            let panel_fill = ui.visuals().panel_fill;
+            let border = ui.visuals().widgets.noninteractive.bg_stroke;
+            let drawer_w = (bounds.width() * 0.78)
+                .clamp(210.0, 280.0)
+                .min((bounds.width() - 24.0).max(160.0));
+            let drawer_rect =
+                Rect::from_min_size(bounds.left_top(), vec2(drawer_w, bounds.height()));
+            let mut close_drawer = false;
+            egui::Area::new(egui::Id::unique("ara_web_doc_drawer"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(bounds.left_top())
+                .show(ui.ctx(), |ui| {
+                    let (bg_rect, _) = ui.allocate_exact_size(bounds.size(), Sense::click());
+                    let p = ui.painter();
+                    p.rect_filled(bg_rect, 0.0, scrim);
+                    p.rect_filled(drawer_rect, 0.0, panel_fill);
+                    p.line_segment(
+                        [drawer_rect.right_top(), drawer_rect.right_bottom()],
+                        border,
+                    );
+
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(drawer_rect), |ui| {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::same(12))
+                            .show(ui, |ui| {
+                                let inner_w = (drawer_w - 24.0).floor().max(120.0);
+                                ui.set_width(inner_w);
+                                ui.set_max_width(inner_w);
+                                ui.horizontal(|ui| {
+                                    ui.strong(
+                                        RichText::new(lang.tr("教程目录", "Guide Chapters"))
+                                            .size(15.0),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.button("✕").clicked() {
+                                            close_drawer = true;
+                                        }
+                                    });
+                                });
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                for ch in DocChapter::ALL {
+                                    let selected = *chapter == ch;
+                                    if ui
+                                        .add(
+                                            egui::Button::selectable(selected, ch.title(lang))
+                                                .wrap()
+                                                .min_size(vec2(inner_w, 32.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        if !selected {
+                                            *chapter = ch;
+                                            chapter_changed = true;
+                                        }
+                                        close_drawer = true;
+                                    }
+                                }
+                            });
+                    });
+
+                    let backdrop_click = ui.input(|i| {
+                        i.pointer.primary_clicked()
+                            && i.pointer.interact_pos().is_some_and(|pos| {
+                                bounds.contains(pos) && !drawer_rect.contains(pos)
+                            })
+                    });
+                    if backdrop_click {
+                        close_drawer = true;
+                    }
+                });
+            if close_drawer {
+                *drawer_open = false;
+            }
+        }
+
         ui.add_space(8.0);
         egui::Frame::group(ui.style())
             .inner_margin(egui::Margin::same(12))
@@ -187,12 +309,23 @@ pub(crate) fn docs_page(ui: &mut Ui, chapter: &mut DocChapter, lang: Lang, conte
                 let w = ui.available_width().floor().max(80.0);
                 ui.set_width(w);
                 ui.set_max_width(w);
-                render_chapter(ui, chapter, lang, w);
+                if render_chapter(ui, chapter, lang, w, pull_progress, drawer_bounds.is_some()) {
+                    chapter_changed = true;
+                }
             });
     }
+    chapter_changed
 }
 
-fn render_chapter(ui: &mut Ui, chapter: &mut DocChapter, lang: Lang, inner_w: f32) {
+fn render_chapter(
+    ui: &mut Ui,
+    chapter: &mut DocChapter,
+    lang: Lang,
+    inner_w: f32,
+    pull_progress: f32,
+    show_pull_hint: bool,
+) -> bool {
+    let mut chapter_changed = false;
     let cur = *chapter;
     ui.heading(cur.title(lang));
     ui.add_space(4.0);
@@ -530,18 +663,60 @@ ara-client status --redacted",
             && ui.button(format!("← {}", p.title(lang))).clicked()
         {
             *chapter = p;
+            chapter_changed = true;
         }
         if let Some(n) = next
             && ui.button(format!("{} →", n.title(lang))).clicked()
         {
             *chapter = n;
+            chapter_changed = true;
         }
     });
+    if show_pull_hint {
+        ui.add_space(8.0);
+        if let Some(n) = next {
+            let progress = pull_progress.clamp(0.0, 1.0);
+            let msg = if progress > 0.02 {
+                if lang.is_en() {
+                    format!("Keep scrolling for next: {}", n.title(lang))
+                } else {
+                    format!("继续下滑进入下一章：{}", n.title(lang))
+                }
+            } else if lang.is_en() {
+                format!("↓ Scroll down at bottom for next: {}", n.title(lang))
+            } else {
+                format!("↓ 到底继续下滑进入下一章：{}", n.title(lang))
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(msg)
+                        .font(egui::FontId::proportional(11.5))
+                        .weak(),
+                )
+                .wrap(),
+            );
+            if progress > 0.02 {
+                let bar_w = inner_w.max(60.0);
+                let (rect, _) = ui.allocate_exact_size(vec2(bar_w, 3.0), Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(rect, 1.5, ui.visuals().faint_bg_color);
+                let fill = Rect::from_min_size(rect.min, vec2(bar_w * progress, 3.0));
+                p.rect_filled(fill, 1.5, ui.visuals().selection.stroke.color);
+            }
+        } else {
+            ui.label(
+                RichText::new(lang.tr("已到最后一章", "End of guide"))
+                    .font(egui::FontId::proportional(11.5))
+                    .weak(),
+            );
+        }
+    }
+    chapter_changed
 }
 
 fn doc_h2(ui: &mut Ui, text: &str) {
     ui.add_space(8.0);
-    ui.strong(RichText::new(text).size(14.5));
+    ui.strong(RichText::new(text).size(15.0));
     ui.add_space(2.0);
 }
 
@@ -613,7 +788,11 @@ fn code_block_copy(
                             );
                         }
                         ui.add_space(4.0);
-                        ui.label(RichText::new("bash").monospace().small().weak());
+                        ui.label(
+                            RichText::new("bash")
+                                .font(egui::FontId::monospace(11.5))
+                                .weak(),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let lbl = if copied {
                                 format!("✓ {}", lang.tr("已复制", "Copied"))
@@ -687,7 +866,7 @@ pub(crate) fn about_page(ui: &mut Ui, lang: Lang, _content_w: f32, releases_url:
             ui.set_width(w);
             ui.set_max_width(w);
             if w >= 340.0 {
-                let lbl_w = 72.0;
+                let lbl_w: f32 = 72.0;
                 let val_w = (w - lbl_w - 14.0 - 4.0).floor().max(100.0);
                 egui::Grid::new("ara_web_about_meta")
                     .num_columns(2)
@@ -862,7 +1041,6 @@ pub(crate) fn about_page(ui: &mut Ui, lang: Lang, _content_w: f32, releases_url:
                         ui.add(
                             egui::Label::new(
                                 RichText::new(lang.tr(desc_zh, desc_en))
-                                    .small()
                                     .color(ui.visuals().weak_text_color()),
                             )
                             .wrap(),
@@ -1000,162 +1178,100 @@ pub(crate) fn about_page(ui: &mut Ui, lang: Lang, _content_w: f32, releases_url:
             .show(ui, |ui| {
                 ui.add_space(4.0);
                 let inner_w = ui.available_width().floor().max(100.0);
-                if inner_w >= 480.0 {
-                    let col_gap = 12.0;
-                    let col3_w = if lang.is_en() { 92.0 } else { 104.0 };
-                    let col1_w = (inner_w * 0.27).clamp(118.0, 170.0).floor();
-                    let col2_w = (inner_w - col1_w - col3_w - col_gap * 2.0 - 4.0)
-                        .floor()
-                        .max(120.0);
-                    egui::Grid::new("ara_web_licenses_table")
-                        .num_columns(3)
-                        .striped(true)
-                        .spacing([col_gap, 8.0])
-                        .show(ui, |ui| {
-                            for (col_w, hdr) in [
-                                (col1_w, lang.tr("组件", "Project")),
-                                (col2_w, lang.tr("版权与许可", "Copyright & License")),
-                                (col3_w, lang.tr("链接", "Links")),
-                            ] {
-                                ui.allocate_ui_with_layout(
-                                    vec2(col_w, 0.0),
-                                    Layout::top_down(Align::LEFT),
-                                    |ui| {
-                                        ui.set_width(col_w);
-                                        ui.set_max_width(col_w);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(hdr).small().strong().weak(),
-                                            )
-                                            .wrap(),
-                                        );
-                                    },
-                                );
-                            }
-                            ui.end_row();
-
-                            for (name, copyright, license, site_url, license_url) in LICENSES {
-                                ui.allocate_ui_with_layout(
-                                    vec2(col1_w, 0.0),
-                                    Layout::top_down(Align::LEFT),
-                                    |ui| {
-                                        ui.set_width(col1_w);
-                                        ui.set_max_width(col1_w);
-                                        ui.add(
-                                            egui::Label::new(RichText::new(*name).strong()).wrap(),
-                                        );
-                                    },
-                                );
-                                ui.allocate_ui_with_layout(
-                                    vec2(col2_w, 0.0),
-                                    Layout::top_down(Align::LEFT),
-                                    |ui| {
-                                        ui.set_width(col2_w);
-                                        ui.set_max_width(col2_w);
-                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                        ui.add(egui::Label::new(*copyright).wrap());
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(*license).small().weak(),
-                                            )
-                                            .wrap(),
-                                        );
-                                    },
-                                );
-                                ui.allocate_ui_with_layout(
-                                    vec2(col3_w, 0.0),
-                                    Layout::top_down(Align::LEFT),
-                                    |ui| {
-                                        ui.set_width(col3_w);
-                                        ui.set_max_width(col3_w);
-                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                        ui.hyperlink_to(
-                                            lang.tr("查看来源网站 ↗", "Homepage ↗"),
-                                            *site_url,
+                let link_slot_w: f32 = if lang.is_en() { 96.0 } else { 118.0 };
+                for (idx, (name, copyright, license, site_url, license_url)) in
+                    LICENSES.iter().enumerate()
+                {
+                    if idx > 0 {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                    }
+                    if inner_w >= 480.0 {
+                        let col_gap = 16.0;
+                        let name_w = (inner_w * 0.30).clamp(145.0, 200.0).floor();
+                        let right_w = (inner_w - name_w - col_gap).floor().max(160.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = col_gap;
+                            ui.allocate_ui_with_layout(
+                                vec2(name_w, 0.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.set_width(name_w);
+                                    ui.set_max_width(name_w);
+                                    ui.add(egui::Label::new(RichText::new(*name).strong()).wrap());
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                vec2(right_w, 0.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.set_width(right_w);
+                                    ui.set_max_width(right_w);
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    ui.add(egui::Label::new(*copyright).wrap());
+                                    ui.add(egui::Label::new(RichText::new(*license).weak()).wrap());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
+                                        ui.allocate_ui_with_layout(
+                                            vec2(link_slot_w.min(right_w), 0.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.hyperlink_to(
+                                                    lang.tr("查看来源网站 ↗", "Homepage ↗"),
+                                                    *site_url,
+                                                );
+                                            },
                                         );
                                         ui.hyperlink_to(
                                             lang.tr("查看许可文档 ↗", "License ↗"),
                                             *license_url,
                                         );
-                                    },
-                                );
-                                ui.end_row();
-                            }
+                                    });
+                                },
+                            );
                         });
-                } else {
-                    let label_w = 48.0;
-                    let val_w = (inner_w - label_w - 10.0).floor().max(80.0);
-                    for (idx, (name, copyright, license, site_url, license_url)) in
-                        LICENSES.iter().enumerate()
-                    {
-                        if idx > 0 {
-                            ui.add_space(4.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-                        }
-                        ui.add(egui::Label::new(RichText::new(*name).strong()).wrap());
-                        ui.add_space(2.0);
-                        egui::Grid::new(("ara_web_license_narrow", idx))
-                            .num_columns(2)
-                            .spacing([8.0, 2.0])
-                            .show(ui, |ui| {
-                                for (lbl, text, is_weak) in [
-                                    (lang.tr("版权", "Copy"), *copyright, false),
-                                    (lang.tr("许可", "Lic."), *license, true),
-                                ] {
+                    } else {
+                        ui.vertical(|ui| {
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.add(egui::Label::new(RichText::new(*name).strong()).wrap());
+                            ui.add(egui::Label::new(*copyright).wrap());
+                            ui.add(egui::Label::new(RichText::new(*license).weak()).wrap());
+                            if inner_w >= 240.0 {
+                                let slot_w = link_slot_w.min((inner_w * 0.48).floor());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
                                     ui.allocate_ui_with_layout(
-                                        vec2(label_w, 0.0),
-                                        Layout::top_down(Align::LEFT),
+                                        vec2(slot_w, 0.0),
+                                        Layout::left_to_right(Align::Center),
                                         |ui| {
-                                            ui.set_width(label_w);
-                                            ui.small(RichText::new(lbl).weak());
-                                        },
-                                    );
-                                    ui.allocate_ui_with_layout(
-                                        vec2(val_w, 0.0),
-                                        Layout::top_down(Align::LEFT),
-                                        |ui| {
-                                            ui.set_width(val_w);
-                                            ui.set_max_width(val_w);
-                                            let rt = if is_weak {
-                                                RichText::new(text).small().weak()
-                                            } else {
-                                                RichText::new(text).small()
-                                            };
-                                            ui.add(egui::Label::new(rt).wrap());
-                                        },
-                                    );
-                                    ui.end_row();
-                                }
-                                ui.allocate_ui_with_layout(
-                                    vec2(label_w, 0.0),
-                                    Layout::top_down(Align::LEFT),
-                                    |ui| {
-                                        ui.set_width(label_w);
-                                        ui.small(RichText::new(lang.tr("链接", "Links")).weak());
-                                    },
-                                );
-                                ui.allocate_ui_with_layout(
-                                    vec2(val_w, 0.0),
-                                    Layout::top_down(Align::LEFT),
-                                    |ui| {
-                                        ui.set_width(val_w);
-                                        ui.set_max_width(val_w);
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 10.0;
                                             ui.hyperlink_to(
                                                 lang.tr("查看来源网站 ↗", "Homepage ↗"),
                                                 *site_url,
                                             );
-                                            ui.hyperlink_to(
-                                                lang.tr("查看许可文档 ↗", "License ↗"),
-                                                *license_url,
-                                            );
-                                        });
-                                    },
-                                );
-                                ui.end_row();
-                            });
+                                        },
+                                    );
+                                    ui.hyperlink_to(
+                                        lang.tr("查看许可文档 ↗", "License ↗"),
+                                        *license_url,
+                                    );
+                                });
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(10.0, 2.0);
+                                    ui.hyperlink_to(
+                                        lang.tr("查看来源网站 ↗", "Homepage ↗"),
+                                        *site_url,
+                                    );
+                                    ui.hyperlink_to(
+                                        lang.tr("查看许可文档 ↗", "License ↗"),
+                                        *license_url,
+                                    );
+                                });
+                            }
+                        });
                     }
                 }
             });

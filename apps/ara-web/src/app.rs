@@ -398,6 +398,10 @@ pub struct AraWebApp {
     narrow_active: NarrowView,
     organize_windows_pending: bool,
     doc_chapter: DocChapter,
+    doc_drawer_open: bool,
+    doc_scroll_to_top: bool,
+    doc_pull_next: f32,
+    doc_switch_cooldown_until: f64,
     sim: NetSim,
     preset: DataPreset,
     break_ui_enabled: bool,
@@ -424,6 +428,10 @@ impl AraWebApp {
             narrow_active: NarrowView::Window(WorkbenchWindow::Topology),
             organize_windows_pending: false,
             doc_chapter: DocChapter::QuickStart,
+            doc_drawer_open: false,
+            doc_scroll_to_top: false,
+            doc_pull_next: 0.0,
+            doc_switch_cooldown_until: -10.0,
             sim: NetSim::default(),
             preset,
             break_ui_enabled: initial_break_ui.is_some(),
@@ -519,6 +527,13 @@ impl AraWebApp {
         if narrow {
             self.last_window_rects = [None; 5];
             self.organize_windows_pending = true;
+            if self.narrow_active != NarrowView::Window(WorkbenchWindow::Docs) {
+                self.doc_drawer_open = false;
+                self.doc_pull_next = 0.0;
+            }
+        } else {
+            self.doc_drawer_open = false;
+            self.doc_pull_next = 0.0;
         }
 
         let animating = if narrow {
@@ -557,52 +572,135 @@ impl AraWebApp {
                 let avail_w = ui.available_width();
                 let pad_x = if avail_w < 480.0 { 4.0 } else { 10.0 };
                 let content_w = (avail_w - pad_x * 2.0).max(160.0);
-                egui::ScrollArea::vertical()
+                let is_docs = self.narrow_active == NarrowView::Window(WorkbenchWindow::Docs);
+                let mut scroll = egui::ScrollArea::vertical()
                     .id_salt(("ara_web_narrow_scroll", self.narrow_active.id_key()))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let inner_avail = (ui.available_width() - pad_x * 2.0)
-                            .min(content_w)
-                            .floor()
-                            .max(160.0);
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin::symmetric(pad_x as i8, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(inner_avail);
-                                ui.set_max_width(inner_avail);
-                                match self.narrow_active {
-                                    NarrowView::Intro => {
-                                        egui::Frame::group(ui.style())
-                                            .inner_margin(egui::Margin::same(12))
-                                            .show(ui, |ui| {
-                                                let w = ui.available_width().floor().max(100.0);
-                                                ui.set_width(w);
-                                                ui.set_max_width(w);
-                                                self.render_ara_intro(ui, true);
-                                            });
-                                        ui.add_space(10.0);
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 4.0;
-                                            ui.small(RichText::new("MIT / Apache-2.0 ·").weak());
-                                            ui.add(egui::Hyperlink::from_label_and_url(
-                                                RichText::new("egui").small().weak(),
-                                                "https://github.com/emilk/egui",
-                                            ));
+                    .auto_shrink([false, false]);
+                if is_docs && self.doc_scroll_to_top {
+                    scroll = scroll.vertical_scroll_offset(0.0);
+                    self.doc_scroll_to_top = false;
+                }
+                let wheel_down = if is_docs && !self.doc_drawer_open {
+                    ctx.input(|i| {
+                        i.events.iter().fold(0.0_f32, |acc, ev| {
+                            if let egui::Event::MouseWheel { unit, delta, .. } = ev {
+                                let px = match unit {
+                                    egui::MouseWheelUnit::Point => -delta.y,
+                                    egui::MouseWheelUnit::Line => -delta.y * 24.0,
+                                    egui::MouseWheelUnit::Page => -delta.y * 120.0,
+                                };
+                                acc + px.max(0.0)
+                            } else {
+                                acc
+                            }
+                        })
+                    })
+                } else {
+                    0.0
+                };
+                let mut chapter_changed = false;
+                let scroll_out = scroll.show(ui, |ui| {
+                    let inner_avail = (ui.available_width() - pad_x * 2.0)
+                        .min(content_w)
+                        .floor()
+                        .max(160.0);
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(pad_x as i8, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(inner_avail);
+                            ui.set_max_width(inner_avail);
+                            match self.narrow_active {
+                                NarrowView::Intro => {
+                                    egui::Frame::group(ui.style())
+                                        .inner_margin(egui::Margin::same(12))
+                                        .show(ui, |ui| {
+                                            let w = ui.available_width().floor().max(100.0);
+                                            ui.set_width(w);
+                                            ui.set_max_width(w);
+                                            self.render_ara_intro(ui, true);
                                         });
-                                    }
-                                    NarrowView::Window(win) => {
-                                        if let Some(ip) =
-                                            self.render_window_body(ui, win, inner_avail, true)
-                                        {
-                                            ping_ip = Some(ip);
-                                        }
-                                    }
+                                    ui.add_space(10.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.label(
+                                            RichText::new("MIT / Apache-2.0 ·")
+                                                .size(11.5)
+                                                .weak(),
+                                        );
+                                        ui.add(egui::Hyperlink::from_label_and_url(
+                                            RichText::new("egui").size(11.5).weak(),
+                                            "https://github.com/emilk/egui",
+                                        ));
+                                    });
                                 }
-                                if self.break_ui_enabled {
-                                    ui.add_space(44.0);
+                                NarrowView::Window(win) => {
+                                    let (ip, ch_changed) = self.render_window_body(
+                                        ui,
+                                        win,
+                                        inner_avail,
+                                        true,
+                                        Some(central_rect),
+                                    );
+                                    if let Some(ip) = ip {
+                                        ping_ip = Some(ip);
+                                    }
+                                    chapter_changed = ch_changed;
                                 }
-                            });
+                            }
+                            if self.break_ui_enabled {
+                                ui.add_space(44.0);
+                            }
+                        });
+                });
+                if chapter_changed {
+                    self.doc_scroll_to_top = true;
+                    self.doc_pull_next = 0.0;
+                    ctx.request_repaint();
+                } else if is_docs && !self.doc_drawer_open {
+                    const DOC_PULL_NEXT_THRESHOLD: f32 = 68.0;
+                    let next_ch = (self.doc_chapter.index() + 1 < DocChapter::ALL.len())
+                        .then(|| DocChapter::ALL[self.doc_chapter.index() + 1]);
+                    let max_scroll_y =
+                        (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+                    let at_bottom = scroll_out.state.clamped_offset().y >= max_scroll_y - 4.0;
+                    let (pointer_down, drag_down) = ctx.input(|i| {
+                        let down = i.pointer.primary_down();
+                        let drag = if down
+                            && i.pointer
+                                .interact_pos()
+                                .is_some_and(|p| scroll_out.inner_rect.contains(p))
+                        {
+                            (-i.pointer.delta().y).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        (down, drag)
                     });
+                    if now >= self.doc_switch_cooldown_until
+                        && at_bottom
+                        && let Some(target_ch) = next_ch
+                    {
+                        let pull = wheel_down.max(drag_down);
+                        if pull > 0.0 {
+                            self.doc_pull_next += pull;
+                            ctx.request_repaint();
+                        } else if !pointer_down && self.doc_pull_next > 0.0 {
+                            self.doc_pull_next = (self.doc_pull_next - dt * 220.0).max(0.0);
+                            if self.doc_pull_next > 0.0 {
+                                ctx.request_repaint();
+                            }
+                        }
+                        if self.doc_pull_next >= DOC_PULL_NEXT_THRESHOLD {
+                            self.doc_chapter = target_ch;
+                            self.doc_pull_next = 0.0;
+                            self.doc_scroll_to_top = true;
+                            self.doc_switch_cooldown_until = now + 0.45;
+                            ctx.request_repaint();
+                        }
+                    } else if !at_bottom || next_ch.is_none() {
+                        self.doc_pull_next = 0.0;
+                    }
+                }
             } else {
                 let lang = self.lang;
                 ui.vertical(|ui| {
@@ -681,7 +779,7 @@ impl AraWebApp {
                 left_max_x = left_max_x.max(
                     ui.label(
                         RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                            .small()
+                            .size(11.5)
                             .weak(),
                     )
                     .rect
@@ -815,10 +913,10 @@ impl AraWebApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             paint_emblem(ui, 24.0);
-            ui.strong(RichText::new("Ara").size(16.0));
+            ui.strong(RichText::new("Ara").size(15.0));
             ui.label(
                 RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                    .small()
+                    .size(11.5)
                     .weak(),
             );
         });
@@ -829,8 +927,7 @@ impl AraWebApp {
                     "面向弱网环境的纯 Rust 覆盖网络与点对点多流文件传输套件。",
                     "Pure-Rust overlay networking & multi-stream P2P file transfer for weak networks.",
                 ))
-                .small()
-                .weak(),
+                .color(ui.visuals().weak_text_color()),
             )
             .wrap(),
         );
@@ -895,9 +992,9 @@ impl AraWebApp {
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                ui.small(RichText::new("MIT / Apache-2.0 ·").weak());
+                ui.label(RichText::new("MIT / Apache-2.0 ·").size(11.5).weak());
                 ui.add(egui::Hyperlink::from_label_and_url(
-                    RichText::new("egui").small().weak(),
+                    RichText::new("egui").size(11.5).weak(),
                     "https://github.com/emilk/egui",
                 ));
             });
@@ -1026,16 +1123,25 @@ impl AraWebApp {
                         "shell_workbench",
                     );
                 } else {
-                    egui::ScrollArea::vertical()
+                    let mut scroll = egui::ScrollArea::vertical()
                         .id_salt(("ara_web_win_scroll", win_kind.id_key()))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let body_w = ui.available_width().floor().max(120.0);
-                            ui.set_max_width(body_w);
-                            if let Some(ip) = self.render_window_body(ui, win_kind, body_w, false) {
-                                ping_ip = Some(ip);
-                            }
-                        });
+                        .auto_shrink([false, false]);
+                    if win_kind == WorkbenchWindow::Docs && self.doc_scroll_to_top {
+                        scroll = scroll.vertical_scroll_offset(0.0);
+                        self.doc_scroll_to_top = false;
+                    }
+                    scroll.show(ui, |ui| {
+                        let body_w = ui.available_width().floor().max(120.0);
+                        ui.set_max_width(body_w);
+                        let (ip, ch_changed) =
+                            self.render_window_body(ui, win_kind, body_w, false, None);
+                        if let Some(ip) = ip {
+                            ping_ip = Some(ip);
+                        }
+                        if ch_changed {
+                            self.doc_scroll_to_top = true;
+                        }
+                    });
                 }
             });
             self.last_window_rects[win_kind.index()] = resp.map(|r| r.response.rect);
@@ -1050,13 +1156,14 @@ impl AraWebApp {
         win: WorkbenchWindow,
         avail_w: f32,
         narrow: bool,
-    ) -> Option<String> {
+        drawer_bounds: Option<Rect>,
+    ) -> (Option<String>, bool) {
         let content_w = avail_w.max(160.0);
         match win {
             WorkbenchWindow::Topology => {
                 let topo_h = if content_w < 340.0 { 190.0 } else { 220.0 };
                 self.lab_controls_and_canvas(ui, content_w, topo_h);
-                None
+                (None, false)
             }
             WorkbenchWindow::Terminal => {
                 let scroll_h = if narrow { Some(280.0) } else { None };
@@ -1075,7 +1182,7 @@ impl AraWebApp {
                         "shell_workbench"
                     },
                 );
-                None
+                (None, false)
             }
             WorkbenchWindow::Peers => {
                 self.transfer_widget(ui, content_w);
@@ -1086,15 +1193,24 @@ impl AraWebApp {
                 paint_sparkline(ui, &self.sim, content_w, 108.0);
                 ui.add_space(8.0);
                 ui.separator();
-                self.peer_list_widget(ui, content_w, 240.0)
+                (self.peer_list_widget(ui, content_w, 240.0), false)
             }
             WorkbenchWindow::Docs => {
-                docs_page(ui, &mut self.doc_chapter, self.lang, content_w);
-                None
+                let pull_progress = (self.doc_pull_next / 68.0).clamp(0.0, 1.0);
+                let changed = docs_page(
+                    ui,
+                    &mut self.doc_chapter,
+                    &mut self.doc_drawer_open,
+                    pull_progress,
+                    drawer_bounds,
+                    self.lang,
+                    content_w,
+                );
+                (None, changed)
             }
             WorkbenchWindow::About => {
                 about_page(ui, self.lang, content_w, RELEASES_URL);
-                None
+                (None, false)
             }
         }
     }
@@ -1412,7 +1528,7 @@ impl AraWebApp {
                         ui.set_max_width(max_w);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
-                            ui.small(RichText::new("data:").weak());
+                            ui.label(RichText::new("data:").size(11.5).weak());
                             for p in DataPreset::ALL {
                                 if ui
                                     .selectable_label(self.preset == p, p.short_label())
@@ -1870,7 +1986,7 @@ mod tests {
                     app.win_about = true;
                     app.organize_windows_pending = true;
                     for cmd in [
-                        "uname -a",
+                        "ip -br a",
                         "cat /etc/os-release",
                         "ara-client status",
                         "help",
@@ -2003,5 +2119,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mobile_docs_drawer_and_bottom_overscroll_switches_chapter() {
+        let ctx = egui::Context::default();
+        let mut app = AraWebApp::new(&ctx);
+        app.narrow_active = NarrowView::Window(WorkbenchWindow::Docs);
+        assert!(!app.doc_drawer_open, "docs drawer must start collapsed");
+
+        for (w, h) in [(320.0_f32, 568.0_f32), (375.0, 812.0)] {
+            app.doc_drawer_open = true;
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(0.1),
+                    ..Default::default()
+                },
+                |ui| app.draw_ui(ui),
+            );
+            out.textures_delta.clear();
+            let used = ctx.globally_used_rect();
+            assert!(
+                used.right() <= screen.right() + 2.0,
+                "open docs drawer overflow at {w}x{h}: used={} screen={}",
+                used.right(),
+                screen.right()
+            );
+        }
+
+        app.doc_drawer_open = false;
+        app.doc_chapter = DocChapter::QuickStart;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(375.0, 812.0));
+        let mut t = 0.2;
+        for step in 0..40 {
+            t += 0.05;
+            let mut events = vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -400.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            }];
+            if step == 0 {
+                events.insert(0, egui::Event::PointerMoved(pos2(180.0, 400.0)));
+            }
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.draw_ui(ui),
+            );
+            out.textures_delta.clear();
+            if app.doc_chapter == DocChapter::Cli {
+                break;
+            }
+        }
+        assert_eq!(
+            app.doc_chapter,
+            DocChapter::Cli,
+            "scrolling down at bottom should advance to next chapter"
+        );
     }
 }

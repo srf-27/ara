@@ -17,43 +17,16 @@ const HOME: &str = "/home/ara";
 const USER: &str = "ara";
 const HOST: &str = "demo";
 
-const SHELL_CMDS: [&str; 17] = [
-    "cd",
-    "ls",
-    "pwd",
-    "cat",
-    "grep",
-    "echo",
-    "whoami",
-    "hostname",
-    "uname",
-    "ps",
-    "ip",
-    "ss",
-    "systemctl",
-    "journalctl",
-    "ping",
-    "history",
-    "clear",
-];
+const SHELL_CMDS: [&str; 8] = ["cd", "ls", "pwd", "cat", "echo", "ip", "ping", "clear"];
 
-const ALL_CMDS: [&str; 25] = [
+const ALL_CMDS: [&str; 16] = [
     "ls",
     "cd",
     "pwd",
     "cat",
-    "grep",
     "echo",
-    "whoami",
-    "hostname",
-    "uname",
-    "ps",
     "ip",
-    "ss",
-    "systemctl",
-    "journalctl",
     "ping",
-    "history",
     "clear",
     "help",
     "ara-client",
@@ -77,9 +50,9 @@ const SIM_KEYS: [&str; 9] = [
     "reset",
 ];
 
-const RESTRICTED_CMDS: [&str; 15] = [
-    "mv", "cp", "chmod", "chown", "apt", "apt-get", "yum", "curl", "wget", "ssh", "scp", "reboot",
-    "shutdown", "mount", "kill",
+const RESTRICTED_CMDS: [&str; 16] = [
+    "rm", "mv", "cp", "chmod", "chown", "apt", "apt-get", "yum", "curl", "wget", "ssh", "scp",
+    "reboot", "shutdown", "mount", "kill",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -853,29 +826,12 @@ impl MockShell {
                 self.lines.clear();
                 CmdResult::empty(0)
             }
-            "history" => {
-                let lines = self
-                    .history
-                    .iter()
-                    .enumerate()
-                    .map(|(i, h)| ShellLine::plain(LineTone::Normal, format!("{:>4}  {h}", i + 1)))
-                    .collect();
-                CmdResult::ok(lines)
-            }
             "pwd" => CmdResult::ok(vec![ShellLine::plain(LineTone::Normal, &self.cwd)]),
-            "whoami" => CmdResult::ok(vec![ShellLine::plain(LineTone::Normal, USER)]),
-            "hostname" => CmdResult::ok(vec![ShellLine::plain(LineTone::Normal, HOST)]),
             "echo" => CmdResult::ok(vec![ShellLine::plain(LineTone::Normal, args.join(" "))]),
-            "uname" => cmd_uname(args),
             "cd" => self.cmd_cd(args, sim),
             "ls" => cmd_ls(args, &self.cwd, sim),
             "cat" => cmd_cat(args, &self.cwd, sim, stdin),
-            "grep" => cmd_grep(args, &self.cwd, sim, stdin),
-            "ps" => cmd_ps(args, sim),
             "ip" => cmd_ip(args, sim),
-            "ss" => cmd_ss(sim),
-            "systemctl" => cmd_systemctl(args, sim),
-            "journalctl" => cmd_journalctl(args, sim),
             "ping" => self.cmd_ping(args, now, sim, peers),
             "sim" | "set" => self.cmd_sim(args, sim, lang),
             "ara-client" => self.cmd_ara_client(args, now, sim, peers, preset),
@@ -884,29 +840,6 @@ impl MockShell {
             "ara-tcp-bridge" => cmd_ara_tcp_bridge(args),
             "ara-desktop" => cmd_ara_desktop(args),
             "sudo" => cmd_sudo(args),
-            "rm" => cmd_rm(args),
-            "exit" | "logout" => CmdResult::ok(vec![ShellLine::plain(
-                LineTone::Muted,
-                "No shell to exit — close this window or run 'clear' instead.",
-            )]),
-            "vi" | "vim" | "nano" => CmdResult::ok(vec![ShellLine::plain(
-                LineTone::Info,
-                "Hint: entering vim inside a browser demo is a one-way trip. Try 'cat README.txt'.",
-            )]),
-            "sl" => CmdResult::ok(vec![ShellLine::plain(
-                LineTone::Info,
-                "Choo choo! You probably meant 'ls'.",
-            )]),
-            "neofetch" | "fastfetch" => CmdResult::ok(vec![
-                ShellLine::plain(LineTone::Success, format!("{USER}@{HOST}")),
-                ShellLine::plain(LineTone::Normal, "OS: Ara Web Demo (WASM / egui)"),
-                ShellLine::plain(LineTone::Normal, "Mesh: ara0 10.100.0.1/16"),
-                ShellLine::plain(
-                    LineTone::Info,
-                    format!("Path: {}", path_short(sim.active_path())),
-                ),
-                ShellLine::plain(LineTone::Normal, format!("Version: v{VERSION}")),
-            ]),
             other if RESTRICTED_CMDS.contains(&other) => CmdResult {
                 lines: vec![ShellLine::plain(
                     LineTone::Warn,
@@ -1630,55 +1563,6 @@ fn is_version_flag(s: &str) -> bool {
     matches!(lower.as_str(), "-v" | "-version" | "--version" | "version")
 }
 
-fn cmd_uname(args: &[&str]) -> CmdResult {
-    let mut show_s = false;
-    let mut show_n = false;
-    let mut show_r = false;
-    let mut show_m = false;
-    let mut show_o = false;
-    for a in args {
-        if let Some(flags) = a.strip_prefix('-') {
-            for ch in flags.chars() {
-                match ch {
-                    'a' => {
-                        show_s = true;
-                        show_n = true;
-                        show_r = true;
-                        show_m = true;
-                        show_o = true;
-                    }
-                    's' => show_s = true,
-                    'n' => show_n = true,
-                    'r' => show_r = true,
-                    'm' => show_m = true,
-                    'o' => show_o = true,
-                    _ => {}
-                }
-            }
-        }
-    }
-    if !(show_s || show_n || show_r || show_m || show_o) {
-        show_s = true;
-    }
-    let mut parts = Vec::new();
-    if show_s {
-        parts.push("Linux");
-    }
-    if show_n {
-        parts.push(HOST);
-    }
-    if show_r {
-        parts.push("6.8.0");
-    }
-    if show_m {
-        parts.push("x86_64");
-    }
-    if show_o {
-        parts.push("GNU/Linux");
-    }
-    CmdResult::ok(vec![ShellLine::plain(LineTone::Normal, parts.join(" "))])
-}
-
 fn cmd_sudo(args: &[&str]) -> CmdResult {
     if args.is_empty() {
         return CmdResult::ok(vec![ShellLine::plain(
@@ -1686,22 +1570,26 @@ fn cmd_sudo(args: &[&str]) -> CmdResult {
             "usage: sudo <command>  (hint: ara@demo runs in your browser — no root needed)",
         )]);
     }
-    let joined_lower = args.join(" ").to_ascii_lowercase();
-    if joined_lower == "make me a sandwich" {
-        return CmdResult::ok(vec![ShellLine::plain(LineTone::Success, "Okay. 🥪")]);
-    }
     let has_rm = args.iter().any(|a| a.eq_ignore_ascii_case("rm"));
-    let has_rf = args.iter().any(|a| {
+    let mut has_r = false;
+    let mut has_f = false;
+    for a in args {
         let l = a.to_ascii_lowercase();
-        l == "-rf" || l == "-fr" || l == "-r" || l == "-f"
-    });
-    let has_root = args.iter().any(|a| *a == "/" || *a == "/*");
-    if has_rm && has_rf && has_root {
+        if l.starts_with('-') && !l.starts_with("--") {
+            if l.contains('r') {
+                has_r = true;
+            }
+            if l.contains('f') {
+                has_f = true;
+            }
+        }
+    }
+    if has_rm && has_r && has_f {
         return CmdResult::ok(vec![
             ShellLine::plain(LineTone::Muted, "[sudo] password for ara: ********"),
             ShellLine::plain(
                 LineTone::Warn,
-                "Nice try! Deleting / inside a WASM demo only tests your courage. ara0 is still up.",
+                "Nice try! Deleting files inside a WASM demo only tests your courage. ara0 is still up.",
             ),
         ]);
     }
@@ -1722,24 +1610,6 @@ fn cmd_sudo(args: &[&str]) -> CmdResult {
             "Permission denied: ara@demo is a browser demo — run ara-client, ara-control, or sim directly.",
         ),
     ])
-}
-
-fn cmd_rm(args: &[&str]) -> CmdResult {
-    let has_rf = args.iter().any(|a| {
-        let l = a.to_ascii_lowercase();
-        l == "-rf" || l == "-fr"
-    });
-    let has_root = args.iter().any(|a| *a == "/" || *a == "/*" || *a == "*");
-    if has_rf && has_root {
-        return CmdResult::ok(vec![ShellLine::plain(
-            LineTone::Warn,
-            "Nice try! Your files are safe inside this read-only browser demo.",
-        )]);
-    }
-    CmdResult::err(
-        1,
-        "rm: read-only demo filesystem (your files are safe here).",
-    )
 }
 
 fn path_short(path: ActivePath) -> &'static str {
@@ -1763,17 +1633,12 @@ fn cmd_bash_help(args: &[&str]) -> CmdResult {
     if let Some(topic) = args.first().copied() {
         let detail = match topic.to_ascii_lowercase().as_str() {
             "cd" => "cd [dir|-|~]  Change working directory.",
-            "ls" => "ls [-l|-a|-la|-lh|-1|-F|--help] [FILE]  List directory contents.",
+            "ls" => "ls [-l|-a|-A|-h|-1|-F|--help] [FILE]  List directory contents.",
             "pwd" => "pwd  Print current working directory.",
             "cat" => "cat [-n] [FILE]...  Show file contents.",
-            "grep" => "grep [-i|-v|-n] PATTERN [FILE]  Filter matching lines.",
+            "echo" => "echo [arg...]  Print arguments.",
             "ip" => "ip [-brief] [addr|route|link] [show <dev>]  Show interfaces & routes.",
-            "ss" => "ss [-tunap]  Dump socket statistics.",
-            "ps" => "ps [aux]  List running demo processes.",
             "ping" => "ping [-c count] <host>  Send ICMP echo requests.",
-            "systemctl" => "systemctl [--user] status <unit>  Show service status.",
-            "journalctl" => "journalctl [--user] [-u <unit>] [-n N]  Show service logs.",
-            "history" => "history  Display command history.",
             "clear" => "clear  Clear terminal screen.",
             _ => return CmdResult::err(1, format!("bash: help: no help topics match `{topic}`.")),
         };
@@ -1782,11 +1647,8 @@ fn cmd_bash_help(args: &[&str]) -> CmdResult {
     }
     let cols = [
         " cd [dir|-|~]          ls [-la|-lh] [path]     pwd",
-        " cat [-n] [file]       grep [-ivn] pat [file]  echo [arg...]",
-        " whoami                hostname                uname [-a|-s|-r|-m]",
-        " ps [aux]              ip [-br] [addr|route]   ss [-tunap]",
-        " systemctl status <u>  journalctl -u <unit>    ping [-c N] <host>",
-        " history               clear",
+        " cat [-n] [file]       echo [arg...]           ip [-br] [addr|route]",
+        " ping [-c N] <host>    clear",
     ];
     for row in cols {
         lines.push(ShellLine::plain(LineTone::Normal, row));
@@ -2189,7 +2051,7 @@ fn build_vfs(sim: &NetSim) -> BTreeMap<String, VfsEntry> {
             "-rw-r--r--",
             "ara",
             "ara",
-            "Dec 26 14:00",
+            "Dec 29 05:00",
             false,
             format!(
                 "Ara Demo Terminal (v{VERSION})\n\n\
@@ -2200,20 +2062,21 @@ Products & commands you can test here:\n\
   ara-tcp-bridge  --help | --version  (TCP 443 fallback bridge)\n\
   ara-desktop     --help | --version  (native egui desktop client)\n\
   sim             loss | rtt | nat | block-udp | cross-region | lanes | reset\n\n\
-Try: ara-client status  |  ara-client ping 10.100.0.2  |  sim block-udp on\n\
+Try: ara-client status  |  ara-client ping 10.100.0.2\n\
+     ara-control passkey create --credential-only  |  sim block-udp on\n\
 Type `help` for built-in commands."
             ),
         ),
     );
     m.insert(
-        "/home/ara/bootstrap.key".to_owned(),
+        "/home/ara/bootstrap.arakey".to_owned(),
         file(
             "-rw-------",
             "ara",
             "ara",
-            "Dec 26 14:02",
+            "Dec 29 05:00",
             false,
-            "arakey1_BOOTSTRAP_EXAMPLE_TOKEN".to_owned(),
+            "arakey1_DEMO_PASSKEY_0001_SINGLELINE".to_owned(),
         ),
     );
     m.insert(
@@ -2223,13 +2086,13 @@ Type `help` for built-in commands."
             owner: "ara",
             group: "ara",
             size: 52_428_800,
-            mtime: "Dec 26 14:05",
+            mtime: "Dec 29 05:00",
             exec: false,
         },
     );
     m.insert(
         "/home/ara/scripts".to_owned(),
-        dir("drwxr-xr-x", "ara", "ara", "Dec 26 15:20"),
+        dir("drwxr-xr-x", "ara", "ara", "Dec 29 05:00"),
     );
     m.insert(
         "/home/ara/scripts/check-net.sh".to_owned(),
@@ -2237,14 +2100,43 @@ Type `help` for built-in commands."
             "-rwxr-xr-x",
             "ara",
             "ara",
-            "Dec 26 15:20",
+            "Dec 29 05:00",
             true,
             "#!/usr/bin/env bash\nset -euo pipefail\nip -brief addr show ara0\nara-client netcheck\nara-client ping 10.100.0.2 --count 4".to_owned(),
         ),
     );
     m.insert(
+        "/home/ara/.local".to_owned(),
+        dir("drwxr-xr-x", "ara", "ara", "Dec 29 05:00"),
+    );
+    m.insert(
+        "/home/ara/.local/state".to_owned(),
+        dir("drwxr-xr-x", "ara", "ara", "Dec 29 05:00"),
+    );
+    m.insert(
+        "/home/ara/.local/state/ara".to_owned(),
+        dir("drwx------", "ara", "ara", "Dec 29 05:00"),
+    );
+    for (name, size) in [
+        ("device-key.bin", 68),
+        ("control-session.bin", 107),
+        ("snapshot-floors.bin", 96),
+    ] {
+        m.insert(
+            format!("/home/ara/.local/state/ara/{name}"),
+            VfsEntry::Bin {
+                mode: "-rw-------",
+                owner: "ara",
+                group: "ara",
+                size,
+                mtime: "Dec 29 05:00",
+                exec: false,
+            },
+        );
+    }
+    m.insert(
         "/etc".to_owned(),
-        dir("drwxr-xr-x", "root", "root", "Dec 26 14:00"),
+        dir("drwxr-xr-x", "root", "root", "Dec 29 05:00"),
     );
     m.insert(
         "/etc/os-release".to_owned(),
@@ -2260,44 +2152,48 @@ Type `help` for built-in commands."
     );
     m.insert(
         "/etc/ara".to_owned(),
-        dir("drwxr-xr-x", "root", "ara", "Dec 26 16:40"),
+        dir("drwxr-xr-x", "root", "ara", "Dec 29 05:00"),
     );
     m.insert(
-        "/etc/ara/client.toml".to_owned(),
+        "/etc/ara/control.env".to_owned(),
         file(
-            "-rw-r--r--",
+            "-rw-------",
             "root",
             "ara",
-            "Dec 26 16:40",
+            "Dec 29 05:00",
             false,
-            format!(
-                "[daemon]\nipc_socket = \"/run/ara/1000/control.sock\"\ntun_name = \"ara0\"\nvirtual_ip = \"10.100.0.1/16\"\n\n[transport]\nredundancy = {}\nfile_lanes = {}\ntcp_bridge_fallback = \"auto\"",
-                sim.redundancy, sim.file_lanes
-            ),
+            "ARA_CONTROL_AUTHORITY_SEED_HEX=<64-hex>\n\
+ARA_CONTROL_HMAC_SECRET_HEX=<64-hex>\n\
+ARA_CONTROL_ADMIN_TOKEN=<random-token>\n\
+ARA_CONTROL_METRICS_TOKEN=<random-token>\n\
+DATABASE_URL=postgres://ara:<password>@127.0.0.1:5432/ara"
+                .to_owned(),
         ),
     );
     m.insert(
-        "/etc/ara/control.toml".to_owned(),
+        "/etc/ara/bootstrap.arakey".to_owned(),
         file(
-            "-rw-r-----",
-            "root",
+            "-rw-------",
             "ara",
-            "Dec 26 16:40",
+            "ara",
+            "Dec 29 05:00",
             false,
-            "[server]\nbind = \"0.0.0.0:8443\"\ntls_self_signed = true\n\n[passkeys]\ndefault_ttl_secs = 86400".to_owned(),
+            "arakey1_DEMO_BOOTSTRAP_SINGLELINE".to_owned(),
         ),
     );
-    m.insert(
-        "/etc/ara/relayd.toml".to_owned(),
-        file(
-            "-rw-r--r--",
-            "root",
-            "ara",
-            "Dec 26 16:40",
-            false,
-            "[relay]\nlisten_udp = \"0.0.0.0:51820\"\nregion = \"r1\"\npeer_relays = [\"r2.example.com:51820\"]\ndual_hop_static_approval = true".to_owned(),
-        ),
-    );
+    for key_file in ["relay-admin.key", "ticket.key"] {
+        m.insert(
+            format!("/etc/ara/{key_file}"),
+            VfsEntry::Bin {
+                mode: "-rw-------",
+                owner: "ara",
+                group: "ara",
+                size: 32,
+                mtime: "Dec 29 05:00",
+                exec: false,
+            },
+        );
+    }
     m.insert(
         "/var".to_owned(),
         dir("drwxr-xr-x", "root", "root", "Dec 26 14:00"),
@@ -2457,7 +2353,7 @@ fn entry_span(name: &str, entry: &VfsEntry) -> Span {
             tone: LineTone::Exec,
             text: name.to_owned(),
         }
-    } else if name.ends_with(".key") {
+    } else if name.ends_with(".arakey") || name.ends_with(".key") {
         Span {
             tone: LineTone::Key,
             text: name.to_owned(),
@@ -2701,148 +2597,6 @@ fn cmd_cat(args: &[&str], cwd: &str, sim: &NetSim, stdin: Option<&[String]>) -> 
     CmdResult::ok(out)
 }
 
-fn cmd_grep(args: &[&str], cwd: &str, sim: &NetSim, stdin: Option<&[String]>) -> CmdResult {
-    let mut icase = false;
-    let mut invert = false;
-    let mut show_num = false;
-    let mut pos: Vec<&str> = Vec::new();
-    for a in args {
-        if a.starts_with('-') && a.len() > 1 {
-            if a.contains('i') {
-                icase = true;
-            }
-            if a.contains('v') {
-                invert = true;
-            }
-            if a.contains('n') {
-                show_num = true;
-            }
-        } else {
-            pos.push(*a);
-        }
-    }
-    let Some(pat) = pos.first().copied() else {
-        return CmdResult::err(2, "usage: grep [-i|-v|-n] <pattern> [file]");
-    };
-    let vfs = build_vfs(sim);
-    let owned: Vec<String>;
-    let src: &[String] = if let Some(f) = pos.get(1).copied() {
-        match read_vfs_lines(&vfs, cwd, f) {
-            Ok(v) => {
-                owned = v;
-                &owned
-            }
-            Err(e) => return CmdResult::err(2, format!("grep: {e}")),
-        }
-    } else if let Some(s) = stdin {
-        s
-    } else {
-        return CmdResult::err(2, "grep: missing input");
-    };
-    let needle = if icase {
-        pat.to_ascii_lowercase()
-    } else {
-        pat.to_owned()
-    };
-    let mut out = Vec::new();
-    for (idx, line) in src.iter().enumerate() {
-        let hay = if icase {
-            line.to_ascii_lowercase()
-        } else {
-            line.clone()
-        };
-        let found = hay.contains(&needle);
-        if found == invert {
-            continue;
-        }
-        let mut spans = Vec::new();
-        if show_num {
-            spans.push(Span {
-                tone: LineTone::Success,
-                text: format!("{}:", idx + 1),
-            });
-        }
-        if !invert
-            && !needle.is_empty()
-            && let Some(byte_pos) = hay.find(&needle)
-            && byte_pos + needle.len() <= line.len()
-            && line.is_char_boundary(byte_pos)
-            && line.is_char_boundary(byte_pos + needle.len())
-        {
-            let before = &line[..byte_pos];
-            let mid = &line[byte_pos..byte_pos + needle.len()];
-            let after = &line[byte_pos + needle.len()..];
-            if !before.is_empty() {
-                spans.push(Span {
-                    tone: LineTone::Normal,
-                    text: before.to_owned(),
-                });
-            }
-            spans.push(Span {
-                tone: LineTone::Error,
-                text: mid.to_owned(),
-            });
-            if !after.is_empty() {
-                spans.push(Span {
-                    tone: LineTone::Normal,
-                    text: after.to_owned(),
-                });
-            }
-        } else {
-            spans.push(Span {
-                tone: LineTone::Normal,
-                text: line.clone(),
-            });
-        }
-        out.push(ShellLine { spans });
-    }
-    let code = if out.is_empty() { 1 } else { 0 };
-    CmdResult {
-        lines: out,
-        code,
-        stream: None,
-    }
-}
-
-fn cmd_ps(args: &[&str], sim: &NetSim) -> CmdResult {
-    let mut out = vec![
-        ShellLine::plain(
-            LineTone::Muted,
-            "USER       PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND",
-        ),
-        ShellLine::plain(
-            LineTone::Normal,
-            "root         1  0.0  0.1  21420  6212 ?        Ss   14:00   0:03 /sbin/init",
-        ),
-        ShellLine::plain(
-            LineTone::Normal,
-            "ara       1428  0.8  0.6 312440 24580 ?        Ssl  17:10   0:08 /usr/local/bin/ara-client daemon --enable-tun",
-        ),
-        ShellLine::plain(
-            LineTone::Normal,
-            "ara       1510  0.3  0.3 184220 12440 ?        Ssl  17:15   0:02 /usr/local/bin/ara-relayd --dynamic --bind 0.0.0.0:51820 --region r1",
-        ),
-    ];
-    if sim.block_udp {
-        out.push(ShellLine::plain(
-            LineTone::Normal,
-            "ara       1602  0.2  0.2 142100  8120 ?        Ssl  17:24   0:01 /usr/local/bin/ara-tcp-bridge --paired --bind 0.0.0.0:443",
-        ));
-    }
-    out.push(ShellLine::plain(
-        LineTone::Normal,
-        "ara       1744  0.1  0.1  14210  5120 pts/0    Ss   17:28   0:00 -bash",
-    ));
-    out.push(ShellLine::plain(
-        LineTone::Normal,
-        format!(
-            "ara       1819  0.0  0.0  11380  3440 pts/0    R+   18:00   0:00 ps {}",
-            args.join(" ")
-        ),
-    ));
-    CmdResult::ok(out)
-}
-
 fn cmd_ip(args: &[&str], sim: &NetSim) -> CmdResult {
     if args.iter().any(|a| is_help_flag(a)) {
         return CmdResult::ok(vec![ShellLine::plain(
@@ -3012,166 +2766,6 @@ fn cmd_ip(args: &[&str], sim: &NetSim) -> CmdResult {
     } else {
         CmdResult::ok(lines)
     }
-}
-
-fn cmd_ss(sim: &NetSim) -> CmdResult {
-    let active_line = if sim.block_udp {
-        "tcp   ESTAB  0  0  192.0.2.15:49218    203.0.113.10:443    users:((\"ara-tcp-bridge\",pid=1602,fd=7))"
-    } else {
-        "udp   ESTAB  0  0  192.0.2.15:51820    203.0.113.10:51820  users:((\"ara-client\",pid=1428,fd=9))"
-    };
-    CmdResult::ok(vec![
-        ShellLine::plain(
-            LineTone::Muted,
-            "Netid State  Recv-Q Send-Q Local Address:Port   Peer Address:Port   Process",
-        ),
-        ShellLine::plain(
-            LineTone::Normal,
-            "tcp   LISTEN 0  128  127.0.0.1:8443       0.0.0.0:*           users:((\"ara-control\",pid=1390,fd=6))",
-        ),
-        ShellLine::plain(
-            if sim.block_udp {
-                LineTone::Warn
-            } else {
-                LineTone::Success
-            },
-            active_line,
-        ),
-        ShellLine::plain(
-            LineTone::Normal,
-            "udp   UNCONN 0  0    0.0.0.0:51820        0.0.0.0:*           users:((\"ara-relayd\",pid=1510,fd=5))",
-        ),
-    ])
-}
-
-fn cmd_systemctl(args: &[&str], sim: &NetSim) -> CmdResult {
-    if args.iter().any(|a| is_help_flag(a)) {
-        return CmdResult::ok(vec![ShellLine::plain(
-            LineTone::Info,
-            "Usage: systemctl [--user] status <ara-client|ara-control|ara-relayd|ara-tcp-bridge>",
-        )]);
-    }
-    let pos: Vec<&str> = args
-        .iter()
-        .copied()
-        .filter(|a| {
-            !matches!(
-                a.to_ascii_lowercase().as_str(),
-                "--user" | "--no-pager" | "-l"
-            )
-        })
-        .collect();
-    if pos
-        .first()
-        .is_some_and(|s| s.eq_ignore_ascii_case("status"))
-    {
-        let unit = pos
-            .get(1)
-            .copied()
-            .unwrap_or("ara-client")
-            .trim_end_matches(".service");
-        let (pid, desc) = match unit {
-            "ara-control" => ("1390", "Ara HTTPS Control Plane"),
-            "ara-relayd" => ("1510", "Ara Dynamic UDP Relay Daemon"),
-            "ara-tcp-bridge" => ("1602", "Ara TCP 443 Fallback Bridge"),
-            _ => ("1428", "Ara Shared Overlay Kernel Daemon"),
-        };
-        return CmdResult::ok(vec![
-            ShellLine {
-                spans: vec![
-                    Span {
-                        tone: LineTone::Success,
-                        text: "● ".to_owned(),
-                    },
-                    Span {
-                        tone: LineTone::Normal,
-                        text: format!("{unit}.service - {desc}"),
-                    },
-                ],
-            },
-            ShellLine::plain(
-                LineTone::Normal,
-                format!("     Loaded: loaded (/etc/systemd/system/{unit}.service; enabled)"),
-            ),
-            ShellLine {
-                spans: vec![
-                    Span {
-                        tone: LineTone::Normal,
-                        text: "     Active: ".to_owned(),
-                    },
-                    Span {
-                        tone: LineTone::Success,
-                        text: "active (running)".to_owned(),
-                    },
-                    Span {
-                        tone: LineTone::Normal,
-                        text: " since Sat 2026-12-26 17:10:02 CST; 50min ago".to_owned(),
-                    },
-                ],
-            },
-            ShellLine::plain(LineTone::Normal, format!("   Main PID: {pid} ({unit})")),
-            ShellLine::plain(
-                LineTone::Info,
-                format!(
-                    "     Status: path={} p99={:.0}ms c6v2≈{:.1}MiB/s",
-                    path_short(sim.active_path()),
-                    sim.effective_rtt_ms(),
-                    sim.effective_throughput_mibs()
-                ),
-            ),
-            ShellLine::plain(
-                LineTone::Muted,
-                format!(
-                    "Dec 26 17:25:03 {HOST} ara-client[1428]: snapshot verified seq=4821 peers=4"
-                ),
-            ),
-        ]);
-    }
-    CmdResult::err(
-        1,
-        "Failed to connect to bus: not available in demo terminal",
-    )
-}
-
-fn cmd_journalctl(args: &[&str], sim: &NetSim) -> CmdResult {
-    if args.iter().any(|a| is_help_flag(a)) {
-        return CmdResult::ok(vec![ShellLine::plain(
-            LineTone::Info,
-            "Usage: journalctl [--user] [-u <unit>] [-n N] [-f] [--no-pager]",
-        )]);
-    }
-    let unit = flag_value(args, "-u")
-        .or_else(|| flag_value(args, "--unit"))
-        .unwrap_or("ara-client")
-        .to_ascii_lowercase();
-    let count = flag_value(args, "-n")
-        .or_else(|| flag_value(args, "--lines"))
-        .and_then(|v| v.parse::<usize>().ok());
-    let raw = if unit.contains("relay") || unit.contains("bridge") {
-        if sim.block_udp {
-            format!(
-                "Dec 26 17:24:50 {HOST} ara-tcp-bridge[1602]: udp probe timed out on 51820, switching to tcp/443\nDec 26 17:24:51 {HOST} ara-tcp-bridge[1602]: tunnel established remote=bridge.example.com:443 tls_passthrough=true"
-            )
-        } else {
-            format!(
-                "Dec 26 17:15:10 {HOST} ara-relayd[1510]: mode={} relay_udp=203.0.113.10:51820\nDec 26 17:18:44 {HOST} ara-relayd[1510]: keepalive ok r1->r2 static_route=approved",
-                path_short(sim.active_path())
-            )
-        }
-    } else {
-        client_log_text(sim)
-    };
-    let all_lines: Vec<&str> = raw.lines().collect();
-    let slice = match count {
-        Some(n) => &all_lines[all_lines.len().saturating_sub(n)..],
-        None => &all_lines[..],
-    };
-    CmdResult::ok(
-        slice
-            .iter()
-            .map(|l| ShellLine::plain(LineTone::Muted, *l))
-            .collect(),
-    )
 }
 
 fn human_size(bytes: u64) -> String {
@@ -3385,14 +2979,12 @@ mod tests {
         assert!(initial.contains("ara-client"));
         let mut sim = NetSim::default();
         let peers = demo_peers();
-        sh.execute(
-            "uname -a",
-            0.0,
-            &mut sim,
-            &peers,
-            DataPreset::Demo,
-            Lang::En,
-        );
+        sh.execute("ls", 0.0, &mut sim, &peers, DataPreset::Demo, Lang::En);
+        let ls_home = joined(&sh);
+        assert!(ls_home.contains("bootstrap.arakey"));
+        assert!(ls_home.contains("demo-bundle.tar.zst"));
+        assert!(ls_home.contains("scripts/"));
+        assert!(!ls_home.contains("bootstrap.key"));
         sh.execute(
             "cat /etc/os-release",
             0.0,
@@ -3425,22 +3017,101 @@ mod tests {
             DataPreset::Demo,
             Lang::En,
         );
+        let out = joined(&sh).to_lowercase();
+        assert!(out.contains("ara@demo:~$"));
+        assert!(out.contains("linux 6.8 (x86_64)"));
+        assert!(out.contains("\"room_code\": \"******\""));
+        assert!(out.contains("\"room_code\": \"482913\""));
+        assert!(!out.contains("ubuntu"));
+        assert!(!out.contains("canonical"));
+    }
+
+    #[test]
+    fn removed_commands_and_extra_easter_eggs_absent() {
+        let mut sh = MockShell::default();
+        let mut sim = NetSim::default();
+        let peers = demo_peers();
+
+        for removed in [
+            "grep ara README.txt",
+            "ss -tunap",
+            "ps aux",
+            "systemctl status ara-client",
+            "journalctl -u ara-client",
+            "whoami",
+            "hostname",
+            "uname -a",
+            "history",
+            "exit",
+            "vim",
+            "sl",
+            "neofetch",
+        ] {
+            sh.clear();
+            sh.execute(removed, 0.0, &mut sim, &peers, DataPreset::Demo, Lang::En);
+            assert!(
+                joined(&sh).contains("command not found"),
+                "expected removed command '{removed}' to return command not found, got: {}",
+                joined(&sh)
+            );
+            assert_eq!(sh.last_exit, 127);
+        }
+
+        sh.clear();
         sh.execute(
-            "systemctl --user status ara-client",
+            "rm README.txt",
             0.0,
             &mut sim,
             &peers,
             DataPreset::Demo,
             Lang::En,
         );
-        let out = joined(&sh).to_lowercase();
-        assert!(out.contains("ara@demo:~$"));
-        assert!(out.contains("linux demo 6.8.0"));
-        assert!(out.contains("linux 6.8 (x86_64)"));
-        assert!(out.contains("\"room_code\": \"******\""));
-        assert!(out.contains("\"room_code\": \"482913\""));
-        assert!(!out.contains("ubuntu"));
-        assert!(!out.contains("canonical"));
+        assert_eq!(sh.last_exit, 126);
+        assert!(joined(&sh).contains("not available in demo terminal"));
+
+        sh.clear();
+        sh.execute(
+            "sudo make me a sandwich",
+            0.0,
+            &mut sim,
+            &peers,
+            DataPreset::Demo,
+            Lang::En,
+        );
+        assert!(!joined(&sh).contains("Okay."));
+        assert!(joined(&sh).contains("Permission denied"));
+
+        sh.clear();
+        sh.execute("sudo su", 0.0, &mut sim, &peers, DataPreset::Demo, Lang::En);
+        assert!(joined(&sh).contains("sudoers"));
+
+        sh.clear();
+        sh.execute(
+            "sudo rm -rf /",
+            0.0,
+            &mut sim,
+            &peers,
+            DataPreset::Demo,
+            Lang::En,
+        );
+        assert!(joined(&sh).contains("courage"));
+
+        sh.clear();
+        sh.execute(
+            "echo \"阿澈 | 云帆\" | cat",
+            0.0,
+            &mut sim,
+            &peers,
+            DataPreset::Demo,
+            Lang::Zh,
+        );
+        assert!(joined(&sh).contains("阿澈 | 云帆"));
+
+        sh.clear();
+        sh.execute("Ls -la", 0.0, &mut sim, &peers, DataPreset::Demo, Lang::En);
+        let ls_all = joined(&sh);
+        assert!(ls_all.contains("README.txt"));
+        assert!(ls_all.contains(".local/"));
     }
 
     #[test]
@@ -3453,8 +3124,10 @@ mod tests {
         assert!(help_out.contains("Ara Demo Shell (ara@demo)"));
         assert!(help_out.contains("ip [-br] [addr|route]"));
         assert!(help_out.contains("ara-client"));
-        assert!(!help_out.contains("tree [path]"));
-        assert!(!help_out.contains("uptime"));
+        assert!(!help_out.contains("grep"));
+        assert!(!help_out.contains("systemctl"));
+        assert!(!help_out.contains("history"));
+        assert!(!help_out.contains("uname"));
 
         for bin in [
             "ara-client",
@@ -3573,58 +3246,6 @@ mod tests {
     }
 
     #[test]
-    fn easter_eggs_and_cjk_grep_safe() {
-        let mut sh = MockShell::default();
-        let mut sim = NetSim::default();
-        let peers = demo_peers();
-
-        sh.clear();
-        sh.execute("sudo ls", 0.0, &mut sim, &peers, DataPreset::Demo, Lang::En);
-        assert!(joined(&sh).contains("browser demo"));
-
-        sh.clear();
-        sh.execute(
-            "sudo rm -rf /",
-            0.0,
-            &mut sim,
-            &peers,
-            DataPreset::Demo,
-            Lang::En,
-        );
-        assert!(joined(&sh).contains("courage"));
-
-        sh.clear();
-        sh.execute(
-            "sudo make me a sandwich",
-            0.0,
-            &mut sim,
-            &peers,
-            DataPreset::Demo,
-            Lang::En,
-        );
-        assert!(joined(&sh).contains("Okay."));
-
-        sh.clear();
-        sh.execute("exit", 0.0, &mut sim, &peers, DataPreset::Demo, Lang::En);
-        assert!(joined(&sh).contains("No shell to exit"));
-
-        sh.clear();
-        sh.execute(
-            "ara-client status | grep -i 阿澈",
-            0.0,
-            &mut sim,
-            &peers,
-            DataPreset::Demo,
-            Lang::Zh,
-        );
-        assert!(joined(&sh).contains("阿澈"));
-
-        sh.clear();
-        sh.execute("Ls -la", 0.0, &mut sim, &peers, DataPreset::Demo, Lang::En);
-        assert!(joined(&sh).contains("README.txt"));
-    }
-
-    #[test]
     fn prompt_and_input_are_vertically_aligned() {
         for dark in [true, false] {
             let ctx = egui::Context::default();
@@ -3686,22 +3307,26 @@ mod tests {
         );
         let out = joined(&sh);
         assert!(out.contains("/etc/ara"));
-        assert!(out.contains("client.toml"));
+        assert!(out.contains("control.env"));
+        assert!(out.contains("bootstrap.arakey"));
+        assert!(out.contains("relay-admin.key"));
+        assert!(out.contains("ticket.key"));
+        assert!(!out.contains("client.toml"));
 
         sh.clear();
         sh.execute(
-            "ara-client status | grep 10.100",
+            "echo \"ara0\" | cat",
             0.0,
             &mut sim,
             &peers,
             DataPreset::Demo,
             Lang::En,
         );
-        assert!(joined(&sh).contains("10.100.0.2"));
+        assert!(joined(&sh).contains("ara0"));
 
         sh.clear();
         sh.execute(
-            "sim block-udp on && ss -tunap",
+            "sim block-udp on && ip -brief addr show ara0",
             0.0,
             &mut sim,
             &peers,
@@ -3709,11 +3334,11 @@ mod tests {
             Lang::En,
         );
         assert!(sim.block_udp);
-        assert!(joined(&sh).contains("ara-tcp-bridge"));
+        assert!(joined(&sh).contains("ara0"));
 
         sh.clear();
         sh.execute(
-            "cat /etc/os-release | grep PRETTY",
+            "cat /etc/os-release",
             0.0,
             &mut sim,
             &peers,
