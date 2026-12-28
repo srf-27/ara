@@ -835,30 +835,6 @@ impl AraWebApp {
             .wrap(),
         );
         ui.add_space(6.0);
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            for (zh, en) in [
-                (
-                    "• 四级弱网降级：QUIC / UDP / 双跳 / TCP 443",
-                    "• 4-tier fallback: QUIC / UDP / Dual-hop / TCP 443",
-                ),
-                (
-                    "• 端到端 mTLS 1.3 与 Ed25519 签名快照",
-                    "• End-to-end mTLS 1.3 & Ed25519 snapshots",
-                ),
-                (
-                    "• C6 v2 多流断点续传与 SHA-256 校验",
-                    "• C6 v2 multi-stream resume & SHA-256",
-                ),
-                (
-                    "• 单行 arakey1 接入 · 桌面与 CLI 共享内核",
-                    "• Single-line arakey1 · Shared desktop/CLI kernel",
-                ),
-            ] {
-                ui.add(egui::Label::new(RichText::new(lang.tr(zh, en)).small()).wrap());
-            }
-        });
-        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
             if ui.button(lang.tr("关于", "About")).clicked() {
