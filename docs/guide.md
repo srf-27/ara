@@ -170,7 +170,7 @@ Windows 初次安装使用 setup.exe。发布页另外提供由 manifest.json �
 ```powershell
 # 生成 Windows 安装器（需安装 Inno Setup 6）
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy/installer/build_windows_installer.ps1 `
-  -ReleaseDir target\release -OutDir dist -Version 0.2.7-rc.1
+  -ReleaseDir target\release -OutDir dist -Version 0.2.7-rc.2
 
 ```
 

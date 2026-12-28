@@ -490,8 +490,10 @@ fn build_linux_nft_script(cgroup_rel_path: &str, local_ip: IpAddr) -> io::Result
     let level = validate_cgroup_rel_path(cgroup_rel_path)?;
     // The other address family must not fall through to the host default.
     let unsupported = if local_ip.is_ipv4() { "ipv6" } else { "ipv4" };
+    // Separate create from the block: nftables <=1.0.8 silently drops inline chains on `create table`.
     Ok(format!(
-        "create table inet {table} {{\n\
+        "create table inet {table}\n\
+         table inet {table} {{\n\
              chain output {{\n\
                  type route hook output priority mangle; policy accept;\n\
                  oifname \"lo\" return\n\
@@ -941,6 +943,15 @@ mod tests {
         assert!(!plan.ipv6);
         assert!(plan.nft_script.contains("meta nfproto ipv6 drop"));
         assert!(plan.nft_script.contains("table inet ara_app_route"));
+        assert!(
+            plan.nft_script
+                .starts_with("create table inet ara_app_route\ntable inet ara_app_route {\n")
+        );
+        assert!(
+            !plan
+                .nft_script
+                .contains("create table inet ara_app_route {")
+        );
         assert!(
             plan.nft_script
                 .contains("type route hook output priority mangle; policy accept;")

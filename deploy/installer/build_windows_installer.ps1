@@ -4,7 +4,7 @@ param(
     [string]$ReleaseDir,
     [Parameter(Mandatory = $true)]
     [string]$OutDir,
-    [string]$Version = "0.2.7-rc.1"
+    [string]$Version = "0.2.7-rc.2"
 )
 
 $ErrorActionPreference = "Stop"
