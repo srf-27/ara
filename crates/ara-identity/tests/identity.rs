@@ -26,6 +26,8 @@ fn snapshot(version: u64, keys: &[&DeviceKey]) -> NetworkSnapshot {
                 allow_files: false,
             })
             .collect(),
+        subnet_cidr: None,
+        denied_pairs: Vec::new(),
     }
 }
 

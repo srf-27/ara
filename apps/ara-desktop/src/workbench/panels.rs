@@ -68,6 +68,117 @@ impl AraWorkbenchApp {
                             self.backend
                                 .send_owner_action(LiveCommand::KickMember(id), now);
                         }
+                        use ara_proto::ipc::v3::{FileGrantScope, FileGrantTtlMode};
+                        let mut grant_action: Option<(
+                            FileGrantScope,
+                            bool,
+                            FileGrantTtlMode,
+                            u64,
+                        )> = None;
+                        let mut toggle_peer: Option<[u8; 32]> = None;
+                        ui.menu_button(lang.tr("文件传输授权", "File transfers"), |ui| {
+                            let self_state = if self.backend.local_allow_files {
+                                lang.tr("本机：已允许", "Self: Allow")
+                            } else {
+                                lang.tr("本机：拒绝", "Self: Deny")
+                            };
+                            ui.weak(self_state);
+                            if ui
+                                .button(lang.tr("允许本机 1 小时", "Allow self 1h"))
+                                .clicked()
+                            {
+                                grant_action = Some((
+                                    FileGrantScope::SelfDevice,
+                                    true,
+                                    FileGrantTtlMode::Timed,
+                                    3600,
+                                ));
+                                ui.close();
+                            }
+                            if ui
+                                .button(lang.tr("允许本机（成员期内）", "Allow self (lifetime)"))
+                                .clicked()
+                            {
+                                grant_action = Some((
+                                    FileGrantScope::SelfDevice,
+                                    true,
+                                    FileGrantTtlMode::MembershipLifetime,
+                                    0,
+                                ));
+                                ui.close();
+                            }
+                            if ui.button(lang.tr("撤销本机授权", "Revoke self")).clicked() {
+                                grant_action = Some((
+                                    FileGrantScope::SelfDevice,
+                                    false,
+                                    FileGrantTtlMode::Revoke,
+                                    0,
+                                ));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(lang.tr("允许当前所有成员 1 小时", "Allow all current 1h"))
+                                .clicked()
+                            {
+                                grant_action = Some((
+                                    FileGrantScope::AllCurrentMembers,
+                                    true,
+                                    FileGrantTtlMode::Timed,
+                                    3600,
+                                ));
+                                ui.close();
+                            }
+                            if ui
+                                .button(lang.tr(
+                                    "允许当前所有成员（成员期内）",
+                                    "Allow all current (lifetime)",
+                                ))
+                                .clicked()
+                            {
+                                grant_action = Some((
+                                    FileGrantScope::AllCurrentMembers,
+                                    true,
+                                    FileGrantTtlMode::MembershipLifetime,
+                                    0,
+                                ));
+                                ui.close();
+                            }
+                            if ui
+                                .button(lang.tr("撤销当前所有成员", "Revoke all current"))
+                                .clicked()
+                            {
+                                grant_action = Some((
+                                    FileGrantScope::AllCurrentMembers,
+                                    false,
+                                    FileGrantTtlMode::Revoke,
+                                    0,
+                                ));
+                                ui.close();
+                            }
+                            if !self.backend.peers.is_empty() {
+                                ui.separator();
+                                for peer in &self.backend.peers {
+                                    let allowed = self.backend.peer_allows_files(&peer.peer_id);
+                                    let label = if allowed {
+                                        format!("✓ {}", peer.label)
+                                    } else {
+                                        peer.label.clone()
+                                    };
+                                    if ui.button(label).clicked() {
+                                        toggle_peer = Some(peer.peer_id);
+                                        ui.close();
+                                    }
+                                }
+                            }
+                        });
+                        if let Some((scope, allow, mode, ttl)) = grant_action {
+                            self.backend
+                                .set_file_grant(scope, None, allow, mode, ttl, now);
+                        }
+                        if let Some(id) = toggle_peer {
+                            self.backend.toggle_peer_acl(id, now);
+                        }
                         ui.menu_button(lang.tr("解散房间", "Delete room"), |ui| {
                             if ui
                                 .button(lang.tr("确认永久解散", "Confirm permanent deletion"))
@@ -223,10 +334,23 @@ impl AraWorkbenchApp {
                         }
                         ui.end_row();
 
+                        let mut retry_tun = false;
                         if let Some(ns) = self.backend.net_status.as_ref() {
                             ui.weak(lang.tr("隧道模式", "Tunnel"));
-                            ui.add(egui::Label::new(&ns.tun_status).truncate())
-                                .on_hover_text(&ns.tun_status);
+                            ui.vertical(|ui| {
+                                let label = if self.backend.prefs.enable_tun && !ns.tun_active {
+                                    ui.colored_label(ui.visuals().warn_fg_color, &ns.tun_status)
+                                } else {
+                                    ui.add(egui::Label::new(&ns.tun_status).truncate())
+                                };
+                                label.on_hover_text(&ns.tun_status);
+                                if self.backend.prefs.enable_tun
+                                    && !ns.tun_active
+                                    && ui.small_button(lang.tr("重试 TUN", "Retry TUN")).clicked()
+                                {
+                                    retry_tun = true;
+                                }
+                            });
                             ui.end_row();
 
                             if let Some(pub_addr) = &ns.public_addr {
@@ -263,6 +387,10 @@ impl AraWorkbenchApp {
                         if let Some(msg) = copied_toast {
                             self.backend.notify(msg, now);
                         }
+                        if retry_tun {
+                            self.backend.daemon_config_dirty = true;
+                            self.backend.start_daemon(now);
+                        }
                     });
 
                 ui.separator();
@@ -294,13 +422,31 @@ impl AraWorkbenchApp {
                         }
                         ui.end_row();
 
-                        ui.weak("P99");
-                        ui.monospace(format!("{} ms", self.backend.game_p99_ms));
+                        ui.weak("Probe P99");
+                        let p99_text = self
+                            .backend
+                            .probe_p99_ms()
+                            .map_or_else(|| "—".to_owned(), |ms| format!("{ms} ms"));
+                        ui.monospace(p99_text);
                         ui.end_row();
 
-                        ui.weak("TX");
-                        ui.monospace(format_rate(self.backend.tx_bytes_per_sec));
-                        ui.end_row();
+                        if let Some(m) = &self.backend.metrics {
+                            ui.weak("App TX/RX");
+                            ui.monospace(format!(
+                                "{} / {}",
+                                format_rate(m.app_tx_bps),
+                                format_rate(m.app_rx_bps)
+                            ));
+                            ui.end_row();
+
+                            ui.weak("Tunnel TX");
+                            ui.monospace(format_rate(m.tunnel_tx_bps));
+                            ui.end_row();
+                        } else {
+                            ui.weak("TX");
+                            ui.monospace(format_rate(self.backend.tx_bytes_per_sec));
+                            ui.end_row();
+                        }
                     });
 
                 ui.separator();

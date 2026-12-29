@@ -513,3 +513,47 @@ fn fallback_coordinator_blocks_auth_bypass_and_preserves_sequence_window() {
     assert!(!fb.accept_packet(FlowId(5), 10));
     assert!(fb.accept_packet(FlowId(5), 11));
 }
+
+#[test]
+fn perf05_budget_gate_check_then_commit_and_reclaim_over_256_flows() {
+    let t0 = Instant::now();
+    let peer = PeerId([9u8; 32]);
+    let clk = valid_clock(t0, Duration::from_millis(1));
+    let mut gate = RedundancyBudgetGate::default();
+    let req = |fid: u32, now: Instant| CopyRequest {
+        peer_id: peer,
+        flow_id: FlowId(fid),
+        class: TrafficClass::Realtime,
+        payload_len: 100,
+        wire_bytes: 113,
+        primary_committed: true,
+        backup_mtu_fits: true,
+        goal: RedundancyGoal::LowLatencyOnTime,
+        shared_fate: false,
+        independent_loss_confirmed: true,
+        backup_prop_lower: Some(Duration::from_millis(5)),
+        clock: Some(ClockMapping {
+            valid_from: now,
+            valid_until: now + Duration::from_secs(5),
+            ..clk
+        }),
+        now,
+    };
+    // Repeated check_admit without commit must never consume flow slots or rate quota.
+    for fid in 1..=300u32 {
+        assert_eq!(gate.check_admit(req(fid, t0)), Ok(()));
+    }
+    // Commit 256 distinct short flows (113 B each = 231,424 bps < 384,000 bps peer limit).
+    for fid in 1..=256u32 {
+        assert_eq!(gate.check_admit(req(fid, t0)), Ok(()));
+        gate.commit_admitted(peer, FlowId(fid), 113, t0);
+    }
+    // 257th simultaneous active flow is rejected while all 256 are still inside the 1s window.
+    assert_eq!(gate.check_admit(req(257, t0)), Err(ErrorCode::Busy));
+    // Once expired past 1s, check_admit automatically reclaims idle flows for 257..=300.
+    let t1 = t0 + Duration::from_millis(1_100);
+    for fid in 257..=300u32 {
+        assert_eq!(gate.check_admit(req(fid, t1)), Ok(()));
+        gate.commit_admitted(peer, FlowId(fid), 113, t1);
+    }
+}

@@ -181,7 +181,8 @@ async fn daemon_backend_controls_real_handles_journal_and_redacted_diagnostics()
     let (diag_path, diag_bytes) = backend.export_diagnostics(1).unwrap();
     assert!(diag_path.starts_with(dir.join("diagnostics")));
     let text = String::from_utf8(diag_bytes).unwrap();
-    assert!(text.contains("schema=1"));
+    assert!(text.contains("schema=2"));
+    assert!(text.contains("probe_rtt_p99_ms=unknown"));
     assert!(text.contains("policy_revision=1"));
     assert!(!text.contains(&code));
     assert!(!text.contains(&dir.to_string_lossy().to_string()));
@@ -894,9 +895,9 @@ fn c7_v2_get_version_info_reports_component_ranges_and_update() {
     assert_eq!(info.component, "client");
     assert_eq!(info.component_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(info.ipc_min, 1);
-    assert_eq!(info.ipc_max, 2);
+    assert_eq!(info.ipc_max, 3);
     assert_eq!(info.control_api_min, 1);
-    assert_eq!(info.control_api_max, 1);
+    assert_eq!(info.control_api_max, 2);
     assert_eq!(info.update_available.as_deref(), Some("0.2.0"));
 
     drop(svc);

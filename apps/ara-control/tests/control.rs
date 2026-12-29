@@ -640,9 +640,31 @@ async fn offline_authorization_window_expiration_and_file_grant_ttl() {
         .unwrap();
     assert!(member_entry.allow_files);
 
-    // Advance 40s to grant expiry: clamped snapshot immediately expires on both client & control plane!
+    // Advance 40s to grant expiry: clamped snapshot immediately expires on client verifier,
+    // while GET /snapshots/latest auto-refreshes inside the room's full window instead of returning 410.
     let t_grant_expired = harness.advance_secs(40);
     assert_eq!(verifier.current(t_grant_expired), Err(ErrorCode::Expired));
+    let (st_latest_after_grant, _, latest_bytes) = harness
+        .call_json::<()>(
+            Method::GET,
+            &latest_uri,
+            Some((&member.peer_id, &member.auth_token)),
+            None,
+        )
+        .await;
+    assert_eq!(st_latest_after_grant, StatusCode::OK);
+    let latest_dto: SnapshotEnvelopeDto = decode_json(&latest_bytes);
+    let latest_signed = decode_signed_snapshot(&latest_dto.signed_snapshot_hex);
+    let latest_net = verifier.apply(&latest_signed, t_grant_expired).unwrap();
+    let latest_member = latest_net
+        .members
+        .iter()
+        .find(|m| m.peer_id.as_ref() == member_key.peer_id().0)
+        .unwrap();
+    assert!(
+        !latest_member.allow_files,
+        "GET /snapshots/latest must auto-refresh and clear expired file grant"
+    );
 
     // Refreshing snapshot mints v4 where `allow_files` automatically reverts to false!
     let pub_uri = format!("/v1/rooms/{}/snapshots", room.network_id);
@@ -1213,7 +1235,7 @@ async fn multi_region_single_instance_failover_nat_lease_rebuild_and_directory()
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let body = json_body.unwrap_or_default();
         let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nX-Ara-Api-Range: 1-2\r\nContent-Length: {}\r\n",
             body.len()
         );
         if !body.is_empty() {
@@ -1457,7 +1479,7 @@ async fn multi_region_single_instance_failover_nat_lease_rebuild_and_directory()
     let filtered_leases: Vec<CandidateLeaseDto> = decode_json(&filtered_bytes);
     assert!(filtered_leases.is_empty());
 
-    // Publish monotonic snapshot v3 on Region B and verify with SnapshotVerifier!
+    // Publish monotonic snapshot v4 on Region B (v3 was minted by ACL deny) and verify with SnapshotVerifier!
     let pub_path = format!("/v1/rooms/{}/snapshots", room.network_id);
     let (st_v3, v3_bytes) = http_call(
         addr_b,
@@ -1469,11 +1491,11 @@ async fn multi_region_single_instance_failover_nat_lease_rebuild_and_directory()
     .await;
     assert_eq!(st_v3, 200);
     let snap_v3_dto: SnapshotEnvelopeDto = decode_json(&v3_bytes);
-    assert_eq!(snap_v3_dto.version, 3);
+    assert_eq!(snap_v3_dto.version, 4);
     let snap_v3 = decode_signed_snapshot(&snap_v3_dto.signed_snapshot_hex);
     assert_eq!(
         peer_verifier.apply(&snap_v3, t_failover).unwrap().version,
-        3
+        4
     );
 }
 
@@ -2177,14 +2199,14 @@ async fn version_endpoint_and_cross_version_compatibility() {
         ver_resp.headers().get("x-ara-version").unwrap(),
         env!("CARGO_PKG_VERSION")
     );
-    assert_eq!(ver_resp.headers().get("x-ara-api-range").unwrap(), "1-1");
+    assert_eq!(ver_resp.headers().get("x-ara-api-range").unwrap(), "1-2");
     let body = axum::body::to_bytes(ver_resp.into_body(), 4096)
         .await
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["component"], "control");
     assert_eq!(json["api_min"], 1);
-    assert_eq!(json["api_max"], 1);
+    assert_eq!(json["api_max"], 2);
 
     // Cross-version client supporting API 1-2 connects cleanly.
     let key = DeviceKey::from_seed(&[0x55; 32]);
@@ -2211,14 +2233,14 @@ async fn version_endpoint_and_cross_version_compatibility() {
         .unwrap();
     assert_eq!(ok_resp.status(), StatusCode::CREATED);
 
-    // Conflicting API range (2-3 vs control 1-1) returns 426 Upgrade Required.
+    // Conflicting API range (3-4 vs control 1-2) returns 426 Upgrade Required.
     let conflict_resp = app
         .oneshot(
             Request::builder()
                 .method(Method::POST)
                 .uri("/v1/devices")
                 .header("content-type", "application/json")
-                .header("x-ara-api-range", "2-3")
+                .header("x-ara-api-range", "3-4")
                 .body(Body::from(
                     serde_json::to_vec(&serde_json::json!({
                         "peer_id": peer_hex,
@@ -3567,7 +3589,7 @@ async fn revoking_enrollment_passkey_revokes_derived_devices_and_bumps_room_snap
     .await;
     assert_eq!(st, StatusCode::OK);
     let pre_revoke_snap: SnapshotEnvelopeDto = decode_json(&grant_bytes);
-    assert_eq!(pre_revoke_snap.version, 4);
+    assert_eq!(pre_revoke_snap.version, 5);
 
     // Revoke pk1 -> must immediately revoke BOTH Device A and Device D, clean room artifacts, and bump snapshot once.
     now.fetch_add(1, Ordering::SeqCst);
@@ -3600,7 +3622,7 @@ async fn revoking_enrollment_passkey_revokes_derived_devices_and_bumps_room_snap
         assert_eq!(st, StatusCode::FORBIDDEN);
     }
 
-    // Device B immediately observes bumped snapshot v5 containing ONLY Device B.
+    // Device B immediately observes bumped snapshot v6 containing ONLY Device B.
     let (st, snap_bytes) = call(
         Method::GET,
         format!("/v1/rooms/{nid}/snapshots/latest"),
@@ -3610,12 +3632,12 @@ async fn revoking_enrollment_passkey_revokes_derived_devices_and_bumps_room_snap
     .await;
     assert_eq!(st, StatusCode::OK);
     let post_revoke_snap: SnapshotEnvelopeDto = decode_json(&snap_bytes);
-    assert_eq!(post_revoke_snap.version, 5);
+    assert_eq!(post_revoke_snap.version, 6);
     let signed = SignedSnapshot::decode_frame(Bytes::from(
         hex::decode(&post_revoke_snap.signed_snapshot_hex).unwrap(),
     ))
     .unwrap();
-    let mut verifier = SnapshotVerifier::new(authority_id, net_id, 4).unwrap();
+    let mut verifier = SnapshotVerifier::new(authority_id, net_id, 5).unwrap();
     let verified = verifier.apply(&signed, now.load(Ordering::SeqCst)).unwrap();
     assert_eq!(verified.members.len(), 1);
     assert_eq!(
@@ -3676,7 +3698,7 @@ async fn revoking_enrollment_passkey_revokes_derived_devices_and_bumps_room_snap
     assert_eq!(st, StatusCode::OK);
     assert_eq!(
         decode_json::<SnapshotEnvelopeDto>(&snap_bytes_repeat).version,
-        5
+        6
     );
 
     // Revoking the room owner's enrollment passkey also evicts the owner and bumps the snapshot for remaining members.
@@ -3736,12 +3758,12 @@ async fn revoking_enrollment_passkey_revokes_derived_devices_and_bumps_room_snap
     .await;
     assert_eq!(st, StatusCode::OK);
     let c_snap: SnapshotEnvelopeDto = decode_json(&c_snap_bytes);
-    assert_eq!(c_snap.version, 7);
+    assert_eq!(c_snap.version, 8);
     let signed_c = SignedSnapshot::decode_frame(Bytes::from(
         hex::decode(&c_snap.signed_snapshot_hex).unwrap(),
     ))
     .unwrap();
-    let mut verifier_c = SnapshotVerifier::new(authority_id, net_id, 6).unwrap();
+    let mut verifier_c = SnapshotVerifier::new(authority_id, net_id, 7).unwrap();
     let verified_c = verifier_c
         .apply(&signed_c, now.load(Ordering::SeqCst))
         .unwrap();
@@ -4094,4 +4116,614 @@ async fn admin_device_list_tracks_passkey_provenance_and_flags_legacy_untracked(
     let d_tracked = devices.iter().find(|d| d.peer_id == tracked_hex).unwrap();
     assert!(!d_legacy.tracked_by_passkey);
     assert!(d_tracked.tracked_by_passkey);
+}
+
+#[tokio::test]
+async fn imp12_acl_snapshot_refresh_revoke_and_426_gate() {
+    use ara_control::relay_broker::TcpBridgeBroker;
+    use ara_proto::PeerId;
+
+    let store = MemStore::new();
+    let harness = TestHarness::with_store_and_rate_limit(
+        Store::Memory(store),
+        RateLimitConfig {
+            api_per_second: NonZeroU32::new(1_000).unwrap(),
+            api_burst: NonZeroU32::new(2_000).unwrap(),
+            join_per_minute: NonZeroU32::new(1_000).unwrap(),
+            join_burst: NonZeroU32::new(1_000).unwrap(),
+        },
+    );
+    let (key_a, dev_a) = harness.register_seed(10, "a").await;
+    let (key_b, dev_b) = harness.register_seed(11, "b").await;
+    let (_, dev_c) = harness.register_seed(12, "c").await;
+    let auth_a = (dev_a.peer_id.as_str(), dev_a.auth_token.as_str());
+    let auth_b = (dev_b.peer_id.as_str(), dev_b.auth_token.as_str());
+    let auth_c = (dev_c.peer_id.as_str(), dev_c.auth_token.as_str());
+
+    let (st, _, raw) = harness
+        .call_json(
+            Method::POST,
+            "/v1/rooms",
+            Some(auth_a),
+            Some(&serde_json::json!({ "room_name": "acl-lab" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let created: CreateRoomResponse = decode_json(&raw);
+    let nid = created.network_id.clone();
+    let room_code = created.room_code.clone();
+    let initial_snap = decode_signed_snapshot(&created.snapshot.signed_snapshot_hex);
+    let mut verifier = SnapshotVerifier::new(
+        harness.authority_key.peer_id(),
+        parse_network_id(&nid).unwrap(),
+        0,
+    )
+    .unwrap();
+    let v1 = verifier
+        .apply(&initial_snap, harness.now.load(Ordering::SeqCst))
+        .unwrap();
+    assert!(v1.denied_pairs.is_empty());
+
+    for auth in [auth_b, auth_c] {
+        let (st, _, _) = harness
+            .call_json(
+                Method::POST,
+                "/v1/rooms/join",
+                Some(auth),
+                Some(&serde_json::json!({ "room_code": room_code })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // Set deny A -> B; verify signed snapshot bumps immediately with canonical denied pair.
+    let (st, _, _) = harness
+        .call_json(
+            Method::PUT,
+            &format!("/v1/rooms/{nid}/acl"),
+            Some(auth_a),
+            Some(&serde_json::json!({
+                "src_peer_id": dev_a.peer_id,
+                "dst_peer_id": dev_b.peer_id,
+                "allow_network": false,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let call_with_api = |method: Method,
+                         uri: &str,
+                         auth: (&str, &str),
+                         api: &str,
+                         body: Option<serde_json::Value>| {
+        let app = harness.app.clone();
+        let (p, t) = (auth.0.to_owned(), auth.1.to_owned());
+        let uri = uri.to_owned();
+        let api = api.to_owned();
+        async move {
+            let mut b = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("x-ara-peer-id", p)
+                .header(header::AUTHORIZATION, format!("Bearer {t}"))
+                .header("x-ara-api-range", api);
+            let req_body = match body {
+                Some(v) => {
+                    b = b.header(header::CONTENT_TYPE, "application/json");
+                    Body::from(serde_json::to_vec(&v).unwrap())
+                }
+                None => Body::empty(),
+            };
+            let resp = app.oneshot(b.body(req_body).unwrap()).await.unwrap();
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            (status, bytes)
+        }
+    };
+
+    // Legacy api=1 clients receive 426 Upgrade Required on every protected endpoint while deny exists.
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            "/v1/rooms/join".to_owned(),
+            Some(serde_json::json!({ "room_code": room_code })),
+        ),
+        (
+            Method::GET,
+            format!("/v1/rooms/{nid}/snapshots/latest"),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/v1/rooms/{nid}/snapshots/latest.pb"),
+            None,
+        ),
+        (Method::GET, format!("/v1/rooms/{nid}/candidates"), None),
+        (
+            Method::PUT,
+            format!("/v1/rooms/{nid}/candidates"),
+            Some(serde_json::json!({
+                "generation": 1,
+                "ttl_secs": 30,
+                "candidates": [{ "addr": "127.0.0.1:41000", "transport": "quic", "priority": 100 }]
+            })),
+        ),
+        (Method::GET, format!("/v1/rooms/{nid}/relay-routes"), None),
+        (
+            Method::POST,
+            format!("/v1/rooms/{nid}/relay-routes"),
+            Some(serde_json::json!({ "target_peer_id": dev_c.peer_id })),
+        ),
+        (
+            Method::GET,
+            format!("/v1/rooms/{nid}/tcp-bridge-tickets"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/v1/rooms/{nid}/tcp-bridge-tickets"),
+            Some(serde_json::json!({ "target_peer_id": dev_c.peer_id })),
+        ),
+    ] {
+        let (st, _) = call_with_api(method.clone(), &uri, auth_b, "1-1", body).await;
+        assert_eq!(
+            st,
+            StatusCode::UPGRADE_REQUIRED,
+            "expected 426 for {method} {uri}"
+        );
+    }
+
+    // api=2 reads the signed snapshot containing canonical denied pair (A, B).
+    let (st, raw) = call_with_api(
+        Method::GET,
+        &format!("/v1/rooms/{nid}/snapshots/latest"),
+        auth_b,
+        "1-2",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let env: SnapshotEnvelopeDto = decode_json(&raw);
+    let snap2 = decode_signed_snapshot(&env.signed_snapshot_hex);
+    let v2 = verifier
+        .apply(&snap2, harness.now.load(Ordering::SeqCst))
+        .unwrap();
+    assert_eq!(v2.denied_pairs.len(), 1);
+    let (lo, hi) = if key_a.peer_id().0 < key_b.peer_id().0 {
+        (key_a.peer_id().0, key_b.peer_id().0)
+    } else {
+        (key_b.peer_id().0, key_a.peer_id().0)
+    };
+    assert_eq!(v2.denied_pairs[0].peer_a.as_ref(), &lo);
+    assert_eq!(v2.denied_pairs[0].peer_b.as_ref(), &hi);
+
+    // Refresh preserves denied_pairs.
+    harness.advance_secs(120);
+    let (st, raw) = call_with_api(
+        Method::POST,
+        &format!("/v1/rooms/{nid}/snapshots"),
+        auth_a,
+        "1-2",
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let env_ref: SnapshotEnvelopeDto = decode_json(&raw);
+    let snap_ref = decode_signed_snapshot(&env_ref.signed_snapshot_hex);
+    let v_ref = verifier
+        .apply(&snap_ref, harness.now.load(Ordering::SeqCst))
+        .unwrap();
+    assert_eq!(v_ref.denied_pairs.len(), 1);
+
+    // TcpBridgeBroker::revoke_pair drops only the denied pair.
+    let net_bytes = parse_network_id(&nid).unwrap();
+    let broker = TcpBridgeBroker::new("127.0.0.1:4443".parse().unwrap(), [0x33; 32], 99).unwrap();
+    let now = harness.now.load(Ordering::SeqCst);
+    let pa = PeerId(key_a.peer_id().0);
+    let pb = PeerId(key_b.peer_id().0);
+    let pc = PeerId(dev_c_peer_id(&dev_c.peer_id));
+    broker.ensure_pair(net_bytes, pa, pb, now).unwrap();
+    broker.ensure_pair(net_bytes, pa, pc, now).unwrap();
+    broker.revoke_pair(net_bytes, pa, pb);
+    assert!(broker.list_pairs_for_peer(net_bytes, pb, now).is_empty());
+    assert_eq!(broker.list_pairs_for_peer(net_bytes, pc, now).len(), 1);
+
+    // Delete deny rule -> denied_pairs clears and legacy api=1 succeeds again.
+    let (st, _, _) = harness
+        .call_json(
+            Method::DELETE,
+            &format!("/v1/rooms/{nid}/acl"),
+            Some(auth_a),
+            Some(&serde_json::json!({
+                "src_peer_id": dev_a.peer_id,
+                "dst_peer_id": dev_b.peer_id,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let (st, raw) = call_with_api(
+        Method::GET,
+        &format!("/v1/rooms/{nid}/snapshots/latest"),
+        auth_b,
+        "1-1",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let env_clr: SnapshotEnvelopeDto = decode_json(&raw);
+    let snap_clr = decode_signed_snapshot(&env_clr.signed_snapshot_hex);
+    let v_clr = verifier
+        .apply(&snap_clr, harness.now.load(Ordering::SeqCst))
+        .unwrap();
+    assert!(v_clr.denied_pairs.is_empty());
+}
+
+fn dev_c_peer_id(hex_id: &str) -> [u8; 32] {
+    hex::decode(hex_id).unwrap().try_into().unwrap()
+}
+
+#[tokio::test]
+async fn imp02_subnet_cidr_embedded_across_create_join_refresh() {
+    let harness = TestHarness::new();
+    let (_, owner) = harness.register_seed(20, "owner").await;
+    let (_, guest) = harness.register_seed(21, "guest").await;
+    let owner_auth = (owner.peer_id.as_str(), owner.auth_token.as_str());
+    let guest_auth = (guest.peer_id.as_str(), guest.auth_token.as_str());
+
+    for req_subnet in [
+        None,
+        Some("10.200.1.16/28"),
+        Some("fd00:200::/60"),
+        Some("fd00:201::/112"),
+    ] {
+        let mut body = serde_json::json!({ "room_name": "sub" });
+        if let Some(s) = req_subnet {
+            body["subnet_cidr"] = serde_json::json!(s);
+        }
+        let (st, _, raw) = harness
+            .call_json(Method::POST, "/v1/rooms", Some(owner_auth), Some(&body))
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "subnet={req_subnet:?}");
+        let created: CreateRoomResponse = decode_json(&raw);
+        let nid = parse_network_id(&created.network_id).unwrap();
+        let mut verifier = SnapshotVerifier::new(harness.authority_key.peer_id(), nid, 0).unwrap();
+        let s1 = verifier
+            .apply(
+                &decode_signed_snapshot(&created.snapshot.signed_snapshot_hex),
+                harness.now.load(Ordering::SeqCst),
+            )
+            .unwrap();
+        let expected_cidr = s1.subnet_cidr.clone().expect("subnet_cidr must be signed");
+        if let Some(want) = req_subnet {
+            assert_eq!(expected_cidr, want);
+        } else {
+            assert!(
+                expected_cidr.ends_with("/24"),
+                "default must be /24, got {expected_cidr}"
+            );
+        }
+
+        let (st, _, raw) = harness
+            .call_json(
+                Method::POST,
+                "/v1/rooms/join",
+                Some(guest_auth),
+                Some(&serde_json::json!({ "room_code": created.room_code })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        let joined: JoinRoomResponse = decode_json(&raw);
+        let s2 = verifier
+            .apply(
+                &decode_signed_snapshot(&joined.snapshot.signed_snapshot_hex),
+                harness.now.load(Ordering::SeqCst),
+            )
+            .unwrap();
+        assert_eq!(s2.subnet_cidr.as_deref(), Some(expected_cidr.as_str()));
+
+        harness.advance_secs(120);
+        let (st, _, raw) = harness
+            .call_json(
+                Method::POST,
+                &format!("/v1/rooms/{}/snapshots", created.network_id),
+                Some(owner_auth),
+                Some(&serde_json::json!({})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        let env: SnapshotEnvelopeDto = decode_json(&raw);
+        let s3 = verifier
+            .apply(
+                &decode_signed_snapshot(&env.signed_snapshot_hex),
+                harness.now.load(Ordering::SeqCst),
+            )
+            .unwrap();
+        assert_eq!(s3.subnet_cidr.as_deref(), Some(expected_cidr.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn imp05_tcp_bridge_broker_dynamic_boot_id_security_and_ordering() {
+    use ara_control::relay_broker::TcpBridgeBroker;
+    use ara_relay::tcp_bridge::{
+        BOOT_ID_REQ_DOMAIN, BOOT_ID_REQ_LEN, BOOT_ID_RESP_LEN, PairedTcpBridgeConfig,
+        PairedTcpBridgeServer, query_paired_bridge_boot_id,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        sync::watch,
+    };
+
+    let secret = [0x61u8; 32];
+    let wrong_secret = [0x62u8; 32];
+    let mut bad_cfg = PairedTcpBridgeConfig::new(secret);
+    bad_cfg.control_bind = Some("0.0.0.0:0".parse().unwrap());
+    assert!(bad_cfg.validate().is_err());
+
+    let mut cfg = PairedTcpBridgeConfig::new(secret);
+    cfg.control_bind = Some("127.0.0.1:0".parse().unwrap());
+    let server = PairedTcpBridgeServer::bind("127.0.0.1:0".parse().unwrap(), cfg)
+        .await
+        .unwrap();
+    let bridge_addr = server.local_addr().unwrap();
+    let ctrl_addr = server.control_local_addr().unwrap().unwrap();
+    let boot_1 = server.boot_id();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let srv_task = tokio::spawn(server.serve(stop_rx));
+
+    // Reject non-loopback control_addr in broker.
+    assert!(
+        TcpBridgeBroker::new_dynamic(bridge_addr, "203.0.113.1:9000".parse().unwrap(), secret)
+            .is_err()
+    );
+
+    // Valid secret succeeds; wrong secret fails; tampered MAC gets no valid reply.
+    assert_eq!(
+        query_paired_bridge_boot_id(ctrl_addr, &secret, std::time::Duration::from_secs(2))
+            .await
+            .unwrap(),
+        boot_1
+    );
+    assert!(
+        query_paired_bridge_boot_id(ctrl_addr, &wrong_secret, std::time::Duration::from_secs(2))
+            .await
+            .is_err()
+    );
+    {
+        let mut s = TcpStream::connect(ctrl_addr).await.unwrap();
+        let mut bad_req = [0u8; BOOT_ID_REQ_LEN];
+        bad_req[0] = 1;
+        let mac = ara_identity::hmac_sha256_128(&secret, &[BOOT_ID_REQ_DOMAIN, &bad_req[..17]]);
+        bad_req[17..].copy_from_slice(&mac);
+        bad_req[20] ^= 0xff;
+        s.write_all(&bad_req).await.unwrap();
+        let mut buf = [0u8; BOOT_ID_RESP_LEN];
+        let res = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            s.read_exact(&mut buf),
+        )
+        .await;
+        assert!(!matches!(res, Ok(Ok(_))));
+    }
+
+    let broker = TcpBridgeBroker::new_dynamic(bridge_addr, ctrl_addr, secret).unwrap();
+    let net = [0x99u8; 16];
+    let peer_a = ara_proto::PeerId([1u8; 32]);
+    let peer_b = ara_proto::PeerId([2u8; 32]);
+    assert!(broker.ensure_pair(net, peer_a, peer_b, 1000).is_err());
+
+    let got = broker.refresh_boot_id().await.unwrap();
+    assert_eq!(got, boot_1);
+    let p1 = broker.ensure_pair(net, peer_a, peer_b, 1000).unwrap();
+    assert_eq!(broker.current_boot_id(), Some(boot_1));
+
+    // Ordering & security checks via apply_refresh_result.
+    let boot_2 = boot_1.wrapping_add(1).max(2);
+    let boot_3 = boot_2.wrapping_add(1).max(3);
+    // Out-of-order stale seq ignored.
+    assert_eq!(broker.apply_refresh_result(1, Ok(boot_2)).unwrap(), boot_1);
+    assert_eq!(broker.current_boot_id(), Some(boot_1));
+    assert_eq!(
+        broker.list_pairs_for_peer(net, peer_a, 1000)[0].pair_id_hex,
+        p1.pair_id_hex
+    );
+    // Zero boot_id rejected & clears cached pairs.
+    assert!(broker.apply_refresh_result(10, Ok(0)).is_err());
+    assert_eq!(broker.current_boot_id(), None);
+    assert!(broker.list_pairs_for_peer(net, peer_a, 1000).is_empty());
+    // Rotate to boot_2 -> retires boot_1.
+    assert_eq!(broker.apply_refresh_result(11, Ok(boot_2)).unwrap(), boot_2);
+    let _p2 = broker.ensure_pair(net, peer_a, peer_b, 1000).unwrap();
+    // Retired boot_1 rejected & clears pairs.
+    assert!(broker.apply_refresh_result(12, Ok(boot_1)).is_err());
+    assert_eq!(broker.current_boot_id(), None);
+    assert!(broker.list_pairs_for_peer(net, peer_a, 1000).is_empty());
+    // Fresh boot_3 recovers.
+    assert_eq!(broker.apply_refresh_result(13, Ok(boot_3)).unwrap(), boot_3);
+    assert!(broker.ensure_pair(net, peer_a, peer_b, 1000).is_ok());
+
+    let _ = stop_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn imp07_room_code_expiry_rotate_idle_gc_and_member_recovery() {
+    let harness = TestHarness::new();
+    let (_, owner) = harness.register_seed(1, "owner").await;
+    let (_, member) = harness.register_seed(2, "member").await;
+    let (_, outsider) = harness.register_seed(3, "outsider").await;
+    let (_, revoked) = harness.register_seed(4, "revoked").await;
+    let start_now = harness.state.now();
+
+    // Room code TTL clamps to [30, 86400]; clean up temporary rooms before idle GC checks.
+    for (raw_ttl, expected_ttl) in [(29, 30), (86_401, 86_400)] {
+        let (st, _, body) = harness
+            .call_json(
+                Method::POST,
+                "/v1/rooms",
+                Some((&owner.peer_id, &owner.auth_token)),
+                Some(&CreateRoomRequest {
+                    room_name: "clamp-code-ttl".to_owned(),
+                    subnet_cidr: None,
+                    snapshot_ttl_secs: None,
+                    offline_grace_secs: None,
+                    room_code_ttl_secs: Some(raw_ttl),
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "ttl={raw_ttl} should clamp");
+        let tmp_room: CreateRoomResponse = decode_json(&body);
+        assert_eq!(
+            tmp_room.room_code_expires_at_unix_secs,
+            start_now + expected_ttl
+        );
+        let (del_st, _, _) = harness
+            .call_json::<()>(
+                Method::DELETE,
+                &format!("/v1/rooms/{}", tmp_room.network_id),
+                Some((&owner.peer_id, &owner.auth_token)),
+                None,
+            )
+            .await;
+        assert_eq!(del_st, StatusCode::NO_CONTENT);
+    }
+
+    // Default room_code_ttl_secs is 900s.
+    let (st_create, _, body_create) = harness
+        .call_json(
+            Method::POST,
+            "/v1/rooms",
+            Some((&owner.peer_id, &owner.auth_token)),
+            Some(&CreateRoomRequest {
+                room_name: "imp07-room".to_owned(),
+                subnet_cidr: None,
+                snapshot_ttl_secs: Some(300),
+                offline_grace_secs: Some(900),
+                room_code_ttl_secs: None,
+            }),
+        )
+        .await;
+    assert_eq!(st_create, StatusCode::CREATED);
+    let room: CreateRoomResponse = decode_json(&body_create);
+    assert_eq!(room.room_code_expires_at_unix_secs, start_now + 900);
+
+    // Join member and revoked peer, then revoke one.
+    for dev in [&member, &revoked] {
+        let (st, _, _) = harness
+            .call_json(
+                Method::POST,
+                "/v1/rooms/join",
+                Some((&dev.peer_id, &dev.auth_token)),
+                Some(&serde_json::json!({ "room_code": room.room_code })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let (st_rev, _, _) = harness
+        .call_json::<()>(
+            Method::DELETE,
+            &format!("/v1/rooms/{}/members/{}", room.network_id, revoked.peer_id),
+            Some((&owner.peer_id, &owner.auth_token)),
+            None,
+        )
+        .await;
+    assert_eq!(st_rev, StatusCode::OK);
+
+    // Short 60s file grant truncates snapshot expires_at but MUST NOT cause early idle GC.
+    let (st_fg, _, _) = harness
+        .call_json(
+            Method::PUT,
+            &format!("/v1/rooms/{}/file-grants", room.network_id),
+            Some((&owner.peer_id, &owner.auth_token)),
+            Some(&serde_json::json!({
+                "target_peer_id": member.peer_id,
+                "allow_files": true,
+                "expires_at_unix_secs": start_now + 60
+            })),
+        )
+        .await;
+    assert_eq!(st_fg, StatusCode::OK);
+
+    // Advance past room code expiry (901s): outsider rejected with 410, member recovers, revoked stays 403.
+    harness.advance_secs(901);
+    let (st_out, _, _) = harness
+        .call_json(
+            Method::POST,
+            "/v1/rooms/join",
+            Some((&outsider.peer_id, &outsider.auth_token)),
+            Some(&serde_json::json!({ "room_code": room.room_code })),
+        )
+        .await;
+    assert_eq!(st_out, StatusCode::GONE);
+
+    let (st_list, _, body_list) = harness
+        .call_json::<()>(
+            Method::GET,
+            "/v1/rooms",
+            Some((&member.peer_id, &member.auth_token)),
+            None,
+        )
+        .await;
+    assert_eq!(st_list, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body_list).contains(&room.network_id));
+    let (st_snap, _, _) = harness
+        .call_json::<()>(
+            Method::GET,
+            &format!("/v1/rooms/{}/snapshots/latest", room.network_id),
+            Some((&member.peer_id, &member.auth_token)),
+            None,
+        )
+        .await;
+    assert_eq!(st_snap, StatusCode::OK);
+    let (st_rev_snap, _, _) = harness
+        .call_json::<()>(
+            Method::GET,
+            &format!("/v1/rooms/{}/snapshots/latest", room.network_id),
+            Some((&revoked.peer_id, &revoked.auth_token)),
+            None,
+        )
+        .await;
+    assert_eq!(st_rev_snap, StatusCode::FORBIDDEN);
+
+    // Rotate invalidates old code and lets outsider join with the new code.
+    let (st_rot, _, body_rot) = harness
+        .call_json::<()>(
+            Method::POST,
+            &format!("/v1/rooms/{}/room-code/rotate", room.network_id),
+            Some((&owner.peer_id, &owner.auth_token)),
+            None,
+        )
+        .await;
+    assert_eq!(st_rot, StatusCode::OK);
+    let rotated: serde_json::Value = decode_json(&body_rot);
+    let new_code = rotated["room_code"].as_str().unwrap();
+    let (st_old, _, _) = harness
+        .call_json(
+            Method::POST,
+            "/v1/rooms/join",
+            Some((&outsider.peer_id, &outsider.auth_token)),
+            Some(&serde_json::json!({ "room_code": room.room_code })),
+        )
+        .await;
+    assert!(matches!(st_old, StatusCode::NOT_FOUND | StatusCode::GONE));
+    let (st_new, _, _) = harness
+        .call_json(
+            Method::POST,
+            "/v1/rooms/join",
+            Some((&outsider.peer_id, &outsider.auth_token)),
+            Some(&serde_json::json!({ "room_code": new_code })),
+        )
+        .await;
+    assert_eq!(st_new, StatusCode::OK);
+
+    // Full lease window is snapshot_ttl (300) + offline_grace (900) = 1200s from last snapshot.
+    // Even after 4000s (well past truncated 60s grant + 3600s idle), room must survive!
+    harness.advance_secs(4000);
+    assert_eq!(harness.state.collect_idle_rooms(3600).await.unwrap(), 0);
+    // Past full lease + 3600s: ttl=0 disables GC globally, ttl=3600 reaps it.
+    harness.advance_secs(1200);
+    assert_eq!(harness.state.collect_idle_rooms(0).await.unwrap(), 0);
+    assert_eq!(harness.state.collect_idle_rooms(3600).await.unwrap(), 1);
 }

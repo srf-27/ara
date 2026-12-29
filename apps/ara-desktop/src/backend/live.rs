@@ -58,6 +58,9 @@ impl AppBackend {
         }
         self.auto_accepted_transfers.clear();
         self.saved_transfer_paths.clear();
+        self.outbound_send_queue.clear();
+        self.last_send_pump_seq = None;
+        self.lan_discovery_enabled = false;
         self.pending_cancel_transfer = None;
         self.transfers.clear();
         self.is_room_owner = false;
@@ -132,6 +135,7 @@ impl AppBackend {
         };
         let display_name = self.local_username.trim().to_owned();
         let enable_tun = self.prefs.enable_tun;
+        let auto_check_updates = self.prefs.auto_check_updates;
         let (tx, rx) = std::sync::mpsc::channel();
         match std::thread::Builder::new()
             .name("ara-daemon-launch".to_owned())
@@ -144,6 +148,7 @@ impl AppBackend {
                         (!display_name.is_empty()).then_some(display_name.as_str()),
                         passkey_raw.as_deref(),
                         enable_tun,
+                        auto_check_updates,
                     )
                 } else {
                     start_owned_daemon_with_opts(
@@ -153,6 +158,7 @@ impl AppBackend {
                         (!display_name.is_empty()).then_some(display_name.as_str()),
                         passkey_raw.as_deref(),
                         enable_tun,
+                        auto_check_updates,
                     )
                 }
                 .map_err(|e| e.to_string());
@@ -226,7 +232,10 @@ impl AppBackend {
         self.external_daemon = false;
         self.local_peer_hex.clear();
         self.local_virtual_ip = None;
+        self.local_allow_files = false;
+        self.room_subnet_cidr = None;
         self.peer_virtual_ips.clear();
+        self.peer_network_blocked.clear();
         self.peer_acl.clear();
         self.room_name = None;
         self.room_code.clear();
@@ -236,6 +245,9 @@ impl AppBackend {
         self.offer_first_seen.clear();
         self.p99_history.clear();
         self.path_changes.clear();
+        self.metrics = None;
+        self.game_p99_ms = 0;
+        self.tx_bytes_per_sec = 0;
         self.last_error = None;
         self.push_log(LogLevel::Info, "ara::ipc", "已断开本机服务连接", now);
     }
@@ -397,6 +409,11 @@ impl AppBackend {
                 if meta.local_virtual_ip.is_some() || self.room_name.is_none() {
                     self.local_virtual_ip = meta.local_virtual_ip;
                 }
+                self.local_allow_files = meta.local_allow_files;
+                self.lan_discovery_enabled = meta.lan_discovery_enabled;
+                if meta.subnet_cidr.is_some() || self.room_name.is_none() {
+                    self.room_subnet_cidr = meta.subnet_cidr;
+                }
                 self.is_room_owner = meta.is_room_owner;
                 if let Some(code) = meta.room_code {
                     self.room_code = code;
@@ -407,8 +424,14 @@ impl AppBackend {
                 if !meta.peer_allow_files.is_empty() || self.peers.is_empty() {
                     self.peer_acl = meta.peer_allow_files;
                 }
+                if !meta.peer_network_blocked.is_empty() || self.peers.is_empty() {
+                    self.peer_network_blocked = meta.peer_network_blocked;
+                }
                 if meta.net_status.is_some() {
                     self.net_status = meta.net_status;
+                }
+                if meta.metrics.is_some() {
+                    self.metrics = meta.metrics;
                 }
                 if let Some(code) = meta.created_room_code {
                     self.room_code = code.clone();
@@ -571,6 +594,13 @@ impl AppBackend {
             self.room_code.clear();
             self.is_room_owner = false;
             self.local_virtual_ip = None;
+            self.local_allow_files = false;
+            self.lan_discovery_enabled = false;
+            self.outbound_send_queue.clear();
+            self.last_send_pump_seq = None;
+            self.room_subnet_cidr = None;
+            self.peer_network_blocked.clear();
+            self.metrics = None;
         }
         self.room_name = snap.room_name;
 
@@ -584,7 +614,7 @@ impl AppBackend {
             if self.p99_history.len() >= MAX_HISTORY_SAMPLES {
                 self.p99_history.pop_front();
             }
-            self.p99_history.push_back(Some(self.game_p99_ms));
+            self.p99_history.push_back(self.probe_p99_ms());
         } else if self.scene == AppScene::InRoom || self.scene == AppScene::StartingDaemon {
             self.scene = AppScene::Lobby;
         }

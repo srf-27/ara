@@ -32,12 +32,15 @@ struct Args {
     /// Optional unauthenticated Prometheus metrics HTTP listener (prefer loopback + SSH tunnel).
     #[arg(long)]
     metrics_bind: Option<SocketAddr>,
-    #[arg(long, conflicts_with_all = ["paired", "ticket_key_file", "max_handshakes", "max_control_conns", "max_bridges"])]
+    #[arg(long, conflicts_with_all = ["paired", "ticket_key_file", "control_bind", "max_handshakes", "max_control_conns", "max_bridges"])]
     upstream: Option<SocketAddr>,
     #[arg(long)]
     paired: bool,
     #[arg(long, requires = "paired")]
     ticket_key_file: Option<PathBuf>,
+    /// Optional loopback-only authenticated control port for live `boot_id` queries.
+    #[arg(long, requires = "paired")]
+    control_bind: Option<SocketAddr>,
     #[arg(long, default_value_t = DEFAULT_BUFFER_BYTES)]
     buffer_bytes: usize,
     #[arg(long, default_value_t = 3)]
@@ -115,10 +118,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }),
             ticket_secret,
             boot_id: None,
+            control_bind: args.control_bind,
         };
         let server = PairedTcpBridgeServer::bind(args.bind, config).await?;
         println!("addr={}", server.local_addr()?);
         println!("boot_id={}", server.boot_id());
+        if let Some(ctrl_addr) = server.control_local_addr()? {
+            println!("control_addr={ctrl_addr}");
+        }
         server.serve(rx).await?;
         return Ok(());
     }

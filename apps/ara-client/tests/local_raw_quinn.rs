@@ -132,6 +132,8 @@ impl Pair {
                     allow_files: false,
                 })
                 .into(),
+            subnet_cidr: None,
+            denied_pairs: Vec::new(),
         };
         let signed = authority.sign_snapshot(&snapshot).unwrap();
         let trust = [(); 2].map(|_| {

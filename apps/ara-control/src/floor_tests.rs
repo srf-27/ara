@@ -22,6 +22,8 @@ fn snapshot(version: u64, expiry: u64) -> SignedSnapshot {
             version,
             expires_at_unix_secs: expiry,
             members: Vec::new(), // Revocation of the last endpoint must still advance.
+            subnet_cidr: None,
+            denied_pairs: Vec::new(),
         })
         .unwrap()
 }

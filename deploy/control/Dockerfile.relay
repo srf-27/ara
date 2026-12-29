@@ -1,0 +1,22 @@
+# Build ara-relayd and ara-tcp-bridge from the same digest-pinned Rust toolchain as ara-control.
+FROM docker.io/library/rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS builder
+ENV RUSTUP_AUTO_INSTALL=0
+RUN --network=none rustup run 1.95.0 rustc --version && rustup run 1.95.0 cargo --version
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+COPY apps/ apps/
+RUN cargo +1.95.0 fetch --locked --target x86_64-unknown-linux-gnu
+RUN --network=none cargo +1.95.0 build --release --frozen -p ara-relayd --bins
+
+FROM docker.io/library/rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS ara-relayd
+WORKDIR /app
+COPY --from=builder /src/target/release/ara-relayd /app/ara-relayd
+USER 65532:65532
+ENTRYPOINT ["/app/ara-relayd"]
+
+FROM docker.io/library/rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS ara-tcp-bridge
+WORKDIR /app
+COPY --from=builder /src/target/release/ara-tcp-bridge /app/ara-tcp-bridge
+USER 65532:65532
+ENTRYPOINT ["/app/ara-tcp-bridge"]

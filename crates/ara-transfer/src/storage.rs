@@ -14,7 +14,7 @@ pub use records::{
     BITMAP_BYTES_PER_PAGE, LocalPrincipalBinding, METADATA_OVERHEAD_BYTES, PageBitmap,
     PublishIntent, PublishReceipt, StoreRecoveryState, TaskBindingRecord, TransferTaskKey,
 };
-pub use store::ReceiverTaskStore;
+pub use store::{ReceiverTaskStore, peek_highest_attempt};
 
 #[cfg(test)]
 mod tests {

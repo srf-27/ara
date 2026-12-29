@@ -18,7 +18,7 @@ pub const MAX_GRANT_PATH_LEN: usize = 4096;
 pub const FILE_GRANT_TOKEN_LEN: usize = 16;
 pub const MAX_FILE_GRANT_TTL_SECS: u64 = 86_400;
 
-/// Peek canonical Prost field 1 (`version: uint32`) before dispatching to v1 or v2 decoders.
+/// Peek canonical Prost field 1 (`version: uint32`) before dispatching to v1, v2, or v3 decoders.
 pub fn peek_version(frame: &[u8]) -> Result<u32, ErrorCode> {
     if frame.len() < 2 {
         return Err(ErrorCode::InvalidFrame);
@@ -29,6 +29,7 @@ pub fn peek_version(frame: &[u8]) -> Result<u32, ErrorCode> {
     match frame[1] {
         1 => Ok(1),
         2 => Ok(2),
+        3 => Ok(3),
         _ => Err(ErrorCode::UnsupportedVersion),
     }
 }

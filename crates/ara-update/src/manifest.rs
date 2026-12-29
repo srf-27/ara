@@ -1,5 +1,6 @@
 //! Ed25519-signed release manifests, pinned public key resolution, and protocol checks.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use ara_proto::version::{Component, ProtocolRange, ProtocolSet, SemVer};
@@ -182,18 +183,49 @@ pub fn asset_download_url(tag: &str, asset_name: &str) -> String {
     format!("{GITHUB_DOWNLOAD_PREFIX}{tag}/{asset_name}")
 }
 
-pub fn current_target_triple() -> &'static str {
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        "x86_64-unknown-linux-gnu"
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        "aarch64-unknown-linux-gnu"
-    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        "x86_64-pc-windows-msvc"
-    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
-        "aarch64-pc-windows-msvc"
-    } else {
-        "unknown"
+pub const fn target_triple_for(os: &str, arch: &str, env: &str) -> &'static str {
+    match (os.as_bytes(), arch.as_bytes(), env.as_bytes()) {
+        (b"linux", b"x86_64", b"musl") => "x86_64-unknown-linux-musl",
+        (b"linux", b"x86_64", _) => "x86_64-unknown-linux-gnu",
+        (b"linux", b"aarch64", b"musl") => "aarch64-unknown-linux-musl",
+        (b"linux", b"aarch64", _) => "aarch64-unknown-linux-gnu",
+        (b"windows", b"x86_64", _) => "x86_64-pc-windows-msvc",
+        (b"windows", b"aarch64", _) => "aarch64-pc-windows-msvc",
+        (b"macos", b"aarch64", _) => "aarch64-apple-darwin",
+        (b"macos", b"x86_64", _) => "x86_64-apple-darwin",
+        _ => "unknown",
     }
+}
+
+const fn current_target_env() -> &'static str {
+    if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_env = "gnu") {
+        "gnu"
+    } else if cfg!(target_env = "msvc") {
+        "msvc"
+    } else {
+        ""
+    }
+}
+
+pub fn current_target_triple() -> &'static str {
+    target_triple_for(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        current_target_env(),
+    )
+}
+
+pub fn select_asset_for_target<'a>(
+    manifest: &'a ReleaseManifest,
+    target: &str,
+) -> Result<&'a ReleaseAsset, UpdateError> {
+    manifest
+        .assets
+        .iter()
+        .find(|a| a.target == target)
+        .ok_or_else(|| UpdateError::MissingAsset(target.to_owned()))
 }
 
 pub fn parse_hex_fixed<const N: usize>(raw: &str) -> Result<[u8; N], UpdateError> {
@@ -389,11 +421,18 @@ pub fn verify_signed_manifest(
             "manifest contains no assets".to_owned(),
         ));
     }
+    let mut seen_targets = HashSet::with_capacity(manifest.assets.len());
     for asset in &manifest.assets {
         if asset.target.trim().is_empty() {
             return Err(UpdateError::InvalidManifest(
                 "asset target is empty".to_owned(),
             ));
+        }
+        if !seen_targets.insert(asset.target.as_str()) {
+            return Err(UpdateError::InvalidManifest(format!(
+                "duplicate asset target: {}",
+                asset.target
+            )));
         }
         if !is_safe_filename(&asset.filename) {
             return Err(UpdateError::InvalidManifest(format!(

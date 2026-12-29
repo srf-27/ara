@@ -303,15 +303,16 @@ impl Store {
         caller: PeerId,
         network_id: [u8; 16],
         rule: AclRuleDto,
+        authority_key: &DeviceKey,
         now: u64,
         idem_key: Option<&IdempotencyKey>,
     ) -> Result<IdempotentOutcome<()>, ControlError> {
         match self {
             Self::Memory(mem) => {
-                mem.set_acl_rule_idempotent(caller, network_id, rule, now, idem_key)
+                mem.set_acl_rule_idempotent(caller, network_id, rule, authority_key, now, idem_key)
             }
             Self::Postgres(pg) => {
-                pg.set_acl_rule_idempotent(caller, network_id, rule, now, idem_key)
+                pg.set_acl_rule_idempotent(caller, network_id, rule, authority_key, now, idem_key)
                     .await
             }
         }
@@ -322,11 +323,34 @@ impl Store {
         caller: PeerId,
         network_id: [u8; 16],
         rule: AclRuleDto,
+        authority_key: &DeviceKey,
         now: u64,
     ) -> Result<(), ControlError> {
-        self.set_acl_rule_idempotent(caller, network_id, rule, now, None)
+        self.set_acl_rule_idempotent(caller, network_id, rule, authority_key, now, None)
             .await?;
         Ok(())
+    }
+
+    pub async fn room_has_network_denies(
+        &self,
+        network_id: [u8; 16],
+    ) -> Result<bool, ControlError> {
+        match self {
+            Self::Memory(mem) => Ok(mem.room_has_network_denies(network_id)),
+            Self::Postgres(pg) => pg.room_has_network_denies(network_id).await,
+        }
+    }
+
+    pub async fn room_code_has_network_denies(
+        &self,
+        code: &RedactedRoomCode,
+        hmac_secret: &[u8; 32],
+    ) -> Result<bool, ControlError> {
+        let code_mac = compute_room_code_mac(hmac_secret, code);
+        match self {
+            Self::Memory(mem) => Ok(mem.room_code_has_network_denies(&code_mac)),
+            Self::Postgres(pg) => pg.room_code_has_network_denies(&code_mac).await,
+        }
     }
 
     pub async fn list_acl_rules(
@@ -544,7 +568,12 @@ impl Store {
                 let mut guard = mem.lock();
                 let mut removed = Vec::new();
                 guard.rooms.retain(|id, r| {
-                    if r.latest_snapshot.expires_at_unix_secs > cutoff {
+                    let lease_expires = r
+                        .latest_snapshot
+                        .issued_at_unix_secs
+                        .saturating_add(r.snapshot_ttl_secs)
+                        .saturating_add(r.offline_grace_secs);
+                    if lease_expires > cutoff {
                         return true;
                     }
                     removed.push(*id);
@@ -599,10 +628,15 @@ impl Store {
         caller: PeerId,
         network_id: [u8; 16],
         req: DeleteAclRuleRequest,
+        authority_key: &DeviceKey,
+        now: u64,
     ) -> Result<(), ControlError> {
         match self {
-            Self::Memory(mem) => mem.delete_acl_rule(caller, network_id, req),
-            Self::Postgres(pg) => pg.delete_acl_rule(caller, network_id, req).await,
+            Self::Memory(mem) => mem.delete_acl_rule(caller, network_id, req, authority_key, now),
+            Self::Postgres(pg) => {
+                pg.delete_acl_rule(caller, network_id, req, authority_key, now)
+                    .await
+            }
         }
     }
 
@@ -1173,16 +1207,27 @@ impl RoomRow {
             .collect()
     }
 
+    fn denied_pairs(&self) -> Vec<(PeerId, PeerId)> {
+        self.acl_rules
+            .iter()
+            .filter_map(|((src, dst), allow)| (!allow).then_some((PeerId(*src), PeerId(*dst))))
+            .collect()
+    }
+
     fn refresh_if_stale(
         &mut self,
         devices: &HashMap<PeerId, DeviceRow>,
         authority_key: &DeviceKey,
         now: u64,
     ) -> Result<(), ControlError> {
+        let denied = self.denied_pairs();
+        let subnet_str = self.subnet.to_string();
         if let Some(next) = self.latest_snapshot.refresh_if_stale(
             authority_key,
             now,
             (self.snapshot_ttl_secs, self.offline_grace_secs),
+            &subnet_str,
+            &denied,
             self.active_member_inputs(devices),
         )? {
             self.snapshot_version = next.version;
@@ -1564,12 +1609,15 @@ impl MemStore {
         let (owner_ip, next_offset) = allocate_virtual_ip(subnet, 1, &occupied)?;
         let owner_ip_str = format_virtual_ip(&owner_ip)?.to_string();
 
+        let subnet_str = subnet.to_string();
         let published = mint_and_verify_snapshot(
             authority_key,
             network_id,
             (0, 1),
             now,
             (ttl_secs, grace_secs),
+            &subnet_str,
+            &[],
             vec![SnapshotMemberInput {
                 peer_id: owner,
                 virtual_ip: owner_ip.clone(),
@@ -1748,12 +1796,16 @@ impl MemStore {
             .snapshot_version
             .checked_add(1)
             .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+        let subnet_str = room.subnet.to_string();
+        let denied = room.denied_pairs();
         let published = mint_and_verify_snapshot(
             authority_key,
             network_id,
             (room.snapshot_version, next_ver),
             now,
             (room.snapshot_ttl_secs, room.offline_grace_secs),
+            &subnet_str,
+            &denied,
             inputs,
         )?;
 
@@ -1865,12 +1917,16 @@ impl MemStore {
             ));
         }
 
+        let subnet_str = room.subnet.to_string();
+        let denied = room.denied_pairs();
         let published = mint_and_verify_snapshot(
             authority_key,
             network_id,
             (prev_version, target_version),
             now,
             (ttl, grace),
+            &subnet_str,
+            &denied,
             room.active_member_inputs(devices),
         )?;
         let dto = SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id());
@@ -1927,7 +1983,12 @@ impl MemStore {
             .ok_or_else(|| ControlError::not_found("room not found"))?;
         room.ensure_active_member(devices, caller)?;
 
-        if room.latest_snapshot.expires_at_unix_secs <= now {
+        let room_window_end = room
+            .latest_snapshot
+            .issued_at_unix_secs
+            .saturating_add(room.snapshot_ttl_secs)
+            .saturating_add(room.offline_grace_secs);
+        if room_window_end <= now {
             return Err(ControlError::expired(
                 "offline authorization window expired; refresh snapshot required",
             ));
@@ -1941,6 +2002,7 @@ impl MemStore {
         caller: PeerId,
         network_id: [u8; 16],
         rule: AclRuleDto,
+        authority_key: &DeviceKey,
         now: u64,
         idem_key: Option<&IdempotencyKey>,
     ) -> Result<IdempotentOutcome<()>, ControlError> {
@@ -1980,10 +2042,45 @@ impl MemStore {
         room.ensure_active_member(devices, src)?;
         room.ensure_active_member(devices, dst)?;
         i64_from_u64(now)?;
+        let prev_denied = room.denied_pairs();
+        let prev_rule = room.acl_rules.insert((src.0, dst.0), rule.allow_network);
+        let new_denied = room.denied_pairs();
+        if new_denied != prev_denied {
+            let next_ver = room
+                .snapshot_version
+                .checked_add(1)
+                .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+            let subnet_str = room.subnet.to_string();
+            let minted = mint_and_verify_snapshot(
+                authority_key,
+                network_id,
+                (room.snapshot_version, next_ver),
+                now,
+                (room.snapshot_ttl_secs, room.offline_grace_secs),
+                &subnet_str,
+                &new_denied,
+                room.active_member_inputs(devices),
+            );
+            let published = match minted {
+                Ok(p) => p,
+                Err(e) => {
+                    match prev_rule {
+                        Some(v) => {
+                            room.acl_rules.insert((src.0, dst.0), v);
+                        }
+                        None => {
+                            room.acl_rules.remove(&(src.0, dst.0));
+                        }
+                    }
+                    return Err(e);
+                }
+            };
+            room.snapshot_version = next_ver;
+            room.latest_snapshot = published;
+        }
         if let Some(ref c) = ctx {
             save_mem_idem(idempotency, caller, c, 204, Vec::new(), now)?;
         }
-        room.acl_rules.insert((src.0, dst.0), rule.allow_network);
         Ok(IdempotentOutcome::fresh(()))
     }
 
@@ -1992,10 +2089,27 @@ impl MemStore {
         caller: PeerId,
         network_id: [u8; 16],
         rule: AclRuleDto,
+        authority_key: &DeviceKey,
         now: u64,
     ) -> Result<(), ControlError> {
-        self.set_acl_rule_idempotent(caller, network_id, rule, now, None)?;
+        self.set_acl_rule_idempotent(caller, network_id, rule, authority_key, now, None)?;
         Ok(())
+    }
+
+    pub fn room_has_network_denies(&self, network_id: [u8; 16]) -> bool {
+        self.lock()
+            .rooms
+            .get(&network_id)
+            .is_some_and(|r| r.acl_rules.values().any(|allow| !*allow))
+    }
+
+    pub fn room_code_has_network_denies(&self, code_mac: &[u8; 16]) -> bool {
+        let guard = self.lock();
+        guard
+            .room_code_index
+            .get(code_mac)
+            .and_then(|nid| guard.rooms.get(nid))
+            .is_some_and(|r| r.acl_rules.values().any(|allow| !*allow))
     }
 
     pub fn list_acl_rules(
@@ -2089,12 +2203,16 @@ impl MemStore {
             .snapshot_version
             .checked_add(1)
             .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+        let subnet_str = room.subnet.to_string();
+        let denied = room.denied_pairs();
         let published = mint_and_verify_snapshot(
             authority_key,
             network_id,
             (room.snapshot_version, next_ver),
             now,
             (room.snapshot_ttl_secs, room.offline_grace_secs),
+            &subnet_str,
+            &denied,
             inputs,
         )?;
         let dto = SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id());
@@ -2195,12 +2313,16 @@ impl MemStore {
             .snapshot_version
             .checked_add(1)
             .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+        let subnet_str = room.subnet.to_string();
+        let denied = room.denied_pairs();
         let published = mint_and_verify_snapshot(
             authority_key,
             network_id,
             (room.snapshot_version, next_ver),
             now,
             (room.snapshot_ttl_secs, room.offline_grace_secs),
+            &subnet_str,
+            &denied,
             inputs,
         )?;
         let dto = SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id());
@@ -2505,12 +2627,16 @@ impl MemStore {
                 .snapshot_version
                 .checked_add(1)
                 .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+            let subnet_str = room.subnet.to_string();
+            let denied = room.denied_pairs();
             let published = mint_and_verify_snapshot(
                 authority_key,
                 *nid,
                 (room.snapshot_version, next_ver),
                 now,
                 (room.snapshot_ttl_secs, room.offline_grace_secs),
+                &subnet_str,
+                &denied,
                 inputs,
             )?;
             staged_snapshots.push((*nid, published));
@@ -2606,18 +2732,22 @@ impl MemStore {
             .snapshot_version
             .checked_add(1)
             .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+        let subnet_str = room.subnet.to_string();
+        let denied = room.denied_pairs();
         let published = mint_and_verify_snapshot(
             authority_key,
             network_id,
             (room.snapshot_version, next_ver),
             now,
             (room.snapshot_ttl_secs, room.offline_grace_secs),
+            &subnet_str,
+            &denied,
             inputs,
         )?;
         room.members.remove(&caller);
         room.candidates.remove(&caller);
         room.acl_rules
-            .retain(|(src, dst), _| *src != caller.0 && *dst != caller.0);
+            .retain(|(src, dst), allow| !*allow || (*src != caller.0 && *dst != caller.0));
         room.snapshot_version = next_ver;
         room.latest_snapshot = published.clone();
         Ok(Some(SnapshotEnvelopeDto::from_published(
@@ -2696,6 +2826,8 @@ impl MemStore {
         caller: PeerId,
         network_id: [u8; 16],
         req: DeleteAclRuleRequest,
+        authority_key: &DeviceKey,
+        now: u64,
     ) -> Result<(), ControlError> {
         let src = parse_peer_id(&req.src_peer_id)?;
         let dst = parse_peer_id(&req.dst_peer_id)?;
@@ -2705,7 +2837,37 @@ impl MemStore {
             .get_mut(&network_id)
             .ok_or_else(|| ControlError::not_found("room not found"))?;
         room.ensure_owner(devices, caller)?;
-        room.acl_rules.remove(&(src.0, dst.0));
+        let prev_denied = room.denied_pairs();
+        let prev_rule = room.acl_rules.remove(&(src.0, dst.0));
+        let new_denied = room.denied_pairs();
+        if new_denied != prev_denied {
+            let next_ver = room
+                .snapshot_version
+                .checked_add(1)
+                .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+            let subnet_str = room.subnet.to_string();
+            let minted = mint_and_verify_snapshot(
+                authority_key,
+                network_id,
+                (room.snapshot_version, next_ver),
+                now,
+                (room.snapshot_ttl_secs, room.offline_grace_secs),
+                &subnet_str,
+                &new_denied,
+                room.active_member_inputs(devices),
+            );
+            let published = match minted {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Some(v) = prev_rule {
+                        room.acl_rules.insert((src.0, dst.0), v);
+                    }
+                    return Err(e);
+                }
+            };
+            room.snapshot_version = next_ver;
+            room.latest_snapshot = published;
+        }
         Ok(())
     }
 
@@ -2909,12 +3071,16 @@ impl MemStore {
                     .snapshot_version
                     .checked_add(1)
                     .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+                let subnet_str = room.subnet.to_string();
+                let denied = room.denied_pairs();
                 Some(mint_and_verify_snapshot(
                     authority_key,
                     nid,
                     (room.snapshot_version, next_ver),
                     now,
                     (room.snapshot_ttl_secs, room.offline_grace_secs),
+                    &subnet_str,
+                    &denied,
                     inputs,
                 )?)
             } else {
@@ -2983,12 +3149,16 @@ impl MemStore {
                 .snapshot_version
                 .checked_add(1)
                 .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+            let subnet_str = room.subnet.to_string();
+            let denied = room.denied_pairs();
             let published = mint_and_verify_snapshot(
                 authority_key,
                 *nid,
                 (room.snapshot_version, next_ver),
                 now,
                 (room.snapshot_ttl_secs, room.offline_grace_secs),
+                &subnet_str,
+                &denied,
                 inputs,
             )?;
             staged_snapshots.push((*nid, published));
@@ -3378,6 +3548,7 @@ fn memstore_enforces_global_revocation_and_bounds_parity() {
                     dst_peer_id: hex::encode(peer.0),
                     allow_network: false,
                 },
+                &auth,
                 now,
             )
             .unwrap_err()

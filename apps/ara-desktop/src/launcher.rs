@@ -282,9 +282,11 @@ pub fn start_owned_daemon(
         display_name,
         None,
         false,
+        true,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn start_owned_daemon_with_opts(
     state_dir: &Path,
     control_url: Option<&str>,
@@ -292,6 +294,7 @@ pub fn start_owned_daemon_with_opts(
     display_name: Option<&str>,
     auth_key: Option<&str>,
     enable_tun: bool,
+    auto_check_updates: bool,
 ) -> io::Result<OwnedDaemon> {
     let exe = std::env::current_exe()?;
     let client_bin = resolve_sibling_client(&exe)?;
@@ -303,6 +306,7 @@ pub fn start_owned_daemon_with_opts(
         display_name,
         auth_key,
         enable_tun,
+        auto_check_updates,
     )
 }
 
@@ -329,6 +333,7 @@ pub fn probe_running_shared_daemon() -> Option<(u64, LiveEndpoint)> {
 
 /// Launch the shared per-user `ara-client daemon` on the default IPC endpoint so both
 /// `ara-desktop` and `ara-client` CLI commands transparently share the same kernel instance.
+#[allow(clippy::too_many_arguments)]
 pub fn start_shared_daemon_with_opts(
     state_dir: &Path,
     control_url: Option<&str>,
@@ -336,6 +341,7 @@ pub fn start_shared_daemon_with_opts(
     display_name: Option<&str>,
     auth_key: Option<&str>,
     enable_tun: bool,
+    auto_check_updates: bool,
 ) -> io::Result<OwnedDaemon> {
     let exe = std::env::current_exe()?;
     let client_bin = resolve_sibling_client(&exe)?;
@@ -347,10 +353,12 @@ pub fn start_shared_daemon_with_opts(
         display_name,
         auth_key,
         enable_tun,
+        auto_check_updates,
         true,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn start_owned_daemon_with_bin_opts(
     client_bin: &Path,
     state_dir: &Path,
@@ -359,6 +367,7 @@ pub fn start_owned_daemon_with_bin_opts(
     display_name: Option<&str>,
     auth_key: Option<&str>,
     enable_tun: bool,
+    auto_check_updates: bool,
 ) -> io::Result<OwnedDaemon> {
     start_daemon_inner(
         client_bin,
@@ -368,8 +377,15 @@ pub fn start_owned_daemon_with_bin_opts(
         display_name,
         auth_key,
         enable_tun,
+        auto_check_updates,
         false,
     )
+}
+
+pub(crate) fn apply_update_check_args(cmd: &mut Command, auto_check_updates: bool) {
+    if !auto_check_updates {
+        cmd.arg("--update-check-interval-secs").arg("0");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -381,6 +397,7 @@ fn start_daemon_inner(
     display_name: Option<&str>,
     auth_key: Option<&str>,
     enable_tun: bool,
+    auto_check_updates: bool,
     shared: bool,
 ) -> io::Result<OwnedDaemon> {
     validate_client_binary(client_bin)?;
@@ -432,6 +449,7 @@ fn start_daemon_inner(
     if enable_tun {
         cmd.arg("--enable-tun");
     }
+    apply_update_check_args(&mut cmd, auto_check_updates);
 
     #[cfg(target_os = "linux")]
     let (endpoint, socket_path) = if shared {
@@ -501,4 +519,24 @@ fn start_daemon_inner(
         #[cfg(target_os = "linux")]
         socket_id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imp10_daemon_launch_disables_silent_update_checks_when_pref_off() {
+        let mut cmd_off = Command::new("ara-client");
+        apply_update_check_args(&mut cmd_off, false);
+        let args_off: Vec<_> = cmd_off
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args_off, vec!["--update-check-interval-secs", "0"]);
+
+        let mut cmd_on = Command::new("ara-client");
+        apply_update_check_args(&mut cmd_on, true);
+        assert_eq!(cmd_on.get_args().count(), 0);
+    }
 }

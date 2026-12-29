@@ -433,6 +433,31 @@ pub struct PublishedSnapshot {
     pub encoded_frame: Vec<u8>,
 }
 
+fn canonical_denied_pairs(
+    members: &[SnapshotMemberInput],
+    denied_pairs: &[(PeerId, PeerId)],
+) -> Vec<ara_proto::control::DeniedPeerPair> {
+    let active: HashSet<[u8; 32]> = members.iter().map(|m| m.peer_id.0).collect();
+    let mut pairs: Vec<([u8; 32], [u8; 32])> = denied_pairs
+        .iter()
+        .filter_map(|(a, b)| {
+            if a == b || !active.contains(&a.0) || !active.contains(&b.0) {
+                return None;
+            }
+            Some(if a.0 <= b.0 { (a.0, b.0) } else { (b.0, a.0) })
+        })
+        .collect();
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
+        .into_iter()
+        .map(|(a, b)| ara_proto::control::DeniedPeerPair {
+            peer_a: Bytes::copy_from_slice(&a),
+            peer_b: Bytes::copy_from_slice(&b),
+        })
+        .collect()
+}
+
 impl PublishedSnapshot {
     /// Compare under the room lock: a global device revocation need not bump its version.
     pub(crate) fn refresh_if_stale(
@@ -440,6 +465,8 @@ impl PublishedSnapshot {
         authority_key: &DeviceKey,
         now: u64,
         windows: (u64, u64),
+        subnet_cidr: &str,
+        denied_pairs: &[(PeerId, PeerId)],
         mut active: Vec<SnapshotMemberInput>,
     ) -> Result<Option<Self>, ControlError> {
         if now == 0 {
@@ -459,28 +486,31 @@ impl PublishedSnapshot {
             {
                 return Err(ControlError::internal("inconsistent snapshot metadata"));
             }
+            let expected_denied = canonical_denied_pairs(&active, denied_pairs);
             // mint_and_verify_snapshot emits canonical peer order.
             active.sort_by_key(|member| member.peer_id.0);
-            if verified
-                .members
-                .iter()
-                .map(|member| {
-                    (
-                        member.peer_id.as_ref(),
-                        member.virtual_ip.as_ref(),
-                        member.allow_files,
-                    )
-                })
-                .eq(active.iter().map(|member| {
-                    let grant_active = member
-                        .file_grant_expires_at_unix_secs
-                        .is_none_or(|exp| exp > now);
-                    (
-                        member.peer_id.0.as_slice(),
-                        member.virtual_ip.as_slice(),
-                        member.allow_files && grant_active,
-                    )
-                }))
+            if verified.subnet_cidr.as_deref() == Some(subnet_cidr)
+                && verified.denied_pairs == expected_denied
+                && verified
+                    .members
+                    .iter()
+                    .map(|member| {
+                        (
+                            member.peer_id.as_ref(),
+                            member.virtual_ip.as_ref(),
+                            member.allow_files,
+                        )
+                    })
+                    .eq(active.iter().map(|member| {
+                        let grant_active = member
+                            .file_grant_expires_at_unix_secs
+                            .is_none_or(|exp| exp > now);
+                        (
+                            member.peer_id.0.as_slice(),
+                            member.virtual_ip.as_slice(),
+                            member.allow_files && grant_active,
+                        )
+                    }))
             {
                 return Ok(None);
             }
@@ -495,6 +525,8 @@ impl PublishedSnapshot {
             (self.version, next),
             now,
             windows,
+            subnet_cidr,
+            denied_pairs,
             active,
         )
         .map(Some)
@@ -504,12 +536,15 @@ impl PublishedSnapshot {
 /// Mints a `SignedSnapshot` via `ara-identity` and verifies it through `SnapshotVerifier::apply`
 /// to enforce signature, anti-rollback (`version > prev_highest_version`), expiry (`expires_at > now`),
 /// key validity, and member/IP uniqueness before persisting.
+#[allow(clippy::too_many_arguments)]
 pub fn mint_and_verify_snapshot(
     authority_key: &DeviceKey,
     network_id: [u8; 16],
     (prev_highest_version, target_version): (u64, u64),
     now_unix_secs: u64,
     (ttl_secs, offline_grace_secs): (u64, u64),
+    subnet_cidr: &str,
+    denied_pairs: &[(PeerId, PeerId)],
     mut members: Vec<SnapshotMemberInput>,
 ) -> Result<PublishedSnapshot, ControlError> {
     let (ttl_secs, offline_grace_secs) = validate_snapshot_windows(ttl_secs, offline_grace_secs)?;
@@ -549,6 +584,7 @@ pub fn mint_and_verify_snapshot(
     refresh_after_unix_secs = refresh_after_unix_secs.min(expires_at_unix_secs);
     i64_from_u64(expires_at_unix_secs)?;
 
+    let canonical_denied = canonical_denied_pairs(&members, denied_pairs);
     members.sort_by_key(|a| a.peer_id.0);
     let proto_members = members
         .into_iter()
@@ -569,6 +605,8 @@ pub fn mint_and_verify_snapshot(
         version: target_version,
         expires_at_unix_secs,
         members: proto_members,
+        subnet_cidr: Some(subnet_cidr.to_owned()),
+        denied_pairs: canonical_denied,
     };
 
     let signed = authority_key

@@ -120,7 +120,28 @@ pub struct RedundancyBudgetGate {
 }
 
 impl RedundancyBudgetGate {
-    pub fn try_admit(&mut self, req: CopyRequest) -> Result<(), ErrorCode> {
+    pub fn prune_idle_flows(&mut self, now: Instant) {
+        let flows_by_peer = &mut self.flows_by_peer;
+        self.flows.retain(|(peer_id, _), w| {
+            w.prune(now);
+            let keep = !w.events.is_empty();
+            if !keep && let Some(cnt) = flows_by_peer.get_mut(peer_id) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    flows_by_peer.remove(peer_id);
+                }
+            }
+            keep
+        });
+        self.peers.retain(|_, w| {
+            w.prune(now);
+            !w.events.is_empty()
+        });
+        self.device.prune(now);
+    }
+
+    /// Validate all payload, goal, flow-count, and rate limits without charging credit yet.
+    pub fn check_admit(&mut self, req: CopyRequest) -> Result<(), ErrorCode> {
         if req.class != TrafficClass::Realtime
             || req.payload_len == 0
             || req.payload_len > REDUNDANCY_MAX_PAYLOAD_BYTES
@@ -161,6 +182,12 @@ impl RedundancyBudgetGate {
             if peer_flows >= REDUNDANCY_MAX_FLOWS_PER_PEER
                 || self.flows.len() >= REDUNDANCY_MAX_GLOBAL_FLOWS
             {
+                self.prune_idle_flows(req.now);
+            }
+            let peer_flows = self.flows_by_peer.get(&req.peer_id).copied().unwrap_or(0);
+            if peer_flows >= REDUNDANCY_MAX_FLOWS_PER_PEER
+                || self.flows.len() >= REDUNDANCY_MAX_GLOBAL_FLOWS
+            {
                 return Err(ErrorCode::Busy);
             }
         }
@@ -189,16 +216,31 @@ impl RedundancyBudgetGate {
         } else if bits > REDUNDANCY_MAX_FLOW_BPS {
             return Err(ErrorCode::Busy);
         }
+        Ok(())
+    }
 
+    /// Charge rate windows only after the backup copy is actually transmitted.
+    pub fn commit_admitted(
+        &mut self,
+        peer_id: PeerId,
+        flow_id: FlowId,
+        wire_bytes: usize,
+        now: Instant,
+    ) {
+        let bits = (wire_bytes as u64).saturating_mul(8);
+        let key = (peer_id, flow_id);
+        let is_new_flow = !self.flows.contains_key(&key);
         if is_new_flow {
-            *self.flows_by_peer.entry(req.peer_id).or_default() += 1;
+            *self.flows_by_peer.entry(peer_id).or_default() += 1;
         }
-        self.flows.entry(key).or_default().record(req.now, bits);
-        self.peers
-            .entry(req.peer_id)
-            .or_default()
-            .record(req.now, bits);
-        self.device.record(req.now, bits);
+        self.flows.entry(key).or_default().record(now, bits);
+        self.peers.entry(peer_id).or_default().record(now, bits);
+        self.device.record(now, bits);
+    }
+
+    pub fn try_admit(&mut self, req: CopyRequest) -> Result<(), ErrorCode> {
+        self.check_admit(req)?;
+        self.commit_admitted(req.peer_id, req.flow_id, req.wire_bytes, req.now);
         Ok(())
     }
 
@@ -501,7 +543,12 @@ impl RedundancyController {
         feedback_path_t: Duration,
         clock: ClockMapping,
     ) -> Result<u64, ErrorCode> {
-        if !clock.is_valid_at(planned_at) {
+        let clock_ok = match self.goal {
+            RedundancyGoal::LowLatencyOnTime => clock.is_valid_at(planned_at),
+            RedundancyGoal::AutoFinalDelivery => clock.epoch != 0,
+            RedundancyGoal::Disabled => false,
+        };
+        if !clock_ok {
             self.trip_breaker(BreakerReason::InvalidClock);
             return Err(ErrorCode::Expired);
         }

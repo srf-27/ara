@@ -50,6 +50,18 @@ ara-client netcheck --control-url https://ctrl.example.com:8443 --authority-peer
 # 通过当前运行中的内核发送文件（可加 --wait 等待完成并检查退出码）
 ara-client send "$PEER_ID_OR_VIP" ./archive.zip --wait --timeout-secs 300
 ara-client transfers
+ara-client accept "$TRANSFER_ID" /path/to/save --wait
+ara-client decline "$TRANSFER_ID"
+
+# 房主管理文件接收授权（默认拒绝；支持定时或成员期内授权、批量与撤销）
+ara-client file-grant --all-current-members --allow --ttl-secs 3600
+ara-client file-grant --self --allow --membership-lifetime
+ara-client file-grant --peer "$PEER_ID_OR_VIP" --revoke
+
+# 受控每房间 IPv4 UDP 局域网发现（默认关闭；退房/切换房间自动关闭；需守护进程 IPC v3）
+# 仅放行 Minecraft Java (224.0.2.60:4445) 与游戏广播 UDP 端口，限 20 pkt/s/src 及 64 KiB/s
+ara-client lan-discovery --enable
+ara-client lan-discovery --disable
 
 # 按程序路由（无路径参数时关闭）
 ara-client app-routes /absolute/path/to/app
@@ -157,8 +169,21 @@ printf '%s\n' "$ARA_PASSKEY" | ara-client up --auth-key-stdin
 - **点击即复制**：房间码、本机编号/公钥、虚拟地址、节点 ID、公网映射地址、中继地址均为点击文本本身直接复制，不再附带多余按钮；整段日志与整份诊断报告保留动作按钮。
 - **中 / 英热切换**：启动页、大厅与工作台顶栏提供 `中 / EN` 切换按钮（首次启动自动跟随系统语言），零重启即时刷新界面与 Windows 系统托盘菜单。
 - **UI 绑定生命周期**：彻底退出桌面端即自动停止本机共享内核，隐藏至系统托盘或收起迷你条时继续运行。
-- **版本与更新提示**：设置页展示当前客户端版本号，遇到主版本升级时给出兼容性提示。
-- **通知与接收队列**：托盘通知支持设置页调节提醒音量；文件接收采用 60 秒确认倒计时与串行接收队列。
+- **版本与更新提示**：设置页展示当前客户端版本号，遇到主版本升级时给出兼容性提示；「启动时自动检查更新」开关会持久化保存，关闭后桌面端启动及其拉起的 `ara-client daemon`（传 `--update-check-interval-secs 0`）均不再执行静默更新检查，但仍可手动点击检查。
+- **后台更新检查参数范围**：`--update-check-interval-secs 0` 分别关闭 `ara-client daemon` 或 `ara-control` 的后台定期更新检查（不包含手动 `ara-client update check`）。
+- **通知与接收队列**：托盘通知支持设置页调节提醒音量；文件接收采用 **180 秒确认窗口**与并发上限 **4** 的接收队列（独立于 300 秒已接受排队超时与 30 秒传输空闲超时），桌面端两处文件选择器均支持多选并与拖拽共用 64 项有界发送队列。
+- **Windows 虚拟网卡 (TUN) 与权限**：安装包交付固定版本与签名的官方 Wintun `0.14.1` `wintun.dll` 及许可证（`deploy/installer/fetch_wintun.ps1` 校验证书与 SHA-256），运行期仅从可执行文件同目录严格校验后加载。纯文件传输模式无需管理员权限；启用 L3 TUN 时按需引导管理员重启并展示实际状态与重试入口。
+
+### 3.4 单机容器部署与防火墙端口
+
+单机自建可使用 `deploy/control/init-single-node.sh init` 与 `deploy/control/docker-compose.yml`（重复执行不覆盖已有密钥与数据库；支持 `backup <file.sql>` / `restore <file.sql>`）。`--room-idle-ttl-secs 0` 对整个 `ara-control` 服务禁用空闲房间回收（仍按完整快照租期 `issued_at + ttl + grace` 计算，不受临时文件授权缩短影响）。
+
+| 端口 | 协议 | 暴露范围 | 用途 |
+| --- | --- | --- | --- |
+| `8443` | TCP | 公网或反代 | `ara-control` HTTPS API |
+| `51820` | UDP | 公网 | `ara-relayd` 动态中继与直连打洞 |
+| `443` | TCP | 公网 | `ara-tcp-bridge` 配对透明字节桥 |
+| `19001` / `19002` / `5432` | TCP | 仅本机回环 | 中继/TCP 桥控制口与 PostgreSQL |
 
 ---
 
@@ -168,9 +193,10 @@ printf '%s\n' "$ARA_PASSKEY" | ara-client up --auth-key-stdin
 
 - `ara-vX.Y.Z-windows-x86_64-setup.exe`（Inno Setup 安装器）
 - `ara-vX.Y.Z-linux-x86_64.tar.gz`（Linux 客户端包）
-- `ara-vX.Y.Z-server-linux-x86_64.tar.gz`（Linux 服务端包）
-- `SHA256SUMS.txt` 与统一 Ed25519 签名清单 `manifest.json`（自更新直接读取 `releases/latest/download/manifest.json`）
-- Linux 发行包在 Ubuntu 22.04 上构建，最低运行库要求为 **`glibc >= 2.35`**（Ubuntu 22.04+ / Debian 12+ / RHEL 9+ / Alibaba Cloud Linux 3）。
+- `ara-vX.Y.Z-server-linux-x86_64.tar.gz`（Linux x86_64 服务端 GNU 包，CI 上限 `--max-glibc 2.35`，运行库要求 `glibc >= 2.35`：Ubuntu 22.04+ / Debian 12+ / RHEL 9+ / Alibaba Cloud Linux 3）
+- `ara-vX.Y.Z-server-linux-x86_64-musl.tar.gz`（Linux x86_64 服务端静态 musl 包，无 glibc 依赖，适合较老或 musl 发行版）
+- `ara-vX.Y.Z-server-linux-aarch64-musl.tar.gz`（Linux ARM64 服务端静态 musl 包，无 glibc 依赖；CI 构建产出，ARM64 物理实机待单独验收）
+- `SHA256SUMS.txt` 与统一 Ed25519 签名清单 `manifest.json`（自更新按 OS/架构/ABI 精确匹配，不会跨 GNU/musl 下载）
 - Release CI 密钥隔离：构建任务仅读取公开仓库变量 `vars.ARA_UPDATE_PUBLIC_KEY_HEX`，签名私钥 `secrets.ARA_RELEASE_SIGNING_KEY_HEX` 仅在最终 `publish` 的独立签名步骤中读取并校验公钥一致性。
 
 Windows 初次安装使用 setup.exe，升级或卸载时 Inno Setup 会先停止 `ara-desktop.exe` 再停止 `ara-client.exe`。发布页另外提供由 manifest.json 校验的 client.exe 和 desktop.exe 更新文件。Linux 包含相应的 systemd 单元。部署中继时，建议同步升级控制端和中继节点，旧节点不支持按原地址续租时会回退到更换路由句柄。
@@ -180,7 +206,7 @@ Windows 初次安装使用 setup.exe，升级或卸载时 Inno Setup 会先停�
 ```powershell
 # 生成 Windows 安装器（需安装 Inno Setup 6）
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy/installer/build_windows_installer.ps1 `
-  -ReleaseDir target\release -OutDir dist -Version 0.2.7
+  -ReleaseDir target\release -OutDir dist -Version 0.2.8 -FetchWintun
 
 ```
 

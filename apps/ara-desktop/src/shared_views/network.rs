@@ -2,7 +2,18 @@ use egui::Ui;
 
 use crate::backend::AppBackend;
 use crate::egui_official::{p99_sparkline, path_bar, toggle};
-use crate::model::{PathKind, PolicyMode, RateUnit, format_iec_bytes};
+use crate::model::{PathKind, PolicyMode, RateUnit, format_iec_bytes, format_rate};
+
+fn fmt_opt_ms(v: Option<u32>) -> String {
+    v.map_or_else(|| "—".to_owned(), |n| format!("{n} ms"))
+}
+
+fn fmt_opt_pct_ppm(v: Option<u32>) -> String {
+    v.map_or_else(
+        || "—".to_owned(),
+        |ppm| format!("{:.2}%", ppm as f64 / 10_000.0),
+    )
+}
 
 pub fn quality_monitor_ui(ui: &mut Ui, backend: &AppBackend) {
     let lang = backend.language();
@@ -12,12 +23,88 @@ pub fn quality_monitor_ui(ui: &mut Ui, backend: &AppBackend) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong(lang.tr("P99 延迟趋势", "P99 Latency"));
+                ui.strong(lang.tr("探测 RTT P99 趋势", "Probe RTT P99"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.monospace(format!("seq #{}", backend.sequence));
                 });
             });
             p99_sparkline(ui, &backend.p99_history, 110.0);
+
+            if let Some(m) = &backend.metrics {
+                ui.add_space(6.0);
+                egui::Grid::new("ara_calibrated_metrics_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 3.0])
+                    .show(ui, |ui| {
+                        ui.weak(lang.tr("探测 RTT (P50/P95/P99)", "Probe RTT (P50/P95/P99)"));
+                        ui.monospace(format!(
+                            "{} / {} / {} (n={}, timeout={})",
+                            fmt_opt_ms(m.probe_rtt_p50_ms),
+                            fmt_opt_ms(m.probe_rtt_p95_ms),
+                            fmt_opt_ms(m.probe_rtt_p99_ms),
+                            m.probe_sample_count,
+                            fmt_opt_pct_ppm(m.probe_timeout_rate_ppm),
+                        ));
+                        ui.end_row();
+
+                        ui.weak(lang.tr("节点 RTT 分布 (P50/P95/P99)", "Node RTT dist"));
+                        ui.monospace(format!(
+                            "{} / {} / {} (nodes={})",
+                            fmt_opt_ms(m.node_rtt_p50_ms),
+                            fmt_opt_ms(m.node_rtt_p95_ms),
+                            fmt_opt_ms(m.node_rtt_p99_ms),
+                            m.node_rtt_count,
+                        ));
+                        ui.end_row();
+
+                        ui.weak(lang.tr("应用有效 TX / RX", "App payload TX / RX"));
+                        ui.monospace(format!(
+                            "{} / {}",
+                            format_rate(m.app_tx_bps),
+                            format_rate(m.app_rx_bps),
+                        ));
+                        ui.end_row();
+
+                        ui.weak(lang.tr("隧道 TX / RX", "Tunnel TX / RX"));
+                        ui.monospace(format!(
+                            "{} / {}",
+                            format_rate(m.tunnel_tx_bps),
+                            format_rate(m.tunnel_rx_bps),
+                        ));
+                        ui.end_row();
+
+                        ui.weak(lang.tr("线路 TX / RX", "Wire TX / RX"));
+                        ui.monospace(format!(
+                            "{} / {}",
+                            format_rate(m.wire_tx_bps),
+                            format_rate(m.wire_rx_bps),
+                        ));
+                        ui.end_row();
+
+                        ui.weak(lang.tr(
+                            "开销 (重传/冗余/分片/封装/中继)",
+                            "Overhead (retx/red/frag/enc/relay)",
+                        ));
+                        ui.monospace(format!(
+                            "{} / {} / {} / {} / {}",
+                            format_iec_bytes(m.retransmit_bytes),
+                            format_iec_bytes(m.redundancy_bytes),
+                            format_iec_bytes(m.fragment_overhead_bytes),
+                            format_iec_bytes(m.encapsulation_overhead_bytes),
+                            format_iec_bytes(m.relay_egress_bytes),
+                        ));
+                        ui.end_row();
+
+                        ui.weak(lang.tr("丢包 (传输/未交付/过期)", "Loss (tx/undeliv/exp)"));
+                        ui.monospace(format!(
+                            "{} / {} / {}",
+                            fmt_opt_pct_ppm(m.transport_loss_ppm),
+                            fmt_opt_pct_ppm(m.app_undelivered_ppm),
+                            m.expired_drop_packets,
+                        ));
+                        ui.end_row();
+                    });
+            }
 
             ui.add_space(8.0);
             ui.strong(lang.tr("路径分布", "Path distribution"));
@@ -159,6 +246,25 @@ pub fn settings_form_ui(ui: &mut Ui, backend: &mut AppBackend) {
                                 }
                             ),
                         );
+                    }
+                });
+                ui.end_row();
+
+                ui.label(lang.tr("局域网发现", "LAN discovery"));
+                let lan_supported =
+                    backend.is_demo_mode() || backend.daemon_ipc_range.is_some_and(|r| r.max >= 3);
+                let lan_enabled = !frozen && backend.room_name.is_some() && lan_supported;
+                let mut lan_on = backend.lan_discovery_enabled;
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled_ui(lan_enabled, |ui| {
+                        if ui.add(toggle(&mut lan_on)).changed() {
+                            backend.set_lan_discovery(lan_on, now);
+                        }
+                    });
+                    if backend.room_name.is_none() {
+                        ui.weak(lang.tr("加入房间后可开启", "Join a room to enable"));
+                    } else if !lan_supported {
+                        ui.weak(lang.tr("需升级守护进程 (IPC v3)", "Requires daemon IPC v3"));
                     }
                 });
                 ui.end_row();

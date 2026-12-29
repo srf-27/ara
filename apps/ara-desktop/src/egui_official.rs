@@ -293,7 +293,7 @@ pub fn p99_sparkline(ui: &mut Ui, samples: &VecDeque<Option<u32>>, height: f32) 
         painter.line_segment([pos2(inner.left(), y), pos2(inner.right(), y)], grid_stroke);
     }
 
-    if samples.is_empty() {
+    if samples.is_empty() || samples.iter().all(Option::is_none) {
         painter.text(
             inner.center(),
             egui::Align2::CENTER_CENTER,

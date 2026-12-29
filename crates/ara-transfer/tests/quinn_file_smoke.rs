@@ -629,6 +629,8 @@ async fn sender(run: &mut Run, nonce: u128, authority: DeviceKey, link: Link) {
                     },
                 })
                 .collect(),
+            subnet_cidr: None,
+            denied_pairs: Vec::new(),
         };
         publish(
             dir.join(name),

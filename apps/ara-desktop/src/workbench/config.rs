@@ -200,13 +200,21 @@ impl AraWorkbenchApp {
                                 ui.colored_label(ui.visuals().error_fg_color, err);
                             }
                             if self.backend.daemon_config_dirty {
-                                ui.colored_label(
-                                    ui.visuals().warn_fg_color,
-                                    lang.tr(
-                                        "修改将在重新启动本机服务后生效",
-                                        "Restart local service to apply",
-                                    ),
-                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(
+                                        ui.visuals().warn_fg_color,
+                                        lang.tr(
+                                            "修改将在重新启动本机服务后生效",
+                                            "Restart local service to apply",
+                                        ),
+                                    );
+                                    if ui
+                                        .small_button(lang.tr("重启服务应用更改", "Restart service"))
+                                        .clicked()
+                                    {
+                                        self.backend.start_daemon(now);
+                                    }
+                                });
                             }
                         });
                         ui.end_row();
@@ -227,9 +235,28 @@ impl AraWorkbenchApp {
                                 self.backend.daemon_config_dirty = true;
                             }
                             ui.weak(lang.tr(
-                                "无管理员权限或缺失 WinTun 时自动回退到用户态模式",
-                                "Falls back to userspace mode without admin or WinTun",
+                                "仅文件传输模式无需管理员权限；缺失 Wintun 或未提权时自动回退用户态模式",
+                                "File-only mode needs no admin; falls back to userspace without admin or Wintun",
                             ));
+                            #[cfg(windows)]
+                            if self.backend.prefs.enable_tun && !self.backend.diagnostics.tun_elevated {
+                                let ctx = ui.ctx().clone();
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(
+                                        ui.visuals().warn_fg_color,
+                                        lang.tr(
+                                            "启用虚拟网卡需要管理员权限",
+                                            "Enabling TUN requires elevation",
+                                        ),
+                                    );
+                                    if ui
+                                        .small_button(lang.tr("以管理员权限重启", "Restart as admin"))
+                                        .clicked()
+                                    {
+                                        self.request_restart_as_admin(&ctx, now);
+                                    }
+                                });
+                            }
                         });
                         ui.end_row();
 
@@ -468,6 +495,19 @@ impl AraWorkbenchApp {
                                 .changed()
                             {
                                 self.backend.prefs.save();
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut self.backend.prefs.auto_check_updates,
+                                    lang.tr(
+                                        "启动时自动检查更新",
+                                        "Automatically check for updates on startup",
+                                    ),
+                                )
+                                .changed()
+                            {
+                                self.backend.prefs.save();
+                                self.backend.daemon_config_dirty = true;
                             }
                         });
                         ui.end_row();

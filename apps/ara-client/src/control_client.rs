@@ -1110,6 +1110,8 @@ struct RegisterDeviceResp {
 #[derive(Serialize)]
 struct CreateRoomReq<'a> {
     room_name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subnet_cidr: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -1183,6 +1185,9 @@ pub struct ActiveRoomMeshContext {
     pub network_id: [u8; 16],
     pub room_name: String,
     pub peers: Vec<PeerId>,
+    pub denied_peers: std::collections::HashSet<PeerId>,
+    pub subnet_cidr: Option<String>,
+    pub member_vips: Vec<std::net::IpAddr>,
     pub verifier: Arc<RwLock<SnapshotVerifier>>,
 }
 
@@ -1221,8 +1226,12 @@ struct ActiveRoom {
     network_id: [u8; 16],
     room_name: String,
     room_code: Option<String>,
+    subnet_cidr: Option<String>,
     local_virtual_ip: Option<String>,
+    local_allow_files: bool,
     current_peers: Vec<PeerId>,
+    denied_peers: std::collections::HashSet<PeerId>,
+    member_vips: Vec<std::net::IpAddr>,
     peer_meta: Vec<ara_proto::ipc::v2::PeerMeta>,
     verifier: Arc<RwLock<SnapshotVerifier>>,
     last_signed_bytes: Vec<u8>,
@@ -1606,6 +1615,9 @@ impl ControlBridge {
             network_id: r.network_id,
             room_name: r.room_name.clone(),
             peers: r.current_peers.clone(),
+            denied_peers: r.denied_peers.clone(),
+            subnet_cidr: r.subnet_cidr.clone(),
+            member_vips: r.member_vips.clone(),
             verifier: r.verifier.clone(),
         })
     }
@@ -1646,6 +1658,54 @@ impl ControlBridge {
             ),
             None => (None, None, Vec::new()),
         }
+    }
+
+    pub fn identity_info_v3(&self) -> ara_proto::ipc::v3::IdentityInfoV3 {
+        let guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(r) => ara_proto::ipc::v3::IdentityInfoV3 {
+                local_peer_id: Bytes::copy_from_slice(&self.self_peer_id.0),
+                local_virtual_ip: r.local_virtual_ip.clone(),
+                local_allow_files: r.local_allow_files,
+                room_code: r.room_code.clone(),
+                subnet_cidr: r.subnet_cidr.clone(),
+                is_room_owner: r.owner,
+                peer_meta: r
+                    .peer_meta
+                    .iter()
+                    .map(|pm| {
+                        let blocked = <[u8; 32]>::try_from(pm.peer_id.as_ref())
+                            .is_ok_and(|raw| r.denied_peers.contains(&PeerId(raw)));
+                        ara_proto::ipc::v3::PeerMetaV3 {
+                            peer_id: pm.peer_id.clone(),
+                            virtual_ip: pm.virtual_ip.clone(),
+                            allow_files: pm.allow_files,
+                            file_grant_expires_at_unix_secs: None,
+                            network_blocked: blocked,
+                        }
+                    })
+                    .collect(),
+                lan_discovery_enabled: false,
+            },
+            None => ara_proto::ipc::v3::IdentityInfoV3 {
+                local_peer_id: Bytes::copy_from_slice(&self.self_peer_id.0),
+                local_virtual_ip: None,
+                local_allow_files: false,
+                room_code: None,
+                subnet_cidr: None,
+                is_room_owner: false,
+                peer_meta: Vec::new(),
+                lan_discovery_enabled: false,
+            },
+        }
+    }
+
+    pub fn local_allow_files(&self) -> bool {
+        self.active_room
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|r| r.local_allow_files)
     }
 
     pub fn peer_virtual_ips(&self) -> std::collections::HashMap<PeerId, std::net::IpAddr> {
@@ -1700,12 +1760,25 @@ impl ControlBridge {
     }
 
     pub async fn create_room(&self, epoch: u64, name: &str) -> Result<VerifiedRoomJoin, ErrorCode> {
+        self.create_room_with_subnet(epoch, name, None).await
+    }
+
+    pub async fn create_room_with_subnet(
+        &self,
+        epoch: u64,
+        name: &str,
+        subnet_cidr: Option<&str>,
+    ) -> Result<VerifiedRoomJoin, ErrorCode> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(ErrorCode::InvalidFrame);
         }
-        let payload = serde_json::to_vec(&CreateRoomReq { room_name: trimmed })
-            .map_err(|_| ErrorCode::InvalidFrame)?;
+        let subnet_trimmed = subnet_cidr.map(str::trim).filter(|s| !s.is_empty());
+        let payload = serde_json::to_vec(&CreateRoomReq {
+            room_name: trimmed,
+            subnet_cidr: subnet_trimmed,
+        })
+        .map_err(|_| ErrorCode::InvalidFrame)?;
         let resp = self
             .send_pooled(
                 "POST",
@@ -1855,8 +1928,7 @@ impl ControlBridge {
         if self.room_op_epoch.load(Ordering::Acquire) != joined.epoch {
             return Err(ErrorCode::Busy);
         }
-        let (local_virtual_ip, peer_meta) =
-            extract_peer_meta(snap, self.self_peer_id).unwrap_or((None, Vec::new()));
+        let meta = extract_peer_meta(snap, self.self_peer_id)?;
         self.remember_room(Some(joined.network_id))?;
         self.candidates
             .lock()
@@ -1868,9 +1940,13 @@ impl ControlBridge {
             network_id: joined.network_id,
             room_name: joined.room_name.clone(),
             room_code: joined.room_code.clone(),
-            local_virtual_ip,
+            subnet_cidr: snap.subnet_cidr.clone(),
+            local_virtual_ip: meta.local_vip,
+            local_allow_files: meta.local_allow_files,
             current_peers: joined.peers.clone(),
-            peer_meta,
+            denied_peers: meta.denied_peers,
+            member_vips: meta.member_vips,
+            peer_meta: meta.peer_meta,
             verifier: Arc::new(RwLock::new(verifier)),
             last_signed_bytes: joined.signed_bytes.clone(),
         });
@@ -1979,6 +2055,27 @@ impl ControlBridge {
         allow_files: bool,
         ttl_secs: u64,
     ) -> Result<(), ErrorCode> {
+        let expires_at_unix_secs = if allow_files {
+            let ttl = if ttl_secs == 0 {
+                3600
+            } else {
+                ttl_secs.min(86_400)
+            };
+            Some(unix_now_secs()?.saturating_add(ttl))
+        } else {
+            None
+        };
+        self.set_file_grant_with_expiry(target, allow_files, expires_at_unix_secs)
+            .await
+    }
+
+    /// Update room-level `allow_files` ACL with an explicit optional expiry (`None` = lifetime/revoke).
+    pub async fn set_file_grant_with_expiry(
+        &self,
+        target: PeerId,
+        allow_files: bool,
+        expires_at_unix_secs: Option<u64>,
+    ) -> Result<(), ErrorCode> {
         let (epoch, network_id, verifier, before_version) = {
             let guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
             let Some(room) = guard.as_ref() else {
@@ -1995,16 +2092,6 @@ impl ControlBridge {
             self.self_peer_id
         } else {
             target
-        };
-        let expires_at_unix_secs = if allow_files {
-            let ttl = if ttl_secs == 0 {
-                3600
-            } else {
-                ttl_secs.min(86_400)
-            };
-            Some(unix_now_secs()?.saturating_add(ttl))
-        } else {
-            None
         };
         let target_hex = hex::encode(resolved_target.0);
         let path = format!("/v1/rooms/{}/file-grants", hex::encode(network_id));
@@ -2060,12 +2147,15 @@ impl ControlBridge {
             match vguard.apply(&signed, now) {
                 Ok(snap) => match extract_remote_peers(snap, self.self_peer_id) {
                     Ok(peers) => {
-                        let (local_vip, peer_meta) = extract_peer_meta(snap, self.self_peer_id)
-                            .unwrap_or((None, Vec::new()));
+                        let meta = extract_peer_meta(snap, self.self_peer_id)?;
                         room.last_signed_bytes = signed_bytes;
+                        room.subnet_cidr = snap.subnet_cidr.clone();
                         room.current_peers = peers;
-                        room.local_virtual_ip = local_vip;
-                        room.peer_meta = peer_meta;
+                        room.local_virtual_ip = meta.local_vip;
+                        room.local_allow_files = meta.local_allow_files;
+                        room.denied_peers = meta.denied_peers;
+                        room.member_vips = meta.member_vips;
+                        room.peer_meta = meta.peer_meta;
                         drop(vguard);
                         drop(guard);
                         self.room_notify.notify_waiters();
@@ -2581,12 +2671,12 @@ impl ControlBridge {
             vguard.apply(&signed, now).map(|snap| {
                 let ver = snap.version;
                 let peers_res = extract_remote_peers(snap, self.self_peer_id);
-                let meta = extract_peer_meta(snap, self.self_peer_id).unwrap_or((None, Vec::new()));
-                (peers_res, meta, ver)
+                let meta = extract_peer_meta(snap, self.self_peer_id);
+                (peers_res, meta, snap.subnet_cidr.clone(), ver)
             })
         };
-        let (peers_res, (local_vip, peer_meta), _new_ver) = match apply_res {
-            Ok((peers_res, meta, ver)) => (peers_res, meta, ver),
+        let (peers_res, meta_res, subnet_cidr, _new_ver) = match apply_res {
+            Ok(tuple) => tuple,
             Err(ErrorCode::Expired) => {
                 *guard = None;
                 drop(guard);
@@ -2609,10 +2699,15 @@ impl ControlBridge {
             }
             Err(e) => return Err(e),
         };
+        let meta = meta_res?;
         room.last_signed_bytes = resp.body;
+        room.subnet_cidr = subnet_cidr;
         room.current_peers = peers.clone();
-        room.local_virtual_ip = local_vip;
-        room.peer_meta = peer_meta;
+        room.local_virtual_ip = meta.local_vip;
+        room.local_allow_files = meta.local_allow_files;
+        room.denied_peers = meta.denied_peers;
+        room.member_vips = meta.member_vips;
+        room.peer_meta = meta.peer_meta;
         let room_name = room.room_name.clone();
         drop(guard);
         self.room_notify.notify_waiters();
@@ -2660,12 +2755,22 @@ fn format_member_ip(raw: &[u8]) -> Option<String> {
     }
 }
 
+struct ExtractedPeerMeta {
+    local_vip: Option<String>,
+    local_allow_files: bool,
+    peer_meta: Vec<ara_proto::ipc::v2::PeerMeta>,
+    denied_peers: std::collections::HashSet<PeerId>,
+    member_vips: Vec<std::net::IpAddr>,
+}
+
 fn extract_peer_meta(
     snapshot: &NetworkSnapshot,
     self_peer_id: PeerId,
-) -> Result<(Option<String>, Vec<ara_proto::ipc::v2::PeerMeta>), ErrorCode> {
+) -> Result<ExtractedPeerMeta, ErrorCode> {
     let mut local_vip = None;
+    let mut local_allow_files = false;
     let mut peer_meta = Vec::with_capacity(snapshot.members.len());
+    let mut member_vips = Vec::with_capacity(snapshot.members.len());
     for member in &snapshot.members {
         let id = PeerId(
             member
@@ -2677,7 +2782,14 @@ fn extract_peer_meta(
         let vip = format_member_ip(member.virtual_ip.as_ref());
         if id == self_peer_id {
             local_vip = vip;
+            local_allow_files = member.allow_files;
         } else {
+            if let Some(ip) = vip
+                .as_deref()
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+            {
+                member_vips.push(ip);
+            }
             peer_meta.push(ara_proto::ipc::v2::PeerMeta {
                 peer_id: Bytes::copy_from_slice(&id.0),
                 virtual_ip: vip,
@@ -2685,7 +2797,27 @@ fn extract_peer_meta(
             });
         }
     }
-    Ok((local_vip, peer_meta))
+    let mut denied_peers = std::collections::HashSet::new();
+    for pair in &snapshot.denied_pairs {
+        let Ok(a) = <[u8; 32]>::try_from(pair.peer_a.as_ref()) else {
+            continue;
+        };
+        let Ok(b) = <[u8; 32]>::try_from(pair.peer_b.as_ref()) else {
+            continue;
+        };
+        if a == self_peer_id.0 {
+            denied_peers.insert(PeerId(b));
+        } else if b == self_peer_id.0 {
+            denied_peers.insert(PeerId(a));
+        }
+    }
+    Ok(ExtractedPeerMeta {
+        local_vip,
+        local_allow_files,
+        peer_meta,
+        denied_peers,
+        member_vips,
+    })
 }
 
 fn extract_remote_peers(

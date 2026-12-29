@@ -453,6 +453,8 @@ fn make_trust(a: &DeviceKey, b: &DeviceKey, net: [u8; 16]) -> SnapshotVerifier {
                 allow_files: true,
             })
             .collect(),
+        subnet_cidr: None,
+        denied_pairs: Vec::new(),
     };
     trust
         .apply(&auth.sign_snapshot(&snap).unwrap(), now)
@@ -879,4 +881,138 @@ fn closed_socket_preserves_unread_tail_until_drained_then_reaps() {
     let _ = ingress.poll(t2 + Duration::from_millis(10));
     assert_eq!(ingress.live_split_flows(), 0);
     assert_eq!(ingress.budget_used_bytes(), 0);
+}
+
+#[test]
+fn perf06_per_peer_split_policy_isolates_clean_peer_from_degraded_peer_and_preserves_existing_flows()
+ {
+    let t0 = Instant::now();
+    let peer_a = PeerId([0xaa; 32]);
+    let peer_b = PeerId([0xbb; 32]);
+    let scope_a = FlowScope {
+        network_id: [1; 16],
+        peer_id: peer_a,
+        generation: 1,
+    };
+    let scope_b = FlowScope {
+        network_id: [1; 16],
+        peer_id: peer_b,
+        generation: 1,
+    };
+    let mut ingress = ProductionTcpSplitIngress::new(
+        scope_a,
+        TestPolicy {
+            deny_dst: None,
+            allow_split: true,
+        },
+        t0,
+    );
+
+    // Existing raw flow on peer_b before loss must stay raw even after peer_b switches to Split.
+    ingress.set_active_scope(scope_b);
+    assert_eq!(
+        ingress.ingest(
+            &tcp_pkt([100, 64, 0, 1], 40001, [100, 64, 0, 2], 80, true, false),
+            t0
+        ),
+        TcpDisposition::Bypass
+    );
+
+    // 3 s of 10% loss on peer_b activates Split only for peer_b; peer_a (0% loss) stays Raw.
+    for sec in 1..=3u64 {
+        ingress.record_peer_window(
+            peer_a,
+            SplitPolicyWindow {
+                window_sec: sec,
+                sent_packets: 100,
+                lost_packets: 0,
+                avg_rtt: Some(Duration::from_millis(40)),
+                tcp_degraded: false,
+            },
+        );
+        ingress.record_peer_window(
+            peer_b,
+            SplitPolicyWindow {
+                window_sec: sec,
+                sent_packets: 100,
+                lost_packets: 10,
+                avg_rtt: Some(Duration::from_millis(40)),
+                tcp_degraded: false,
+            },
+        );
+    }
+    assert!(ingress.peer_split_active(peer_b));
+    assert!(!ingress.peer_split_active(peer_a));
+
+    ingress.set_active_scope(scope_a);
+    assert_eq!(
+        ingress.ingest(
+            &tcp_pkt([100, 64, 0, 1], 40002, [100, 64, 0, 3], 443, true, false),
+            t0
+        ),
+        TcpDisposition::Bypass
+    );
+    ingress.set_active_scope(scope_b);
+    // Existing raw flow (40001) must NOT be hijacked into Split.
+    assert_eq!(
+        ingress.ingest(
+            &tcp_pkt([100, 64, 0, 1], 40001, [100, 64, 0, 2], 80, false, true),
+            t0
+        ),
+        TcpDisposition::Bypass
+    );
+    // New flow (40003) on degraded peer_b enters Split.
+    assert_eq!(
+        ingress.ingest(
+            &tcp_pkt([100, 64, 0, 1], 40003, [100, 64, 0, 2], 443, true, false),
+            t0
+        ),
+        TcpDisposition::Consumed
+    );
+    assert_eq!(ingress.live_split_flows(), 1);
+
+    // Path reset / force_raw suppress new splits without hijacking the live Split flow (40003).
+    ingress.reset_peer_policy(peer_b);
+    assert!(!ingress.peer_split_active(peer_b));
+    assert_eq!(
+        ingress.ingest(
+            &tcp_pkt([100, 64, 0, 1], 40003, [100, 64, 0, 2], 443, false, true),
+            t0
+        ),
+        TcpDisposition::Consumed
+    );
+    assert_eq!(
+        ingress.ingest(
+            &tcp_pkt([100, 64, 0, 1], 40004, [100, 64, 0, 2], 443, true, false),
+            t0
+        ),
+        TcpDisposition::Bypass
+    );
+    ingress.set_force_raw(true);
+    ingress.record_peer_window(
+        peer_a,
+        SplitPolicyWindow {
+            window_sec: 4,
+            sent_packets: 100,
+            lost_packets: 0,
+            avg_rtt: Some(Duration::from_millis(40)),
+            tcp_degraded: true,
+        },
+    );
+    ingress.set_active_scope(scope_a);
+    assert_eq!(
+        ingress.ingest(
+            &tcp_pkt([100, 64, 0, 1], 40005, [100, 64, 0, 3], 443, true, false),
+            t0
+        ),
+        TcpDisposition::Bypass
+    );
+    ingress.set_active_scope(scope_b);
+    assert_eq!(
+        ingress.ingest(
+            &tcp_pkt([100, 64, 0, 1], 40003, [100, 64, 0, 2], 443, false, true),
+            t0
+        ),
+        TcpDisposition::Consumed
+    );
 }

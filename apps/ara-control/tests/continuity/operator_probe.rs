@@ -117,6 +117,8 @@ async fn actual_operator_probe_uses_verified_current_floor() {
                     allow_files: false,
                 })
                 .collect(),
+            subnet_cidr: None,
+            denied_pairs: Vec::new(),
         })
         .unwrap();
     let mut service = start_profile(

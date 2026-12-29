@@ -2,11 +2,14 @@
 //! Tracks per-room UDP allocations and installs bound symmetric routes via `CMD_INSTALL_ROUTE_BOUND`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     net::SocketAddr,
-    sync::Mutex,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ara_identity::{hmac_sha256_128, verify_hmac_sha256_128};
@@ -1123,12 +1126,25 @@ struct TcpPairEntry {
 
 type TcpPairKey = ([u8; 16], PeerId, PeerId);
 
+const MAX_RETIRED_BOOT_IDS: usize = 256;
+const TCP_BRIDGE_BOOT_ID_CACHE_TTL: Duration = Duration::from_secs(1);
+
+struct TcpBridgeBrokerState {
+    boot_id: Option<u64>,
+    confirmed: bool,
+    last_confirmed_at: Option<Instant>,
+    last_refresh_seq: u64,
+    retired_boot_ids: VecDeque<u64>,
+    pairs: HashMap<TcpPairKey, TcpPairEntry>,
+}
+
 /// Control-plane ticket broker for paired `ara-tcp-bridge --paired` fallback paths.
 pub struct TcpBridgeBroker {
     bridge_addr: SocketAddr,
+    control_addr: Option<SocketAddr>,
     ticket_key: [u8; 32],
-    boot_id: u64,
-    pairs: Mutex<HashMap<TcpPairKey, TcpPairEntry>>,
+    next_refresh_seq: AtomicU64,
+    state: Mutex<TcpBridgeBrokerState>,
 }
 
 impl Drop for TcpBridgeBroker {
@@ -1151,14 +1167,176 @@ impl TcpBridgeBroker {
         }
         Ok(Self {
             bridge_addr,
+            control_addr: None,
             ticket_key,
-            boot_id,
-            pairs: Mutex::new(HashMap::new()),
+            next_refresh_seq: AtomicU64::new(0),
+            state: Mutex::new(TcpBridgeBrokerState {
+                boot_id: Some(boot_id),
+                confirmed: true,
+                last_confirmed_at: Some(Instant::now()),
+                last_refresh_seq: 0,
+                retired_boot_ids: VecDeque::new(),
+                pairs: HashMap::new(),
+            }),
+        })
+    }
+
+    pub fn new_dynamic(
+        bridge_addr: SocketAddr,
+        control_addr: SocketAddr,
+        ticket_key: [u8; 32],
+    ) -> Result<Self, ControlError> {
+        if bridge_addr.port() == 0 || control_addr.port() == 0 {
+            return Err(ControlError::bad_request(
+                ErrorCode::InvalidFrame,
+                "invalid tcp bridge broker configuration",
+            ));
+        }
+        if !control_addr.ip().is_loopback() {
+            return Err(ControlError::forbidden(
+                "tcp bridge control address must be loopback",
+            ));
+        }
+        Ok(Self {
+            bridge_addr,
+            control_addr: Some(control_addr),
+            ticket_key,
+            next_refresh_seq: AtomicU64::new(0),
+            state: Mutex::new(TcpBridgeBrokerState {
+                boot_id: None,
+                confirmed: false,
+                last_confirmed_at: None,
+                last_refresh_seq: 0,
+                retired_boot_ids: VecDeque::new(),
+                pairs: HashMap::new(),
+            }),
         })
     }
 
     pub fn bridge_addr(&self) -> SocketAddr {
         self.bridge_addr
+    }
+
+    pub fn current_boot_id(&self) -> Option<u64> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.confirmed { guard.boot_id } else { None }
+    }
+
+    pub fn apply_refresh_result(
+        &self,
+        seq: u64,
+        res: Result<u64, ControlError>,
+    ) -> Result<u64, ControlError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if seq <= guard.last_refresh_seq {
+            return match (guard.confirmed, guard.boot_id) {
+                (true, Some(id)) => Ok(id),
+                _ => Err(ControlError::busy(
+                    StatusCode::BAD_GATEWAY,
+                    "stale tcp bridge boot_id refresh",
+                )),
+            };
+        }
+        guard.last_refresh_seq = seq;
+        match res {
+            Err(err) => {
+                guard.pairs.clear();
+                guard.confirmed = false;
+                guard.last_confirmed_at = None;
+                Err(err)
+            }
+            Ok(0) => {
+                guard.pairs.clear();
+                guard.confirmed = false;
+                guard.last_confirmed_at = None;
+                Err(ControlError::busy(
+                    StatusCode::BAD_GATEWAY,
+                    "tcp bridge returned zero boot_id",
+                ))
+            }
+            Ok(new_boot_id) => {
+                if guard.boot_id != Some(new_boot_id) {
+                    if guard.retired_boot_ids.contains(&new_boot_id) {
+                        guard.pairs.clear();
+                        guard.confirmed = false;
+                        guard.last_confirmed_at = None;
+                        return Err(ControlError::busy(
+                            StatusCode::BAD_GATEWAY,
+                            "tcp bridge returned retired boot_id",
+                        ));
+                    }
+                    if let Some(old) = guard.boot_id {
+                        if guard.retired_boot_ids.len() >= MAX_RETIRED_BOOT_IDS {
+                            guard.retired_boot_ids.pop_front();
+                        }
+                        guard.retired_boot_ids.push_back(old);
+                    }
+                    guard.boot_id = Some(new_boot_id);
+                    guard.pairs.clear();
+                }
+                guard.confirmed = true;
+                guard.last_confirmed_at = Some(Instant::now());
+                Ok(new_boot_id)
+            }
+        }
+    }
+
+    pub async fn refresh_boot_id(&self) -> Result<u64, ControlError> {
+        let Some(control_addr) = self.control_addr else {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            return guard.boot_id.ok_or_else(|| {
+                ControlError::busy(StatusCode::BAD_GATEWAY, "tcp bridge boot_id unavailable")
+            });
+        };
+        let seq = self.next_refresh_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let res = ara_relay::tcp_bridge::query_paired_bridge_boot_id(
+            control_addr,
+            &self.ticket_key,
+            Duration::from_secs(2),
+        )
+        .await
+        .map_err(|_| {
+            ControlError::busy(StatusCode::BAD_GATEWAY, "tcp bridge boot_id query failed")
+        });
+        self.apply_refresh_result(seq, res)
+    }
+
+    pub async fn ensure_fresh_boot_id(&self) -> Result<u64, ControlError> {
+        if self.control_addr.is_none() {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            return guard.boot_id.ok_or_else(|| {
+                ControlError::busy(StatusCode::BAD_GATEWAY, "tcp bridge boot_id unavailable")
+            });
+        }
+        {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.confirmed
+                && let Some(id) = guard.boot_id
+                && guard
+                    .last_confirmed_at
+                    .is_some_and(|t| t.elapsed() < TCP_BRIDGE_BOOT_ID_CACHE_TTL)
+            {
+                return Ok(id);
+            }
+        }
+        self.refresh_boot_id().await
+    }
+
+    pub fn revoke_pair(&self, network_id: [u8; 16], a: PeerId, b: PeerId) {
+        let (low_peer, high_peer) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pairs.remove(&(network_id, low_peer, high_peer));
+    }
+
+    pub async fn ensure_pair_synced(
+        &self,
+        network_id: [u8; 16],
+        caller: PeerId,
+        target: PeerId,
+        now: u64,
+    ) -> Result<TcpBridgeTicketDto, ControlError> {
+        self.ensure_fresh_boot_id().await?;
+        self.ensure_pair(network_id, caller, target, now)
     }
 
     pub fn ensure_pair(
@@ -1180,9 +1358,18 @@ impl TcpBridgeBroker {
             (target, caller)
         };
         let key = (network_id, low_peer, high_peer);
-        let mut guard = self.pairs.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, v| v.expires_at_unix_secs > now);
-        if let Some(existing) = guard.get(&key)
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let boot_id = match (guard.confirmed, guard.boot_id) {
+            (true, Some(id)) => id,
+            _ => {
+                return Err(ControlError::busy(
+                    StatusCode::BAD_GATEWAY,
+                    "tcp bridge boot_id unconfirmed",
+                ));
+            }
+        };
+        guard.pairs.retain(|_, v| v.expires_at_unix_secs > now);
+        if let Some(existing) = guard.pairs.get(&key)
             && existing.expires_at_unix_secs > now.saturating_add(5)
         {
             return Ok(self.dto_for(existing, caller));
@@ -1191,7 +1378,7 @@ impl TcpBridgeBroker {
         let expires_at = now.saturating_add(TCP_BRIDGE_TICKET_TTL_SECS);
         let low_ticket = BridgeTicket::sign(
             &self.ticket_key,
-            self.boot_id,
+            boot_id,
             TicketKind::BridgeTr,
             PairRole::SideA,
             pair_id,
@@ -1201,7 +1388,7 @@ impl TcpBridgeBroker {
         .encode();
         let high_ticket = BridgeTicket::sign(
             &self.ticket_key,
-            self.boot_id,
+            boot_id,
             TicketKind::BridgeTr,
             PairRole::SideB,
             pair_id,
@@ -1218,8 +1405,18 @@ impl TcpBridgeBroker {
             expires_at_unix_secs: expires_at,
         };
         let dto = self.dto_for(&entry, caller);
-        guard.insert(key, entry);
+        guard.pairs.insert(key, entry);
         Ok(dto)
+    }
+
+    pub async fn list_pairs_for_peer_synced(
+        &self,
+        network_id: [u8; 16],
+        peer_id: PeerId,
+        now: u64,
+    ) -> Result<Vec<TcpBridgeTicketDto>, ControlError> {
+        self.ensure_fresh_boot_id().await?;
+        Ok(self.list_pairs_for_peer(network_id, peer_id, now))
     }
 
     pub fn list_pairs_for_peer(
@@ -1228,9 +1425,14 @@ impl TcpBridgeBroker {
         peer_id: PeerId,
         now: u64,
     ) -> Vec<TcpBridgeTicketDto> {
-        let mut guard = self.pairs.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, v| v.expires_at_unix_secs > now);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.confirmed {
+            guard.pairs.clear();
+            return Vec::new();
+        }
+        guard.pairs.retain(|_, v| v.expires_at_unix_secs > now);
         guard
+            .pairs
             .iter()
             .filter(|((nid, a, b), _)| *nid == network_id && (*a == peer_id || *b == peer_id))
             .map(|(_, entry)| self.dto_for(entry, peer_id))

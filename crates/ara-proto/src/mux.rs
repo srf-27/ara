@@ -44,6 +44,7 @@ pub enum StreamHeader {
     FileData = 0x03,
     Split = 0x04,
     BulkStream = 0x05,
+    FolderCoord = 0x06,
 }
 
 impl StreamHeader {
@@ -58,6 +59,7 @@ impl StreamHeader {
             0x03 => Ok(Self::FileData),
             0x04 => Ok(Self::Split),
             0x05 => Ok(Self::BulkStream),
+            0x06 => Ok(Self::FolderCoord),
             _ => Err(ErrorCode::InvalidFrame),
         }
     }

@@ -16,6 +16,12 @@ pub mod daemon;
 pub mod daemon_transfer;
 
 #[cfg(any(target_os = "linux", windows))]
+pub mod lan_discovery;
+
+#[cfg(any(target_os = "linux", windows))]
+pub mod metrics_collector;
+
+#[cfg(any(target_os = "linux", windows))]
 pub mod peer_tun;
 
 #[cfg(any(target_os = "linux", windows))]

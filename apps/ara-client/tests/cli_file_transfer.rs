@@ -80,6 +80,8 @@ fn signed_snapshot(
                 allow_files,
             },
         ],
+        subnet_cidr: None,
+        denied_pairs: Vec::new(),
     };
     authority.sign_snapshot(&snap).unwrap().encode_to_vec()
 }

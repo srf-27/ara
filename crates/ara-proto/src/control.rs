@@ -56,6 +56,14 @@ impl SignedSnapshot {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct DeniedPeerPair {
+    #[prost(bytes = "bytes", tag = "1")]
+    pub peer_a: Bytes,
+    #[prost(bytes = "bytes", tag = "2")]
+    pub peer_b: Bytes,
+}
+
 #[derive(Clone, PartialEq, Message)]
 pub struct NetworkSnapshot {
     #[prost(bytes = "bytes", tag = "1")]
@@ -66,6 +74,10 @@ pub struct NetworkSnapshot {
     pub expires_at_unix_secs: u64,
     #[prost(message, repeated, tag = "4")]
     pub members: Vec<Member>,
+    #[prost(string, optional, tag = "5")]
+    pub subnet_cidr: Option<String>,
+    #[prost(message, repeated, tag = "6")]
+    pub denied_pairs: Vec<DeniedPeerPair>,
 }
 
 #[derive(Clone, PartialEq, Message)]

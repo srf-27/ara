@@ -197,7 +197,11 @@ impl AraWorkbenchApp {
             ui.separator();
             if let Some(room) = &self.backend.room_name {
                 ui.label(room);
-                ui.monospace(format!("{} ms", self.backend.game_p99_ms));
+                let p99_text = self
+                    .backend
+                    .probe_p99_ms()
+                    .map_or_else(|| "—".to_owned(), |ms| format!("{ms} ms"));
+                ui.monospace(p99_text);
             } else {
                 ui.weak(self.backend.scene.label_i18n(lang));
             }
@@ -232,10 +236,13 @@ impl AraWorkbenchApp {
             self.backend.local_short_id()
         ));
         if let Some(room) = &self.backend.room_name {
+            let p99_text = self
+                .backend
+                .probe_p99_ms()
+                .map_or_else(|| "—".to_owned(), |ms| format!("{ms} ms"));
             ui.weak(format!(
-                "{}: {room} · P99 {} ms · TX {}",
+                "{}: {room} · P99 {p99_text} · TX {}",
                 lang.tr("房间", "Room"),
-                self.backend.game_p99_ms,
                 format_rate(self.backend.tx_bytes_per_sec)
             ));
         } else {

@@ -167,6 +167,58 @@ impl AppBackend {
             ControlProbeState::Unreachable(_) => "不可达（details redacted）".to_owned(),
         };
         let (nat_text, _) = self.nat_path_summary();
+        let probe_p99 = self
+            .probe_p99_ms()
+            .map_or_else(|| "未知".to_owned(), |ms| format!("{ms} ms"));
+        let calibrated_lines = if let Some(m) = &self.metrics {
+            let opt_ms =
+                |v: Option<u32>| v.map_or_else(|| "未知".to_owned(), |n| format!("{n} ms"));
+            let opt_ppm = |v: Option<u32>| {
+                v.map_or_else(
+                    || "未知".to_owned(),
+                    |n| format!("{:.2}%", n as f64 / 10_000.0),
+                )
+            };
+            let opt_rate = |v: Option<u64>| v.map_or_else(|| "未知".to_owned(), format_rate);
+            format!(
+                "节点 RTT 分布 (P50/P95/P99): {} / {} / {} (nodes={})\n\
+                 探测 RTT (P50/P95/P99): {} / {} / {} (samples={}, timeouts={}, rate={})\n\
+                 应用有效速率 (TX/RX): {} / {}\n\
+                 隧道速率 (TX/RX): {} / {}\n\
+                 线路速率 (TX/RX): {} / {}\n\
+                 网卡速率 (TX/RX): {} / {}\n\
+                 开销 (重传/冗余/分片/封装/中继): {} / {} / {} / {} / {} B\n\
+                 丢包 (传输/应用未交付/过期丢弃): {} / {} / {}\n",
+                opt_ms(m.node_rtt_p50_ms),
+                opt_ms(m.node_rtt_p95_ms),
+                opt_ms(m.node_rtt_p99_ms),
+                m.node_rtt_count,
+                opt_ms(m.probe_rtt_p50_ms),
+                opt_ms(m.probe_rtt_p95_ms),
+                opt_ms(m.probe_rtt_p99_ms),
+                m.probe_sample_count,
+                m.probe_timeout_count,
+                opt_ppm(m.probe_timeout_rate_ppm),
+                format_rate(m.app_tx_bps),
+                format_rate(m.app_rx_bps),
+                format_rate(m.tunnel_tx_bps),
+                format_rate(m.tunnel_rx_bps),
+                format_rate(m.wire_tx_bps),
+                format_rate(m.wire_rx_bps),
+                opt_rate(m.nic_tx_bps),
+                opt_rate(m.nic_rx_bps),
+                m.retransmit_bytes,
+                m.redundancy_bytes,
+                m.fragment_overhead_bytes,
+                m.encapsulation_overhead_bytes,
+                m.relay_egress_bytes,
+                opt_ppm(m.transport_loss_ppm),
+                opt_ppm(m.app_undelivered_ppm),
+                m.expired_drop_packets,
+            )
+        } else {
+            String::new()
+        };
         let report = format!(
             "=== Ara 网络诊断报告 ===\n\
              版本: v{}\n\
@@ -179,8 +231,9 @@ impl AppBackend {
              房间状态: {}\n\
              在线节点数: {}\n\
              NAT/路径评估: {}\n\
-             当前 P99 延迟: {} ms\n\
-             当前上行速率: {}\n\
+             当前探测 P99 延迟: {}\n\
+             当前隧道上行速率: {}\n\
+             {}\
              最近检测时间: {}\n",
             env!("CARGO_PKG_VERSION"),
             if self.is_demo_mode() {
@@ -212,8 +265,9 @@ impl AppBackend {
             },
             self.peers.len(),
             nat_text,
-            self.game_p99_ms,
+            probe_p99,
             format_rate(self.tx_bytes_per_sec),
+            calibrated_lines,
             self.diagnostics.last_checked_label,
         );
         Self::sanitize_shareable_text(&report)

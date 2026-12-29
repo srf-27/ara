@@ -130,8 +130,9 @@ fn c7_v2_golden_prefix_roundtrip_and_max_u64() {
 fn c7_v2_rejects_bad_versions_non_canonical_and_inconsistent_bodies() {
     assert_eq!(peek_version(&[]), Err(ErrorCode::InvalidFrame));
     assert_eq!(peek_version(&[0x08, 0x01]), Ok(1));
+    assert_eq!(peek_version(&[0x08, 0x03]), Ok(3));
     assert_eq!(
-        peek_version(&[0x08, 0x03]),
+        peek_version(&[0x08, 0x04]),
         Err(ErrorCode::UnsupportedVersion)
     );
     assert_eq!(peek_version(&[0x10, 0x01]), Err(ErrorCode::InvalidFrame));
@@ -645,4 +646,257 @@ fn app_route_changes_require_explicit_enable_and_disable() {
             assert_eq!(EnvelopeV2::decode_request(&frame).is_ok(), valid);
         }
     }
+}
+
+#[test]
+fn imp11_golden_v1_v2_compatibility_unknown_fields_and_v3_roundtrip() {
+    use ara_proto::{
+        ipc::{
+            Body, Command, Envelope, Request, Snapshot,
+            v3::{
+                BodyV3, CommandV3, CreateRoomV3, EnvelopeV3, FileGrantBatchResult,
+                FileGrantFailure, FileGrantScope, FileGrantTtlMode, IdentityInfoV3, PeerMetaV3,
+                RequestV3, SetPeerFileGrantV3, VERSION_V3,
+            },
+        },
+        version::{
+            CLIENT_IPC_RANGE, CONTROL_API_RANGE, DESKTOP_IPC_RANGE, ProtocolRange, ProtocolSet,
+        },
+    };
+
+    // Frozen v0.2.7 v1 CreateRoom & Snapshot frames remain byte-compatible.
+    let v1_req = Envelope {
+        version: 1,
+        request_id: 1,
+        body: Some(Body::Request(Request {
+            command: Some(Command::CreateRoom("alpha".to_owned())),
+        })),
+    }
+    .encode_to_vec();
+    assert_eq!(&v1_req[..2], &[0x08, 0x01]);
+    assert_eq!(
+        Envelope::decode_request(&v1_req),
+        Ok((1, Command::CreateRoom("alpha".to_owned())))
+    );
+    let v1_snap = Envelope {
+        version: 1,
+        request_id: 2,
+        body: Some(Body::Snapshot(Snapshot {
+            sequence: 3,
+            room_name: Some("alpha".to_owned()),
+            peers: Vec::new(),
+            transfers: Vec::new(),
+            preferred: None,
+            effective: None,
+            tx_bytes_per_sec: 12,
+            game_p99_ms: 9,
+        })),
+    }
+    .encode_to_vec();
+    assert!(Envelope::decode_response(&v1_snap).is_ok());
+
+    // Frozen v2 SetPeerFileGrant & IdentityInfo frames reject unknown fields.
+    let v2_grant = req_v2(
+        3,
+        CommandV2::SetPeerFileGrant(SetPeerFileGrant {
+            peer_id: Bytes::from_static(&[0x11; 32]),
+            allow_files: true,
+            ttl_secs: 0,
+        }),
+    );
+    assert_eq!(&v2_grant[..2], &[0x08, 0x02]);
+    assert!(EnvelopeV2::decode_request(&v2_grant).is_ok());
+    let mut v2_unknown = v2_grant.clone();
+    v2_unknown.extend_from_slice(&[0xf8, 0x07, 0x01]); // field 127 varint 1
+    assert_eq!(
+        EnvelopeV2::decode_request(&v2_unknown),
+        Err(ErrorCode::InvalidFrame)
+    );
+    let mut v1_unknown = v1_req.clone();
+    v1_unknown.extend_from_slice(&[0xf8, 0x07, 0x01]);
+    assert_eq!(
+        Envelope::decode_request(&v1_unknown),
+        Err(ErrorCode::InvalidFrame)
+    );
+
+    // v3 commands & responses round-trip canonically and reject unknown/invalid fields.
+    for (id, cmd) in [
+        (
+            10,
+            CommandV3::CreateRoomV3(CreateRoomV3 {
+                room_name: "lab".to_owned(),
+                subnet_cidr: Some("10.200.0.0/24".to_owned()),
+            }),
+        ),
+        (11, CommandV3::GetIdentityInfoV3(())),
+        (15, CommandV3::SetLanDiscovery(true)),
+        (16, CommandV3::SetLanDiscovery(false)),
+        (
+            12,
+            CommandV3::SetPeerFileGrantV3(SetPeerFileGrantV3 {
+                scope: FileGrantScope::SelfDevice as i32,
+                peer_id: Bytes::new(),
+                allow_files: true,
+                mode: FileGrantTtlMode::MembershipLifetime as i32,
+                ttl_secs: 0,
+            }),
+        ),
+        (
+            13,
+            CommandV3::SetPeerFileGrantV3(SetPeerFileGrantV3 {
+                scope: FileGrantScope::Peer as i32,
+                peer_id: Bytes::from_static(&[0x22; 32]),
+                allow_files: false,
+                mode: FileGrantTtlMode::Revoke as i32,
+                ttl_secs: 0,
+            }),
+        ),
+        (
+            14,
+            CommandV3::SetPeerFileGrantV3(SetPeerFileGrantV3 {
+                scope: FileGrantScope::AllCurrentMembers as i32,
+                peer_id: Bytes::new(),
+                allow_files: true,
+                mode: FileGrantTtlMode::Timed as i32,
+                ttl_secs: 600,
+            }),
+        ),
+    ] {
+        let raw = EnvelopeV3 {
+            version: VERSION_V3,
+            request_id: id,
+            body: Some(BodyV3::Request(RequestV3 {
+                command: Some(cmd.clone()),
+            })),
+        }
+        .encode_to_vec();
+        assert_eq!(&raw[..2], &[0x08, 0x03]);
+        assert_eq!(EnvelopeV3::decode_request(&raw), Ok((id, cmd)));
+        let mut with_unknown = raw.clone();
+        with_unknown.extend_from_slice(&[0xf8, 0x07, 0x01]);
+        assert_eq!(
+            EnvelopeV3::decode_request(&with_unknown),
+            Err(ErrorCode::InvalidFrame)
+        );
+    }
+
+    // Invalid v3 requests are rejected strictly.
+    for bad in [
+        CommandV3::CreateRoomV3(CreateRoomV3 {
+            room_name: "   ".to_owned(),
+            subnet_cidr: None,
+        }),
+        CommandV3::CreateRoomV3(CreateRoomV3 {
+            room_name: "lab".to_owned(),
+            subnet_cidr: Some(" 10.200.0.0/24".to_owned()),
+        }),
+        CommandV3::SetPeerFileGrantV3(SetPeerFileGrantV3 {
+            scope: FileGrantScope::Peer as i32,
+            peer_id: Bytes::from_static(&[0u8; 32]),
+            allow_files: true,
+            mode: FileGrantTtlMode::Timed as i32,
+            ttl_secs: 60,
+        }),
+        CommandV3::SetPeerFileGrantV3(SetPeerFileGrantV3 {
+            scope: FileGrantScope::SelfDevice as i32,
+            peer_id: Bytes::new(),
+            allow_files: false,
+            mode: FileGrantTtlMode::MembershipLifetime as i32,
+            ttl_secs: 0,
+        }),
+        CommandV3::SetPeerFileGrantV3(SetPeerFileGrantV3 {
+            scope: FileGrantScope::SelfDevice as i32,
+            peer_id: Bytes::new(),
+            allow_files: true,
+            mode: FileGrantTtlMode::Revoke as i32,
+            ttl_secs: 0,
+        }),
+        CommandV3::SetPeerFileGrantV3(SetPeerFileGrantV3 {
+            scope: FileGrantScope::AllCurrentMembers as i32,
+            peer_id: Bytes::new(),
+            allow_files: true,
+            mode: FileGrantTtlMode::Timed as i32,
+            ttl_secs: MAX_FILE_GRANT_TTL_SECS + 1,
+        }),
+    ] {
+        let raw = EnvelopeV3 {
+            version: VERSION_V3,
+            request_id: 20,
+            body: Some(BodyV3::Request(RequestV3 { command: Some(bad) })),
+        }
+        .encode_to_vec();
+        assert!(EnvelopeV3::decode_request(&raw).is_err());
+    }
+
+    // v3 responses round-trip cleanly.
+    for (id, body) in [
+        (30, BodyV3::RoomCode("012345".to_owned())),
+        (
+            31,
+            BodyV3::IdentityInfoV3(IdentityInfoV3 {
+                local_peer_id: Bytes::from_static(&[0x01; 32]),
+                local_virtual_ip: Some("10.200.0.1".to_owned()),
+                local_allow_files: true,
+                room_code: Some("012345".to_owned()),
+                subnet_cidr: Some("10.200.0.0/24".to_owned()),
+                is_room_owner: true,
+                peer_meta: vec![PeerMetaV3 {
+                    peer_id: Bytes::from_static(&[0x02; 32]),
+                    virtual_ip: Some("10.200.0.2".to_owned()),
+                    allow_files: false,
+                    file_grant_expires_at_unix_secs: Some(999),
+                    network_blocked: true,
+                }],
+                lan_discovery_enabled: true,
+            }),
+        ),
+        (33, BodyV3::LanDiscovery(true)),
+        (34, BodyV3::LanDiscovery(false)),
+        (
+            32,
+            BodyV3::FileGrantBatchResult(FileGrantBatchResult {
+                succeeded: vec![Bytes::from_static(&[0x01; 32])],
+                failed: vec![FileGrantFailure {
+                    peer_id: Bytes::from_static(&[0x02; 32]),
+                    error_code: ErrorCode::Forbidden as i32,
+                }],
+            }),
+        ),
+    ] {
+        let raw = EnvelopeV3 {
+            version: VERSION_V3,
+            request_id: id,
+            body: Some(body.clone()),
+        }
+        .encode_to_vec();
+        assert_eq!(EnvelopeV3::decode_response(&raw), Ok((id, body)));
+    }
+
+    // Protocol ranges & upgrade/rollback/incompatibility negotiation.
+    assert_eq!(CONTROL_API_RANGE, ProtocolRange::new(1, 2));
+    assert_eq!(CLIENT_IPC_RANGE, ProtocolRange::new(1, 3));
+    assert_eq!(DESKTOP_IPC_RANGE, ProtocolRange::new(2, 3));
+    let new_ctrl = ProtocolSet {
+        control_api: Some(CONTROL_API_RANGE),
+        ipc: None,
+        peer: None,
+    };
+    let old_client = ProtocolSet {
+        control_api: Some(ProtocolRange::new(1, 1)),
+        ipc: Some(ProtocolRange::new(1, 2)),
+        peer: None,
+    };
+    assert!(new_ctrl.check_compatible(&old_client).is_ok());
+    let new_desktop = ProtocolSet {
+        control_api: None,
+        ipc: Some(DESKTOP_IPC_RANGE),
+        peer: None,
+    };
+    let too_new = ProtocolSet {
+        control_api: None,
+        ipc: Some(ProtocolRange::new(4, 5)),
+        peer: None,
+    };
+    assert!(new_desktop.check_compatible(&old_client).is_ok());
+    assert!(new_desktop.check_compatible(&too_new).is_err());
 }

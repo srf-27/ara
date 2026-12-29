@@ -25,6 +25,9 @@ use ara_proto::{
     ErrorCode, PeerId,
     file::{File, FileMessage, Offer},
     file_v2::{CoordFrame, CoordStreamHeader, DataStreamHeader, MAX_LANES},
+    folder::{
+        FolderAccept, FolderBody, FolderFrame, FolderOffer, FolderOfferEntry, MAX_FOLDER_FRAME_LEN,
+    },
     ipc::{TransferState, TransferStatus},
     mux::{ControlRecord, StreamHeader, decode_record_len},
 };
@@ -33,9 +36,13 @@ use ara_transfer::{
     LanePreference, MultistreamConfig, MultistreamReceiver, MultistreamSender, MultistreamSource,
     MultistreamTarget, ReceiveOutcome,
     budget::{BudgetConfig, DeviceTransferBudget},
-    multistream::{ControlSignal, MultistreamTransport},
+    folder::{
+        FolderLimits, collect_folder_entries, derive_folder_entry_wire_id, is_symlink_or_reparse,
+        prepare_folder_destination, validate_folder_manifest,
+    },
+    multistream::{ControlSignal, MultistreamHandle, MultistreamTransport},
     prehash_file_and_chunks,
-    storage::{LocalPrincipalBinding, TransferTaskKey, file_identity},
+    storage::{LocalPrincipalBinding, TransferTaskKey, file_identity, peek_highest_attempt},
 };
 use ara_transport::{BoundQuinnSession, ReliableStream};
 use bytes::Bytes;
@@ -52,13 +59,15 @@ use crate::{
 
 pub const MAX_CONCURRENT_DAEMON_TRANSFERS: usize = 4;
 pub const MAX_PENDING_INCOMING_OFFERS: usize = 32;
+pub const MAX_PENDING_FOLDER_OFFERS: usize = 16;
 pub const MAX_STREAM_PEEK_TASKS: usize = 32;
 pub const MAX_PER_PEER_PEEK_TASKS: usize = 8;
 pub const MAX_CONCURRENT_SPLIT_STREAMS: usize = 256;
 pub const MAX_PER_PEER_SPLIT_STREAMS: usize = 64;
 pub const SPLIT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const STREAM_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
-pub const INCOMING_OFFER_TIMEOUT: Duration = Duration::from_secs(60);
+pub const INCOMING_OFFER_TIMEOUT: Duration = Duration::from_secs(180);
+pub const ACCEPTED_QUEUE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const DEFAULT_DAEMON_LANES: u8 = 4;
 pub const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -116,6 +125,20 @@ pub enum DaemonTransferEvent {
     DeclineIncoming {
         transfer_id: u64,
     },
+    StartSendFolder {
+        folder_id: u64,
+        peer_id: PeerId,
+        grant: RedeemedGrant,
+        ctrl_rx: mpsc::Receiver<ControlSignal>,
+    },
+    AcceptIncomingFolder {
+        folder_id: u64,
+        grant: RedeemedGrant,
+        ctrl_rx: mpsc::Receiver<ControlSignal>,
+    },
+    DeclineIncomingFolder {
+        folder_id: u64,
+    },
 }
 
 enum IncomingOfferDecision {
@@ -124,6 +147,162 @@ enum IncomingOfferDecision {
         ctrl_rx: mpsc::Receiver<ControlSignal>,
     },
     Decline,
+}
+
+enum IncomingFolderDecision {
+    Accept {
+        grant: RedeemedGrant,
+        ctrl_rx: mpsc::Receiver<ControlSignal>,
+    },
+    Decline,
+}
+
+struct AcceptedFolderState {
+    folder_id: u64,
+    dest_root: PathBuf,
+    local_user_id: [u8; 32],
+    total_files: usize,
+    cancelled: AtomicBool,
+    cancel_notify: Notify,
+    progress_notify: Notify,
+    completed_files: std::sync::atomic::AtomicUsize,
+    failed_files: std::sync::atomic::AtomicUsize,
+    persisted_bytes: AtomicU64,
+    entry_states: StdMutex<Vec<u8>>, // 0=pending, 1=active, 2=done, 3=failed
+    child_handles: StdMutex<HashMap<u64, MultistreamHandle>>,
+    first_error: StdMutex<Option<ErrorCode>>,
+}
+
+impl AcceptedFolderState {
+    fn fail_with(&self, code: ErrorCode) {
+        let mut slot = self.first_error.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(code);
+        }
+        drop(slot);
+        self.cancel();
+    }
+
+    fn first_error(&self) -> Option<ErrorCode> {
+        *self.first_error.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn cancel(&self) {
+        if !self.cancelled.swap(true, Ordering::AcqRel) {
+            self.cancel_notify.notify_waiters();
+            self.progress_notify.notify_waiters();
+        }
+        let handles: Vec<MultistreamHandle> = self
+            .child_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for h in handles {
+            let _ = h.try_cancel();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AcceptedFolderChild {
+    folder: Arc<AcceptedFolderState>,
+    entry_idx: usize,
+    rel_path: String,
+    leaf_name: String,
+    size: u64,
+    sha256: [u8; 32],
+}
+
+type AcceptedFolderMap = Arc<StdMutex<HashMap<(PeerId, u64, u64), AcceptedFolderChild>>>;
+
+struct PendingFolderOfferGuard {
+    offers: Arc<StdMutex<HashMap<u64, oneshot::Sender<IncomingFolderDecision>>>>,
+    folder_id: u64,
+}
+
+impl Drop for PendingFolderOfferGuard {
+    fn drop(&mut self) {
+        self.offers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.folder_id);
+    }
+}
+
+struct AcceptedFolderGuard {
+    map: AcceptedFolderMap,
+    keys: Vec<(PeerId, u64, u64)>,
+    state: Arc<AcceptedFolderState>,
+    completed: bool,
+}
+
+impl Drop for AcceptedFolderGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.state.cancel();
+        }
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        for key in &self.keys {
+            if guard
+                .get(key)
+                .is_some_and(|c| Arc::ptr_eq(&c.folder, &self.state))
+            {
+                guard.remove(key);
+            }
+        }
+    }
+}
+
+struct ChildHandleGuard {
+    folder: Arc<AcceptedFolderState>,
+    wire_id: u64,
+}
+
+impl Drop for ChildHandleGuard {
+    fn drop(&mut self) {
+        self.folder
+            .child_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.wire_id);
+    }
+}
+
+async fn write_folder_frame<W: tokio::io::AsyncWrite + Unpin>(
+    tx: &mut W,
+    frame: &FolderFrame,
+) -> Result<(), ErrorCode> {
+    let bytes = frame.encode_prefixed()?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tx.write_all(&bytes)
+            .await
+            .map_err(|_| ErrorCode::NotFound)?;
+        tx.flush().await.map_err(|_| ErrorCode::NotFound)
+    })
+    .await
+    .map_err(|_| ErrorCode::Expired)?
+}
+
+async fn read_folder_frame<R: AsyncRead + Unpin>(
+    rx: &mut R,
+) -> Result<Option<FolderFrame>, ErrorCode> {
+    let mut len_buf = [0u8; 4];
+    match rx.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(_) => return Err(ErrorCode::NotFound),
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if !(1..=MAX_FOLDER_FRAME_LEN).contains(&len) {
+        return Err(ErrorCode::InvalidLength);
+    }
+    let mut body = vec![0u8; len];
+    rx.read_exact(&mut body)
+        .await
+        .map_err(|_| ErrorCode::InvalidFrame)?;
+    FolderFrame::decode_body(Bytes::from(body)).map(Some)
 }
 
 struct BoundedStreamQueue {
@@ -376,8 +555,11 @@ pub struct DaemonTransferCoordinator {
     peek_sem: Arc<Semaphore>,
     split_sem: Arc<Semaphore>,
     pending_offers: Arc<StdMutex<HashMap<u64, oneshot::Sender<IncomingOfferDecision>>>>,
+    pending_folder_offers: Arc<StdMutex<HashMap<u64, oneshot::Sender<IncomingFolderDecision>>>>,
+    accepted_folders: AcceptedFolderMap,
     routers: RouterMap,
     rate_limit_bytes_per_sec: Arc<AtomicU64>,
+    offer_timeout_ms: AtomicU64,
     allow_bulk_stream: bool,
 }
 
@@ -394,15 +576,34 @@ impl DaemonTransferCoordinator {
             mesh,
             budget: DeviceTransferBudget::new(BudgetConfig::default()),
             transfers_state_dir,
-            receive_queue: Semaphore::new(1),
+            receive_queue: Semaphore::new(MAX_CONCURRENT_DAEMON_TRANSFERS),
             transfer_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_TRANSFERS)),
             peek_sem: Arc::new(Semaphore::new(MAX_STREAM_PEEK_TASKS)),
             split_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_SPLIT_STREAMS)),
             pending_offers: Arc::new(StdMutex::new(HashMap::new())),
+            pending_folder_offers: Arc::new(StdMutex::new(HashMap::new())),
+            accepted_folders: Arc::new(StdMutex::new(HashMap::new())),
             routers: Arc::new(StdMutex::new(HashMap::new())),
             rate_limit_bytes_per_sec: Arc::new(AtomicU64::new(0)),
+            offer_timeout_ms: AtomicU64::new(INCOMING_OFFER_TIMEOUT.as_millis() as u64),
             allow_bulk_stream: false,
         })
+    }
+
+    pub fn set_offer_timeout(&self, timeout: Duration) {
+        let ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        self.offer_timeout_ms.store(ms, Ordering::Release);
+    }
+
+    pub fn with_offer_timeout(self: Arc<Self>, timeout: Duration) -> Arc<Self> {
+        self.set_offer_timeout(timeout);
+        self
+    }
+
+    fn offer_timeout(&self) -> Duration {
+        Duration::from_millis(self.offer_timeout_ms.load(Ordering::Acquire))
     }
 
     pub fn set_rate_limit_handle(&mut self, handle: Arc<AtomicU64>) {
@@ -501,6 +702,12 @@ impl DaemonTransferCoordinator {
     ) {
         enum ParsedIncoming {
             ControlProbe(u64),
+            VerifyRequest {
+                flow_id: ara_proto::FlowId,
+                first_seq: u64,
+                clock_epoch: u64,
+                items: Vec<ara_proto::mux::VerifyEntry>,
+            },
             BulkStream(u8),
             Split([u8; 1]),
             FileData([u8; 18]),
@@ -514,6 +721,8 @@ impl DaemonTransferCoordinator {
                 transfer_id: u64,
                 code: ErrorCode,
             },
+            FolderCoordOffer(FolderOffer),
+            InvalidFolderCoord(ErrorCode),
             Ignore,
         }
 
@@ -525,11 +734,37 @@ impl DaemonTransferCoordinator {
             }
             let header = StreamHeader::decode(lead[0]);
             if session.alpn().as_deref() == Some(ara_proto::mux::ALPN_FILE)
-                && !matches!(header, Ok(StreamHeader::FileData | StreamHeader::FileCoord))
+                && !matches!(
+                    header,
+                    Ok(StreamHeader::FileData
+                        | StreamHeader::FileCoord
+                        | StreamHeader::FolderCoord)
+                )
             {
                 return ParsedIncoming::Ignore;
             }
             match header {
+                Ok(StreamHeader::FolderCoord) => {
+                    let mut len_buf = [0u8; 4];
+                    if rx.read_exact(&mut len_buf).await.is_err() {
+                        return ParsedIncoming::Ignore;
+                    }
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    if !(1..=MAX_FOLDER_FRAME_LEN).contains(&len) {
+                        return ParsedIncoming::InvalidFolderCoord(ErrorCode::InvalidLength);
+                    }
+                    let mut body = vec![0u8; len];
+                    if rx.read_exact(&mut body).await.is_err() {
+                        return ParsedIncoming::Ignore;
+                    }
+                    match FolderFrame::decode_body(Bytes::from(body)) {
+                        Ok(FolderFrame {
+                            body: Some(FolderBody::Offer(offer)),
+                        }) => ParsedIncoming::FolderCoordOffer(offer),
+                        Ok(_) => ParsedIncoming::InvalidFolderCoord(ErrorCode::InvalidFrame),
+                        Err(code) => ParsedIncoming::InvalidFolderCoord(code),
+                    }
+                }
                 Ok(StreamHeader::Control) => {
                     let mut len_buf = [0u8; 4];
                     if rx.read_exact(&mut len_buf).await.is_err() {
@@ -544,6 +779,17 @@ impl DaemonTransferCoordinator {
                     }
                     match ControlRecord::decode_record_body(&body, false) {
                         Ok(ControlRecord::Probe(nonce)) => ParsedIncoming::ControlProbe(nonce),
+                        Ok(ControlRecord::VerifyRequest {
+                            flow_id,
+                            first_seq,
+                            clock_epoch,
+                            items,
+                        }) => ParsedIncoming::VerifyRequest {
+                            flow_id,
+                            first_seq,
+                            clock_epoch,
+                            items,
+                        },
                         _ => ParsedIncoming::Ignore,
                     }
                 }
@@ -661,6 +907,36 @@ impl DaemonTransferCoordinator {
                     }
                     let _ = tx.shutdown().await;
                 }
+            }
+            ParsedIncoming::VerifyRequest {
+                flow_id,
+                first_seq,
+                clock_epoch,
+                items,
+            } => {
+                let now_ns = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+                    .unwrap_or(0);
+                if let Ok(fb) = self.mesh.answer_verify_request(
+                    peer_id,
+                    flow_id,
+                    first_seq,
+                    clock_epoch,
+                    &items,
+                    now_ns,
+                    Instant::now(),
+                ) && let Ok(rec) = fb.encode_record()
+                {
+                    let mut pkt = Vec::with_capacity(1 + rec.len());
+                    pkt.push(StreamHeader::Control.encode());
+                    pkt.extend_from_slice(&rec);
+                    let _ = tokio::time::timeout(STREAM_HEADER_READ_TIMEOUT, async {
+                        tx.write_all(&pkt).await.is_ok() && tx.flush().await.is_ok()
+                    })
+                    .await;
+                }
+                let _ = tx.shutdown().await;
             }
             ParsedIncoming::BulkStream(mode) => {
                 if !self.allow_bulk_stream {
@@ -827,6 +1103,481 @@ impl DaemonTransferCoordinator {
             ParsedIncoming::InvalidCoord { transfer_id, code } => {
                 write_coord_cancel(&mut tx, transfer_id, code).await;
             }
+            ParsedIncoming::InvalidFolderCoord(code) => {
+                let _ = write_folder_frame(
+                    &mut tx,
+                    &FolderFrame {
+                        body: Some(FolderBody::Rejected(code as i32)),
+                    },
+                )
+                .await;
+            }
+            ParsedIncoming::FolderCoordOffer(offer) => {
+                if ara_transfer::sanitize_display_name(&offer.root_name).is_err() {
+                    let _ = write_folder_frame(
+                        &mut tx,
+                        &FolderFrame {
+                            body: Some(FolderBody::Rejected(ErrorCode::InvalidFrame as i32)),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                let manifest_refs: Vec<(&str, u64)> = offer
+                    .entries
+                    .iter()
+                    .map(|e| (e.rel_path.as_str(), e.size))
+                    .collect();
+                let total_bytes =
+                    match validate_folder_manifest(&manifest_refs, &FolderLimits::default()) {
+                        Ok(total) => total,
+                        Err(code) => {
+                            let _ = write_folder_frame(
+                                &mut tx,
+                                &FolderFrame {
+                                    body: Some(FolderBody::Rejected(code as i32)),
+                                },
+                            )
+                            .await;
+                            return;
+                        }
+                    };
+                let Some(ctx) = self
+                    .control
+                    .active_room_mesh_context()
+                    .filter(|c| c.epoch == room_epoch)
+                else {
+                    let _ = write_folder_frame(
+                        &mut tx,
+                        &FolderFrame {
+                            body: Some(FolderBody::Rejected(ErrorCode::Forbidden as i32)),
+                        },
+                    )
+                    .await;
+                    return;
+                };
+                let allowed = ctx
+                    .verifier
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .authorize_file(session.peer(), unix_now_secs())
+                    .is_ok();
+                if !allowed {
+                    let _ = write_folder_frame(
+                        &mut tx,
+                        &FolderFrame {
+                            body: Some(FolderBody::Rejected(ErrorCode::Forbidden as i32)),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+
+                let (decision_tx, decision_rx) = oneshot::channel::<IncomingFolderDecision>();
+                let reg_res = {
+                    let mut svc = self.service.lock().await;
+                    let mut offers = self
+                        .pending_folder_offers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if offers.len() >= MAX_PENDING_FOLDER_OFFERS {
+                        Err(ErrorCode::Busy)
+                    } else {
+                        match svc.backend_mut().register_incoming_folder(
+                            peer_id,
+                            offer.root_name.clone(),
+                            offer.entries.len() as u32,
+                            total_bytes,
+                        ) {
+                            Ok(id) => {
+                                offers.insert(id, decision_tx);
+                                Ok(id)
+                            }
+                            Err(code) => Err(code),
+                        }
+                    }
+                };
+                let Ok(folder_id) = reg_res else {
+                    let _ = write_folder_frame(
+                        &mut tx,
+                        &FolderFrame {
+                            body: Some(FolderBody::Rejected(ErrorCode::Busy as i32)),
+                        },
+                    )
+                    .await;
+                    return;
+                };
+                let offer_guard = PendingFolderOfferGuard {
+                    offers: self.pending_folder_offers.clone(),
+                    folder_id,
+                };
+                if write_folder_frame(
+                    &mut tx,
+                    &FolderFrame {
+                        body: Some(FolderBody::Pending(())),
+                    },
+                )
+                .await
+                .is_err()
+                {
+                    drop(offer_guard);
+                    self.service.lock().await.backend_mut().finish_folder(
+                        folder_id,
+                        0,
+                        0,
+                        0,
+                        TransferState::Failed,
+                        Some(ErrorCode::NotFound),
+                    );
+                    return;
+                }
+
+                enum FolderWaitOutcome {
+                    Accept {
+                        grant: RedeemedGrant,
+                        ctrl_rx: mpsc::Receiver<ControlSignal>,
+                    },
+                    Decline,
+                    RemoteCancel,
+                    Expired,
+                    SessionClosed,
+                }
+                let decision = tokio::select! {
+                    biased;
+                    res = decision_rx => match res {
+                        Ok(IncomingFolderDecision::Accept { grant, ctrl_rx }) => {
+                            FolderWaitOutcome::Accept { grant, ctrl_rx }
+                        }
+                        Ok(IncomingFolderDecision::Decline) | Err(_) => FolderWaitOutcome::Decline,
+                    },
+                    frame = read_folder_frame(&mut rx) => match frame {
+                        Ok(Some(FolderFrame { body: Some(FolderBody::Cancel(_)) })) | Ok(None) | Err(_) => {
+                            FolderWaitOutcome::RemoteCancel
+                        }
+                        Ok(Some(_)) => FolderWaitOutcome::RemoteCancel,
+                    },
+                    _ = session.closed() => FolderWaitOutcome::SessionClosed,
+                    _ = tokio::time::sleep(self.offer_timeout()) => FolderWaitOutcome::Expired,
+                };
+                drop(offer_guard);
+
+                let (grant, mut ctrl_rx) = match decision {
+                    FolderWaitOutcome::Accept { grant, ctrl_rx } => (grant, ctrl_rx),
+                    FolderWaitOutcome::Decline => {
+                        let _ = write_folder_frame(
+                            &mut tx,
+                            &FolderFrame {
+                                body: Some(FolderBody::Cancel(ErrorCode::Unspecified as i32)),
+                            },
+                        )
+                        .await;
+                        self.service.lock().await.backend_mut().finish_folder(
+                            folder_id,
+                            0,
+                            0,
+                            0,
+                            TransferState::Declined,
+                            Some(ErrorCode::Unspecified),
+                        );
+                        return;
+                    }
+                    FolderWaitOutcome::RemoteCancel => {
+                        self.service.lock().await.backend_mut().finish_folder(
+                            folder_id,
+                            0,
+                            0,
+                            0,
+                            TransferState::Cancelled,
+                            Some(ErrorCode::Unspecified),
+                        );
+                        return;
+                    }
+                    FolderWaitOutcome::Expired => {
+                        let _ = write_folder_frame(
+                            &mut tx,
+                            &FolderFrame {
+                                body: Some(FolderBody::Cancel(ErrorCode::Expired as i32)),
+                            },
+                        )
+                        .await;
+                        self.service.lock().await.backend_mut().finish_folder(
+                            folder_id,
+                            0,
+                            0,
+                            0,
+                            TransferState::Expired,
+                            Some(ErrorCode::Expired),
+                        );
+                        return;
+                    }
+                    FolderWaitOutcome::SessionClosed => {
+                        self.service.lock().await.backend_mut().finish_folder(
+                            folder_id,
+                            0,
+                            0,
+                            0,
+                            TransferState::Failed,
+                            Some(ErrorCode::NotFound),
+                        );
+                        return;
+                    }
+                };
+
+                let root_ok = std::fs::symlink_metadata(&grant.path)
+                    .is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_dir());
+                if !root_ok {
+                    let _ = write_folder_frame(
+                        &mut tx,
+                        &FolderFrame {
+                            body: Some(FolderBody::Cancel(ErrorCode::Forbidden as i32)),
+                        },
+                    )
+                    .await;
+                    self.service.lock().await.backend_mut().finish_folder(
+                        folder_id,
+                        0,
+                        0,
+                        0,
+                        TransferState::Failed,
+                        Some(ErrorCode::Forbidden),
+                    );
+                    return;
+                }
+
+                let mut next_attempts = Vec::with_capacity(offer.entries.len());
+                for entry in &offer.entries {
+                    let xfer_state_dir = self.transfers_state_dir.join(format!(
+                        "{}-{:016x}",
+                        hex::encode(peer_id.0),
+                        entry.file_transfer_id
+                    ));
+                    let next_attempt = peek_highest_attempt(&xfer_state_dir)
+                        .map_or(1, |a| a.saturating_add(1).max(1));
+                    next_attempts.push(next_attempt);
+                }
+
+                let folder_state = Arc::new(AcceptedFolderState {
+                    folder_id,
+                    dest_root: grant.path.clone(),
+                    local_user_id: grant.user_id_hash,
+                    total_files: offer.entries.len(),
+                    cancelled: AtomicBool::new(false),
+                    cancel_notify: Notify::new(),
+                    progress_notify: Notify::new(),
+                    completed_files: std::sync::atomic::AtomicUsize::new(0),
+                    failed_files: std::sync::atomic::AtomicUsize::new(0),
+                    persisted_bytes: AtomicU64::new(0),
+                    entry_states: StdMutex::new(vec![0u8; offer.entries.len()]),
+                    child_handles: StdMutex::new(HashMap::new()),
+                    first_error: StdMutex::new(None),
+                });
+
+                let insert_res: Result<Vec<(PeerId, u64, u64)>, ErrorCode> = (|| {
+                    let mut map = self
+                        .accepted_folders
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let mut keys = Vec::with_capacity(offer.entries.len());
+                    for (idx, entry) in offer.entries.iter().enumerate() {
+                        let key = (peer_id, room_epoch, entry.file_transfer_id);
+                        if map.contains_key(&key) {
+                            for prev in keys {
+                                map.remove(&prev);
+                            }
+                            return Err(ErrorCode::Busy);
+                        }
+                        let leaf_name = entry
+                            .rel_path
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&entry.rel_path)
+                            .to_owned();
+                        let Ok(sha256) = <[u8; 32]>::try_from(entry.sha256.as_ref()) else {
+                            for prev in keys {
+                                map.remove(&prev);
+                            }
+                            return Err(ErrorCode::InvalidFrame);
+                        };
+                        map.insert(
+                            key,
+                            AcceptedFolderChild {
+                                folder: folder_state.clone(),
+                                entry_idx: idx,
+                                rel_path: entry.rel_path.clone(),
+                                leaf_name,
+                                size: entry.size,
+                                sha256,
+                            },
+                        );
+                        keys.push(key);
+                    }
+                    Ok(keys)
+                })();
+                let inserted_keys = match insert_res {
+                    Ok(keys) => keys,
+                    Err(code) => {
+                        let _ = write_folder_frame(
+                            &mut tx,
+                            &FolderFrame {
+                                body: Some(FolderBody::Cancel(code as i32)),
+                            },
+                        )
+                        .await;
+                        self.service.lock().await.backend_mut().finish_folder(
+                            folder_id,
+                            0,
+                            0,
+                            0,
+                            TransferState::Failed,
+                            Some(code),
+                        );
+                        return;
+                    }
+                };
+                let mut guard = AcceptedFolderGuard {
+                    map: self.accepted_folders.clone(),
+                    keys: inserted_keys,
+                    state: folder_state.clone(),
+                    completed: false,
+                };
+
+                if !self
+                    .service
+                    .lock()
+                    .await
+                    .backend_mut()
+                    .mark_folder_active(folder_id)
+                {
+                    let _ = write_folder_frame(
+                        &mut tx,
+                        &FolderFrame {
+                            body: Some(FolderBody::Cancel(ErrorCode::Unspecified as i32)),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                if write_folder_frame(
+                    &mut tx,
+                    &FolderFrame {
+                        body: Some(FolderBody::Accepted(FolderAccept { next_attempts })),
+                    },
+                )
+                .await
+                .is_err()
+                {
+                    self.service.lock().await.backend_mut().finish_folder(
+                        folder_id,
+                        0,
+                        0,
+                        0,
+                        TransferState::Failed,
+                        Some(ErrorCode::NotFound),
+                    );
+                    return;
+                }
+
+                let (terminal, err_code) = loop {
+                    tokio::select! {
+                        biased;
+                        sig = ctrl_rx.recv() => match sig {
+                            Some(ControlSignal::Cancel) => {
+                                folder_state.cancel();
+                                let _ = write_folder_frame(
+                                    &mut tx,
+                                    &FolderFrame {
+                                        body: Some(FolderBody::Cancel(ErrorCode::Unspecified as i32)),
+                                    },
+                                ).await;
+                                break (TransferState::Cancelled, Some(ErrorCode::Unspecified));
+                            }
+                            None => {
+                                if folder_state.completed_files.load(Ordering::Acquire) == folder_state.total_files {
+                                    break (TransferState::Complete, None);
+                                }
+                                folder_state.cancel();
+                                break (TransferState::Cancelled, Some(ErrorCode::Unspecified));
+                            }
+                            Some(ControlSignal::Pause | ControlSignal::Resume) => continue,
+                        },
+                        _ = folder_state.cancel_notify.notified() => {
+                            let code = folder_state.first_error().unwrap_or(ErrorCode::Unspecified);
+                            let _ = write_folder_frame(
+                                &mut tx,
+                                &FolderFrame {
+                                    body: Some(FolderBody::Cancel(code as i32)),
+                                },
+                            ).await;
+                            break (TransferState::Failed, Some(code));
+                        }
+                        frame = read_folder_frame(&mut rx) => match frame {
+                            Ok(Some(FolderFrame { body: Some(FolderBody::Complete(())) })) => {
+                                let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                                let ok = loop {
+                                    let done = folder_state.completed_files.load(Ordering::Acquire);
+                                    let failed = folder_state.failed_files.load(Ordering::Acquire);
+                                    if done == folder_state.total_files && failed == 0 {
+                                        break true;
+                                    }
+                                    if failed > 0 || folder_state.cancelled.load(Ordering::Acquire) {
+                                        break false;
+                                    }
+                                    let rem = wait_deadline.saturating_duration_since(tokio::time::Instant::now());
+                                    if rem.is_zero() {
+                                        break false;
+                                    }
+                                    let _ = tokio::time::timeout(rem, folder_state.progress_notify.notified()).await;
+                                };
+                                if ok {
+                                    guard.completed = true;
+                                    let _ = write_folder_frame(
+                                        &mut tx,
+                                        &FolderFrame {
+                                            body: Some(FolderBody::Done(())),
+                                        },
+                                    ).await;
+                                    let _ = tx.shutdown().await;
+                                    break (TransferState::Complete, None);
+                                }
+                                folder_state.cancel();
+                                let _ = write_folder_frame(
+                                    &mut tx,
+                                    &FolderFrame {
+                                        body: Some(FolderBody::Cancel(ErrorCode::InvalidFrame as i32)),
+                                    },
+                                ).await;
+                                break (TransferState::Failed, Some(ErrorCode::InvalidFrame));
+                            }
+                            Ok(Some(FolderFrame { body: Some(FolderBody::Cancel(code)) })) => {
+                                folder_state.cancel();
+                                let ec = ErrorCode::try_from(code).unwrap_or(ErrorCode::Unspecified);
+                                let st = if ec == ErrorCode::Unspecified {
+                                    TransferState::Cancelled
+                                } else {
+                                    TransferState::Failed
+                                };
+                                break (st, Some(ec));
+                            }
+                            Ok(None) | Err(_) | Ok(Some(_)) => {
+                                folder_state.cancel();
+                                break (TransferState::Failed, Some(ErrorCode::NotFound));
+                            }
+                        },
+                        _ = session.closed() => {
+                            folder_state.cancel();
+                            break (TransferState::Failed, Some(ErrorCode::NotFound));
+                        }
+                    }
+                };
+                let done = folder_state.completed_files.load(Ordering::Acquire) as u32;
+                let failed = folder_state.failed_files.load(Ordering::Acquire) as u32;
+                let persisted = folder_state.persisted_bytes.load(Ordering::Acquire);
+                self.service
+                    .lock()
+                    .await
+                    .backend_mut()
+                    .finish_folder(folder_id, done, failed, persisted, terminal, err_code);
+            }
             ParsedIncoming::FileCoord {
                 hdr_bytes,
                 hdr,
@@ -874,6 +1625,33 @@ impl DaemonTransferCoordinator {
                     .is_ok();
                 if !allowed {
                     write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Forbidden).await;
+                    return;
+                }
+
+                // Dispatch folder child transfers directly without crowding single-file `transfers`/`pending_offers`.
+                let folder_child = self
+                    .accepted_folders
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&(peer_id, room_epoch, hdr.transfer_id))
+                    .cloned();
+                if let Some(child) = folder_child {
+                    self.handle_accepted_folder_child(
+                        peer_id,
+                        session,
+                        router,
+                        ctx,
+                        child,
+                        hdr_bytes,
+                        hdr,
+                        len_buf,
+                        body,
+                        offer,
+                        expected_sha256,
+                        rx,
+                        tx,
+                    )
+                    .await;
                     return;
                 }
 
@@ -939,7 +1717,7 @@ impl DaemonTransferCoordinator {
                         Ok(IncomingOfferDecision::Decline) | Err(_) => OfferWaitOutcome::Decline,
                     },
                     _ = session.closed() => OfferWaitOutcome::SessionClosed,
-                    _ = tokio::time::sleep(INCOMING_OFFER_TIMEOUT) => OfferWaitOutcome::Expired,
+                    _ = tokio::time::sleep(self.offer_timeout()) => OfferWaitOutcome::Expired,
                 };
                 drop(_offer_guard);
 
@@ -968,17 +1746,31 @@ impl DaemonTransferCoordinator {
                     }
                 };
 
-                let _turn = tokio::select! {
-                    biased;
-                    _ = ctrl_rx.recv() => {
-                        write_coord_cancel(&mut tx,hdr.transfer_id,ErrorCode::Unspecified).await;
-                        return;
+                let queue_deadline = tokio::time::sleep(ACCEPTED_QUEUE_TIMEOUT);
+                tokio::pin!(queue_deadline);
+                let _turn = loop {
+                    tokio::select! {
+                        biased;
+                        sig = ctrl_rx.recv() => match sig {
+                            None | Some(ControlSignal::Cancel) => {
+                                write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Unspecified).await;
+                                return;
+                            }
+                            Some(ControlSignal::Pause | ControlSignal::Resume) => continue,
+                        },
+                        _ = session.closed() => {
+                            self.service.lock().await.backend_mut().finish_transfer(local_id, 0, TransferState::Failed);
+                            return;
+                        }
+                        _ = &mut queue_deadline => {
+                            write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Expired).await;
+                            self.service.lock().await.backend_mut().finish_transfer(local_id, 0, TransferState::Expired);
+                            return;
+                        }
+                        turn = self.receive_queue.acquire() => {
+                            break turn.expect("receive queue stays open");
+                        }
                     }
-                    _ = session.closed() => {
-                        self.service.lock().await.backend_mut().finish_transfer(local_id,0,TransferState::Failed);
-                        return;
-                    }
-                    turn=self.receive_queue.acquire()=>turn.expect("receive queue stays open"),
                 };
                 if !self
                     .service
@@ -1188,6 +1980,52 @@ impl DaemonTransferCoordinator {
                         let _ = sender.send(IncomingOfferDecision::Decline);
                     }
                 }
+                DaemonTransferEvent::AcceptIncomingFolder {
+                    folder_id,
+                    grant,
+                    ctrl_rx,
+                } => {
+                    let tx = self
+                        .pending_folder_offers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&folder_id);
+                    if let Some(sender) = tx {
+                        let _ = sender.send(IncomingFolderDecision::Accept { grant, ctrl_rx });
+                    } else {
+                        self.service.lock().await.backend_mut().finish_folder(
+                            folder_id,
+                            0,
+                            0,
+                            0,
+                            TransferState::Failed,
+                            Some(ErrorCode::NotFound),
+                        );
+                    }
+                }
+                DaemonTransferEvent::DeclineIncomingFolder { folder_id } => {
+                    let tx = self
+                        .pending_folder_offers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&folder_id);
+                    if let Some(sender) = tx {
+                        let _ = sender.send(IncomingFolderDecision::Decline);
+                    }
+                }
+                DaemonTransferEvent::StartSendFolder {
+                    folder_id,
+                    peer_id,
+                    grant,
+                    ctrl_rx,
+                } => {
+                    let coord = self.clone();
+                    tokio::spawn(async move {
+                        coord
+                            .run_send_folder(folder_id, peer_id, grant, ctrl_rx)
+                            .await;
+                    });
+                }
                 DaemonTransferEvent::StartSend {
                     transfer_id,
                     peer_id,
@@ -1254,7 +2092,7 @@ impl DaemonTransferCoordinator {
             return;
         };
         let src_path = grant.path.clone();
-        let hash_res =
+        let hash_fut =
             tokio::task::spawn_blocking(move || -> Result<([u8; 32], Vec<[u8; 32]>), ErrorCode> {
                 let link_meta =
                     std::fs::symlink_metadata(&src_path).map_err(|_| ErrorCode::NotFound)?;
@@ -1271,16 +2109,16 @@ impl DaemonTransferCoordinator {
                     return Err(ErrorCode::InvalidLength);
                 }
                 Ok((digest, chunk_hashes))
-            })
-            .await;
+            });
+        let session_fut = self.mesh.file_session(&self.control, &ctx, peer_id);
+        let (hash_res, session_res) = tokio::join!(hash_fut, session_fut);
         let Ok(Ok((sha256, chunk_hashes))) = hash_res else {
             let mut svc = self.service.lock().await;
             svc.backend_mut()
                 .finish_transfer(local_id, 0, TransferState::Failed);
             return;
         };
-
-        let Ok(bound) = self.mesh.file_session(&self.control, &ctx, peer_id).await else {
+        let Ok(bound) = session_res else {
             self.service.lock().await.backend_mut().finish_transfer(
                 local_id,
                 0,
@@ -1332,6 +2170,7 @@ impl DaemonTransferCoordinator {
                     require_exact: false,
                 },
                 idle_timeout: TRANSFER_IDLE_TIMEOUT,
+                offer_timeout: Some(self.offer_timeout().saturating_add(Duration::from_secs(15))),
                 ..Default::default()
             },
         )
@@ -1391,6 +2230,1023 @@ impl DaemonTransferCoordinator {
                     TransferState::Failed
                 };
                 svc.backend_mut().finish_transfer(local_id, cur, state);
+            }
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn handle_accepted_folder_child(
+        self: Arc<Self>,
+        peer_id: PeerId,
+        session: Arc<BoundQuinnSession>,
+        router: Arc<SessionStreamRouter>,
+        ctx: crate::control_client::ActiveRoomMeshContext,
+        child: AcceptedFolderChild,
+        hdr_bytes: [u8; 18],
+        hdr: CoordStreamHeader,
+        len_buf: [u8; 4],
+        body: Bytes,
+        offer: Offer,
+        expected_sha256: [u8; 32],
+        rx: Box<dyn AsyncRead + Send + Unpin>,
+        mut tx: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+    ) {
+        if offer.display_name != child.leaf_name
+            || offer.size != child.size
+            || expected_sha256 != child.sha256
+        {
+            write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::InvalidFrame).await;
+            child.folder.failed_files.fetch_add(1, Ordering::AcqRel);
+            tracing::warn!(
+                folder_id = child.folder.folder_id,
+                entry_idx = child.entry_idx,
+                error = ?ErrorCode::InvalidFrame,
+                "folder child transfer failed"
+            );
+            child.folder.fail_with(ErrorCode::InvalidFrame);
+            return;
+        }
+        if child.folder.cancelled.load(Ordering::Acquire) {
+            write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Unspecified).await;
+            return;
+        }
+        let claimed = {
+            let mut states = child
+                .folder
+                .entry_states
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if states[child.entry_idx] != 0 {
+                false
+            } else {
+                states[child.entry_idx] = 1;
+                true
+            }
+        };
+        if !claimed {
+            write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Busy).await;
+            return;
+        }
+        let dest_path = match prepare_folder_destination(
+            &child.folder.dest_root,
+            &child.rel_path,
+            &FolderLimits::default(),
+        ) {
+            Ok(p) => p,
+            Err(_) => {
+                child
+                    .folder
+                    .entry_states
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())[child.entry_idx] = 3;
+                child.folder.failed_files.fetch_add(1, Ordering::AcqRel);
+                tracing::warn!(
+                    folder_id = child.folder.folder_id,
+                    entry_idx = child.entry_idx,
+                    error = ?ErrorCode::Forbidden,
+                    "folder child transfer failed"
+                );
+                child.folder.fail_with(ErrorCode::Forbidden);
+                write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Forbidden).await;
+                return;
+            }
+        };
+        let Some(parent_dir) = dest_path.parent() else {
+            child.folder.failed_files.fetch_add(1, Ordering::AcqRel);
+            tracing::warn!(
+                folder_id = child.folder.folder_id,
+                entry_idx = child.entry_idx,
+                error = ?ErrorCode::Forbidden,
+                "folder child transfer failed"
+            );
+            child.folder.fail_with(ErrorCode::Forbidden);
+            write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Forbidden).await;
+            return;
+        };
+        let Ok(dir_identity_hash) = crate::ipc::grants::hash_dir_identity(parent_dir) else {
+            child.folder.failed_files.fetch_add(1, Ordering::AcqRel);
+            tracing::warn!(
+                folder_id = child.folder.folder_id,
+                entry_idx = child.entry_idx,
+                error = ?ErrorCode::Forbidden,
+                "folder child transfer failed"
+            );
+            child.folder.fail_with(ErrorCode::Forbidden);
+            write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Forbidden).await;
+            return;
+        };
+
+        let _turn = tokio::select! {
+            biased;
+            _ = child.folder.cancel_notify.notified() => {
+                write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Unspecified).await;
+                return;
+            }
+            _ = session.closed() => {
+                return;
+            }
+            turn = self.receive_queue.acquire() => turn.expect("receive queue stays open"),
+        };
+        let Ok(_permit) = self.transfer_sem.clone().try_acquire_owned() else {
+            child
+                .folder
+                .entry_states
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())[child.entry_idx] = 0;
+            write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Busy).await;
+            return;
+        };
+
+        let route_key = (hdr.transfer_id, hdr.attempt);
+        let data_queue = BoundedStreamQueue::new(usize::from(MAX_LANES).max(8));
+        let route_inserted = {
+            let mut routes = router.data_routes.lock().unwrap_or_else(|e| e.into_inner());
+            if let std::collections::hash_map::Entry::Vacant(slot) = routes.entry(route_key) {
+                slot.insert(data_queue.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if !route_inserted {
+            child
+                .folder
+                .entry_states
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())[child.entry_idx] = 0;
+            write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Busy).await;
+            return;
+        }
+        let _route_guard = DataRouteGuard {
+            router: router.clone(),
+            key: route_key,
+            queue: data_queue.clone(),
+        };
+
+        let xfer_state_dir = self.transfers_state_dir.join(format!(
+            "{}-{:016x}",
+            hex::encode(peer_id.0),
+            hdr.transfer_id
+        ));
+        if let Err(err) = crate::ipc::service::ensure_private_dir(&xfer_state_dir) {
+            child
+                .folder
+                .entry_states
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())[child.entry_idx] = 3;
+            child.folder.failed_files.fetch_add(1, Ordering::AcqRel);
+            let wire_code = match err {
+                ErrorCode::Unspecified => ErrorCode::Busy,
+                other => other,
+            };
+            tracing::warn!(
+                folder_id = child.folder.folder_id,
+                entry_idx = child.entry_idx,
+                error = ?wire_code,
+                "folder child transfer failed"
+            );
+            child.folder.fail_with(wire_code);
+            write_coord_cancel(&mut tx, hdr.transfer_id, wire_code).await;
+            return;
+        }
+
+        let (child_handle, child_ctrl_rx) = MultistreamHandle::new(8);
+        if child.folder.cancelled.load(Ordering::Acquire) {
+            write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Unspecified).await;
+            return;
+        }
+        child
+            .folder
+            .child_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hdr.transfer_id, child_handle);
+        let _child_guard = ChildHandleGuard {
+            folder: child.folder.clone(),
+            wire_id: hdr.transfer_id,
+        };
+
+        let mut prefixed = Vec::with_capacity(18 + 4 + body.len());
+        prefixed.extend_from_slice(&hdr_bytes);
+        prefixed.extend_from_slice(&len_buf);
+        prefixed.extend_from_slice(&body);
+        let coord_rx: Box<dyn AsyncRead + Send + Unpin> =
+            Box::new(io::Cursor::new(prefixed).chain(rx));
+        let transport = PreopenedSessionTransport {
+            session: session.clone(),
+            first_coord: StdMutex::new(Some(join(coord_rx, tx))),
+            data_queue,
+        };
+        let target_name_hash = *blake3::hash(child.leaf_name.as_bytes()).as_bytes();
+        let principal = LocalPrincipalBinding {
+            local_user_id: child.folder.local_user_id,
+            target_dir_id: dir_identity_hash,
+            target_name_hash,
+        };
+        let task_key = TransferTaskKey {
+            network_id: ctx.network_id,
+            sender: peer_id,
+            receiver: self.control.self_peer_id(),
+            transfer_id: hdr.transfer_id,
+        };
+        let receiver = MultistreamReceiver::new(
+            self.budget.clone(),
+            MultistreamConfig {
+                lanes: LanePreference {
+                    requested: DEFAULT_DAEMON_LANES,
+                    require_exact: false,
+                },
+                idle_timeout: TRANSFER_IDLE_TIMEOUT,
+                ..Default::default()
+            },
+        );
+        let verifier = ctx.verifier.clone();
+        let sess_auth = session.clone();
+        let res = receiver
+            .receive_attempt(
+                &transport,
+                MultistreamTarget {
+                    task_key,
+                    size: child.size,
+                    sha256: expected_sha256,
+                    principal,
+                    state_dir: xfer_state_dir,
+                    dest_path,
+                    lane_pref: LanePreference {
+                        requested: DEFAULT_DAEMON_LANES,
+                        require_exact: false,
+                    },
+                },
+                move || {
+                    verifier
+                        .read()
+                        .map_err(|_| ErrorCode::Forbidden)?
+                        .authorize_file(sess_auth.peer(), unix_now_secs())
+                },
+                Some(child_ctrl_rx),
+                None,
+            )
+            .await;
+
+        match res {
+            Ok(ReceiveOutcome::Completed(_) | ReceiveOutcome::AlreadyPublished) => {
+                child
+                    .folder
+                    .entry_states
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())[child.entry_idx] = 2;
+                let done = child.folder.completed_files.fetch_add(1, Ordering::AcqRel) + 1;
+                let persisted = child
+                    .folder
+                    .persisted_bytes
+                    .fetch_add(child.size, Ordering::AcqRel)
+                    .saturating_add(child.size);
+                let failed = child.folder.failed_files.load(Ordering::Acquire);
+                child.folder.progress_notify.notify_waiters();
+                self.service
+                    .lock()
+                    .await
+                    .backend_mut()
+                    .update_folder_progress(
+                        child.folder.folder_id,
+                        done as u32,
+                        failed as u32,
+                        persisted,
+                    );
+            }
+            Err(ErrorCode::Busy) if !child.folder.cancelled.load(Ordering::Acquire) => {
+                child
+                    .folder
+                    .entry_states
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())[child.entry_idx] = 0;
+            }
+            Err(err) => {
+                child
+                    .folder
+                    .entry_states
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())[child.entry_idx] = 3;
+                let failed = child.folder.failed_files.fetch_add(1, Ordering::AcqRel) + 1;
+                let done = child.folder.completed_files.load(Ordering::Acquire);
+                let persisted = child.folder.persisted_bytes.load(Ordering::Acquire);
+                child.folder.progress_notify.notify_waiters();
+                tracing::warn!(
+                    folder_id = child.folder.folder_id,
+                    entry_idx = child.entry_idx,
+                    error = ?err,
+                    "folder child transfer failed"
+                );
+                child.folder.fail_with(err);
+                self.service
+                    .lock()
+                    .await
+                    .backend_mut()
+                    .update_folder_progress(
+                        child.folder.folder_id,
+                        done as u32,
+                        failed as u32,
+                        persisted,
+                    );
+            }
+        }
+    }
+
+    async fn run_send_folder(
+        self: Arc<Self>,
+        folder_id: u64,
+        peer_id: PeerId,
+        grant: RedeemedGrant,
+        mut ctrl_rx: mpsc::Receiver<ControlSignal>,
+    ) {
+        struct HashedFolderEntry {
+            rel_path: String,
+            leaf_name: String,
+            source_path: PathBuf,
+            size: u64,
+            sha256: [u8; 32],
+            chunk_hashes: Vec<[u8; 32]>,
+            identity: ara_transfer::storage::FileIdentity,
+            wire_transfer_id: u64,
+        }
+
+        let Some(ctx) = self.control.active_room_mesh_context() else {
+            self.service.lock().await.backend_mut().finish_folder(
+                folder_id,
+                0,
+                0,
+                0,
+                TransferState::Failed,
+                Some(ErrorCode::NotFound),
+            );
+            return;
+        };
+        let Some(primary_bound) = self.mesh.session(&peer_id) else {
+            self.service.lock().await.backend_mut().finish_folder(
+                folder_id,
+                0,
+                0,
+                0,
+                TransferState::Failed,
+                Some(ErrorCode::NotFound),
+            );
+            return;
+        };
+        let allowed = ctx
+            .verifier
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .authorize_file(primary_bound.peer(), unix_now_secs())
+            .is_ok();
+        if !allowed {
+            self.service.lock().await.backend_mut().finish_folder(
+                folder_id,
+                0,
+                0,
+                0,
+                TransferState::Failed,
+                Some(ErrorCode::Forbidden),
+            );
+            return;
+        }
+
+        let root_path = grant.path.clone();
+        let net_id = ctx.network_id;
+        let self_pid = self.control.self_peer_id();
+        let scan_fut = tokio::task::spawn_blocking(
+            move || -> Result<(String, u64, Vec<HashedFolderEntry>), ErrorCode> {
+                let plan =
+                    collect_folder_entries(&root_path, &FolderLimits::default()).map_err(|e| {
+                        match e.kind() {
+                            io::ErrorKind::PermissionDenied => ErrorCode::Forbidden,
+                            io::ErrorKind::NotFound => ErrorCode::NotFound,
+                            _ => ErrorCode::InvalidFrame,
+                        }
+                    })?;
+                if plan.entries.is_empty() {
+                    return Err(ErrorCode::InvalidFrame);
+                }
+                let mut seen_ids = std::collections::HashSet::with_capacity(plan.entries.len());
+                let mut out = Vec::with_capacity(plan.entries.len());
+                for entry in plan.entries {
+                    let sym = std::fs::symlink_metadata(&entry.source_path)
+                        .map_err(|_| ErrorCode::NotFound)?;
+                    if is_symlink_or_reparse(&sym) || !sym.is_file() {
+                        return Err(ErrorCode::Forbidden);
+                    }
+                    let mut file =
+                        std::fs::File::open(&entry.source_path).map_err(|_| ErrorCode::NotFound)?;
+                    let identity = file_identity(&file).map_err(|_| ErrorCode::Unspecified)?;
+                    let (actual_len, sha256, chunk_hashes) = prehash_file_and_chunks(&mut file)?;
+                    if actual_len != entry.size {
+                        return Err(ErrorCode::InvalidLength);
+                    }
+                    let wire_transfer_id = derive_folder_entry_wire_id(
+                        net_id,
+                        self_pid,
+                        peer_id,
+                        &plan.root_name,
+                        &entry.rel_path,
+                        entry.size,
+                        sha256,
+                    );
+                    if !seen_ids.insert(wire_transfer_id) {
+                        return Err(ErrorCode::Replay);
+                    }
+                    let leaf_name = entry
+                        .rel_path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&entry.rel_path)
+                        .to_owned();
+                    ara_transfer::sanitize_display_name(&leaf_name)?;
+                    out.push(HashedFolderEntry {
+                        rel_path: entry.rel_path,
+                        leaf_name,
+                        source_path: entry.source_path,
+                        size: entry.size,
+                        sha256,
+                        chunk_hashes,
+                        identity,
+                        wire_transfer_id,
+                    });
+                }
+                Ok((plan.root_name, plan.total_bytes, out))
+            },
+        );
+        let session_fut = self.mesh.file_session(&self.control, &ctx, peer_id);
+        let (scan_res, session_res) = tokio::join!(scan_fut, session_fut);
+        let (root_name, total_bytes, entries) = match scan_res {
+            Ok(Ok(v)) => v,
+            Ok(Err(code)) => {
+                self.service.lock().await.backend_mut().finish_folder(
+                    folder_id,
+                    0,
+                    0,
+                    0,
+                    TransferState::Failed,
+                    Some(code),
+                );
+                return;
+            }
+            Err(_) => {
+                self.service.lock().await.backend_mut().finish_folder(
+                    folder_id,
+                    0,
+                    0,
+                    0,
+                    TransferState::Failed,
+                    Some(ErrorCode::Unspecified),
+                );
+                return;
+            }
+        };
+        let Ok(bound) = session_res else {
+            self.service.lock().await.backend_mut().finish_folder(
+                folder_id,
+                0,
+                0,
+                0,
+                TransferState::Failed,
+                Some(ErrorCode::NotFound),
+            );
+            return;
+        };
+
+        self.service
+            .lock()
+            .await
+            .backend_mut()
+            .set_folder_plan_metadata(
+                folder_id,
+                root_name.clone(),
+                entries.len() as u32,
+                total_bytes,
+            );
+
+        let Ok(coord_stream) = bound.open_stream_with_priority(100).await else {
+            self.service.lock().await.backend_mut().finish_folder(
+                folder_id,
+                0,
+                0,
+                0,
+                TransferState::Failed,
+                Some(ErrorCode::NotFound),
+            );
+            return;
+        };
+        let (mut coord_rx, mut coord_tx) = coord_stream.into_inner();
+        let offer_frame = FolderFrame {
+            body: Some(FolderBody::Offer(FolderOffer {
+                folder_id,
+                root_name: root_name.clone(),
+                entries: entries
+                    .iter()
+                    .map(|e| FolderOfferEntry {
+                        rel_path: e.rel_path.clone(),
+                        size: e.size,
+                        sha256: Bytes::copy_from_slice(&e.sha256),
+                        file_transfer_id: e.wire_transfer_id,
+                    })
+                    .collect(),
+            })),
+        };
+        let Ok(offer_bytes) = offer_frame.encode_prefixed() else {
+            self.service.lock().await.backend_mut().finish_folder(
+                folder_id,
+                0,
+                0,
+                0,
+                TransferState::Failed,
+                Some(ErrorCode::InvalidLength),
+            );
+            return;
+        };
+        let sent_offer = tokio::time::timeout(Duration::from_secs(10), async {
+            coord_tx
+                .write_all(&[StreamHeader::FolderCoord.encode()])
+                .await
+                .map_err(|_| ErrorCode::NotFound)?;
+            coord_tx
+                .write_all(&offer_bytes)
+                .await
+                .map_err(|_| ErrorCode::NotFound)?;
+            coord_tx.flush().await.map_err(|_| ErrorCode::NotFound)
+        })
+        .await;
+        if !matches!(sent_offer, Ok(Ok(()))) {
+            self.service.lock().await.backend_mut().finish_folder(
+                folder_id,
+                0,
+                0,
+                0,
+                TransferState::Failed,
+                Some(ErrorCode::NotFound),
+            );
+            return;
+        }
+
+        // First reply negotiates folder capability: old peers drop unknown StreamHeader 0x06 with EOF.
+        let first_reply = tokio::select! {
+            biased;
+            sig = ctrl_rx.recv() => match sig {
+                Some(ControlSignal::Cancel) | None => {
+                    let _ = write_folder_frame(&mut coord_tx, &FolderFrame {
+                        body: Some(FolderBody::Cancel(ErrorCode::Unspecified as i32)),
+                    }).await;
+                    self.service.lock().await.backend_mut().finish_folder(
+                        folder_id, 0, 0, 0, TransferState::Cancelled, Some(ErrorCode::Unspecified),
+                    );
+                    return;
+                }
+                Some(ControlSignal::Pause | ControlSignal::Resume) => {
+                    Err(ErrorCode::InvalidFrame)
+                }
+            },
+            r = tokio::time::timeout(Duration::from_secs(10), read_folder_frame(&mut coord_rx)) => match r {
+                Ok(Ok(Some(f))) => Ok(f),
+                Ok(Ok(None)) => Err(ErrorCode::UnsupportedVersion),
+                Ok(Err(ErrorCode::NotFound)) if !bound.is_closed() => {
+                    Err(ErrorCode::UnsupportedVersion)
+                }
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(ErrorCode::Expired),
+            }
+        };
+        match first_reply {
+            Ok(FolderFrame {
+                body: Some(FolderBody::Pending(())),
+            }) => {}
+            Ok(FolderFrame {
+                body: Some(FolderBody::Rejected(code)),
+            }) => {
+                let ec = ErrorCode::try_from(code).unwrap_or(ErrorCode::Forbidden);
+                self.service.lock().await.backend_mut().finish_folder(
+                    folder_id,
+                    0,
+                    0,
+                    0,
+                    TransferState::Failed,
+                    Some(ec),
+                );
+                return;
+            }
+            Err(ec) => {
+                self.service.lock().await.backend_mut().finish_folder(
+                    folder_id,
+                    0,
+                    0,
+                    0,
+                    TransferState::Failed,
+                    Some(ec),
+                );
+                return;
+            }
+            Ok(_) => {
+                self.service.lock().await.backend_mut().finish_folder(
+                    folder_id,
+                    0,
+                    0,
+                    0,
+                    TransferState::Failed,
+                    Some(ErrorCode::InvalidFrame),
+                );
+                return;
+            }
+        }
+
+        let accept_deadline =
+            tokio::time::sleep(self.offer_timeout().saturating_add(Duration::from_secs(15)));
+        tokio::pin!(accept_deadline);
+        let next_attempts = loop {
+            tokio::select! {
+                biased;
+                sig = ctrl_rx.recv() => match sig {
+                    Some(ControlSignal::Cancel) | None => {
+                        let _ = write_folder_frame(&mut coord_tx, &FolderFrame {
+                            body: Some(FolderBody::Cancel(ErrorCode::Unspecified as i32)),
+                        }).await;
+                        self.service.lock().await.backend_mut().finish_folder(
+                            folder_id, 0, 0, 0, TransferState::Cancelled, Some(ErrorCode::Unspecified),
+                        );
+                        return;
+                    }
+                    Some(ControlSignal::Pause | ControlSignal::Resume) => continue,
+                },
+                _ = &mut accept_deadline => {
+                    let _ = write_folder_frame(&mut coord_tx, &FolderFrame {
+                        body: Some(FolderBody::Cancel(ErrorCode::Expired as i32)),
+                    }).await;
+                    self.service.lock().await.backend_mut().finish_folder(
+                        folder_id, 0, 0, 0, TransferState::Expired, Some(ErrorCode::Expired),
+                    );
+                    return;
+                }
+                _ = bound.closed() => {
+                    self.service.lock().await.backend_mut().finish_folder(
+                        folder_id, 0, 0, 0, TransferState::Failed, Some(ErrorCode::NotFound),
+                    );
+                    return;
+                }
+                frame = read_folder_frame(&mut coord_rx) => match frame {
+                    Ok(Some(FolderFrame { body: Some(FolderBody::Accepted(acc)) })) => {
+                        if acc.next_attempts.len() != entries.len() {
+                            let _ = write_folder_frame(&mut coord_tx, &FolderFrame {
+                                body: Some(FolderBody::Cancel(ErrorCode::InvalidFrame as i32)),
+                            }).await;
+                            self.service.lock().await.backend_mut().finish_folder(
+                                folder_id, 0, 0, 0, TransferState::Failed, Some(ErrorCode::InvalidFrame),
+                            );
+                            return;
+                        }
+                        break acc.next_attempts;
+                    }
+                    Ok(Some(FolderFrame { body: Some(FolderBody::Cancel(code)) })) => {
+                        let ec = ErrorCode::try_from(code).unwrap_or(ErrorCode::Unspecified);
+                        let st = if ec == ErrorCode::Unspecified {
+                            TransferState::Declined
+                        } else if ec == ErrorCode::Expired {
+                            TransferState::Expired
+                        } else {
+                            TransferState::Failed
+                        };
+                        self.service.lock().await.backend_mut().finish_folder(
+                            folder_id, 0, 0, 0, st, Some(ec),
+                        );
+                        return;
+                    }
+                    Ok(None) | Err(_) | Ok(Some(_)) => {
+                        self.service.lock().await.backend_mut().finish_folder(
+                            folder_id, 0, 0, 0, TransferState::Failed, Some(ErrorCode::NotFound),
+                        );
+                        return;
+                    }
+                }
+            }
+        };
+
+        if !self
+            .service
+            .lock()
+            .await
+            .backend_mut()
+            .mark_folder_active(folder_id)
+        {
+            let _ = write_folder_frame(
+                &mut coord_tx,
+                &FolderFrame {
+                    body: Some(FolderBody::Cancel(ErrorCode::Unspecified as i32)),
+                },
+            )
+            .await;
+            return;
+        }
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
+        let child_handles: Arc<StdMutex<HashMap<u64, MultistreamHandle>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        let worker_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_TRANSFERS));
+        let completed_files = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let failed_files = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let persisted_bytes = Arc::new(AtomicU64::new(0));
+        let first_err: Arc<StdMutex<Option<ErrorCode>>> = Arc::new(StdMutex::new(None));
+        let mut workers = tokio::task::JoinSet::new();
+
+        for (entry, attempt) in entries.into_iter().zip(next_attempts) {
+            let worker_sem_c = worker_sem.clone();
+            let cancel_flag_c = cancel_flag.clone();
+            let cancel_notify_c = cancel_notify.clone();
+            let handles_c = child_handles.clone();
+            let budget_c = self.budget.clone();
+            let rate_c = self.rate_limit_bytes_per_sec.clone();
+            let bound_c = bound.clone();
+            let verifier_c = ctx.verifier.clone();
+            let svc_c = self.service.clone();
+            let done_c = completed_files.clone();
+            let fail_c = failed_files.clone();
+            let pers_c = persisted_bytes.clone();
+            let err_c = first_err.clone();
+            workers.spawn(async move {
+                let permit = tokio::select! {
+                    biased;
+                    _ = cancel_notify_c.notified() => return,
+                    p = worker_sem_c.acquire_owned() => p.expect("worker sem open"),
+                };
+                if cancel_flag_c.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut cur_attempt = attempt;
+                let mut busy_retries = 0u32;
+                let final_res = loop {
+                    if cancel_flag_c.load(Ordering::Acquire) {
+                        break Err(ErrorCode::Unspecified);
+                    }
+                    let (ch, ch_rx) = MultistreamHandle::new(8);
+                    handles_c
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(entry.wire_transfer_id, ch);
+                    let sender = MultistreamSender::new(
+                        budget_c.clone(),
+                        MultistreamConfig {
+                            lanes: LanePreference {
+                                requested: DEFAULT_DAEMON_LANES,
+                                require_exact: false,
+                            },
+                            idle_timeout: TRANSFER_IDLE_TIMEOUT,
+                            offer_timeout: Some(Duration::from_secs(30)),
+                            ..Default::default()
+                        },
+                    )
+                    .with_expected_source_identity(entry.identity)
+                    .with_precomputed_chunk_hashes(entry.chunk_hashes.clone())
+                    .with_rate_limit(rate_c.clone());
+                    let v_clone = verifier_c.clone();
+                    let b_auth = bound_c.clone();
+                    let res = sender
+                        .send_attempt(
+                            &bound_c,
+                            MultistreamSource {
+                                task_key: TransferTaskKey {
+                                    network_id: net_id,
+                                    sender: self_pid,
+                                    receiver: peer_id,
+                                    transfer_id: entry.wire_transfer_id,
+                                },
+                                attempt: cur_attempt,
+                                offer: Offer {
+                                    display_name: entry.leaf_name.clone(),
+                                    size: entry.size,
+                                    sha256: Bytes::copy_from_slice(&entry.sha256),
+                                },
+                                source_path: entry.source_path.clone(),
+                                allow_receipt_shortcut: cur_attempt > 1,
+                                lane_pref: LanePreference {
+                                    requested: DEFAULT_DAEMON_LANES,
+                                    require_exact: false,
+                                },
+                            },
+                            move || {
+                                v_clone
+                                    .read()
+                                    .map_err(|_| ErrorCode::Forbidden)?
+                                    .authorize_file(b_auth.peer(), unix_now_secs())
+                            },
+                            Some(ch_rx),
+                        )
+                        .await;
+                    handles_c
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&entry.wire_transfer_id);
+                    match res {
+                        Ok(_) => break Ok(()),
+                        Err(ErrorCode::Busy)
+                            if busy_retries < 16 && !cancel_flag_c.load(Ordering::Acquire) =>
+                        {
+                            busy_retries += 1;
+                            cur_attempt = cur_attempt.saturating_add(1);
+                            let delay =
+                                Duration::from_millis((50 * u64::from(busy_retries)).min(400));
+                            tokio::select! {
+                                biased;
+                                _ = cancel_notify_c.notified() => break Err(ErrorCode::Unspecified),
+                                _ = tokio::time::sleep(delay) => continue,
+                            }
+                        }
+                        Err(e) => break Err(e),
+                    }
+                };
+                drop(permit);
+                match final_res {
+                    Ok(()) => {
+                        let done = done_c.fetch_add(1, Ordering::AcqRel) + 1;
+                        let pers = pers_c
+                            .fetch_add(entry.size, Ordering::AcqRel)
+                            .saturating_add(entry.size);
+                        let fail = fail_c.load(Ordering::Acquire);
+                        svc_c.lock().await.backend_mut().update_folder_progress(
+                            folder_id,
+                            done as u32,
+                            fail as u32,
+                            pers,
+                        );
+                    }
+                    Err(e) => {
+                        fail_c.fetch_add(1, Ordering::AcqRel);
+                        {
+                            let mut slot = err_c.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                        }
+                        if !cancel_flag_c.swap(true, Ordering::AcqRel) {
+                            cancel_notify_c.notify_waiters();
+                        }
+                        let list: Vec<MultistreamHandle> = handles_c
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .values()
+                            .cloned()
+                            .collect();
+                        for h in list {
+                            let _ = h.try_cancel();
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut local_cancelled = false;
+        let mut remote_cancelled = false;
+        while !workers.is_empty() {
+            tokio::select! {
+                biased;
+                sig = ctrl_rx.recv(), if !local_cancelled => match sig {
+                    Some(ControlSignal::Cancel) | None => {
+                        local_cancelled = true;
+                        cancel_flag.store(true, Ordering::Release);
+                        cancel_notify.notify_waiters();
+                        let list: Vec<MultistreamHandle> = child_handles
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .values()
+                            .cloned()
+                            .collect();
+                        for h in list {
+                            let _ = h.try_cancel();
+                        }
+                    }
+                    Some(ControlSignal::Pause | ControlSignal::Resume) => continue,
+                },
+                frame = read_folder_frame(&mut coord_rx), if !remote_cancelled => match frame {
+                    Ok(Some(FolderFrame { body: Some(FolderBody::Cancel(code)) })) => {
+                        remote_cancelled = true;
+                        let ec = ErrorCode::try_from(code).unwrap_or(ErrorCode::Unspecified);
+                        let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(ec);
+                        }
+                        cancel_flag.store(true, Ordering::Release);
+                        cancel_notify.notify_waiters();
+                        let list: Vec<MultistreamHandle> = child_handles
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .values()
+                            .cloned()
+                            .collect();
+                        for h in list {
+                            let _ = h.try_cancel();
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        remote_cancelled = true;
+                        let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(ErrorCode::NotFound);
+                        }
+                        cancel_flag.store(true, Ordering::Release);
+                        cancel_notify.notify_waiters();
+                    }
+                    Ok(Some(_)) => {}
+                },
+                _ = workers.join_next() => {}
+            }
+        }
+
+        let done = completed_files.load(Ordering::Acquire) as u32;
+        let failed = failed_files.load(Ordering::Acquire) as u32;
+        let persisted = persisted_bytes.load(Ordering::Acquire);
+        if local_cancelled {
+            let _ = write_folder_frame(
+                &mut coord_tx,
+                &FolderFrame {
+                    body: Some(FolderBody::Cancel(ErrorCode::Unspecified as i32)),
+                },
+            )
+            .await;
+            self.service.lock().await.backend_mut().finish_folder(
+                folder_id,
+                done,
+                failed,
+                persisted,
+                TransferState::Cancelled,
+                Some(ErrorCode::Unspecified),
+            );
+            return;
+        }
+        if remote_cancelled || failed > 0 || cancel_flag.load(Ordering::Acquire) {
+            let ec = first_err
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or(ErrorCode::Unspecified);
+            let _ = write_folder_frame(
+                &mut coord_tx,
+                &FolderFrame {
+                    body: Some(FolderBody::Cancel(ec as i32)),
+                },
+            )
+            .await;
+            let st = if remote_cancelled && ec == ErrorCode::Unspecified {
+                TransferState::Cancelled
+            } else {
+                TransferState::Failed
+            };
+            self.service.lock().await.backend_mut().finish_folder(
+                folder_id,
+                done,
+                failed,
+                persisted,
+                st,
+                Some(ec),
+            );
+            return;
+        }
+
+        if write_folder_frame(
+            &mut coord_tx,
+            &FolderFrame {
+                body: Some(FolderBody::Complete(())),
+            },
+        )
+        .await
+        .is_err()
+        {
+            self.service.lock().await.backend_mut().finish_folder(
+                folder_id,
+                done,
+                failed,
+                persisted,
+                TransferState::Failed,
+                Some(ErrorCode::NotFound),
+            );
+            return;
+        }
+        match tokio::time::timeout(Duration::from_secs(10), read_folder_frame(&mut coord_rx)).await
+        {
+            Ok(Ok(Some(FolderFrame {
+                body: Some(FolderBody::Done(())),
+            }))) => {
+                let _ = coord_tx.shutdown().await;
+                self.service.lock().await.backend_mut().finish_folder(
+                    folder_id,
+                    done,
+                    0,
+                    total_bytes,
+                    TransferState::Complete,
+                    None,
+                );
+            }
+            _ => {
+                self.service.lock().await.backend_mut().finish_folder(
+                    folder_id,
+                    done,
+                    failed,
+                    persisted,
+                    TransferState::Failed,
+                    Some(ErrorCode::NotFound),
+                );
             }
         }
     }

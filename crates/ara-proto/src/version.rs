@@ -2,9 +2,9 @@
 
 use std::{cmp::Ordering, fmt};
 
-pub const CONTROL_API_RANGE: ProtocolRange = ProtocolRange::new(1, 1);
-pub const CLIENT_IPC_RANGE: ProtocolRange = ProtocolRange::new(1, 2);
-pub const DESKTOP_IPC_RANGE: ProtocolRange = ProtocolRange::new(2, 2);
+pub const CONTROL_API_RANGE: ProtocolRange = ProtocolRange::new(1, 2);
+pub const CLIENT_IPC_RANGE: ProtocolRange = ProtocolRange::new(1, 3);
+pub const DESKTOP_IPC_RANGE: ProtocolRange = ProtocolRange::new(2, 3);
 pub const PEER_PROTOCOL_RANGE: ProtocolRange = ProtocolRange::new(2, 2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -441,7 +441,7 @@ mod tests {
 
         let future_desktop = ProtocolSet {
             control_api: None,
-            ipc: Some(ProtocolRange::new(3, 4)),
+            ipc: Some(ProtocolRange::new(4, 5)),
             peer: None,
         };
         assert!(matches!(

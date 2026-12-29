@@ -187,6 +187,8 @@ impl LabControl {
                 version,
                 expires_at_unix_secs: now() + 120,
                 members,
+                subnet_cidr: None,
+                denied_pairs: Vec::new(),
             })
             .unwrap();
         let trust = ControlTrust::load(self.scope, self.journal.clone(), &snap).unwrap();
@@ -770,6 +772,8 @@ async fn live_peer_file() {
                         allow_files: false,
                     })
                     .collect(),
+                subnet_cidr: None,
+                denied_pairs: Vec::new(),
             })
             .unwrap()
     });

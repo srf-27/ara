@@ -62,6 +62,8 @@ pub fn peer_table_ui(ui: &mut Ui, backend: &mut AppBackend, id_salt: &str) -> bo
     let dark = ui.visuals().dark_mode;
     let indices = backend.filtered_sorted_peer_indices();
     let frozen = backend.scene.is_frozen();
+    let can_edit_acl = !frozen && (backend.is_room_owner || backend.is_demo_mode());
+    let local_allow_files = backend.local_allow_files;
 
     let mut open_inspector = false;
     let mut pending_toggle_acl: Option<[u8; 32]> = None;
@@ -248,17 +250,33 @@ pub fn peer_table_ui(ui: &mut Ui, backend: &mut AppBackend, id_salt: &str) -> bo
                                         }
                                     },
                                 );
-                                ui.add_enabled_ui(!frozen, |ui| {
+                                let self_label = if local_allow_files {
+                                    lang.tr("本机接收授权：已允许", "Self receive: Allow")
+                                } else {
+                                    lang.tr("本机接收授权：拒绝", "Self receive: Deny")
+                                };
+                                ui.weak(self_label);
+                                if can_edit_acl {
                                     let label = if allow {
-                                        lang.tr("✓ 允许向我发送文件", "✓ Allow sending files to me")
+                                        lang.tr(
+                                            "✓ 允许该节点接收文件",
+                                            "✓ Allow peer to receive files",
+                                        )
                                     } else {
-                                        lang.tr("允许向我发送文件", "Allow sending files to me")
+                                        lang.tr("允许该节点接收文件", "Allow peer to receive files")
                                     };
                                     if ui.button(label).clicked() {
                                         pending_toggle_acl = Some(peer_id);
                                         ui.close();
                                     }
-                                });
+                                } else {
+                                    let label = if allow {
+                                        lang.tr("对方接收授权：已允许", "Peer receive: Allow")
+                                    } else {
+                                        lang.tr("对方接收授权：拒绝", "Peer receive: Deny")
+                                    };
+                                    ui.weak(label);
+                                }
                                 if ui
                                     .button(lang.tr("连接详情", "Connection details"))
                                     .clicked()
@@ -291,11 +309,11 @@ pub fn peer_table_ui(ui: &mut Ui, backend: &mut AppBackend, id_salt: &str) -> bo
         backend.toggle_peer_acl(id, now);
     }
     if let Some(id) = pending_send_file
-        && let Some(path) = rfd::FileDialog::new()
-            .set_title(lang.tr("选择要发送的文件", "Select file to send"))
-            .pick_file()
+        && let Some(paths) = rfd::FileDialog::new()
+            .set_title(lang.tr("选择要发送的文件", "Select files to send"))
+            .pick_files()
     {
-        backend.send_file_path(id, path, now);
+        backend.enqueue_send_files(id, paths, now);
     }
     if let Some(ip) = pending_copy_ip {
         ui.ctx().copy_text(ip);
@@ -404,9 +422,18 @@ pub fn peer_inspector_ui(ui: &mut Ui, backend: &mut AppBackend) {
                     }
                     ui.end_row();
 
-                    ui.label(lang.tr("文件授权", "File access"));
+                    ui.label(lang.tr("本机文件授权", "Self file access"));
+                    if backend.local_allow_files {
+                        ui.colored_label(PathKind::Direct.color(dark), lang.tr("已允许", "Allow"));
+                    } else {
+                        ui.weak(lang.tr("拒绝", "Deny"));
+                    }
+                    ui.end_row();
+
+                    ui.label(lang.tr("节点文件授权", "Peer file access"));
+                    let can_edit_acl = !frozen && (backend.is_room_owner || backend.is_demo_mode());
                     let mut allow_mut = allow;
-                    ui.add_enabled_ui(!frozen, |ui| {
+                    ui.add_enabled_ui(can_edit_acl, |ui| {
                         if ui.add(toggle(&mut allow_mut)).changed() {
                             do_toggle_acl = true;
                         }
@@ -447,11 +474,11 @@ pub fn peer_inspector_ui(ui: &mut Ui, backend: &mut AppBackend) {
         backend.toggle_peer_acl(peer_id, now);
     }
     if do_send_file
-        && let Some(path) = rfd::FileDialog::new()
-            .set_title(lang.tr("选择要发送的文件", "Select file to send"))
-            .pick_file()
+        && let Some(paths) = rfd::FileDialog::new()
+            .set_title(lang.tr("选择要发送的文件", "Select files to send"))
+            .pick_files()
     {
-        backend.send_file_path(peer_id, path, now);
+        backend.enqueue_send_files(peer_id, paths, now);
     }
     if do_ping {
         backend.ping_peer(peer_id, now);

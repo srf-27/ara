@@ -175,6 +175,23 @@ pub fn shared_modals_ui(
                             *create_room_open = false;
                         }
                         ui.end_row();
+                        ui.label(lang.tr("子网 CIDR（可选）", "Subnet CIDR (optional)"));
+                        let sub_resp = ui.add(
+                            egui::TextEdit::singleline(&mut backend.create_room_subnet)
+                                .desired_width(160.0)
+                                .char_limit(64)
+                                .hint_text(lang.tr(
+                                    "留空自动分配，如 10.200.0.0/24",
+                                    "Auto if empty, e.g. 10.200.0.0/24",
+                                )),
+                        );
+                        if sub_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            && backend.create_room(now)
+                        {
+                            *create_room_open = false;
+                        }
+                        ui.end_row();
                     });
                 if let Some(err) = &backend.create_room_error {
                     ui.colored_label(ui.visuals().error_fg_color, err);

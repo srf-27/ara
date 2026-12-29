@@ -108,6 +108,8 @@ fn membership(
                 allow_files: false,
             })
             .collect(),
+        subnet_cidr: None,
+        denied_pairs: Vec::new(),
     };
     trust
         .apply(&authority.sign_snapshot(&snapshot).unwrap(), now)
@@ -415,6 +417,8 @@ async fn mesh_configs_allowlist_bind_echo_and_reject_unauthorized_or_revoked_pee
                 allow_files: true,
             })
             .collect(),
+        subnet_cidr: None,
+        denied_pairs: Vec::new(),
     };
     let signed_v1 = authority.sign_snapshot(&snap_v1).unwrap();
     trust_a.apply(&signed_v1, now).unwrap();
@@ -511,6 +515,8 @@ async fn mesh_configs_allowlist_bind_echo_and_reject_unauthorized_or_revoked_pee
             virtual_ip: vec![10, 20, 0, 1].into(),
             allow_files: true,
         }],
+        subnet_cidr: None,
+        denied_pairs: Vec::new(),
     };
     let signed_v2 = authority.sign_snapshot(&snap_v2).unwrap();
     trust_a.write().unwrap().apply(&signed_v2, now).unwrap();

@@ -7,8 +7,8 @@ pub mod tls_fallback;
 pub use congestion::{AraBbr, AraBbrConfig};
 
 pub use quinn_session::{
-    BoundQuinnSession, LoopbackQuinnEndpoint, PeerAllowlist, PeerQuinnEndpoint,
-    PendingQuinnIncoming, QuinnSession, quinn_client_config, quinn_mesh_configs,
+    BoundQuinnSession, DATAGRAM_SEND_BUFFER_BYTES, LoopbackQuinnEndpoint, PeerAllowlist,
+    PeerQuinnEndpoint, PendingQuinnIncoming, QuinnSession, quinn_client_config, quinn_mesh_configs,
     quinn_server_config,
 };
 pub use tls_fallback::{
@@ -35,6 +35,7 @@ pub struct TransportStatsSnapshot {
     pub udp_rx_datagrams: u64,
     pub udp_rx_bytes: u64,
     pub lost_packets: u64,
+    pub lost_bytes: u64,
     pub cwnd: u64,
 }
 

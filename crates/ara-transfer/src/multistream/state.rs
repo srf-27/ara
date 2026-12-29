@@ -48,6 +48,7 @@ impl LanePreference {
 pub struct MultistreamConfig {
     pub lanes: LanePreference,
     pub idle_timeout: Duration,
+    pub offer_timeout: Option<Duration>,
     pub progress_interval: Duration,
     pub hard_deadline: Option<Instant>,
     pub budget: BudgetConfig,
@@ -59,6 +60,7 @@ impl Default for MultistreamConfig {
         Self {
             lanes: LanePreference::default(),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            offer_timeout: None,
             progress_interval: PROGRESS_REPORT_INTERVAL,
             hard_deadline: None,
             budget: BudgetConfig::default(),

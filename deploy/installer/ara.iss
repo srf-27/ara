@@ -2,7 +2,7 @@
 ; Defaults to per-user install (no UAC required); user may choose All Users if desired.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.7"
+  #define MyAppVersion "0.2.8"
 #endif
 #ifndef ReleaseDir
   #define ReleaseDir "..\..\target\x86_64-pc-windows-msvc\release"
@@ -68,6 +68,8 @@ Name: "addtopath"; Description: "{cm:TaskAddToPath}"; GroupDescription: "{cm:Add
 [Files]
 Source: "{#ReleaseDir}\ara-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ReleaseDir}\ara-client.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ReleaseDir}\wintun.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ReleaseDir}\LICENSE-WINTUN.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 

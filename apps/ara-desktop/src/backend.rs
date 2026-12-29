@@ -18,7 +18,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
-use ara_proto::{ipc::v2::NetStatus, version::ProtocolRange};
+use ara_proto::{
+    ipc::{v2::NetStatus, v3::MetricsSnapshot},
+    version::ProtocolRange,
+};
 
 use crate::i18n::{Language, detect_system_language};
 #[cfg(any(target_os = "linux", windows))]
@@ -74,6 +77,8 @@ impl AppScene {
 
 type PeerIndexCache = Option<(u64, String, Option<PathKind>, SortColumn, bool, Vec<usize>)>;
 
+pub const MAX_DESKTOP_SEND_QUEUE: usize = 64;
+
 pub struct AppBackend {
     #[cfg(feature = "test-harness")]
     pub dev_mode: bool,
@@ -100,7 +105,11 @@ pub struct AppBackend {
     // Identity & runtime state
     pub local_peer_hex: String,
     local_virtual_ip: Option<String>,
+    pub local_allow_files: bool,
+    pub lan_discovery_enabled: bool,
+    pub room_subnet_cidr: Option<String>,
     pub peer_virtual_ips: HashMap<[u8; 32], String>,
+    pub peer_network_blocked: HashMap<[u8; 32], bool>,
     pub daemon_pid: Option<u64>,
     pub daemon_version: Option<String>,
     pub daemon_ipc_range: Option<ProtocolRange>,
@@ -112,6 +121,7 @@ pub struct AppBackend {
     pub is_room_owner: bool,
     pub game_p99_ms: u32,
     pub tx_bytes_per_sec: u64,
+    pub metrics: Option<MetricsSnapshot>,
     pub preferred: Policy,
     pub effective: Policy,
     last_synced_rate: Option<u64>,
@@ -140,6 +150,8 @@ pub struct AppBackend {
     pub peer_switch_notes: HashMap<[u8; 32], String>,
     pub transfers: Vec<TransferStatus>,
     pub saved_transfer_paths: HashMap<u64, PathBuf>,
+    pub outbound_send_queue: VecDeque<([u8; 32], PathBuf)>,
+    last_send_pump_seq: Option<u64>,
     pub p99_history: VecDeque<Option<u32>>,
     pub path_changes: VecDeque<PathChange>,
 
@@ -161,6 +173,7 @@ pub struct AppBackend {
     pub expired_favorite_codes: HashSet<String>,
     pub replace_favorite_code: Option<String>,
     pub create_room_name: String,
+    pub create_room_subnet: String,
     pub create_room_error: Option<String>,
     pub rate_input: String,
     pub rate_unit: RateUnit,
@@ -243,7 +256,11 @@ impl AppBackend {
             custom_state_dir: None,
             local_peer_hex: String::new(),
             local_virtual_ip: None,
+            local_allow_files: false,
+            lan_discovery_enabled: false,
+            room_subnet_cidr: None,
             peer_virtual_ips: HashMap::new(),
+            peer_network_blocked: HashMap::new(),
             daemon_pid: None,
             daemon_version: None,
             daemon_ipc_range: None,
@@ -255,6 +272,7 @@ impl AppBackend {
             is_room_owner: false,
             game_p99_ms: 0,
             tx_bytes_per_sec: 0,
+            metrics: None,
             preferred,
             effective,
             last_synced_rate: None,
@@ -279,6 +297,8 @@ impl AppBackend {
             peer_switch_notes: HashMap::new(),
             transfers: Vec::new(),
             saved_transfer_paths: HashMap::new(),
+            outbound_send_queue: VecDeque::new(),
+            last_send_pump_seq: None,
             p99_history: VecDeque::with_capacity(MAX_HISTORY_SAMPLES),
             path_changes: VecDeque::with_capacity(MAX_PATH_CHANGES),
             selected_peer_id: None,
@@ -296,6 +316,7 @@ impl AppBackend {
             expired_favorite_codes: HashSet::new(),
             replace_favorite_code: None,
             create_room_name: "周末联机室".to_owned(),
+            create_room_subnet: String::new(),
             create_room_error: None,
             rate_input: "0".to_owned(),
             rate_unit: RateUnit::Mib,
@@ -360,6 +381,16 @@ impl AppBackend {
             .get(&peer.peer_id)
             .cloned()
             .unwrap_or_else(|| peer.virtual_ip())
+    }
+
+    pub fn probe_p99_ms(&self) -> Option<u32> {
+        if let Some(m) = &self.metrics {
+            m.probe_rtt_p99_ms
+        } else if self.peers.iter().any(|p| p.path != PathKind::Offline) && self.game_p99_ms > 0 {
+            Some(self.game_p99_ms)
+        } else {
+            None
+        }
     }
 
     pub fn language(&self) -> Language {
@@ -834,5 +865,152 @@ mod tests {
         backend.stop_shared_on_exit = false;
         assert!(!backend.stop_attached_shared_daemon());
         assert!(backend.last_live_target.is_some());
+    }
+
+    #[test]
+    fn imp02_create_room_validates_custom_subnet_and_rejects_legacy_daemon() {
+        let mut backend = AppBackend::new(false);
+        backend.create_room_name = "lab".to_owned();
+        for bad in [
+            "not-a-cidr",
+            "10.200.0.1/24",
+            "8.8.8.0/24",
+            "2001:db8::/64",
+            "10.0.0.0/31",
+        ] {
+            backend.create_room_subnet = bad.to_owned();
+            assert!(!backend.create_room(1.0), "should reject {bad}");
+            assert!(backend.create_room_error.is_some());
+        }
+        backend.daemon_ipc_range = Some(ara_proto::version::ProtocolRange::new(2, 2));
+        backend.create_room_subnet = "10.200.0.0/24".to_owned();
+        assert!(!backend.create_room(1.0));
+        assert!(
+            backend
+                .create_room_error
+                .as_deref()
+                .is_some_and(|m| m.contains("v3"))
+        );
+    }
+
+    #[test]
+    fn imp01_non_owner_cannot_mutate_file_grants_and_send_error_rolls_back() {
+        use ara_proto::ipc::v3::{FileGrantScope, FileGrantTtlMode};
+
+        let peer = [0x42u8; 32];
+        let mut backend = AppBackend::new(false);
+        backend.is_room_owner = false;
+        backend.local_allow_files = false;
+        backend.peer_acl.insert(peer, false);
+
+        backend.toggle_peer_acl(peer, 1.0);
+        assert_eq!(backend.peer_acl.get(&peer).copied(), Some(false));
+        assert!(!backend.set_file_grant(
+            FileGrantScope::SelfDevice,
+            None,
+            true,
+            FileGrantTtlMode::Timed,
+            3600,
+            2.0,
+        ));
+        assert!(!backend.local_allow_files);
+
+        backend.is_room_owner = true;
+        backend.live_driver = Some(crate::live_driver::LiveC7Driver::closed_for_test());
+        assert!(!backend.set_file_grant(
+            FileGrantScope::SelfDevice,
+            None,
+            true,
+            FileGrantTtlMode::MembershipLifetime,
+            0,
+            3.0,
+        ));
+        assert!(!backend.local_allow_files);
+        backend.toggle_peer_acl(peer, 4.0);
+        assert_eq!(backend.peer_acl.get(&peer).copied(), Some(false));
+    }
+
+    #[cfg(feature = "test-harness")]
+    #[test]
+    fn imp06_desktop_bounded_send_queue_handles_multiselect_dirs_and_overflow() {
+        let dir = std::env::temp_dir().join(format!(
+            "ara-imp06-desktop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sub = dir.join("subdir");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut paths = vec![sub];
+        for i in 0..70 {
+            let p = dir.join(format!("f-{i}.bin"));
+            std::fs::write(&p, b"ok").unwrap();
+            paths.push(p);
+        }
+
+        let peer = [0x55u8; 32];
+        let mut backend = AppBackend::new(true);
+        backend.demo_mode = true;
+        backend.room_name = Some("DemoRoom".to_owned());
+        backend.lan_discovery_enabled = false;
+        backend.set_lan_discovery(true, 0.5);
+        assert!(backend.lan_discovery_enabled);
+        backend.set_lan_discovery(false, 0.6);
+        assert!(!backend.lan_discovery_enabled);
+
+        backend.enqueue_send_files(peer, paths, 1.0);
+        assert!(
+            backend
+                .logs
+                .iter()
+                .any(|l| l.message.contains("已跳过 1 个文件夹")),
+            "directory entry must be skipped with log"
+        );
+        assert!(
+            backend
+                .logs
+                .iter()
+                .any(|l| l.message.contains("发送队列已满")),
+            "overflow beyond MAX_DESKTOP_SEND_QUEUE must warn"
+        );
+        assert_eq!(backend.transfers.len(), 4);
+        assert_eq!(
+            backend.outbound_send_queue.len(),
+            MAX_DESKTOP_SEND_QUEUE - 4
+        );
+
+        backend.transfers[0].state = crate::model::TransferState::Complete;
+        backend.transfers[1].state = crate::model::TransferState::Complete;
+        backend.pump_send_queue(2.0);
+        assert_eq!(backend.transfers.len(), 6);
+        assert_eq!(
+            backend.outbound_send_queue.len(),
+            MAX_DESKTOP_SEND_QUEUE - 6
+        );
+
+        backend.set_lan_discovery(true, 2.5);
+        assert!(backend.lan_discovery_enabled);
+        backend.leave_room(3.0);
+        assert!(!backend.lan_discovery_enabled);
+        assert!(backend.outbound_send_queue.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imp10_auto_check_updates_pref_persists_and_gates_silent_check() {
+        let defaults = crate::prefs::UiPrefs::default();
+        assert!(defaults.auto_check_updates);
+
+        let legacy: crate::prefs::UiPrefs = serde_json::from_str("{}").unwrap();
+        assert!(legacy.auto_check_updates);
+
+        let mut off = defaults;
+        off.auto_check_updates = false;
+        let encoded = serde_json::to_string(&off).unwrap();
+        let decoded: crate::prefs::UiPrefs = serde_json::from_str(&encoded).unwrap();
+        assert!(!decoded.auto_check_updates);
     }
 }

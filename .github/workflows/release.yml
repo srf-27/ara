@@ -86,15 +86,37 @@ jobs:
             }
           }
 
-      - name: Build Windows Inno Setup Installer
+      - name: Fetch verified Wintun DLL and build Windows Inno Setup Installer
         shell: pwsh
+        env:
+          ARA_WIN_SIGN_PFX_B64: ${{ secrets.ARA_WIN_SIGN_PFX_B64 }}
+          ARA_WIN_SIGN_PFX_PASSWORD: ${{ secrets.ARA_WIN_SIGN_PFX_PASSWORD }}
         run: |
           $ver = "${{ needs.detect.outputs.version }}"
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          powershell -NoProfile -ExecutionPolicy Bypass -File deploy/installer/build_windows_installer.ps1 `
-            -ReleaseDir "target/x86_64-pc-windows-msvc/release" `
-            -OutDir "dist" `
-            -Version "$ver"
+          $pfxPath = ""
+          try {
+            if (-not [string]::IsNullOrEmpty($env:ARA_WIN_SIGN_PFX_B64)) {
+              $pfxPath = Join-Path $env:RUNNER_TEMP ("ara-sign-" + [guid]::NewGuid().ToString("N") + ".pfx")
+              [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:ARA_WIN_SIGN_PFX_B64))
+            }
+            $extraArgs = @("-FetchWintun")
+            if (-not [string]::IsNullOrEmpty($pfxPath)) {
+              $extraArgs += @("-SignPfxPath", $pfxPath, "-SignPasswordEnv", "ARA_WIN_SIGN_PFX_PASSWORD")
+            }
+            powershell -NoProfile -ExecutionPolicy Bypass -File deploy/installer/build_windows_installer.ps1 `
+              -ReleaseDir "target/x86_64-pc-windows-msvc/release" `
+              -OutDir "dist" `
+              -Version "$ver" @extraArgs
+            if ($LASTEXITCODE -ne 0) {
+              throw "build_windows_installer.ps1 failed with exit code $LASTEXITCODE"
+            }
+          }
+          finally {
+            if (-not [string]::IsNullOrEmpty($pfxPath) -and (Test-Path -LiteralPath $pfxPath)) {
+              Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+            }
+          }
 
       - name: Stage raw binaries for updater binary SHA-256 calculation
         shell: pwsh
@@ -135,13 +157,13 @@ jobs:
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config postgresql
+          sudo apt-get install -y --no-install-recommends pkg-config postgresql musl-tools
 
       - name: Setup Rust 1.95.0
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
-          targets: x86_64-unknown-linux-gnu
+          targets: x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -198,21 +220,47 @@ jobs:
 
           cp "$REL/ara-desktop" "$REL/ara-client" "$REL/ara-control" dist-raw/
 
+      - name: Build static Linux x86_64 musl server archive
+        env:
+          ARA_UPDATE_PUBLIC_KEY_HEX: ${{ vars.ARA_UPDATE_PUBLIC_KEY_HEX }}
+        run: |
+          VER="${{ needs.detect.outputs.version }}"
+          REL_MUSL="target/x86_64-unknown-linux-musl/release"
+          cargo +1.95.0 build --release --locked --target x86_64-unknown-linux-musl -p ara-control -p ara-relayd --bins
+          for b in ara-control ara-relayd ara-tcp-bridge; do
+            out="$("$REL_MUSL/$b" --version)"
+            echo "$out"
+            test "$out" = "$b $VER"
+          done
+          python3 -B bench/harness/check_workspace.py "$REL_MUSL" --max-glibc 0.0 --binaries ara-control,ara-relayd,ara-tcp-bridge
+          PKG="ara-v${VER}-server-linux-x86_64-musl"
+          mkdir -p "stage-server-musl/${PKG}/migrations"
+          cp "$REL_MUSL/ara-control" "$REL_MUSL/ara-relayd" "$REL_MUSL/ara-tcp-bridge" LICENSE-MIT LICENSE-APACHE "stage-server-musl/${PKG}/"
+          install -m 0644 deploy/systemd/{ara-control,ara-relayd,ara-tcp-bridge}.service "stage-server-musl/${PKG}/"
+          cp migrations/*.sql "stage-server-musl/${PKG}/migrations/"
+          tar -czf "dist/${PKG}.tar.gz" -C stage-server-musl "${PKG}"
+          cp "$REL_MUSL/ara-control" dist-raw/ara-control-musl
+
       - name: Run packaged migrations twice on a disposable PostgreSQL cluster
         run: |
           export PATH="$(pg_config --bindir):$PATH"
-          check="$(mktemp -d)"
-          tar -xzf dist/ara-v*-server-linux-x86_64.tar.gz -C "$check" --strip-components=1
-          cd "$check"
-          initdb -U ara_release -D pgdata --auth-local=trust --auth-host=reject
-          pg_ctl -D pgdata -l pg.log -o "-c listen_addresses='' -k $check" -w start
-          trap 'pg_ctl -D pgdata -m fast -w stop' EXIT
-          export DATABASE_URL="postgres://ara_release@localhost/postgres?host=$check"
-          export ARA_CONTROL_AUTHORITY_SEED_HEX="$(openssl rand -hex 32)"
-          export ARA_CONTROL_HMAC_SECRET_HEX="$(openssl rand -hex 32)"
-          ./ara-control --migrate-only --migrations-dir ./migrations
-          mkdir empty
-          (cd empty && ../ara-control --migrate-only)
+          for tar_glob in "dist/ara-v*-server-linux-x86_64.tar.gz" "dist/ara-v*-server-linux-x86_64-musl.tar.gz"; do
+            check="$(mktemp -d)"
+            tar -xzf $tar_glob -C "$check" --strip-components=1
+            (
+              cd "$check"
+              initdb -U ara_release -D pgdata --auth-local=trust --auth-host=reject
+              pg_ctl -D pgdata -l pg.log -o "-c listen_addresses='' -k $check" -w start
+              trap 'pg_ctl -D pgdata -m fast -w stop' EXIT
+              export DATABASE_URL="postgres://ara_release@localhost/postgres?host=$check"
+              export ARA_CONTROL_AUTHORITY_SEED_HEX="$(openssl rand -hex 32)"
+              export ARA_CONTROL_HMAC_SECRET_HEX="$(openssl rand -hex 32)"
+              ./ara-control --migrate-only --migrations-dir ./migrations
+              mkdir empty
+              (cd empty && ../ara-control --migrate-only)
+            )
+            rm -rf "$check"
+          done
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -226,9 +274,92 @@ jobs:
           path: dist-raw/*
           if-no-files-found: error
 
+  build-linux-arm64:
+    name: Build Linux ARM64 musl (Server tar.gz)
+    needs: detect
+    if: needs.detect.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Verify update public key variable
+        env:
+          ARA_UPDATE_PUBLIC_KEY_HEX: ${{ vars.ARA_UPDATE_PUBLIC_KEY_HEX }}
+        run: |
+          if ! [[ "$ARA_UPDATE_PUBLIC_KEY_HEX" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::ARA_UPDATE_PUBLIC_KEY_HEX repository variable (64 hex chars) is required"
+            exit 1
+          fi
+
+      - name: Install ARM64 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config postgresql musl-tools
+
+      - name: Setup Rust 1.95.0
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.95.0
+          targets: aarch64-unknown-linux-musl
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Build static Linux ARM64 musl server archive
+        env:
+          ARA_UPDATE_PUBLIC_KEY_HEX: ${{ vars.ARA_UPDATE_PUBLIC_KEY_HEX }}
+        run: |
+          VER="${{ needs.detect.outputs.version }}"
+          REL="target/aarch64-unknown-linux-musl/release"
+          cargo +1.95.0 build --release --locked --target aarch64-unknown-linux-musl -p ara-control -p ara-relayd --bins
+          for b in ara-control ara-relayd ara-tcp-bridge; do
+            out="$("$REL/$b" --version)"
+            echo "$out"
+            test "$out" = "$b $VER"
+          done
+          python3 -B bench/harness/check_workspace.py "$REL" --max-glibc 0.0 --binaries ara-control,ara-relayd,ara-tcp-bridge
+          PKG="ara-v${VER}-server-linux-aarch64-musl"
+          mkdir -p dist dist-raw "stage-server/${PKG}/migrations"
+          cp "$REL/ara-control" "$REL/ara-relayd" "$REL/ara-tcp-bridge" LICENSE-MIT LICENSE-APACHE "stage-server/${PKG}/"
+          install -m 0644 deploy/systemd/{ara-control,ara-relayd,ara-tcp-bridge}.service "stage-server/${PKG}/"
+          cp migrations/*.sql "stage-server/${PKG}/migrations/"
+          tar -czf "dist/${PKG}.tar.gz" -C stage-server "${PKG}"
+          cp "$REL/ara-control" dist-raw/ara-control-arm64-musl
+
+      - name: Run packaged ARM64 musl migrations twice on PostgreSQL
+        run: |
+          export PATH="$(pg_config --bindir):$PATH"
+          check="$(mktemp -d)"
+          tar -xzf dist/ara-v*-server-linux-aarch64-musl.tar.gz -C "$check" --strip-components=1
+          (
+            cd "$check"
+            initdb -U ara_release -D pgdata --auth-local=trust --auth-host=reject
+            pg_ctl -D pgdata -l pg.log -o "-c listen_addresses='' -k $check" -w start
+            trap 'pg_ctl -D pgdata -m fast -w stop' EXIT
+            export DATABASE_URL="postgres://ara_release@localhost/postgres?host=$check"
+            export ARA_CONTROL_AUTHORITY_SEED_HEX="$(openssl rand -hex 32)"
+            export ARA_CONTROL_HMAC_SECRET_HEX="$(openssl rand -hex 32)"
+            ./ara-control --migrate-only --migrations-dir ./migrations
+            mkdir empty
+            (cd empty && ../ara-control --migrate-only)
+          )
+          rm -rf "$check"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-linux-arm64
+          path: dist/*
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: raw-linux-arm64
+          path: dist-raw/*
+          if-no-files-found: error
+
   publish:
     name: Sign & Publish Unified Release ${{ needs.detect.outputs.tag }}
-    needs: [detect, build-windows, build-linux]
+    needs: [detect, build-windows, build-linux, build-linux-arm64]
     if: needs.detect.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -266,6 +397,16 @@ jobs:
           name: raw-linux
           path: raw-linux
 
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-linux-arm64
+          path: dist
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: raw-linux-arm64
+          path: raw-linux-arm64
+
       - name: Build ara-release-tool without signing secret
         run: cargo +1.95.0 build --release --locked -p ara-update --bin ara-release-tool
 
@@ -283,6 +424,8 @@ jobs:
           WIN_SETUP="ara-v${VER}-windows-x86_64-setup.exe"
           LIN_CLIENT="ara-v${VER}-linux-x86_64.tar.gz"
           LIN_SERVER="ara-v${VER}-server-linux-x86_64.tar.gz"
+          LIN_SERVER_MUSL="ara-v${VER}-server-linux-x86_64-musl.tar.gz"
+          LIN_SERVER_ARM64_MUSL="ara-v${VER}-server-linux-aarch64-musl.tar.gz"
 
           TOOL="target/release/ara-release-tool"
           PUBKEY="$("$TOOL" pubkey --signing-key-env ARA_RELEASE_SIGNING_KEY_HEX)"
@@ -299,6 +442,8 @@ jobs:
             --asset "desktop:x86_64-unknown-linux-gnu=${LIN_CLIENT}=dist/${LIN_CLIENT}=ara-v${VER}-linux-x86_64/ara-desktop:raw-linux/ara-desktop" \
             --asset "client:x86_64-unknown-linux-gnu=${LIN_CLIENT}=dist/${LIN_CLIENT}=ara-v${VER}-linux-x86_64/ara-client:raw-linux/ara-client" \
             --asset "control:x86_64-unknown-linux-gnu=${LIN_SERVER}=dist/${LIN_SERVER}=ara-v${VER}-server-linux-x86_64/ara-control:raw-linux/ara-control" \
+            --asset "control:x86_64-unknown-linux-musl=${LIN_SERVER_MUSL}=dist/${LIN_SERVER_MUSL}=ara-v${VER}-server-linux-x86_64-musl/ara-control:raw-linux/ara-control-musl" \
+            --asset "control:aarch64-unknown-linux-musl=${LIN_SERVER_ARM64_MUSL}=dist/${LIN_SERVER_ARM64_MUSL}=ara-v${VER}-server-linux-aarch64-musl/ara-control:raw-linux-arm64/ara-control-arm64-musl" \
             --notes "Ara ${TAG} unified release" \
             --signing-key-env ARA_RELEASE_SIGNING_KEY_HEX \
             --out dist/manifest.json
@@ -307,7 +452,7 @@ jobs:
             "$TOOL" verify --manifest dist/manifest.json --component "$comp" --public-key-hex "$PUBKEY"
           done
 
-          (cd dist && sha256sum "$WIN_SETUP" "$WIN_DESKTOP" "$WIN_CLIENT" "$LIN_CLIENT" "$LIN_SERVER" manifest.json > SHA256SUMS.txt)
+          (cd dist && sha256sum "$WIN_SETUP" "$WIN_DESKTOP" "$WIN_CLIENT" "$LIN_CLIENT" "$LIN_SERVER" "$LIN_SERVER_MUSL" "$LIN_SERVER_ARM64_MUSL" manifest.json > SHA256SUMS.txt)
 
       - name: Create single GitHub Release
         env:
@@ -346,7 +491,9 @@ jobs:
           | --- | --- | --- |
           | Windows x86_64 | \`ara-${TAG}-windows-x86_64-setup.exe\` | 安装器（默认当前用户免 UAC，支持加入 \`PATH\`） |
           | Linux x86_64 | \`ara-${TAG}-linux-x86_64.tar.gz\` | 客户端包（\`ara-desktop\` + \`ara-client\`） |
-          | Linux x86_64 | \`ara-${TAG}-server-linux-x86_64.tar.gz\` | 服务端包（\`ara-control\` + \`ara-relayd\` + \`ara-tcp-bridge\`） |
+          | Linux x86_64 | \`ara-${TAG}-server-linux-x86_64.tar.gz\` | 服务端 GNU 包（\`glibc >= 2.35\`） |
+          | Linux x86_64 musl | \`ara-${TAG}-server-linux-x86_64-musl.tar.gz\` | 服务端静态 musl 包（无 glibc 依赖） |
+          | Linux ARM64 musl | \`ara-${TAG}-server-linux-aarch64-musl.tar.gz\` | 服务端 ARM64 静态 musl 包（无 glibc 依赖，CI 构建） |
           | Checksums | \`SHA256SUMS.txt\` | 所有发行包与清单的 SHA-256 校验值 |
           | Updater | \`manifest.json\` | Ed25519 签名统一更新清单 |
           EOF
@@ -366,5 +513,7 @@ jobs:
             "dist/ara-v$VER-windows-x86_64-client.exe" \
             "dist/ara-v${VER}-linux-x86_64.tar.gz" \
             "dist/ara-v${VER}-server-linux-x86_64.tar.gz" \
+            "dist/ara-v${VER}-server-linux-x86_64-musl.tar.gz" \
+            "dist/ara-v${VER}-server-linux-aarch64-musl.tar.gz" \
             "dist/SHA256SUMS.txt" \
             "dist/manifest.json"

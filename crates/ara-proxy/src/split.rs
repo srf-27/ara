@@ -1,7 +1,7 @@
 //! S3-3 production TCP Split ingress, policy engine, sharded smoltcp stack, and remote connector (Contract 5).
 
 use std::{
-    collections::{HashMap, VecDeque, hash_map::DefaultHasher},
+    collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::{Duration, Instant},
@@ -491,6 +491,7 @@ pub struct ProductionTcpSplitIngress<A> {
     active_scope: FlowScope,
     access: A,
     policy: SplitPolicyEngine,
+    peer_policies: HashMap<PeerId, SplitPolicyEngine>,
     budget: ParentMemoryBudget,
     ring_bytes_per_dir: usize,
     next_flow_id: u32,
@@ -526,6 +527,7 @@ impl<A: SplitAccessPolicy> ProductionTcpSplitIngress<A> {
             active_scope,
             access,
             policy: SplitPolicyEngine::default(),
+            peer_policies: HashMap::new(),
             budget: ParentMemoryBudget::new(),
             ring_bytes_per_dir,
             next_flow_id: 1,
@@ -545,6 +547,7 @@ impl<A: SplitAccessPolicy> ProductionTcpSplitIngress<A> {
     pub fn set_active_scope(&mut self, scope: FlowScope) {
         if scope.generation != self.active_scope.generation {
             self.policy.reset_generation();
+            self.peer_policies.clear();
         }
         self.active_scope = scope;
     }
@@ -555,6 +558,38 @@ impl<A: SplitAccessPolicy> ProductionTcpSplitIngress<A> {
 
     pub fn policy_mut(&mut self) -> &mut SplitPolicyEngine {
         &mut self.policy
+    }
+
+    pub fn set_force_raw(&mut self, force_raw: bool) {
+        self.policy.set_force_raw(force_raw);
+        for p in self.peer_policies.values_mut() {
+            p.set_force_raw(force_raw);
+        }
+    }
+
+    pub fn record_peer_window(&mut self, peer_id: PeerId, window: SplitPolicyWindow) -> bool {
+        let force_raw = self.policy.force_raw;
+        let engine = self.peer_policies.entry(peer_id).or_insert_with(|| {
+            let mut e = SplitPolicyEngine::default();
+            e.set_force_raw(force_raw);
+            e
+        });
+        engine.record_window(window)
+    }
+
+    pub fn reset_peer_policy(&mut self, peer_id: PeerId) {
+        self.peer_policies.remove(&peer_id);
+    }
+
+    pub fn retain_peer_policies(&mut self, keep: &HashSet<PeerId>) {
+        self.peer_policies.retain(|peer, _| keep.contains(peer));
+    }
+
+    pub fn peer_split_active(&self, peer_id: PeerId) -> bool {
+        self.peer_policies
+            .get(&peer_id)
+            .unwrap_or(&self.policy)
+            .is_split_active()
     }
 
     pub fn budget_used_bytes(&self) -> usize {
@@ -1017,7 +1052,9 @@ impl<A: SplitAccessPolicy> TcpSplitIngress for ProductionTcpSplitIngress<A> {
         }
 
         if !self
-            .policy
+            .peer_policies
+            .get(&scope.peer_id)
+            .unwrap_or(&self.policy)
             .should_split_new_syn(self.access.user_allows_split(scope, parsed.dst))
         {
             if self.raw_by_scope.get(&scope).copied().unwrap_or(0) >= MAX_RAW_FLOWS_PER_SCOPE {

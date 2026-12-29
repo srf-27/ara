@@ -140,6 +140,44 @@ impl AraWorkbenchApp {
 
         // Poll backend (live C7 IPC or demo tick)
         self.backend.poll(ctx, now);
+        self.backend.pump_send_queue(now);
+
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if !dropped.is_empty() && self.backend.scene == AppScene::InRoom {
+            let paths: Vec<_> = dropped
+                .into_iter()
+                .map(|f| f.path().to_path_buf())
+                .collect();
+            if !paths.is_empty() {
+                let target =
+                    self.backend
+                        .selected_peer_id
+                        .filter(|id| {
+                            self.backend.peers.iter().any(|p| {
+                                p.peer_id == *id && p.path != crate::model::PathKind::Offline
+                            })
+                        })
+                        .or_else(|| {
+                            let mut online = self
+                                .backend
+                                .peers
+                                .iter()
+                                .filter(|p| p.path != crate::model::PathKind::Offline)
+                                .map(|p| p.peer_id);
+                            let first = online.next()?;
+                            if online.next().is_none() {
+                                Some(first)
+                            } else {
+                                None
+                            }
+                        });
+                if let Some(peer_id) = target {
+                    self.backend.enqueue_send_files(peer_id, paths, now);
+                } else {
+                    self.backend.notify("请先选择一个在线成员再拖放发送", now);
+                }
+            }
+        }
 
         if let Some(text) = self.backend.pending_offer_alert.take() {
             #[cfg(windows)]
@@ -167,10 +205,12 @@ impl AraWorkbenchApp {
             });
         }
 
-        // Trigger one silent background update check after startup.
+        // Trigger one silent background update check after startup when enabled.
         if !self.backend.auto_update_checked {
             self.backend.auto_update_checked = true;
-            self.backend.check_for_updates(ctx, now, true);
+            if self.backend.prefs.auto_check_updates {
+                self.backend.check_for_updates(ctx, now, true);
+            }
         }
 
         #[cfg(windows)]

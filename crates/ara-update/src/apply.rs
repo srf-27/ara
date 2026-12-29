@@ -13,7 +13,7 @@ use crate::{
     http::{download_to_file_verified, fetch_bytes, verify_file_sha256},
     manifest::{
         MAX_MANIFEST_BYTES, ReleaseAsset, ReleaseManifest, UpdateError, current_target_triple,
-        manifest_url, verify_signed_manifest,
+        manifest_url, select_asset_for_target, verify_signed_manifest,
     },
 };
 
@@ -175,10 +175,7 @@ pub async fn check_update(cfg: &UpdateConfig) -> Result<UpdateCheckResult, Updat
             });
         }
     }
-    let target = current_target_triple();
-    let Some(asset) = manifest.assets.iter().find(|a| a.target == target).cloned() else {
-        return Err(UpdateError::MissingAsset(target.to_owned()));
-    };
+    let asset = select_asset_for_target(&manifest, current_target_triple())?.clone();
     Ok(UpdateCheckResult::UpdateAvailable {
         current: cfg.current_version.clone(),
         latest,
@@ -353,8 +350,13 @@ pub fn install_binary_atomic_verified(
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            #[cfg(target_os = "linux")]
-            const O_NOFOLLOW: i32 = 0x20000;
+            #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+            const O_NOFOLLOW: i32 = 0o100000;
+            #[cfg(all(
+                target_os = "linux",
+                not(any(target_arch = "aarch64", target_arch = "arm"))
+            ))]
+            const O_NOFOLLOW: i32 = 0o400000;
             #[cfg(not(target_os = "linux"))]
             const O_NOFOLLOW: i32 = 0x0100;
             opts.mode(0o755).custom_flags(O_NOFOLLOW);
@@ -403,8 +405,13 @@ pub fn install_binary_atomic_verified(
         let backup_tmp = parent.join(format!(".ara-backup-{rand}.old"));
         {
             use std::os::unix::fs::OpenOptionsExt;
-            #[cfg(target_os = "linux")]
-            const O_NOFOLLOW: i32 = 0x20000;
+            #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+            const O_NOFOLLOW: i32 = 0o100000;
+            #[cfg(all(
+                target_os = "linux",
+                not(any(target_arch = "aarch64", target_arch = "arm"))
+            ))]
+            const O_NOFOLLOW: i32 = 0o400000;
             #[cfg(not(target_os = "linux"))]
             const O_NOFOLLOW: i32 = 0x0100;
             let mut bdst = match fs::OpenOptions::new()

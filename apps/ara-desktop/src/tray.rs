@@ -355,11 +355,12 @@ impl AraTray {
         let in_room = backend.room_name.is_some();
 
         // Fast-path skip string allocations when nothing affecting tray text changed.
+        let p99_val = backend.probe_p99_ms().unwrap_or(u32::MAX);
         if self.last_lang == Some(lang)
             && self.last_online == Some(online)
             && self.last_in_room == in_room
             && self.last_scene == Some(backend.scene)
-            && self.last_p99_ms == backend.game_p99_ms
+            && self.last_p99_ms == p99_val
             && self.last_tx_bps == backend.tx_bytes_per_sec
             && self.last_room_name.as_deref() == backend.room_name.as_deref()
             && self.last_mode == Some(backend.preferred.mode)
@@ -403,7 +404,7 @@ impl AraTray {
                 .set_text(lang.tr("偏好设置…", "Preferences…"));
             self.item_quit.set_text(lang.tr("退出", "Quit"));
         }
-        self.last_p99_ms = backend.game_p99_ms;
+        self.last_p99_ms = p99_val;
         self.last_tx_bps = backend.tx_bytes_per_sec;
         self.last_room_name = backend.room_name.clone();
         self.last_scene = Some(backend.scene);
@@ -415,11 +416,14 @@ impl AraTray {
             self.last_online = Some(online);
         }
 
+        let p99_label = backend.probe_p99_ms().map_or_else(
+            || lang.tr("未知", "unknown").to_owned(),
+            |ms| format!("{ms} ms"),
+        );
         let status = if let Some(room) = &backend.room_name {
             format!(
-                "{} · {room} ({} ms · {})",
+                "{} · {room} ({p99_label} · {})",
                 lang.tr("已连接", "Connected"),
-                backend.game_p99_ms,
                 format_rate(backend.tx_bytes_per_sec)
             )
         } else if online {
@@ -519,10 +523,9 @@ impl AraTray {
 
         let tooltip = if let Some(room) = &backend.room_name {
             format!(
-                "Ara · 已连接\n本机：{} ({})\n房间：{room} ({} ms)",
+                "Ara · 已连接\n本机：{} ({})\n房间：{room} ({p99_label})",
                 backend.local_username,
                 backend.local_virtual_ip().unwrap_or("未分配"),
-                backend.game_p99_ms
             )
         } else if online {
             format!(

@@ -43,6 +43,8 @@ impl Pair {
                     allow_files: false,
                 })
                 .collect(),
+            subnet_cidr: None,
+            denied_pairs: Vec::new(),
         };
         trust
             .apply(&authority.sign_snapshot(&snapshot).unwrap(), 1)

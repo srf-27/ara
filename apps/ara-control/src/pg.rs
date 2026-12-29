@@ -686,12 +686,15 @@ impl PgStore {
         let (owner_ip, next_offset) = allocate_virtual_ip(subnet, 1, &occupied)?;
         let owner_ip_str = format_virtual_ip(&owner_ip)?.to_string();
 
+        let subnet_str = subnet.to_string();
         let published = mint_and_verify_snapshot(
             authority_key,
             network_id,
             (0, 1),
             now,
             (ttl_secs, grace_secs),
+            &subnet_str,
+            &[],
             vec![SnapshotMemberInput {
                 peer_id: owner,
                 virtual_ip: owner_ip.clone(),
@@ -949,12 +952,15 @@ impl PgStore {
 
         let members = load_active_members_tx(&mut tx, network_id).await?;
         let next_ver = prev_version + 1;
+        let (subnet_str, denied) = load_room_subnet_and_denied_tx(&mut tx, network_id).await?;
         let published = mint_and_verify_snapshot(
             authority_key,
             network_id,
             (prev_version, next_ver),
             now,
             (ttl_secs, grace_secs),
+            &subnet_str,
+            &denied,
             members,
         )?;
 
@@ -1075,12 +1081,15 @@ impl PgStore {
         }
 
         let members = load_active_members_tx(&mut tx, network_id).await?;
+        let (subnet_str, denied) = load_room_subnet_and_denied_tx(&mut tx, network_id).await?;
         let published = mint_and_verify_snapshot(
             authority_key,
             network_id,
             (room_meta.snapshot_version, target_version),
             now,
             (ttl, grace),
+            &subnet_str,
+            &denied,
             members,
         )?;
 
@@ -1178,19 +1187,30 @@ impl PgStore {
             .await
             .map_err(db_err)?;
             ro.commit().await.map_err(db_err)?;
-            if snap.expires_at_unix_secs <= now {
+            let room_window_end = snap
+                .issued_at_unix_secs
+                .saturating_add(room_meta.ttl_secs)
+                .saturating_add(room_meta.grace_secs);
+            if room_window_end <= now {
                 return Err(ControlError::expired(
                     "offline authorization window expired; refresh snapshot required",
                 ));
             }
-            if !has_revoked_member && snap.refresh_after_unix_secs > now {
+            if !has_revoked_member
+                && snap.expires_at_unix_secs > now
+                && snap.refresh_after_unix_secs > now
+            {
                 return Ok(snap);
             }
         }
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let room_meta = lock_room_and_check_member_tx(&mut tx, network_id, caller).await?;
         let snap = load_snapshot_tx(&mut tx, network_id, room_meta.snapshot_version).await?;
-        if snap.expires_at_unix_secs <= now {
+        let room_window_end = snap
+            .issued_at_unix_secs
+            .saturating_add(room_meta.ttl_secs)
+            .saturating_add(room_meta.grace_secs);
+        if room_window_end <= now {
             return Err(ControlError::expired(
                 "offline authorization window expired; refresh snapshot required",
             ));
@@ -1212,6 +1232,7 @@ impl PgStore {
         caller: PeerId,
         network_id: [u8; 16],
         rule: AclRuleDto,
+        authority_key: &DeviceKey,
         now: u64,
         idem_key: Option<&IdempotencyKey>,
     ) -> Result<IdempotentOutcome<()>, ControlError> {
@@ -1249,6 +1270,7 @@ impl PgStore {
         ensure_active_member_tx(&mut tx, network_id, src).await?;
         ensure_active_member_tx(&mut tx, network_id, dst).await?;
 
+        let (subnet_str, prev_denied) = load_room_subnet_and_denied_tx(&mut tx, network_id).await?;
         let now_i64 = i64_from_u64(now)?;
         sqlx::query(
             "INSERT INTO room_acl_rules (network_id, src_peer_id, dst_peer_id, allow_network, updated_by_peer_id, updated_at_unix_secs)
@@ -1267,6 +1289,27 @@ impl PgStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        let (_, new_denied) = load_room_subnet_and_denied_tx(&mut tx, network_id).await?;
+        if new_denied != prev_denied {
+            let members = load_active_members_tx(&mut tx, network_id).await?;
+            let next_ver = room_meta
+                .snapshot_version
+                .checked_add(1)
+                .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+            let published = mint_and_verify_snapshot(
+                authority_key,
+                network_id,
+                (room_meta.snapshot_version, next_ver),
+                now,
+                (room_meta.ttl_secs, room_meta.grace_secs),
+                &subnet_str,
+                &new_denied,
+                members,
+            )?;
+            advance_room_version_tx(&mut tx, network_id, room_meta.snapshot_version, next_ver)
+                .await?;
+            insert_snapshot_tx(&mut tx, &published).await?;
+        }
         if let Some(ref c) = ctx {
             save_pg_idem(&mut tx, caller, c, 204, &[], now_i64).await?;
         }
@@ -1279,11 +1322,44 @@ impl PgStore {
         caller: PeerId,
         network_id: [u8; 16],
         rule: AclRuleDto,
+        authority_key: &DeviceKey,
         now: u64,
     ) -> Result<(), ControlError> {
-        self.set_acl_rule_idempotent(caller, network_id, rule, now, None)
+        self.set_acl_rule_idempotent(caller, network_id, rule, authority_key, now, None)
             .await?;
         Ok(())
+    }
+
+    pub async fn room_has_network_denies(
+        &self,
+        network_id: [u8; 16],
+    ) -> Result<bool, ControlError> {
+        let row = sqlx::query(
+            "SELECT EXISTS(SELECT 1 FROM room_acl_rules WHERE network_id = $1 AND NOT allow_network) AS has_deny",
+        )
+        .bind(&network_id[..])
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.try_get("has_deny").map_err(db_err)
+    }
+
+    pub async fn room_code_has_network_denies(
+        &self,
+        code_mac: &[u8; 16],
+    ) -> Result<bool, ControlError> {
+        let row = sqlx::query(
+            "SELECT EXISTS(
+                SELECT 1 FROM rooms r
+                JOIN room_acl_rules a ON a.network_id = r.network_id
+                WHERE r.room_code_mac = $1 AND NOT a.allow_network
+            ) AS has_deny",
+        )
+        .bind(&code_mac[..])
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.try_get("has_deny").map_err(db_err)
     }
 
     pub async fn list_acl_rules(
@@ -1411,12 +1487,15 @@ impl PgStore {
 
         let members = load_active_members_tx(&mut tx, network_id).await?;
         let next_ver = room_meta.snapshot_version + 1;
+        let (subnet_str, denied) = load_room_subnet_and_denied_tx(&mut tx, network_id).await?;
         let published = mint_and_verify_snapshot(
             authority_key,
             network_id,
             (room_meta.snapshot_version, next_ver),
             now,
             (room_meta.ttl_secs, room_meta.grace_secs),
+            &subnet_str,
+            &denied,
             members,
         )?;
         advance_room_version_tx(&mut tx, network_id, room_meta.snapshot_version, next_ver).await?;
@@ -1552,12 +1631,15 @@ impl PgStore {
 
         let members = load_active_members_tx(&mut tx, network_id).await?;
         let next_ver = room_meta.snapshot_version + 1;
+        let (subnet_str, denied) = load_room_subnet_and_denied_tx(&mut tx, network_id).await?;
         let published = mint_and_verify_snapshot(
             authority_key,
             network_id,
             (room_meta.snapshot_version, next_ver),
             now,
             (room_meta.ttl_secs, room_meta.grace_secs),
+            &subnet_str,
+            &denied,
             members,
         )?;
         advance_room_version_tx(&mut tx, network_id, room_meta.snapshot_version, next_ver).await?;
@@ -2120,7 +2202,7 @@ impl PgStore {
             .await
             .map_err(db_err)?;
         sqlx::query(
-            "DELETE FROM room_acl_rules WHERE network_id = $1 AND (src_peer_id = $2 OR dst_peer_id = $2)",
+            "DELETE FROM room_acl_rules WHERE network_id = $1 AND allow_network AND (src_peer_id = $2 OR dst_peer_id = $2)",
         )
         .bind(&network_id[..])
         .bind(&caller.0[..])
@@ -2129,12 +2211,15 @@ impl PgStore {
         .map_err(db_err)?;
         let members = load_active_members_tx(&mut tx, network_id).await?;
         let next_ver = room_meta.snapshot_version + 1;
+        let (subnet_str, denied) = load_room_subnet_and_denied_tx(&mut tx, network_id).await?;
         let published = mint_and_verify_snapshot(
             authority_key,
             network_id,
             (room_meta.snapshot_version, next_ver),
             now,
             (room_meta.ttl_secs, room_meta.grace_secs),
+            &subnet_str,
+            &denied,
             members,
         )?;
         advance_room_version_tx(&mut tx, network_id, room_meta.snapshot_version, next_ver).await?;
@@ -2153,7 +2238,8 @@ impl PgStore {
         let ids: Vec<Vec<u8>> = sqlx::query_scalar(
             "DELETE FROM rooms r USING room_snapshots s
              WHERE s.network_id=r.network_id AND s.version=r.snapshot_version
-             AND s.expires_at_unix_secs <= $1 RETURNING r.network_id",
+             AND (s.issued_at_unix_secs + r.snapshot_ttl_secs + r.offline_grace_secs) <= $1
+             RETURNING r.network_id",
         )
         .bind(i64_from_u64(cutoff)?)
         .fetch_all(&self.pool)
@@ -2244,6 +2330,8 @@ impl PgStore {
         caller: PeerId,
         network_id: [u8; 16],
         req: DeleteAclRuleRequest,
+        authority_key: &DeviceKey,
+        now: u64,
     ) -> Result<(), ControlError> {
         let src = parse_peer_id(&req.src_peer_id)?;
         let dst = parse_peer_id(&req.dst_peer_id)?;
@@ -2252,6 +2340,7 @@ impl PgStore {
         if room_meta.owner_peer_id != caller {
             return Err(ControlError::forbidden("room owner privilege required"));
         }
+        let (subnet_str, prev_denied) = load_room_subnet_and_denied_tx(&mut tx, network_id).await?;
         sqlx::query(
             "DELETE FROM room_acl_rules WHERE network_id = $1 AND src_peer_id = $2 AND dst_peer_id = $3",
         )
@@ -2261,6 +2350,27 @@ impl PgStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        let (_, new_denied) = load_room_subnet_and_denied_tx(&mut tx, network_id).await?;
+        if new_denied != prev_denied {
+            let members = load_active_members_tx(&mut tx, network_id).await?;
+            let next_ver = room_meta
+                .snapshot_version
+                .checked_add(1)
+                .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+            let published = mint_and_verify_snapshot(
+                authority_key,
+                network_id,
+                (room_meta.snapshot_version, next_ver),
+                now,
+                (room_meta.ttl_secs, room_meta.grace_secs),
+                &subnet_str,
+                &new_denied,
+                members,
+            )?;
+            advance_room_version_tx(&mut tx, network_id, room_meta.snapshot_version, next_ver)
+                .await?;
+            insert_snapshot_tx(&mut tx, &published).await?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(())
     }
@@ -2806,12 +2916,16 @@ impl PgStore {
                 .map_err(db_err)?;
                 let members = load_active_members_tx(&mut tx, network_id).await?;
                 let next_ver = prev_version + 1;
+                let (subnet_str, denied) =
+                    load_room_subnet_and_denied_tx(&mut tx, network_id).await?;
                 let published = mint_and_verify_snapshot(
                     authority_key,
                     network_id,
                     (prev_version, next_ver),
                     now,
                     (ttl_secs, grace_secs),
+                    &subnet_str,
+                    &denied,
                     members,
                 )?;
                 let updated = sqlx::query(
@@ -3035,12 +3149,15 @@ async fn revoke_room_peers_tx(
     let next_ver = prev_ver
         .checked_add(1)
         .ok_or_else(|| ControlError::internal("snapshot version overflow"))?;
+    let (subnet_str, denied) = load_room_subnet_and_denied_tx(&mut *conn, network_id).await?;
     let published = mint_and_verify_snapshot(
         authority_key,
         network_id,
         (prev_ver, next_ver),
         now,
         (ttl_secs, grace_secs),
+        &subnet_str,
+        &denied,
         members,
     )?;
     advance_room_version_tx(&mut *conn, network_id, prev_ver, next_ver).await?;
@@ -3304,6 +3421,46 @@ async fn advance_room_version_tx(
     Ok(())
 }
 
+async fn load_room_subnet_and_denied_tx(
+    conn: &mut PgConnection,
+    network_id: [u8; 16],
+) -> Result<(String, Vec<(PeerId, PeerId)>), ControlError> {
+    let sub_row =
+        sqlx::query("SELECT subnet_cidr::text AS subnet_cidr FROM rooms WHERE network_id = $1")
+            .bind(&network_id[..])
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    let subnet_str: String = sub_row.try_get("subnet_cidr").map_err(db_err)?;
+    let subnet_str = subnet_str
+        .parse::<ipnet::IpNet>()
+        .map_err(|_| ControlError::internal("corrupt room subnet_cidr"))?
+        .trunc()
+        .to_string();
+    let denied_rows = sqlx::query(
+        "SELECT src_peer_id, dst_peer_id FROM room_acl_rules
+         WHERE network_id = $1 AND NOT allow_network
+         ORDER BY src_peer_id, dst_peer_id",
+    )
+    .bind(&network_id[..])
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let mut denied = Vec::with_capacity(denied_rows.len());
+    for r in denied_rows {
+        let s: Vec<u8> = r.try_get("src_peer_id").map_err(db_err)?;
+        let d: Vec<u8> = r.try_get("dst_peer_id").map_err(db_err)?;
+        let sp: [u8; 32] = s
+            .try_into()
+            .map_err(|_| ControlError::internal("corrupt acl src_peer_id"))?;
+        let dp: [u8; 32] = d
+            .try_into()
+            .map_err(|_| ControlError::internal("corrupt acl dst_peer_id"))?;
+        denied.push((PeerId(sp), PeerId(dp)));
+    }
+    Ok((subnet_str, denied))
+}
+
 async fn insert_snapshot_tx(
     conn: &mut PgConnection,
     snap: &PublishedSnapshot,
@@ -3335,7 +3492,10 @@ async fn refresh_if_stale_tx(
     now: u64,
 ) -> Result<PublishedSnapshot, ControlError> {
     let active = load_active_members_tx(conn, latest.network_id).await?;
-    let Some(next) = latest.refresh_if_stale(authority_key, now, windows, active)? else {
+    let (subnet_str, denied) = load_room_subnet_and_denied_tx(conn, latest.network_id).await?;
+    let Some(next) =
+        latest.refresh_if_stale(authority_key, now, windows, &subnet_str, &denied, active)?
+    else {
         return Ok(latest);
     };
     advance_room_version_tx(conn, latest.network_id, latest.version, next.version).await?;

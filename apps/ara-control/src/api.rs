@@ -776,6 +776,49 @@ async fn version_info(State(state): State<ControlState>) -> impl IntoResponse {
     })
 }
 
+fn negotiated_api_version(headers: &HeaderMap) -> Result<u32, ControlError> {
+    let Some(raw_hdr) = headers.get(HEADER_API_RANGE) else {
+        return Ok(1);
+    };
+    let range = raw_hdr
+        .to_str()
+        .ok()
+        .and_then(ProtocolRange::parse_header)
+        .ok_or_else(|| {
+            ControlError::bad_request(ErrorCode::InvalidFrame, "invalid x-ara-api-range header")
+        })?;
+    CONTROL_API_RANGE
+        .negotiate_named("control_api", range)
+        .map_err(|_| {
+            ControlError::new(
+                ErrorCode::UnsupportedVersion,
+                StatusCode::UPGRADE_REQUIRED,
+                "incompatible control_api version",
+            )
+        })
+}
+
+async fn ensure_acl_capable_client(
+    state: &ControlState,
+    headers: &HeaderMap,
+    network_id: [u8; 16],
+) -> Result<(), ControlError> {
+    if negotiated_api_version(headers)? < 2
+        && state
+            .inner
+            .store
+            .room_has_network_denies(network_id)
+            .await?
+    {
+        return Err(ControlError::new(
+            ErrorCode::UnsupportedVersion,
+            StatusCode::UPGRADE_REQUIRED,
+            "client upgrade required to enforce room network ACLs",
+        ));
+    }
+    Ok(())
+}
+
 async fn version_compat_middleware(req: Request, next: Next) -> Response {
     let path = req.uri().path();
     let check_api = path.starts_with("/v1/") && path != VERSION_PATH;
@@ -1091,6 +1134,19 @@ async fn join_room(
         return Ok(resp);
     }
     let now = state.now();
+    if negotiated_api_version(&credentials.headers)? < 2
+        && state
+            .inner
+            .store
+            .room_code_has_network_denies(&req.room_code, &state.inner.hmac_secret)
+            .await?
+    {
+        return Err(ControlError::new(
+            ErrorCode::UnsupportedVersion,
+            StatusCode::UPGRADE_REQUIRED,
+            "client upgrade required to enforce room network ACLs",
+        ));
+    }
     // Security invariant: `req.room_code` implements redacted Debug/Display and is never logged.
     let outcome = state
         .inner
@@ -1174,6 +1230,7 @@ async fn get_latest_snapshot(
 ) -> Result<Json<SnapshotEnvelopeDto>, ControlError> {
     let caller = authenticate_caller(&state, &credentials).await?;
     let network_id = parse_network_id(&network_id_hex)?;
+    ensure_acl_capable_client(&state, &credentials.headers, network_id).await?;
     let now = state.now();
     let published = state
         .inner
@@ -1193,6 +1250,7 @@ async fn get_latest_snapshot_pb(
 ) -> Result<Response, ControlError> {
     let caller = authenticate_caller(&state, &credentials).await?;
     let network_id = parse_network_id(&network_id_hex)?;
+    ensure_acl_capable_client(&state, &credentials.headers, network_id).await?;
     let now = state.now();
     let published = state
         .inner
@@ -1220,16 +1278,27 @@ async fn set_acl_rule(
     let outcome = state
         .inner
         .store
-        .set_acl_rule_idempotent(caller, network_id, rule.clone(), now, idem_key.as_ref())
+        .set_acl_rule_idempotent(
+            caller,
+            network_id,
+            rule.clone(),
+            &state.inner.authority_key,
+            now,
+            idem_key.as_ref(),
+        )
         .await?;
     if !rule.allow_network
-        && let Some(broker) = &state.inner.relay_broker
         && let (Ok(src), Ok(dst)) = (
             parse_peer_id(&rule.src_peer_id),
             parse_peer_id(&rule.dst_peer_id),
         )
     {
-        broker.revoke_pair_route(network_id, src, dst).await;
+        if let Some(broker) = &state.inner.relay_broker {
+            broker.revoke_pair_route(network_id, src, dst).await;
+        }
+        if let Some(tcp_broker) = &state.inner.tcp_bridge_broker {
+            tcp_broker.revoke_pair(network_id, src, dst);
+        }
     }
     Ok(with_replay_header(
         replay_status(StatusCode::NO_CONTENT, outcome.status_code).into_response(),
@@ -1330,6 +1399,7 @@ async fn upsert_candidates(
     let idem_key = extract_idempotency_key(&credentials.headers)?;
     let caller = authenticate_caller(&state, &credentials).await?;
     let network_id = parse_network_id(&network_id_hex)?;
+    ensure_acl_capable_client(&state, &credentials.headers, network_id).await?;
     let now = state.now();
     let outcome = state
         .inner
@@ -1353,6 +1423,7 @@ async fn list_candidates(
 ) -> Result<Json<Vec<CandidateLeaseDto>>, ControlError> {
     let caller = authenticate_caller(&state, &credentials).await?;
     let network_id = parse_network_id(&network_id_hex)?;
+    ensure_acl_capable_client(&state, &credentials.headers, network_id).await?;
     let now = state.now();
     let list = state
         .inner
@@ -1493,7 +1564,13 @@ async fn delete_acl_rule(
     state
         .inner
         .store
-        .delete_acl_rule(caller, network_id, req)
+        .delete_acl_rule(
+            caller,
+            network_id,
+            req,
+            &state.inner.authority_key,
+            state.now(),
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1699,6 +1776,7 @@ async fn redeem_passkey(
     let req: RedeemPasskeyRequest = serde_json::from_slice(&body_bytes).map_err(|_| {
         ControlError::bad_request(ErrorCode::InvalidFrame, "invalid passkey redeem request")
     })?;
+    let api_ver = negotiated_api_version(&credentials.headers)?;
     let peer_id = parse_peer_id(&req.peer_id)?;
     let now = state.now();
     verify_pop_headers(
@@ -1733,6 +1811,20 @@ async fn redeem_passkey(
             now,
         )
         .await?;
+    if api_ver < 2
+        && let Some(ref room) = resp.room
+        && state
+            .inner
+            .store
+            .room_has_network_denies(parse_network_id(&room.network_id)?)
+            .await?
+    {
+        return Err(ControlError::new(
+            ErrorCode::UnsupportedVersion,
+            StatusCode::UPGRADE_REQUIRED,
+            "client upgrade required to enforce room network ACLs",
+        ));
+    }
     if resp.room.is_some() {
         counter!("ara_control_snapshots_published_total").increment(1);
     }
@@ -1841,6 +1933,7 @@ async fn request_relay_route(
 ) -> Result<Json<RelayRouteLeaseDto>, ControlError> {
     let caller = authenticate_caller(&state, &credentials).await?;
     let network_id = parse_network_id(&network_id_hex)?;
+    ensure_acl_capable_client(&state, &credentials.headers, network_id).await?;
     let target = parse_peer_id(&req.target_peer_id)?;
     let rules = state.inner.store.list_acl_rules(caller, network_id).await?;
     let caller_hex = hex::encode(caller.0);
@@ -1889,6 +1982,7 @@ async fn list_relay_routes(
 ) -> Result<Json<Vec<RelayRouteLeaseDto>>, ControlError> {
     let caller = authenticate_caller(&state, &credentials).await?;
     let network_id = parse_network_id(&network_id_hex)?;
+    ensure_acl_capable_client(&state, &credentials.headers, network_id).await?;
     let rules = state.inner.store.list_acl_rules(caller, network_id).await?;
     let Some(broker) = state.inner.relay_broker.as_ref() else {
         return Ok(Json(Vec::new()));
@@ -1910,6 +2004,7 @@ async fn request_tcp_bridge_ticket(
 ) -> Result<Json<crate::model::TcpBridgeTicketDto>, ControlError> {
     let caller = authenticate_caller(&state, &credentials).await?;
     let network_id = parse_network_id(&network_id_hex)?;
+    ensure_acl_capable_client(&state, &credentials.headers, network_id).await?;
     let target = parse_peer_id(&req.target_peer_id)?;
     let rules = state.inner.store.list_acl_rules(caller, network_id).await?;
     let caller_hex = hex::encode(caller.0);
@@ -1947,12 +2042,11 @@ async fn request_tcp_bridge_ticket(
         .tcp_bridge_broker
         .as_ref()
         .ok_or_else(|| ControlError::not_found("tcp bridge broker not configured"))?;
-    Ok(Json(broker.ensure_pair(
-        network_id,
-        caller,
-        target,
-        state.now(),
-    )?))
+    Ok(Json(
+        broker
+            .ensure_pair_synced(network_id, caller, target, state.now())
+            .await?,
+    ))
 }
 
 async fn list_tcp_bridge_tickets(
@@ -1962,13 +2056,15 @@ async fn list_tcp_bridge_tickets(
 ) -> Result<Json<Vec<crate::model::TcpBridgeTicketDto>>, ControlError> {
     let caller = authenticate_caller(&state, &credentials).await?;
     let network_id = parse_network_id(&network_id_hex)?;
+    ensure_acl_capable_client(&state, &credentials.headers, network_id).await?;
     let rules = state.inner.store.list_acl_rules(caller, network_id).await?;
     let Some(broker) = state.inner.tcp_bridge_broker.as_ref() else {
         return Ok(Json(Vec::new()));
     };
     let caller_hex = hex::encode(caller.0);
     let tickets = broker
-        .list_pairs_for_peer(network_id, caller, state.now())
+        .list_pairs_for_peer_synced(network_id, caller, state.now())
+        .await?
         .into_iter()
         .filter(|t| !is_acl_blocked(&rules, &caller_hex, &t.peer_id))
         .collect();

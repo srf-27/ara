@@ -24,6 +24,10 @@ use ara_proto::{
             OpState, OperationStatus, PolicyState, RequestRange, RequestV2, VERSION_V2,
             VersionInfo, peek_version,
         },
+        v3::{
+            BodyV3, CommandV3, EnvelopeV3, FolderGrantPurpose, FolderList, FolderStatus,
+            IdentityInfoV3, MetricsSnapshot, RequestV3, VERSION_V3,
+        },
     },
     version::{CLIENT_IPC_RANGE, CONTROL_API_RANGE, Component},
 };
@@ -166,10 +170,46 @@ pub fn encode_c7_v2_response(request_id: u64, response: BodyV2) -> Result<Vec<u8
     Ok(body)
 }
 
+pub fn encode_c7_v3_request(request_id: u64, command: CommandV3) -> Result<Vec<u8>, ErrorCode> {
+    if request_id == 0 {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    let body = EnvelopeV3 {
+        version: VERSION_V3,
+        request_id,
+        body: Some(BodyV3::Request(RequestV3 {
+            command: Some(command),
+        })),
+    }
+    .encode_to_vec();
+    if body.is_empty() || body.len() > MAX_REQUEST_LEN {
+        return Err(ErrorCode::InvalidLength);
+    }
+    let _ = EnvelopeV3::decode_request(&body)?;
+    Ok(body)
+}
+
+pub fn encode_c7_v3_response(request_id: u64, response: BodyV3) -> Result<Vec<u8>, ErrorCode> {
+    if request_id == 0 {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    let body = EnvelopeV3 {
+        version: VERSION_V3,
+        request_id,
+        body: Some(response),
+    }
+    .encode_to_vec();
+    if body.is_empty() || body.len() > MAX_RESPONSE_LEN {
+        return Err(ErrorCode::InvalidLength);
+    }
+    Ok(body)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum C7IncomingFrame {
     V1(u64, Command),
     V2(u64, CommandV2),
+    V3(u64, CommandV3),
 }
 
 pub async fn write_c7_frame<W: AsyncWrite + Unpin>(
@@ -197,7 +237,7 @@ pub async fn read_c7_request_buffered<R: AsyncRead + Unpin>(
     match read_c7_frame_buffered(reader, buf).await? {
         None => Ok(None),
         Some(C7IncomingFrame::V1(id, cmd)) => Ok(Some((id, cmd))),
-        Some(C7IncomingFrame::V2(..)) => Err(io::Error::new(
+        Some(C7IncomingFrame::V2(..) | C7IncomingFrame::V3(..)) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             ErrorCode::UnsupportedVersion,
         )),
@@ -235,6 +275,11 @@ pub async fn read_c7_frame_buffered<R: AsyncRead + Unpin>(
                         let (id, cmd) = EnvelopeV2::decode_request(&frame)
                             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
                         C7IncomingFrame::V2(id, cmd)
+                    }
+                    3 => {
+                        let (id, cmd) = EnvelopeV3::decode_request(&frame)
+                            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                        C7IncomingFrame::V3(id, cmd)
                     }
                     _ => {
                         return Err(io::Error::new(
@@ -294,6 +339,22 @@ pub async fn read_c7_v2_response<R: AsyncRead + Unpin>(
     let mut frame = vec![0u8; size];
     reader.read_exact(&mut frame).await?;
     EnvelopeV2::decode_response(&frame)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+pub async fn read_c7_v3_response<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<(u64, BodyV3)> {
+    let size = reader.read_u32().await? as usize;
+    if !(1..=MAX_RESPONSE_LEN).contains(&size) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid C7 v3 response length",
+        ));
+    }
+    let mut frame = vec![0u8; size];
+    reader.read_exact(&mut frame).await?;
+    EnvelopeV3::decode_response(&frame)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
@@ -748,6 +809,17 @@ fn command_v2_digest(command: &CommandV2) -> [u8; 32] {
     .encode_to_vec();
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"ara-c7-v2-cmd:");
+    hasher.update(&bytes);
+    *hasher.finalize().as_bytes()
+}
+
+fn command_v3_digest(command: &CommandV3) -> [u8; 32] {
+    let bytes = RequestV3 {
+        command: Some(command.clone()),
+    }
+    .encode_to_vec();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ara-c7-v3-cmd:");
     hasher.update(&bytes);
     *hasher.finalize().as_bytes()
 }
@@ -1259,6 +1331,8 @@ pub struct ConnectionState {
     ctrl_cache: BTreeMap<u64, ([u8; 32], Body)>,
     v2_ctrl_high_water: u64,
     v2_ctrl_cache: BTreeMap<u64, ([u8; 32], BodyV2)>,
+    v3_ctrl_high_water: u64,
+    v3_ctrl_cache: BTreeMap<u64, ([u8; 32], BodyV3)>,
     sub_request_id: Option<u64>,
     sub_hz: u32,
     last_emitted_seq: u64,
@@ -1278,6 +1352,8 @@ impl ConnectionState {
             ctrl_cache: BTreeMap::new(),
             v2_ctrl_high_water: 0,
             v2_ctrl_cache: BTreeMap::new(),
+            v3_ctrl_high_water: 0,
+            v3_ctrl_cache: BTreeMap::new(),
             sub_request_id: None,
             sub_hz: 0,
             last_emitted_seq: 0,
@@ -1303,6 +1379,7 @@ impl ConnectionState {
             .max(self.ack_high_water)
             .max(self.ctrl_high_water)
             .max(self.v2_ctrl_high_water)
+            .max(self.v3_ctrl_high_water)
     }
 
     fn seen_in_any_non_write(&self, id: u64) -> bool {
@@ -1310,6 +1387,19 @@ impl ConnectionState {
             || self.acks.contains_key(&id)
             || self.ctrl_cache.contains_key(&id)
             || self.v2_ctrl_cache.contains_key(&id)
+            || self.v3_ctrl_cache.contains_key(&id)
+    }
+
+    fn record_v3_ctrl(&mut self, id: u64, digest: [u8; 32], body: BodyV3) {
+        if self.v3_ctrl_cache.contains_key(&id) {
+            return;
+        }
+        if self.v3_ctrl_cache.len() >= MAX_ACK_CACHE
+            && let Some((evicted, _)) = self.v3_ctrl_cache.pop_first()
+        {
+            self.v3_ctrl_high_water = self.v3_ctrl_high_water.max(evicted);
+        }
+        self.v3_ctrl_cache.insert(id, (digest, body));
     }
 
     fn record_v2_ctrl(&mut self, id: u64, digest: [u8; 32], body: BodyV2) {
@@ -1344,6 +1434,7 @@ impl ConnectionState {
         if self.acks.contains_key(&id)
             || self.ctrl_cache.contains_key(&id)
             || self.v2_ctrl_cache.contains_key(&id)
+            || self.v3_ctrl_cache.contains_key(&id)
         {
             return Err(ErrorCode::Replay);
         }
@@ -1427,11 +1518,20 @@ pub struct SanitizedDiagnostics {
     pub tx_bytes_per_sec: u64,
     pub effective_mode: Mode,
     pub policy_revision: u64,
+    pub metrics: Option<MetricsSnapshot>,
+}
+
+fn fmt_opt_u32(v: Option<u32>) -> String {
+    v.map_or_else(|| "unknown".to_owned(), |n| n.to_string())
+}
+
+fn fmt_opt_u64(v: Option<u64>) -> String {
+    v.map_or_else(|| "unknown".to_owned(), |n| n.to_string())
 }
 
 impl SanitizedDiagnostics {
     pub fn to_sanitized_bytes(&self) -> Vec<u8> {
-        format!(
+        let mut out = format!(
             "schema={}\nonline_peers={}\ntotal_peers={}\nactive_transfers={}\ngame_p99_ms={}\ntx_bytes_per_sec={}\neffective_mode={:?}\npolicy_revision={}\n",
             self.schema_version,
             self.online_peers,
@@ -1441,8 +1541,42 @@ impl SanitizedDiagnostics {
             self.tx_bytes_per_sec,
             self.effective_mode,
             self.policy_revision
-        )
-        .into_bytes()
+        );
+        if let Some(m) = &self.metrics {
+            use std::fmt::Write;
+            let _ = writeln!(
+                &mut out,
+                "node_rtt_count={}\nnode_rtt_p50_ms={}\nnode_rtt_p95_ms={}\nnode_rtt_p99_ms={}\nprobe_sample_count={}\nprobe_timeout_count={}\nprobe_timeout_rate_ppm={}\nprobe_rtt_p50_ms={}\nprobe_rtt_p95_ms={}\nprobe_rtt_p99_ms={}\nprobe_jitter_ms={}\napp_tx_bps={}\napp_rx_bps={}\ntunnel_tx_bps={}\ntunnel_rx_bps={}\nwire_tx_bps={}\nwire_rx_bps={}\nnic_tx_bps={}\nnic_rx_bps={}\nretransmit_bytes={}\nredundancy_bytes={}\nfragment_overhead_bytes={}\nencapsulation_overhead_bytes={}\nrelay_egress_bytes={}\ntransport_loss_ppm={}\napp_undelivered_ppm={}\nexpired_drop_packets={}",
+                m.node_rtt_count,
+                fmt_opt_u32(m.node_rtt_p50_ms),
+                fmt_opt_u32(m.node_rtt_p95_ms),
+                fmt_opt_u32(m.node_rtt_p99_ms),
+                m.probe_sample_count,
+                m.probe_timeout_count,
+                fmt_opt_u32(m.probe_timeout_rate_ppm),
+                fmt_opt_u32(m.probe_rtt_p50_ms),
+                fmt_opt_u32(m.probe_rtt_p95_ms),
+                fmt_opt_u32(m.probe_rtt_p99_ms),
+                fmt_opt_u32(m.probe_jitter_ms),
+                m.app_tx_bps,
+                m.app_rx_bps,
+                m.tunnel_tx_bps,
+                m.tunnel_rx_bps,
+                m.wire_tx_bps,
+                m.wire_rx_bps,
+                fmt_opt_u64(m.nic_tx_bps),
+                fmt_opt_u64(m.nic_rx_bps),
+                m.retransmit_bytes,
+                m.redundancy_bytes,
+                m.fragment_overhead_bytes,
+                m.encapsulation_overhead_bytes,
+                m.relay_egress_bytes,
+                fmt_opt_u32(m.transport_loss_ppm),
+                fmt_opt_u32(m.app_undelivered_ppm),
+                m.expired_drop_packets,
+            );
+        }
+        out.into_bytes()
     }
 }
 
@@ -1473,6 +1607,33 @@ pub trait C7Backend: Send {
     fn repair_network(&mut self) -> Result<(), ErrorCode>;
     fn export_diagnostics(&mut self, policy_revision: u64)
     -> Result<(PathBuf, Vec<u8>), ErrorCode>;
+    fn metrics_snapshot(&self) -> MetricsSnapshot {
+        MetricsSnapshot::default()
+    }
+    fn lan_discovery_enabled(&self) -> bool {
+        false
+    }
+    fn list_folders(&self) -> Vec<FolderStatus> {
+        Vec::new()
+    }
+    fn can_send_folder(&self, _peer_id: [u8; 32]) -> Result<(), ErrorCode> {
+        Err(ErrorCode::UnsupportedVersion)
+    }
+    fn send_folder(&mut self, _peer_id: [u8; 32], _grant: RedeemedGrant) -> Result<u64, ErrorCode> {
+        Err(ErrorCode::UnsupportedVersion)
+    }
+    fn can_accept_folder(&self, _folder_id: u64) -> Result<(), ErrorCode> {
+        Err(ErrorCode::UnsupportedVersion)
+    }
+    fn accept_folder(&mut self, _folder_id: u64, _grant: RedeemedGrant) -> Result<(), ErrorCode> {
+        Err(ErrorCode::UnsupportedVersion)
+    }
+    fn decline_folder(&mut self, _folder_id: u64) -> Result<(), ErrorCode> {
+        Err(ErrorCode::UnsupportedVersion)
+    }
+    fn cancel_folder(&mut self, _folder_id: u64) -> Result<(), ErrorCode> {
+        Err(ErrorCode::UnsupportedVersion)
+    }
 }
 
 pub struct C7Service<B: C7Backend> {
@@ -1485,6 +1646,7 @@ pub struct C7Service<B: C7Backend> {
     grants: FileGrantStore,
     available_update: Option<String>,
     identity_info: IdentityInfo,
+    identity_info_v3: IdentityInfoV3,
     backend: B,
 }
 
@@ -1554,12 +1716,30 @@ impl<B: C7Backend> C7Service<B> {
                 peer_meta: Vec::new(),
                 is_room_owner: false,
             },
+            identity_info_v3: IdentityInfoV3 {
+                local_peer_id: Bytes::from_static(&[0u8; 32]),
+                local_virtual_ip: None,
+                local_allow_files: false,
+                room_code: None,
+                subnet_cidr: None,
+                is_room_owner: false,
+                peer_meta: Vec::new(),
+                lan_discovery_enabled: false,
+            },
             backend,
         }
     }
 
     pub fn set_identity_info(&mut self, info: IdentityInfo) {
         self.identity_info = info;
+    }
+
+    pub fn set_identity_info_v3(&mut self, info: IdentityInfoV3) {
+        self.identity_info_v3 = info;
+    }
+
+    pub fn identity_info_v3(&self) -> &IdentityInfoV3 {
+        &self.identity_info_v3
     }
 
     pub fn identity_info(&self) -> &IdentityInfo {
@@ -1885,12 +2065,300 @@ impl<B: C7Backend> C7Service<B> {
             || conn.acks.contains_key(&request_id)
             || conn.ctrl_cache.contains_key(&request_id)
             || conn.v2_ctrl_cache.contains_key(&request_id)
+            || conn.v3_ctrl_cache.contains_key(&request_id)
             || self.writes.contains_key(principal, request_id)
             || request_id <= conn.max_evicted_watermark()
         {
             return Err(ErrorCode::Replay);
         }
         Ok(())
+    }
+
+    pub fn begin_v3_write(
+        &mut self,
+        conn: &ConnectionState,
+        principal: [u8; 32],
+        session: SessionId,
+        request_id: u64,
+        command: &CommandV3,
+    ) -> Result<Option<BodyV3>, ErrorCode> {
+        if request_id == 0 {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        self.backend.authorize_user(principal)?;
+        if conn.seen_in_any_non_write(request_id) {
+            return Err(ErrorCode::Replay);
+        }
+        if !self.writes.contains_key(principal, request_id)
+            && request_id <= conn.max_evicted_watermark()
+        {
+            return Err(ErrorCode::Replay);
+        }
+        let digest = command_v3_digest(command);
+        match self.writes.begin_or_replay_outcome(
+            principal,
+            session,
+            request_id,
+            digest,
+            conn.generation,
+        )? {
+            None => Ok(None),
+            Some((CachedWriteOutcome::RoomCode { live_code }, same_context)) => match live_code {
+                Some(code) if same_context => Ok(Some(BodyV3::RoomCode(code))),
+                _ => Ok(Some(BodyV3::Error(ErrorCode::Expired as i32))),
+            },
+            Some((CachedWriteOutcome::Error(code), _)) => Ok(Some(BodyV3::Error(code as i32))),
+            Some(_) => Ok(Some(BodyV3::Error(ErrorCode::Unspecified as i32))),
+        }
+    }
+
+    pub fn finish_v3_write(
+        &mut self,
+        principal: [u8; 32],
+        request_id: u64,
+        outcome: CachedWriteOutcome,
+    ) -> BodyV3 {
+        match self.writes.finish(principal, request_id, outcome.clone()) {
+            Ok(_) => match outcome {
+                CachedWriteOutcome::RoomCode {
+                    live_code: Some(code),
+                } => BodyV3::RoomCode(code),
+                CachedWriteOutcome::RoomCode { live_code: None } => {
+                    BodyV3::Error(ErrorCode::Expired as i32)
+                }
+                CachedWriteOutcome::Error(code) => BodyV3::Error(code as i32),
+                _ => BodyV3::Error(ErrorCode::Unspecified as i32),
+            },
+            Err(code) => {
+                self.writes.mark_unknown(principal, request_id);
+                BodyV3::Error(code as i32)
+            }
+        }
+    }
+
+    pub fn begin_v3_ctrl(
+        &self,
+        conn: &ConnectionState,
+        principal: [u8; 32],
+        request_id: u64,
+        command: &CommandV3,
+    ) -> Result<Option<BodyV3>, ErrorCode> {
+        if request_id == 0 {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        self.backend.authorize_user(principal)?;
+        if conn.reads.contains_key(&request_id)
+            || conn.acks.contains_key(&request_id)
+            || conn.ctrl_cache.contains_key(&request_id)
+            || conn.v2_ctrl_cache.contains_key(&request_id)
+            || self.writes.contains_key(principal, request_id)
+        {
+            return Err(ErrorCode::Replay);
+        }
+        let digest = command_v3_digest(command);
+        if let Some((prior_digest, prior_body)) = conn.v3_ctrl_cache.get(&request_id) {
+            return if *prior_digest == digest {
+                Ok(Some(prior_body.clone()))
+            } else {
+                Err(ErrorCode::Replay)
+            };
+        }
+        if request_id <= conn.max_evicted_watermark() {
+            return Err(ErrorCode::Replay);
+        }
+        Ok(None)
+    }
+
+    pub fn finish_v3_ctrl(
+        &self,
+        conn: &mut ConnectionState,
+        request_id: u64,
+        command: &CommandV3,
+        body: BodyV3,
+    ) -> BodyV3 {
+        let digest = command_v3_digest(command);
+        conn.record_v3_ctrl(request_id, digest, body.clone());
+        body
+    }
+
+    pub fn dispatch_v3(
+        &mut self,
+        conn: &mut ConnectionState,
+        principal: [u8; 32],
+        request_id: u64,
+        command: CommandV3,
+    ) -> BodyV3 {
+        self.dispatch_v3_with_session(
+            conn,
+            principal,
+            SessionId([0; 16]),
+            request_id,
+            command,
+            Instant::now(),
+        )
+    }
+
+    pub fn dispatch_v3_with_session(
+        &mut self,
+        conn: &mut ConnectionState,
+        principal: [u8; 32],
+        session: SessionId,
+        request_id: u64,
+        command: CommandV3,
+        now: Instant,
+    ) -> BodyV3 {
+        if request_id == 0 {
+            return BodyV3::Error(ErrorCode::InvalidFrame as i32);
+        }
+        if let Err(code) = self.backend.authorize_user(principal) {
+            return BodyV3::Error(code as i32);
+        }
+        let needs_files = matches!(
+            command,
+            CommandV3::IssueFolderGrant(_)
+                | CommandV3::SendFolder(_)
+                | CommandV3::AcceptFolder(_)
+                | CommandV3::DeclineFolder(_)
+                | CommandV3::CancelFolder(_)
+        );
+        if needs_files {
+            if !self.capabilities.files {
+                return BodyV3::Error(ErrorCode::Forbidden as i32);
+            }
+        } else if !self.capabilities.snapshot {
+            return BodyV3::Error(ErrorCode::Forbidden as i32);
+        }
+        if conn.reads.contains_key(&request_id)
+            || conn.acks.contains_key(&request_id)
+            || conn.ctrl_cache.contains_key(&request_id)
+            || conn.v2_ctrl_cache.contains_key(&request_id)
+            || self.writes.contains_key(principal, request_id)
+        {
+            return BodyV3::Error(ErrorCode::Replay as i32);
+        }
+        let digest = command_v3_digest(&command);
+        if let Some((prior_digest, prior_body)) = conn.v3_ctrl_cache.get(&request_id) {
+            return if *prior_digest == digest {
+                prior_body.clone()
+            } else {
+                BodyV3::Error(ErrorCode::Replay as i32)
+            };
+        }
+        if request_id <= conn.max_evicted_watermark() {
+            return BodyV3::Error(ErrorCode::Replay as i32);
+        }
+        let body = match command {
+            CommandV3::GetMetricsSnapshot(()) => {
+                BodyV3::MetricsSnapshot(Box::new(self.backend.metrics_snapshot()))
+            }
+            CommandV3::GetIdentityInfoV3(()) => {
+                let mut info = self.identity_info_v3.clone();
+                info.lan_discovery_enabled = self.backend.lan_discovery_enabled();
+                BodyV3::IdentityInfoV3(info)
+            }
+            CommandV3::ListFolders(()) => BodyV3::FolderList(FolderList {
+                folders: self.backend.list_folders(),
+            }),
+            CommandV3::IssueFolderGrant(req) => {
+                let path = PathBuf::from(&req.path);
+                let purpose = match FolderGrantPurpose::try_from(req.purpose) {
+                    Ok(FolderGrantPurpose::SendFolderRoot) => Ok(FileGrantPurpose::SendFolderRoot),
+                    Ok(FolderGrantPurpose::ReceiveFolderRoot) => {
+                        Ok(FileGrantPurpose::ReceiveFolderRoot)
+                    }
+                    Ok(FolderGrantPurpose::Unspecified) | Err(_) => Err(ErrorCode::InvalidFrame),
+                };
+                if !path.is_absolute()
+                    || path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    let err = BodyV3::Error(ErrorCode::InvalidFrame as i32);
+                    conn.record_v3_ctrl(request_id, digest, err.clone());
+                    return err;
+                }
+                match purpose.and_then(|p| {
+                    self.grants
+                        .issue(principal, session, p, path, Duration::from_secs(60), now)
+                }) {
+                    Ok(issued) => {
+                        // Never cache single-use grant tokens in replay tables.
+                        conn.record_v3_ctrl(
+                            request_id,
+                            digest,
+                            BodyV3::Error(ErrorCode::Replay as i32),
+                        );
+                        return BodyV3::FolderGrant(Bytes::copy_from_slice(&issued.token));
+                    }
+                    Err(code) => BodyV3::Error(code as i32),
+                }
+            }
+            CommandV3::SendFolder(req) => {
+                let Ok(peer_id): Result<[u8; 32], _> = req.peer_id.as_ref().try_into() else {
+                    return BodyV3::Error(ErrorCode::InvalidFrame as i32);
+                };
+                let Ok(token): Result<[u8; GRANT_TOKEN_LEN], _> =
+                    req.source_root_grant.as_ref().try_into()
+                else {
+                    return BodyV3::Error(ErrorCode::InvalidFrame as i32);
+                };
+                if let Err(err) = self.backend.can_send_folder(peer_id) {
+                    BodyV3::Error(err as i32)
+                } else {
+                    match self.grants.consume(
+                        &token,
+                        principal,
+                        session,
+                        FileGrantPurpose::SendFolderRoot,
+                        now,
+                    ) {
+                        Ok(grant) => match self.backend.send_folder(peer_id, grant) {
+                            Ok(id) if id != 0 => BodyV3::FolderId(id),
+                            Ok(_) => BodyV3::Error(ErrorCode::Unspecified as i32),
+                            Err(err) => BodyV3::Error(err as i32),
+                        },
+                        Err(err) => BodyV3::Error(err as i32),
+                    }
+                }
+            }
+            CommandV3::AcceptFolder(req) => {
+                let Ok(token): Result<[u8; GRANT_TOKEN_LEN], _> =
+                    req.dest_root_grant.as_ref().try_into()
+                else {
+                    return BodyV3::Error(ErrorCode::InvalidFrame as i32);
+                };
+                if let Err(err) = self.backend.can_accept_folder(req.folder_id) {
+                    BodyV3::Error(err as i32)
+                } else {
+                    match self.grants.consume(
+                        &token,
+                        principal,
+                        session,
+                        FileGrantPurpose::ReceiveFolderRoot,
+                        now,
+                    ) {
+                        Ok(grant) => match self.backend.accept_folder(req.folder_id, grant) {
+                            Ok(()) => BodyV3::Success(()),
+                            Err(err) => BodyV3::Error(err as i32),
+                        },
+                        Err(err) => BodyV3::Error(err as i32),
+                    }
+                }
+            }
+            CommandV3::DeclineFolder(id) => match self.backend.decline_folder(id) {
+                Ok(()) => BodyV3::Success(()),
+                Err(err) => BodyV3::Error(err as i32),
+            },
+            CommandV3::CancelFolder(id) => match self.backend.cancel_folder(id) {
+                Ok(()) => BodyV3::Success(()),
+                Err(err) => BodyV3::Error(err as i32),
+            },
+            CommandV3::CreateRoomV3(_)
+            | CommandV3::SetPeerFileGrantV3(_)
+            | CommandV3::SetLanDiscovery(_) => BodyV3::Error(ErrorCode::UnsupportedVersion as i32),
+        };
+        conn.record_v3_ctrl(request_id, digest, body.clone());
+        body
     }
 
     pub fn dispatch_v2(
@@ -1935,6 +2403,7 @@ impl<B: C7Backend> C7Service<B> {
                 if conn.reads.contains_key(&request_id)
                     || conn.acks.contains_key(&request_id)
                     || conn.ctrl_cache.contains_key(&request_id)
+                    || conn.v3_ctrl_cache.contains_key(&request_id)
                     || self.writes.contains_key(principal, request_id)
                 {
                     return BodyV2::Error(ErrorCode::Replay as i32);
@@ -2176,6 +2645,7 @@ impl<B: C7Backend> C7Service<B> {
                 if conn.reads.contains_key(&request_id)
                     || conn.acks.contains_key(&request_id)
                     || conn.v2_ctrl_cache.contains_key(&request_id)
+                    || conn.v3_ctrl_cache.contains_key(&request_id)
                     || self.writes.contains_key(principal, request_id)
                 {
                     return Body::Error(ErrorCode::Replay as i32);
@@ -2210,6 +2680,7 @@ impl<B: C7Backend> C7Service<B> {
                 }
                 if conn.reads.contains_key(&request_id)
                     || conn.v2_ctrl_cache.contains_key(&request_id)
+                    || conn.v3_ctrl_cache.contains_key(&request_id)
                     || self.writes.contains_key(principal, request_id)
                 {
                     return Body::Error(ErrorCode::Replay as i32);
@@ -2252,6 +2723,7 @@ impl<B: C7Backend> C7Service<B> {
                 if conn.reads.contains_key(&request_id)
                     || conn.acks.contains_key(&request_id)
                     || conn.v2_ctrl_cache.contains_key(&request_id)
+                    || conn.v3_ctrl_cache.contains_key(&request_id)
                     || self.writes.contains_key(principal, request_id)
                 {
                     return Body::Error(ErrorCode::Replay as i32);
@@ -2278,6 +2750,7 @@ impl<B: C7Backend> C7Service<B> {
                 if conn.reads.contains_key(&request_id)
                     || conn.acks.contains_key(&request_id)
                     || conn.v2_ctrl_cache.contains_key(&request_id)
+                    || conn.v3_ctrl_cache.contains_key(&request_id)
                     || self.writes.contains_key(principal, request_id)
                 {
                     return Body::Error(ErrorCode::Replay as i32);
@@ -2556,6 +3029,21 @@ where
                             svc.dispatch_v2(&mut conn, principal, session, req_id, cmd, Instant::now())
                         };
                         encode_c7_v2_response(req_id, body)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                    }
+                    C7IncomingFrame::V3(req_id, cmd) => {
+                        let body = {
+                            let mut svc = service.lock().await;
+                            svc.dispatch_v3_with_session(
+                                &mut conn,
+                                principal,
+                                session,
+                                req_id,
+                                cmd,
+                                Instant::now(),
+                            )
+                        };
+                        encode_c7_v3_response(req_id, body)
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
                     }
                 };

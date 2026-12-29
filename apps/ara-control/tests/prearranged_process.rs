@@ -184,6 +184,8 @@ async fn binary_serves_prearranged_tls_with_durable_floor() {
             version: 1,
             expires_at_unix_secs: system_clock()() + 600,
             members,
+            subnet_cidr: None,
+            denied_pairs: Vec::new(),
         })
         .unwrap();
     let client_trust =
@@ -344,6 +346,8 @@ async fn one_prearranged_process_authenticates_two_independent_peers() {
                     allow_files: false,
                 })
                 .collect(),
+            subnet_cidr: None,
+            denied_pairs: Vec::new(),
         })
         .unwrap();
     let mut tokens = Vec::new();
@@ -509,6 +513,8 @@ async fn shared_floor_refreshes_two_live_ingresses_but_never_cold_replays() {
                         allow_files: false,
                     })
                     .collect(),
+                subnet_cidr: None,
+                denied_pairs: Vec::new(),
             })
             .unwrap()
     };
@@ -705,6 +711,8 @@ async fn shared_floor_refreshes_two_live_ingresses_but_never_cold_replays() {
                     allow_files: false,
                 })
                 .collect(),
+            subnet_cidr: None,
+            denied_pairs: Vec::new(),
         })
         .unwrap();
     let _writer = ControlTrust::load_durable(

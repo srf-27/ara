@@ -123,8 +123,13 @@ pub fn read_admin_key_file(path: &Path) -> io::Result<[u8; 32]> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "linux")]
-        const O_NOFOLLOW: i32 = 0x20000;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW: i32 = 0o100000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        const O_NOFOLLOW: i32 = 0o400000;
         #[cfg(not(target_os = "linux"))]
         const O_NOFOLLOW: i32 = 0x0100;
         opts.custom_flags(O_NOFOLLOW);
@@ -479,11 +484,18 @@ impl BoundDynamicRelay {
         let mut frame = [0u8; MAX_FRAME + 1];
         let mut sweep_interval = tokio::time::interval(Duration::from_secs(1));
         sweep_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut flush_backoff_until: Option<Instant> = None;
 
         loop {
             let has_pending = egress.counters().pending_packets > 0;
+            if !has_pending {
+                flush_backoff_until = None;
+            }
             let flush_ready = async {
                 if has_pending {
+                    if let Some(until) = flush_backoff_until {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(until)).await;
+                    }
                     let _ = self.udp.writable().await;
                 } else {
                     std::future::pending::<()>().await;
@@ -507,7 +519,9 @@ impl BoundDynamicRelay {
                     );
                     let _ = req.reply.send(resp);
                     if egress.counters().pending_packets > 0 {
-                        flush_egress(&self.udp, &self.engine, self.bridge.as_ref(), &mut egress, now);
+                        let st = flush_egress(&self.udp, &self.engine, self.bridge.as_ref(), &mut egress, now);
+                        flush_backoff_until = (st.sent_packets == 0 && st.would_block > 0)
+                            .then(|| now + Duration::from_millis(1));
                     }
                 }
                 _ = sweep_interval.tick() => {
@@ -517,11 +531,16 @@ impl BoundDynamicRelay {
                         bridge.sweep_expired(&self.engine, now);
                     }
                     if egress.counters().pending_packets > 0 {
-                        flush_egress(&self.udp, &self.engine, self.bridge.as_ref(), &mut egress, now);
+                        let st = flush_egress(&self.udp, &self.engine, self.bridge.as_ref(), &mut egress, now);
+                        flush_backoff_until = (st.sent_packets == 0 && st.would_block > 0)
+                            .then(|| now + Duration::from_millis(1));
                     }
                 }
                 _ = flush_ready => {
-                    flush_egress(&self.udp, &self.engine, self.bridge.as_ref(), &mut egress, Instant::now());
+                    let now = Instant::now();
+                    let st = flush_egress(&self.udp, &self.engine, self.bridge.as_ref(), &mut egress, now);
+                    flush_backoff_until = (st.sent_packets == 0 && st.would_block > 0)
+                        .then(|| now + Duration::from_millis(1));
                 }
                 recv_ready = self.udp.readable() => {
                     if let Err(err) = recv_ready {
@@ -531,7 +550,9 @@ impl BoundDynamicRelay {
                         return Err(err);
                     }
                     let now = Instant::now();
-                    for _ in 0..64 {
+                    let mut batch_fwd_pkts = 0u64;
+                    let mut batch_fwd_bytes = 0u64;
+                    for _ in 0..128 {
                         let (len, from) = match self.udp.try_recv_from(&mut frame) {
                             Ok(pair) => pair,
                             Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -575,8 +596,8 @@ impl BoundDynamicRelay {
                                 if !egress.has_pending_for(final_target) {
                                     match self.udp.try_send_to(packet, next_hop) {
                                         Ok(n) => {
-                                            metrics::counter!("ara_relay_packets_forwarded_total").increment(1);
-                                            metrics::counter!("ara_relay_bytes_forwarded_total").increment(n as u64);
+                                            batch_fwd_pkts += 1;
+                                            batch_fwd_bytes += n as u64;
                                             continue;
                                         }
                                         Err(err) if err.kind() != io::ErrorKind::WouldBlock => continue,
@@ -599,8 +620,8 @@ impl BoundDynamicRelay {
                             if !egress.has_pending_for(dst) {
                                 match self.udp.try_send_to(packet, dst) {
                                     Ok(n) => {
-                                        metrics::counter!("ara_relay_packets_forwarded_total").increment(1);
-                                        metrics::counter!("ara_relay_bytes_forwarded_total").increment(n as u64);
+                                        batch_fwd_pkts += 1;
+                                        batch_fwd_bytes += n as u64;
                                         continue;
                                     }
                                     Err(err) if err.kind() != io::ErrorKind::WouldBlock => continue,
@@ -616,8 +637,14 @@ impl BoundDynamicRelay {
                             );
                         }
                     }
+                    if batch_fwd_pkts > 0 {
+                        metrics::counter!("ara_relay_packets_forwarded_total").increment(batch_fwd_pkts);
+                        metrics::counter!("ara_relay_bytes_forwarded_total").increment(batch_fwd_bytes);
+                    }
                     if egress.counters().pending_packets > 0 {
-                        flush_egress(&self.udp, &self.engine, self.bridge.as_ref(), &mut egress, now);
+                        let st = flush_egress(&self.udp, &self.engine, self.bridge.as_ref(), &mut egress, now);
+                        flush_backoff_until = (st.sent_packets == 0 && st.would_block > 0)
+                            .then(|| now + Duration::from_millis(1));
                     }
                 }
             }
@@ -635,8 +662,8 @@ fn flush_egress(
     bridge: Option<&StaticRegionBridge>,
     egress: &mut EgressScheduler,
     now: Instant,
-) {
-    egress.flush_batch_validated(
+) -> ara_relay::egress::FlushStats {
+    let stats = egress.flush_batch_validated(
         DEFAULT_BATCH_MAX_ATTEMPTS,
         DEFAULT_BATCH_MAX_DURATION,
         now,
@@ -649,15 +676,13 @@ fn flush_egress(
                 engine.is_route_live(handle, route_gen, now)
             }
         },
-        |_target, next_hop, pkt| match udp.try_send_to(pkt, next_hop) {
-            Ok(n) => {
-                metrics::counter!("ara_relay_packets_forwarded_total").increment(1);
-                metrics::counter!("ara_relay_bytes_forwarded_total").increment(n as u64);
-                Ok(())
-            }
-            Err(err) => Err(err),
-        },
+        |_target, next_hop, pkt| udp.try_send_to(pkt, next_hop).map(|_| ()),
     );
+    if stats.sent_packets > 0 {
+        metrics::counter!("ara_relay_packets_forwarded_total").increment(stats.sent_packets as u64);
+        metrics::counter!("ara_relay_bytes_forwarded_total").increment(stats.sent_bytes as u64);
+    }
+    stats
 }
 
 #[expect(clippy::too_many_arguments)]

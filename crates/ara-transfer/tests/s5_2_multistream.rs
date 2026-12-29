@@ -18,6 +18,7 @@ use ara_transfer::{
         BudgetConfig, DEFAULT_FILE_MEMORY_BUDGET_BYTES, DeviceTransferBudget, FairCreditScheduler,
         LaneCreditLedger, LaneDemand, MAX_ACTIVE_MULTISTREAM_TASKS, TaskDemand,
     },
+    multistream::MultistreamTransport,
     storage::{
         LocalPrincipalBinding, METADATA_OVERHEAD_BYTES, PageBitmap, ReceiverTaskStore,
         StoreRecoveryState, TransferTaskKey, file_identity, page_chunk_count, total_chunks,
@@ -25,7 +26,8 @@ use ara_transfer::{
     },
 };
 use ara_transport::{
-    BoundQuinnSession, PeerQuinnEndpoint, quinn_client_config, quinn_server_config,
+    BoundQuinnSession, PeerQuinnEndpoint, ReliableStream, mock_stream_pair, quinn_client_config,
+    quinn_server_config,
 };
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -119,6 +121,8 @@ fn make_snapshot_bytes(
                 allow_files: receiver_allow,
             },
         ],
+        subnet_cidr: None,
+        denied_pairs: Vec::new(),
     };
     authority.sign_snapshot(&snap).unwrap()
 }
@@ -2172,4 +2176,607 @@ async fn batched_checkpoint_progress_never_exceeds_persisted_on_checkpoint_failu
         "receiver progress ({reported}) exceeded persisted bytes ({persisted_before}) on failed checkpoint (size={size})"
     );
     assert!(!dst_path.exists());
+}
+
+struct MockOfferTransport {
+    peer_session: Arc<BoundQuinnSession>,
+    open_tx: tokio::sync::mpsc::Sender<ReliableStream>,
+    accept_rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<ReliableStream>>,
+}
+
+impl MultistreamTransport for MockOfferTransport {
+    fn peer(&self) -> &ara_identity::AuthenticatedPeer {
+        self.peer_session.peer()
+    }
+    fn require_v2(&self) -> Result<(), ErrorCode> {
+        Ok(())
+    }
+    async fn open_stream(&self) -> Result<ReliableStream, ErrorCode> {
+        let (c, s) = mock_stream_pair(64 * 1024);
+        self.open_tx
+            .send(s)
+            .await
+            .map_err(|_| ErrorCode::NotFound)?;
+        Ok(c)
+    }
+    async fn accept_stream(&self) -> Result<ReliableStream, ErrorCode> {
+        self.accept_rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or(ErrorCode::NotFound)
+    }
+}
+
+async fn read_offer_header_and_body(rx: &mut ReliableStream) -> (CoordStreamHeader, CoordFrame) {
+    let mut hdr = [0u8; 18];
+    rx.read_exact(&mut hdr).await.unwrap();
+    let decoded_hdr = CoordStreamHeader::decode(&hdr).unwrap();
+    let mut len_buf = [0u8; 4];
+    rx.read_exact(&mut len_buf).await.unwrap();
+    let len = u32::from_be_bytes(len_buf) as usize;
+    let mut body = vec![0u8; len];
+    rx.read_exact(&mut body).await.unwrap();
+    let frame = CoordFrame::decode_body(Bytes::from(body), false).unwrap();
+    (decoded_hdr, frame)
+}
+
+async fn read_coord_reply_frame(rx: &mut ReliableStream) -> CoordFrame {
+    let mut len_buf = [0u8; 4];
+    rx.read_exact(&mut len_buf).await.unwrap();
+    let len = u32::from_be_bytes(len_buf) as usize;
+    let mut body = vec![0u8; len];
+    rx.read_exact(&mut body).await.unwrap();
+    CoordFrame::decode_body(Bytes::from(body), false).unwrap()
+}
+
+#[tokio::test]
+async fn imp06_offer_wait_120s_accepts_and_cancel_or_decline_frees_resources() {
+    let tmp = TempDir::new("imp06-offer");
+    let src_path = tmp.path().join("tiny.bin");
+    let data = synthetic_bytes(1024, 0x33);
+    let digest = sha256_of(&data);
+    fs::write(&src_path, &data).unwrap();
+
+    // Grab a valid AuthenticatedPeer from a short-lived loopback pair, then drop sockets before pausing time.
+    let pair = make_bound_pair_with_keys(
+        DeviceKey::from_seed(&[0x61; 32]),
+        DeviceKey::from_seed(&[0x62; 32]),
+        DeviceKey::from_seed(&[0x63; 32]),
+        [0x64; 16],
+        ara_proto::mux::ALPN_FILE,
+    )
+    .await;
+    let peer_session = pair.client.clone();
+    let net_id = pair.network_id;
+    let sender_id = pair.sender_id;
+    let receiver_id = pair.receiver_id;
+    pair.client.close(ErrorCode::NotFound);
+    pair.server.close(ErrorCode::NotFound);
+    drop(pair);
+
+    tokio::time::pause();
+
+    let budget = DeviceTransferBudget::new(BudgetConfig {
+        max_tasks: 1,
+        max_stream_permits: 2,
+        ..BudgetConfig::default()
+    });
+    let cfg = MultistreamConfig {
+        lanes: LanePreference {
+            requested: 4,
+            require_exact: true,
+        },
+        idle_timeout: Duration::from_secs(30),
+        offer_timeout: Some(Duration::from_secs(195)),
+        ..Default::default()
+    };
+
+    // Case A: Pause/Resume ignored during offer wait; Accept after 120s succeeds cleanly.
+    {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let (_, dummy_accept) = tokio::sync::mpsc::channel(1);
+        let transport = MockOfferTransport {
+            peer_session: peer_session.clone(),
+            open_tx: tx,
+            accept_rx: tokio::sync::Mutex::new(dummy_accept),
+        };
+        let (handle, ctrl_rx) = MultistreamHandle::new(8);
+        let sender = MultistreamSender::new(budget.clone(), cfg.clone());
+        let src = MultistreamSource {
+            task_key: TransferTaskKey {
+                network_id: net_id,
+                sender: sender_id,
+                receiver: receiver_id,
+                transfer_id: 101,
+            },
+            attempt: 1,
+            offer: Offer {
+                display_name: "tiny.bin".into(),
+                size: data.len() as u64,
+                sha256: Bytes::copy_from_slice(&digest),
+            },
+            source_path: src_path.clone(),
+            allow_receipt_shortcut: false,
+            lane_pref: cfg.lanes,
+        };
+        let send_task = tokio::spawn(async move {
+            sender
+                .send_attempt(&transport, src, || Ok(()), Some(ctrl_rx))
+                .await
+        });
+
+        let mut coord = rx.recv().await.unwrap();
+        let (_hdr, frame) = read_offer_header_and_body(&mut coord).await;
+        assert!(matches!(
+            frame,
+            CoordFrame::V1(FileMessage {
+                body: Some(File::Offer(_)),
+                ..
+            })
+        ));
+
+        // Pause/Resume must not cancel offer wait.
+        handle.pause().await.unwrap();
+        handle.resume().await.unwrap();
+        tokio::time::advance(Duration::from_secs(120)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !send_task.is_finished(),
+            "120s offer wait must remain open under 195s timeout"
+        );
+
+        // Reply with Agreed(4) + Accept advances past offer wait into ManifestPage!
+        coord.write_all(&[4u8]).await.unwrap();
+        let accept = CoordFrame::V1(FileMessage {
+            transfer_id: 101,
+            body: Some(File::Accept(())),
+        })
+        .encode_prefixed()
+        .unwrap();
+        coord.write_all(&accept).await.unwrap();
+        let manifest = read_coord_reply_frame(&mut coord).await;
+        assert!(
+            matches!(
+                manifest,
+                CoordFrame::V1(FileMessage {
+                    body: Some(File::ManifestPage(_)),
+                    ..
+                })
+            ),
+            "expected ManifestPage after 120s Accept, got {manifest:?}"
+        );
+        handle.cancel().await.unwrap();
+        let res = send_task.await.unwrap();
+        assert_eq!(res, Err(ErrorCode::Unspecified));
+    }
+
+    // Case B: Sender Cancel during offer wait sends File::Cancel(Unspecified) and frees budget.
+    {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let (_, dummy_accept) = tokio::sync::mpsc::channel(1);
+        let transport = MockOfferTransport {
+            peer_session: peer_session.clone(),
+            open_tx: tx,
+            accept_rx: tokio::sync::Mutex::new(dummy_accept),
+        };
+        let (handle, ctrl_rx) = MultistreamHandle::new(8);
+        let sender = MultistreamSender::new(budget.clone(), cfg.clone());
+        let src = MultistreamSource {
+            task_key: TransferTaskKey {
+                network_id: net_id,
+                sender: sender_id,
+                receiver: receiver_id,
+                transfer_id: 102,
+            },
+            attempt: 1,
+            offer: Offer {
+                display_name: "tiny.bin".into(),
+                size: data.len() as u64,
+                sha256: Bytes::copy_from_slice(&digest),
+            },
+            source_path: src_path.clone(),
+            allow_receipt_shortcut: false,
+            lane_pref: cfg.lanes,
+        };
+        let send_task = tokio::spawn(async move {
+            sender
+                .send_attempt(&transport, src, || Ok(()), Some(ctrl_rx))
+                .await
+        });
+        let mut coord = rx.recv().await.unwrap();
+        let _ = read_offer_header_and_body(&mut coord).await;
+        handle.cancel().await.unwrap();
+        let cancel_frame = read_coord_reply_frame(&mut coord).await;
+        assert_eq!(
+            cancel_frame,
+            CoordFrame::V1(FileMessage {
+                transfer_id: 102,
+                body: Some(File::Cancel(ErrorCode::Unspecified as i32)),
+            })
+        );
+        assert_eq!(send_task.await.unwrap(), Err(ErrorCode::Unspecified));
+    }
+
+    // Case C: Offer timeout sends File::Cancel(Expired) and frees budget for next admit.
+    {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let (_, dummy_accept) = tokio::sync::mpsc::channel(1);
+        let transport = MockOfferTransport {
+            peer_session: peer_session.clone(),
+            open_tx: tx,
+            accept_rx: tokio::sync::Mutex::new(dummy_accept),
+        };
+        let (_handle, ctrl_rx) = MultistreamHandle::new(8);
+        let sender = MultistreamSender::new(budget.clone(), cfg.clone());
+        let src = MultistreamSource {
+            task_key: TransferTaskKey {
+                network_id: net_id,
+                sender: sender_id,
+                receiver: receiver_id,
+                transfer_id: 103,
+            },
+            attempt: 1,
+            offer: Offer {
+                display_name: "tiny.bin".into(),
+                size: data.len() as u64,
+                sha256: Bytes::copy_from_slice(&digest),
+            },
+            source_path: src_path,
+            allow_receipt_shortcut: false,
+            lane_pref: cfg.lanes,
+        };
+        let send_task = tokio::spawn(async move {
+            sender
+                .send_attempt(&transport, src, || Ok(()), Some(ctrl_rx))
+                .await
+        });
+        let mut coord = rx.recv().await.unwrap();
+        let _ = read_offer_header_and_body(&mut coord).await;
+        tokio::time::advance(Duration::from_secs(196)).await;
+        let cancel_frame = read_coord_reply_frame(&mut coord).await;
+        assert_eq!(
+            cancel_frame,
+            CoordFrame::V1(FileMessage {
+                transfer_id: 103,
+                body: Some(File::Cancel(ErrorCode::Expired as i32)),
+            })
+        );
+        assert_eq!(send_task.await.unwrap(), Err(ErrorCode::Expired));
+    }
+
+    // Budget slots (max_active_tasks=1, max_active_streams=2) must be completely free.
+    let _task_slot = budget
+        .try_admit_task(TransferTaskKey {
+            network_id: net_id,
+            sender: sender_id,
+            receiver: receiver_id,
+            transfer_id: 104,
+        })
+        .expect("task slot must be freed after cancel/expiry");
+    let _stream_slot = budget
+        .try_reserve_streams(2)
+        .expect("stream slots must be freed after cancel/expiry");
+}
+
+#[tokio::test]
+async fn imp06b_folder_transfer_reuses_per_file_resume_cancel_and_no_auto_unpack() {
+    use ara_transfer::folder::{
+        FolderLimits, collect_folder_entries, prepare_folder_destination, validate_folder_manifest,
+    };
+
+    let tmp = TempDir::new("imp06b-folder-e2e");
+    let src_root = tmp.path().join("src_folder");
+    let dst_parent = tmp.path().join("dst_parent");
+    let dst_root = dst_parent.join("confirmed_dest");
+    let state_root = tmp.path().join("state");
+    fs::create_dir_all(src_root.join("nested")).unwrap();
+    fs::create_dir_all(src_root.join("archives")).unwrap();
+    fs::create_dir_all(&dst_root).unwrap();
+    fs::create_dir_all(&state_root).unwrap();
+
+    let cs = CHUNK_SIZE as usize;
+    let data_bytes = synthetic_bytes(4 * cs, 91);
+    let mut zip_bytes = b"PK\x03\x04\x14\x00\x00\x00".to_vec();
+    zip_bytes.extend_from_slice(&synthetic_bytes(2048, 12));
+    let mut tgz_bytes = b"\x1f\x8b\x08\x00\x00\x00\x00\x00".to_vec();
+    tgz_bytes.extend_from_slice(&synthetic_bytes(2048, 24));
+    let cancel_bytes = synthetic_bytes(6 * cs, 44);
+
+    fs::write(src_root.join("nested/data.bin"), &data_bytes).unwrap();
+    fs::write(src_root.join("archives/sample.zip"), &zip_bytes).unwrap();
+    fs::write(src_root.join("archives/sample.tar.gz"), &tgz_bytes).unwrap();
+    fs::write(src_root.join("cancel_me.bin"), &cancel_bytes).unwrap();
+
+    let limits = FolderLimits::default();
+    let plan = collect_folder_entries(&src_root, &limits).unwrap();
+    let manifest_refs: Vec<(&str, u64)> = plan
+        .entries
+        .iter()
+        .map(|e| (e.rel_path.as_str(), e.size))
+        .collect();
+    assert_eq!(
+        validate_folder_manifest(&manifest_refs, &limits).unwrap(),
+        plan.total_bytes
+    );
+    let entry_map: std::collections::HashMap<String, _> = plan
+        .entries
+        .into_iter()
+        .map(|e| (e.rel_path.clone(), e))
+        .collect();
+
+    let pair1 = make_bound_pair(ALPN_PEER_V2).await;
+    let sender = MultistreamSender::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        MultistreamConfig::default(),
+    );
+    let receiver = MultistreamReceiver::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        MultistreamConfig::default(),
+    );
+
+    // 1. Archive files transfer verbatim without auto-extraction.
+    for (tid, rel, expected) in [
+        (2001u64, "archives/sample.zip", &zip_bytes),
+        (2002u64, "archives/sample.tar.gz", &tgz_bytes),
+    ] {
+        let entry = &entry_map[rel];
+        let digest = sha256_of(expected);
+        let dst_path = prepare_folder_destination(&dst_root, rel, &limits).unwrap();
+        let key = TransferTaskKey {
+            network_id: pair1.network_id,
+            sender: pair1.sender_id,
+            receiver: pair1.receiver_id,
+            transfer_id: tid,
+        };
+        let (s_res, r_res) = timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                sender.send_attempt(
+                    &pair1.client,
+                    MultistreamSource {
+                        task_key: key,
+                        attempt: 1,
+                        offer: Offer {
+                            display_name: entry.rel_path.rsplit('/').next().unwrap().to_owned(),
+                            size: entry.size,
+                            sha256: Bytes::copy_from_slice(&digest),
+                        },
+                        source_path: entry.source_path.clone(),
+                        allow_receipt_shortcut: false,
+                        lane_pref: LanePreference::default(),
+                    },
+                    live_auth(pair1.client_trust.clone(), &pair1.client),
+                    None,
+                ),
+                receiver.receive_attempt(
+                    &pair1.server,
+                    MultistreamTarget {
+                        task_key: key,
+                        size: entry.size,
+                        sha256: digest,
+                        principal: make_principal((tid - 2000) as u8),
+                        state_dir: state_root.join(format!("s-{tid}")),
+                        dest_path: dst_path.clone(),
+                        lane_pref: LanePreference::default(),
+                    },
+                    live_auth(pair1.server_trust.clone(), &pair1.server),
+                    None,
+                    None,
+                )
+            )
+        })
+        .await
+        .unwrap();
+        assert!(s_res.is_ok());
+        assert!(matches!(r_res, Ok(ReceiveOutcome::Completed(_))));
+        assert_eq!(fs::read(&dst_path).unwrap(), *expected);
+    }
+    let mut archive_names: Vec<_> = fs::read_dir(dst_root.join("archives"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    archive_names.sort();
+    assert_eq!(archive_names, vec!["sample.tar.gz", "sample.zip"]);
+
+    // 2. Multi-chunk file survives mid-transfer interruption and resumes over fresh session.
+    let data_entry = &entry_map["nested/data.bin"];
+    let data_digest = sha256_of(&data_bytes);
+    let data_dst = prepare_folder_destination(&dst_root, "nested/data.bin", &limits).unwrap();
+    let data_state = state_root.join("s-data");
+    let data_key = TransferTaskKey {
+        network_id: pair1.network_id,
+        sender: pair1.sender_id,
+        receiver: pair1.receiver_id,
+        transfer_id: 2003,
+    };
+    let (hold_tx, hold_rx) = watch::channel(true);
+    let (s_handle, s_ctrl) = MultistreamHandle::new(4);
+    let watch_dir = data_state.clone();
+    let stopper = tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(raw) = fs::read(watch_dir.join("page-0.bmp"))
+                && let Ok(bmp) = PageBitmap::decode(&raw)
+                && (1..4).all(|i| bmp.is_set(i))
+                && !bmp.is_set(0)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "chunks 1..3 did not persist");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = s_handle.cancel().await;
+        let _ = hold_tx.send(false);
+    });
+    let (s1, r1) = timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            sender.send_attempt(
+                &pair1.client,
+                MultistreamSource {
+                    task_key: data_key,
+                    attempt: 1,
+                    offer: Offer {
+                        display_name: "data.bin".into(),
+                        size: data_entry.size,
+                        sha256: Bytes::copy_from_slice(&data_digest),
+                    },
+                    source_path: data_entry.source_path.clone(),
+                    allow_receipt_shortcut: false,
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair1.client_trust.clone(), &pair1.client),
+                Some(s_ctrl),
+            ),
+            receiver.receive_attempt(
+                &pair1.server,
+                MultistreamTarget {
+                    task_key: data_key,
+                    size: data_entry.size,
+                    sha256: data_digest,
+                    principal: make_principal(50),
+                    state_dir: data_state.clone(),
+                    dest_path: data_dst.clone(),
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair1.server_trust.clone(), &pair1.server),
+                None,
+                Some(Arc::new(hold_rx)),
+            )
+        )
+    })
+    .await
+    .unwrap();
+    stopper.await.unwrap();
+    assert!(s1.is_err());
+    assert!(r1.is_err());
+    assert!(!data_dst.exists());
+
+    // 3. Cancel on cancel_me.bin leaves zero file committed inside dst_root.
+    let cancel_entry = &entry_map["cancel_me.bin"];
+    let cancel_digest = sha256_of(&cancel_bytes);
+    let cancel_dst = prepare_folder_destination(&dst_root, "cancel_me.bin", &limits).unwrap();
+    let cancel_key = TransferTaskKey {
+        network_id: pair1.network_id,
+        sender: pair1.sender_id,
+        receiver: pair1.receiver_id,
+        transfer_id: 2004,
+    };
+    let (c_handle, c_ctrl) = MultistreamHandle::new(4);
+    let (ch_tx, ch_rx) = watch::channel(true);
+    let cancel_trigger = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = c_handle.cancel().await;
+        let _ = ch_tx.send(false);
+    });
+    let (cs_res, cr_res) = timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            sender.send_attempt(
+                &pair1.client,
+                MultistreamSource {
+                    task_key: cancel_key,
+                    attempt: 1,
+                    offer: Offer {
+                        display_name: "cancel_me.bin".into(),
+                        size: cancel_entry.size,
+                        sha256: Bytes::copy_from_slice(&cancel_digest),
+                    },
+                    source_path: cancel_entry.source_path.clone(),
+                    allow_receipt_shortcut: false,
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair1.client_trust.clone(), &pair1.client),
+                Some(c_ctrl),
+            ),
+            receiver.receive_attempt(
+                &pair1.server,
+                MultistreamTarget {
+                    task_key: cancel_key,
+                    size: cancel_entry.size,
+                    sha256: cancel_digest,
+                    principal: make_principal(51),
+                    state_dir: state_root.join("s-cancel"),
+                    dest_path: cancel_dst.clone(),
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair1.server_trust.clone(), &pair1.server),
+                None,
+                Some(Arc::new(ch_rx)),
+            )
+        )
+    })
+    .await
+    .unwrap();
+    cancel_trigger.await.unwrap();
+    assert!(cs_res.is_err());
+    assert!(cr_res.is_err());
+    assert!(!cancel_dst.exists());
+
+    // Resume nested/data.bin over a fresh session: reuses 3 persisted chunks.
+    let c_key = pair1.client_key;
+    let s_key = pair1.server_key;
+    let auth_key = pair1.authority;
+    let net_id = pair1.network_id;
+    drop((pair1.client, pair1.server));
+    let pair2 = make_bound_pair_with_keys(c_key, s_key, auth_key, net_id, ALPN_PEER_V2).await;
+    let (s2, r2) = timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            sender.send_attempt(
+                &pair2.client,
+                MultistreamSource {
+                    task_key: data_key,
+                    attempt: 2,
+                    offer: Offer {
+                        display_name: "data.bin".into(),
+                        size: data_entry.size,
+                        sha256: Bytes::copy_from_slice(&data_digest),
+                    },
+                    source_path: data_entry.source_path.clone(),
+                    allow_receipt_shortcut: false,
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair2.client_trust.clone(), &pair2.client),
+                None,
+            ),
+            receiver.receive_attempt(
+                &pair2.server,
+                MultistreamTarget {
+                    task_key: data_key,
+                    size: data_entry.size,
+                    sha256: data_digest,
+                    principal: make_principal(50),
+                    state_dir: data_state,
+                    dest_path: data_dst.clone(),
+                    lane_pref: LanePreference::default(),
+                },
+                live_auth(pair2.server_trust.clone(), &pair2.server),
+                None,
+                None,
+            )
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s2,
+        Ok(ResumeStats {
+            reused: 3 * cs as u64,
+            transferred: cs as u64,
+        })
+    );
+    assert_eq!(
+        r2,
+        Ok(ReceiveOutcome::Completed(ResumeStats {
+            reused: 3 * cs as u64,
+            transferred: cs as u64,
+        }))
+    );
+    assert_eq!(fs::read(&data_dst).unwrap(), data_bytes);
+
+    // Zero writes occurred outside confirmed_dest inside dst_parent.
+    let parent_entries: Vec<_> = fs::read_dir(&dst_parent)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(parent_entries, vec!["confirmed_dest"]);
 }

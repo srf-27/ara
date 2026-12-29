@@ -70,6 +70,8 @@ fn snapshot(version: u64, members: &[u8]) -> SignedSnapshot {
             version,
             expires_at_unix_secs: system_clock()() + 600,
             members,
+            subnet_cidr: None,
+            denied_pairs: Vec::new(),
         })
         .unwrap()
 }

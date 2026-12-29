@@ -33,6 +33,13 @@ pub struct ReceiverTaskStore {
     staging: Option<File>,
 }
 
+/// Read the persisted `highest_attempt` for an existing task store without modifying or locking it.
+pub fn peek_highest_attempt(dir: &Path) -> Option<u64> {
+    let raw = fs::read(dir.join("binding.bin")).ok()?;
+    let binding = TaskBindingRecord::decode(&raw).ok()?;
+    Some(binding.highest_attempt)
+}
+
 impl ReceiverTaskStore {
     pub(crate) fn map_io_err(err: io::Error) -> ErrorCode {
         if err.kind() == io::ErrorKind::StorageFull {

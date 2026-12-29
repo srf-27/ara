@@ -60,6 +60,8 @@ impl Run {
                     allow_files: false,
                 })
                 .collect(),
+            subnet_cidr: None,
+            denied_pairs: Vec::new(),
         }
     }
 

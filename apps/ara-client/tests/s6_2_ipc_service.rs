@@ -160,6 +160,7 @@ impl C7Backend for FakeBackend {
             tx_bytes_per_sec: 4096,
             effective_mode: Mode::try_from(self.policy.mode).unwrap_or(Mode::Auto),
             policy_revision,
+            metrics: None,
         };
         Ok((dest, diag.to_sanitized_bytes()))
     }

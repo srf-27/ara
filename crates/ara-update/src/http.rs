@@ -528,8 +528,13 @@ fn create_new_private_file(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "linux")]
-        const O_NOFOLLOW: i32 = 0x20000;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW: i32 = 0o100000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        const O_NOFOLLOW: i32 = 0o400000;
         #[cfg(not(target_os = "linux"))]
         const O_NOFOLLOW: i32 = 0x0100;
         opts.mode(0o700).custom_flags(O_NOFOLLOW);
@@ -553,8 +558,13 @@ pub(crate) fn verify_file_sha256(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "linux")]
-        const O_NOFOLLOW: i32 = 0x20000;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW: i32 = 0o100000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        const O_NOFOLLOW: i32 = 0o400000;
         #[cfg(not(target_os = "linux"))]
         const O_NOFOLLOW: i32 = 0x0100;
         opts.custom_flags(O_NOFOLLOW);
@@ -634,3 +644,32 @@ pub async fn download_to_file_verified(
 // Keep unused import check satisfied on all targets.
 #[allow(dead_code)]
 fn _assert_async_read<T: AsyncRead>() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imp10_resolve_redirect_rejects_https_to_http_downgrade_and_untrusted_hosts() {
+        let base = parse_url(
+            "https://github.com/srf-27/ara/releases/download/v0.2.7/manifest.json",
+            false,
+        )
+        .unwrap();
+        assert!(
+            resolve_redirect(&base, "http://objects.githubusercontent.com/a", false).is_err(),
+            "HTTPS -> HTTP downgrade must be refused"
+        );
+        assert!(
+            resolve_redirect(&base, "https://evil.example/a", false).is_err(),
+            "untrusted redirect host must be refused"
+        );
+        let ok = resolve_redirect(
+            &base,
+            "https://objects.githubusercontent.com/github-production-release-asset/bin",
+            false,
+        )
+        .unwrap();
+        assert_eq!(ok.scheme, Scheme::Https);
+    }
+}

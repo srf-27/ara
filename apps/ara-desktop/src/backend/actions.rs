@@ -4,9 +4,11 @@ use ara_proto::passkey::PasskeyToken;
 
 #[cfg(any(target_os = "linux", windows))]
 use crate::live_driver::LiveCommand;
-use crate::model::{LogLevel, normalize_room_code, parse_canonical_u64, valid_room_code};
+use crate::model::{
+    LogLevel, TransferState, normalize_room_code, parse_canonical_u64, valid_room_code,
+};
 #[cfg(feature = "test-harness")]
-use crate::model::{MIB, TransferState, TransferStatus, format_iec_bytes, format_rate};
+use crate::model::{MIB, TransferStatus, format_iec_bytes, format_rate};
 use crate::prefs::resolve_receive_path;
 
 use super::AppBackend;
@@ -47,6 +49,58 @@ impl From<&PasskeyToken> for PasskeyPreview {
     }
 }
 
+fn validate_overlay_subnet_input(raw: &str) -> Result<String, &'static str> {
+    let s = raw.trim();
+    let Some((ip_str, pfx_str)) = s.split_once('/') else {
+        return Err("网段格式应为 CIDR（例如 10.200.0.0/24 或 fd00:200::/64）");
+    };
+    if pfx_str.is_empty()
+        || !pfx_str.bytes().all(|b| b.is_ascii_digit())
+        || (pfx_str.len() > 1 && pfx_str.starts_with('0'))
+    {
+        return Err("子网前缀长度无效");
+    }
+    let prefix: u8 = pfx_str.parse().map_err(|_| "子网前缀长度无效")?;
+    if let Ok(v4) = ip_str.parse::<std::net::Ipv4Addr>() {
+        if !(8..=30).contains(&prefix) {
+            return Err("IPv4 子网前缀需在 /8 到 /30 之间");
+        }
+        let mask = u32::MAX << (32 - prefix);
+        let net = u32::from(v4);
+        let bcast = net | !mask;
+        let allowed = |addr: u32| {
+            let [a, b, _, _] = addr.to_be_bytes();
+            (a == 100 && (64..=127).contains(&b))
+                || a == 10
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 168)
+        };
+        if (net & mask) != net || s != format!("{v4}/{prefix}") {
+            return Err("请填写规范网络地址（主机位为 0）");
+        }
+        if !allowed(net) || !allowed(bcast) {
+            return Err("仅支持 100.64.0.0/10 或 RFC1918 私网网段");
+        }
+        return Ok(s.to_owned());
+    }
+    if let Ok(v6) = ip_str.parse::<std::net::Ipv6Addr>() {
+        if !(48..=126).contains(&prefix) {
+            return Err("IPv6 子网前缀需在 /48 到 /126 之间");
+        }
+        let mask = u128::MAX << (128 - prefix);
+        let net = u128::from(v6);
+        let bcast = net | !mask;
+        if (net & mask) != net || s != format!("{v6}/{prefix}") {
+            return Err("请填写规范 IPv6 ULA 网段（主机位为 0）");
+        }
+        if ((net >> 120) as u8 & 0xfe) != 0xfc || ((bcast >> 120) as u8 & 0xfe) != 0xfc {
+            return Err("IPv6 仅支持 fc00::/7 ULA 网段");
+        }
+        return Ok(s.to_owned());
+    }
+    Err("网段格式应为 CIDR（例如 10.200.0.0/24 或 fd00:200::/64）")
+}
+
 impl AppBackend {
     pub fn create_room(&mut self, now: f64) -> bool {
         let name = self.create_room_name.trim().to_owned();
@@ -54,11 +108,28 @@ impl AppBackend {
             self.create_room_error = Some("房间名称不能为空".to_owned());
             return false;
         }
+        let subnet_cidr = if self.create_room_subnet.trim().is_empty() {
+            None
+        } else {
+            match validate_overlay_subnet_input(&self.create_room_subnet) {
+                Ok(valid) => Some(valid),
+                Err(msg) => {
+                    self.create_room_error = Some(msg.to_owned());
+                    return false;
+                }
+            }
+        };
+        if subnet_cidr.is_some() && self.daemon_ipc_range.is_some_and(|r| r.max < 3) {
+            self.create_room_error =
+                Some("当前守护进程不支持自定义网段（需要 C7 IPC v3）".to_owned());
+            return false;
+        }
         self.create_room_error = None;
 
         #[cfg(feature = "test-harness")]
         if self.demo_mode {
             self.room_name = Some(name.clone());
+            self.room_subnet_cidr = subnet_cidr;
             self.room_code = format!("{:06}", (self.next_u64() % 900_000) + 100_000);
             self.scene = AppScene::InRoom;
             self.populate_demo_room();
@@ -81,7 +152,10 @@ impl AppBackend {
 
         #[cfg(any(target_os = "linux", windows))]
         if let Some(driver) = &self.live_driver {
-            match driver.send(LiveCommand::CreateRoom(name.clone())) {
+            match driver.send(LiveCommand::CreateRoom {
+                name: name.clone(),
+                subnet_cidr,
+            }) {
                 Ok(()) => {
                     self.push_log(
                         LogLevel::Info,
@@ -198,6 +272,9 @@ impl AppBackend {
             self.peers.clear();
             self.peer_cache_gen = self.peer_cache_gen.wrapping_add(1);
             self.transfers.clear();
+            self.outbound_send_queue.clear();
+            self.last_send_pump_seq = None;
+            self.lan_discovery_enabled = false;
             self.scene = AppScene::Lobby;
             self.push_log(LogLevel::Info, "ara::room", "已退出当前房间，返回大厅", now);
             return;
@@ -261,6 +338,110 @@ impl AppBackend {
                         LogLevel::Info,
                         "ara::policy",
                         format!("已提交策略更新（rev {expected}）"),
+                        now,
+                    );
+                }
+                Err(e) => self.notify(e, now),
+            }
+        }
+    }
+
+    pub fn enqueue_send_files(&mut self, peer_id: [u8; 32], paths: Vec<PathBuf>, now: f64) {
+        let mut skipped_dirs = 0usize;
+        let mut dropped_overflow = 0usize;
+        for path in paths {
+            if path.is_dir() {
+                skipped_dirs += 1;
+                continue;
+            }
+            if self.outbound_send_queue.len() >= super::MAX_DESKTOP_SEND_QUEUE {
+                dropped_overflow += 1;
+                continue;
+            }
+            self.outbound_send_queue.push_back((peer_id, path));
+        }
+        if skipped_dirs > 0 {
+            let msg = format!("已跳过 {skipped_dirs} 个文件夹（当前仅支持发送文件）");
+            self.push_log(LogLevel::Warn, "ara::xfer", msg.clone(), now);
+            self.notify(msg, now);
+        }
+        if dropped_overflow > 0 {
+            let msg = format!(
+                "发送队列已满（上限 {}），已忽略 {dropped_overflow} 个文件",
+                super::MAX_DESKTOP_SEND_QUEUE
+            );
+            self.push_log(LogLevel::Warn, "ara::xfer", msg.clone(), now);
+            self.notify(msg, now);
+        }
+        self.pump_send_queue(now);
+    }
+
+    pub fn pump_send_queue(&mut self, now: f64) {
+        if self.outbound_send_queue.is_empty() {
+            return;
+        }
+        let mut in_flight = self
+            .transfers
+            .iter()
+            .filter(|t| {
+                !t.incoming
+                    && matches!(
+                        t.state,
+                        TransferState::Offered | TransferState::Active | TransferState::Paused
+                    )
+            })
+            .count();
+        if in_flight >= 4 {
+            return;
+        }
+        let demo = self.is_demo_mode();
+        if !demo && self.last_send_pump_seq == Some(self.sequence) {
+            return;
+        }
+        let mut started = 0usize;
+        while in_flight < 4 {
+            let Some((peer_id, path)) = self.outbound_send_queue.pop_front() else {
+                break;
+            };
+            self.send_file_path(peer_id, path, now);
+            in_flight += 1;
+            started += 1;
+        }
+        if !demo && started > 0 {
+            self.last_send_pump_seq = Some(self.sequence);
+        }
+    }
+
+    pub fn set_lan_discovery(&mut self, enabled: bool, now: f64) {
+        if self.room_name.is_none() {
+            self.notify("请先加入房间再开启局域网发现", now);
+            return;
+        }
+        #[cfg(feature = "test-harness")]
+        if self.demo_mode {
+            self.lan_discovery_enabled = enabled;
+            self.notify(
+                if enabled {
+                    "已开启局域网发现（演示）"
+                } else {
+                    "已关闭局域网发现（演示）"
+                },
+                now,
+            );
+            return;
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver {
+            match driver.send(LiveCommand::SetLanDiscovery(enabled)) {
+                Ok(()) => {
+                    self.push_log(
+                        LogLevel::Info,
+                        "ara::net",
+                        if enabled {
+                            "已请求开启受控局域网发现"
+                        } else {
+                            "已请求关闭受控局域网发现"
+                        },
                         now,
                     );
                 }
@@ -432,35 +613,98 @@ impl AppBackend {
         }
     }
 
-    pub fn toggle_peer_acl(&mut self, peer_id: [u8; 32], now: f64) {
-        let prev = self.peer_acl.get(&peer_id).copied();
-        let next = !self.peer_allows_files(&peer_id);
-        self.peer_acl.insert(peer_id, next);
-
-        #[cfg(any(target_os = "linux", windows))]
-        if !self.is_demo_mode()
-            && let Some(driver) = &self.live_driver
-            && let Err(e) = driver.send(LiveCommand::SetPeerFileGrant {
-                peer_id,
-                allow_files: next,
-            })
-        {
-            match prev {
-                Some(v) => {
-                    self.peer_acl.insert(peer_id, v);
-                }
-                None => {
-                    self.peer_acl.remove(&peer_id);
+    pub fn set_file_grant(
+        &mut self,
+        scope: ara_proto::ipc::v3::FileGrantScope,
+        peer_id: Option<[u8; 32]>,
+        allow_files: bool,
+        mode: ara_proto::ipc::v3::FileGrantTtlMode,
+        ttl_secs: u64,
+        now: f64,
+    ) -> bool {
+        use ara_proto::ipc::v3::FileGrantScope;
+        if !self.is_room_owner && !self.is_demo_mode() {
+            self.notify("仅房主可修改文件传输授权", now);
+            return false;
+        }
+        let prev_local = self.local_allow_files;
+        let prev_acl = self.peer_acl.clone();
+        match scope {
+            FileGrantScope::SelfDevice => self.local_allow_files = allow_files,
+            FileGrantScope::Peer => {
+                if let Some(id) = peer_id {
+                    self.peer_acl.insert(id, allow_files);
                 }
             }
-            self.notify(e, now);
-            return;
+            FileGrantScope::AllCurrentMembers => {
+                self.local_allow_files = allow_files;
+                for peer in &self.peers {
+                    self.peer_acl.insert(peer.peer_id, allow_files);
+                }
+            }
         }
 
+        if !self.is_demo_mode() {
+            #[cfg(any(target_os = "linux", windows))]
+            if let Some(driver) = &self.live_driver {
+                if let Err(e) = driver.send(LiveCommand::SetPeerFileGrantV3 {
+                    scope,
+                    peer_id,
+                    allow_files,
+                    mode,
+                    ttl_secs,
+                }) {
+                    self.local_allow_files = prev_local;
+                    self.peer_acl = prev_acl;
+                    self.notify(e, now);
+                    return false;
+                }
+            } else {
+                self.local_allow_files = prev_local;
+                self.peer_acl = prev_acl;
+                self.notify("未连接到本机服务", now);
+                return false;
+            }
+            #[cfg(not(any(target_os = "linux", windows)))]
+            {
+                self.local_allow_files = prev_local;
+                self.peer_acl = prev_acl;
+                self.notify("未连接到本机服务", now);
+                return false;
+            }
+        }
+
+        let target_label = match scope {
+            FileGrantScope::SelfDevice => "本机",
+            FileGrantScope::Peer => "节点",
+            FileGrantScope::AllCurrentMembers => "当前所有成员",
+        };
         self.push_log(
             LogLevel::Info,
             "ara::acl",
-            format!("已{}节点的文件接收授权", if next { "开启" } else { "关闭" }),
+            format!(
+                "已{}{target_label}的文件接收授权",
+                if allow_files { "开启" } else { "关闭" }
+            ),
+            now,
+        );
+        true
+    }
+
+    pub fn toggle_peer_acl(&mut self, peer_id: [u8; 32], now: f64) {
+        use ara_proto::ipc::v3::{FileGrantScope, FileGrantTtlMode};
+        let next = !self.peer_allows_files(&peer_id);
+        let (mode, ttl_secs) = if next {
+            (FileGrantTtlMode::Timed, 3600)
+        } else {
+            (FileGrantTtlMode::Revoke, 0)
+        };
+        self.set_file_grant(
+            FileGrantScope::Peer,
+            Some(peer_id),
+            next,
+            mode,
+            ttl_secs,
             now,
         );
     }

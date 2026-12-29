@@ -1,11 +1,11 @@
-use ara_client::ipc::{encode_c7_request, encode_c7_v2_request};
+use ara_client::ipc::{encode_c7_request, encode_c7_v2_request, encode_c7_v3_request};
 use ara_proto::{
     ErrorCode,
     ipc::{
         AcceptFile, Body, Command, SendFile,
         v2::{BodyV2, CommandV2},
+        v3::{BodyV3, CommandV3},
     },
-    version::{DESKTOP_IPC_RANGE, ProtocolRange},
 };
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -36,7 +36,163 @@ pub(super) async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
         }
         IncomingResponse::V1(id, body) => handle_v1_response(stream, id, body, state).await,
         IncomingResponse::V2(id, body) => handle_v2_response(stream, id, body, state).await,
+        IncomingResponse::V3(id, body) => handle_v3_response(stream, id, body, state).await,
     }
+}
+
+async fn maybe_request_metrics<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &mut SessionState,
+) -> Result<(), String> {
+    let supports_v3 = state
+        .meta
+        .lock()
+        .ok()
+        .and_then(|m| m.daemon_ipc_range)
+        .is_some_and(|r| r.max >= 3);
+    if !supports_v3
+        || state
+            .pending
+            .values()
+            .any(|k| matches!(k, PendingKind::GetMetricsSnapshot))
+    {
+        return Ok(());
+    }
+    if let Some(mid) = state.ids.take() {
+        let req = encode_c7_v3_request(mid, CommandV3::GetMetricsSnapshot(()))
+            .map_err(|e| format!("encode GetMetricsSnapshot failed: {e}"))?;
+        send_frame(stream, &req).await?;
+        state.pending.insert(mid, PendingKind::GetMetricsSnapshot);
+    }
+    Ok(())
+}
+
+async fn request_identity_info<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    ids: &mut super::session::IdRange,
+    pending: &mut std::collections::BTreeMap<u64, PendingKind>,
+    meta: &std::sync::Arc<std::sync::Mutex<crate::live_driver::LiveDriverSnapshot>>,
+) -> Result<(), String> {
+    let supports_v3 = meta
+        .lock()
+        .ok()
+        .and_then(|m| m.daemon_ipc_range)
+        .is_some_and(|r| r.max >= 3);
+    let Some(id_req) = ids.take() else {
+        return Ok(());
+    };
+    if supports_v3 {
+        let req = encode_c7_v3_request(id_req, CommandV3::GetIdentityInfoV3(()))
+            .map_err(|e| format!("encode GetIdentityInfoV3 failed: {e}"))?;
+        send_frame(stream, &req).await?;
+        pending.insert(id_req, PendingKind::IdentityInfoV3);
+    } else {
+        let req = encode_c7_v2_request(id_req, CommandV2::GetIdentityInfo(()))
+            .map_err(|e| format!("encode GetIdentityInfo failed: {e}"))?;
+        send_frame(stream, &req).await?;
+        pending.insert(id_req, PendingKind::IdentityInfo);
+    }
+    Ok(())
+}
+
+async fn handle_v3_response<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    id: u64,
+    body: BodyV3,
+    state: &mut SessionState,
+) -> Result<(), String> {
+    let Some(kind) = state.pending.remove(&id) else {
+        return Err(format!("unexpected C7 v3 response id={id}"));
+    };
+    match (kind, body) {
+        (PendingKind::GetMetricsSnapshot, BodyV3::MetricsSnapshot(metrics)) => {
+            if let Ok(mut m) = state.meta.lock() {
+                m.metrics = Some(*metrics);
+            }
+            state.slot.wake_saved();
+        }
+        (PendingKind::GetMetricsSnapshot, BodyV3::Error(_)) => {}
+        (PendingKind::IdentityInfoV3, BodyV3::IdentityInfoV3(info)) => {
+            if let Ok(mut m) = state.meta.lock() {
+                if info.local_peer_id.len() == 32 && info.local_peer_id.iter().any(|&b| b != 0) {
+                    m.local_peer_hex = Some(ara_proto::passkey::encode_hex(&info.local_peer_id));
+                }
+                m.local_virtual_ip = info.local_virtual_ip;
+                m.local_allow_files = info.local_allow_files;
+                m.lan_discovery_enabled = info.lan_discovery_enabled;
+                m.subnet_cidr = info.subnet_cidr;
+                m.is_room_owner = info.is_room_owner;
+                m.room_code = info.room_code;
+                let mut vips = std::collections::HashMap::new();
+                let mut acls = std::collections::HashMap::new();
+                let mut blocked = std::collections::HashMap::new();
+                for pm in info.peer_meta {
+                    if let Ok(arr) = <[u8; 32]>::try_from(pm.peer_id.as_ref()) {
+                        if let Some(ip) = pm.virtual_ip {
+                            vips.insert(arr, ip);
+                        }
+                        acls.insert(arr, pm.allow_files);
+                        blocked.insert(arr, pm.network_blocked);
+                    }
+                }
+                m.peer_virtual_ips = vips;
+                m.peer_allow_files = acls;
+                m.peer_network_blocked = blocked;
+            }
+            state.slot.wake_saved();
+        }
+        (PendingKind::IdentityInfoV3, BodyV3::Error(_)) => {}
+        (PendingKind::CreateRoomV3, BodyV3::RoomCode(code)) => {
+            if let Ok(mut m) = state.meta.lock() {
+                m.created_room_code = Some(code);
+            }
+            enqueue_reply(&state.reply_tx, id, None);
+            if let Some(snap_id) = state.ids.take() {
+                let req = encode_c7_request(snap_id, Command::GetSnapshot(()))
+                    .map_err(|e| format!("encode GetSnapshot failed: {e}"))?;
+                send_frame(stream, &req).await?;
+                state.pending.insert(snap_id, PendingKind::Snapshot);
+            }
+            state.slot.wake_saved();
+        }
+        (PendingKind::CreateRoomV3, BodyV3::Error(code)) => {
+            enqueue_reply(&state.reply_tx, id, Some(error_label(code)));
+            state.slot.wake_saved();
+        }
+        (PendingKind::SetPeerFileGrantV3, BodyV3::FileGrantBatchResult(res)) => {
+            let err = if res.failed.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "部分成员授权失败：成功 {} / 失败 {}",
+                    res.succeeded.len(),
+                    res.failed.len()
+                ))
+            };
+            enqueue_reply(&state.reply_tx, id, err);
+            request_identity_info(stream, &mut state.ids, &mut state.pending, &state.meta).await?;
+            state.slot.wake_saved();
+        }
+        (PendingKind::SetPeerFileGrantV3, BodyV3::Error(code)) => {
+            enqueue_reply(&state.reply_tx, id, Some(error_label(code)));
+            request_identity_info(stream, &mut state.ids, &mut state.pending, &state.meta).await?;
+            state.slot.wake_saved();
+        }
+        (PendingKind::SetLanDiscovery, BodyV3::LanDiscovery(enabled)) => {
+            if let Ok(mut m) = state.meta.lock() {
+                m.lan_discovery_enabled = enabled;
+            }
+            enqueue_reply(&state.reply_tx, id, None);
+            state.slot.wake_saved();
+        }
+        (PendingKind::SetLanDiscovery, BodyV3::Error(code)) => {
+            enqueue_reply(&state.reply_tx, id, Some(error_label(code)));
+            request_identity_info(stream, &mut state.ids, &mut state.pending, &state.meta).await?;
+            state.slot.wake_saved();
+        }
+        _ => return Err(format!("mismatched C7 v3 response for id={id}")),
+    }
+    Ok(())
 }
 
 async fn handle_telemetry_push<S: AsyncRead + AsyncWrite + Unpin>(
@@ -57,6 +213,7 @@ async fn handle_telemetry_push<S: AsyncRead + AsyncWrite + Unpin>(
             if let Some(view) = view_opt {
                 state.slot.publish(state.generation, view);
             }
+            maybe_request_metrics(stream, state).await?;
         }
         TelemetryDisposition::RetryAckOnly(seq) => {
             if let Some(ack_id) = state.ids.take() {
@@ -105,11 +262,8 @@ async fn handle_v1_response<S: AsyncRead + AsyncWrite + Unpin>(
             if let Ok(mut m) = meta.lock() {
                 m.connected = true;
             }
-            if room_or_peers_changed && let Some(id_req) = ids.take() {
-                let req = encode_c7_v2_request(id_req, CommandV2::GetIdentityInfo(()))
-                    .map_err(|e| format!("encode GetIdentityInfo failed: {e}"))?;
-                send_frame(stream, &req).await?;
-                pending.insert(id_req, PendingKind::IdentityInfo);
+            if room_or_peers_changed {
+                request_identity_info(stream, ids, pending, meta).await?;
             }
             slot.publish(generation, view);
         }
@@ -260,36 +414,6 @@ async fn handle_v2_response<S: AsyncRead + AsyncWrite + Unpin>(
         (PendingKind::Range(used), BodyV2::RequestRange(r)) => {
             ids.install(used, r.start, r.end_inclusive);
         }
-        (PendingKind::VersionInfo, BodyV2::VersionInfo(info)) => {
-            let remote_range = ProtocolRange::new(info.ipc_min, info.ipc_max);
-            if DESKTOP_IPC_RANGE
-                .negotiate_named("ipc", remote_range)
-                .is_err()
-            {
-                return Err(format!(
-                    "协议不兼容：桌面端 IPC {} 与守护进程 v{} IPC {} 冲突，请更新客户端或桌面端",
-                    DESKTOP_IPC_RANGE.format_header(),
-                    info.component_version,
-                    remote_range.format_header(),
-                ));
-            }
-            if let Ok(mut m) = meta.lock() {
-                m.daemon_version = Some(info.component_version);
-                m.daemon_ipc_range = Some(remote_range);
-                m.daemon_update_available = info.update_available;
-            }
-            slot.wake_saved();
-        }
-        (PendingKind::VersionInfo, BodyV2::Error(code))
-            if code == ErrorCode::InvalidFrame as i32
-                || code == ErrorCode::UnsupportedVersion as i32 =>
-        {
-            // Legacy C7 v2 daemon without GetVersionInfo stays compatible.
-            if let Ok(mut m) = meta.lock() {
-                m.daemon_ipc_range = Some(DESKTOP_IPC_RANGE);
-            }
-            slot.wake_saved();
-        }
         (PendingKind::IdentityInfo, BodyV2::IdentityInfo(info)) => {
             if let Ok(mut m) = meta.lock() {
                 if info.local_peer_id.len() == 32 && info.local_peer_id.iter().any(|&b| b != 0) {
@@ -346,12 +470,7 @@ async fn handle_v2_response<S: AsyncRead + AsyncWrite + Unpin>(
         }
         (PendingKind::OwnerAction | PendingKind::SetPeerFileGrant, BodyV2::Success(())) => {
             enqueue_reply(reply_tx, id, None);
-            if let Some(id_req) = ids.take() {
-                let req = encode_c7_v2_request(id_req, CommandV2::GetIdentityInfo(()))
-                    .map_err(|e| format!("encode GetIdentityInfo failed: {e}"))?;
-                send_frame(stream, &req).await?;
-                pending.insert(id_req, PendingKind::IdentityInfo);
-            }
+            request_identity_info(stream, ids, pending, meta).await?;
             slot.wake_saved();
         }
         (PendingKind::PingPeer, BodyV2::PingResult(res)) => {
@@ -378,12 +497,7 @@ async fn handle_v2_response<S: AsyncRead + AsyncWrite + Unpin>(
         }
         (PendingKind::SetPeerFileGrant, BodyV2::Error(code)) => {
             enqueue_reply(reply_tx, id, Some(error_label(code)));
-            if let Some(id_req) = ids.take() {
-                let req = encode_c7_v2_request(id_req, CommandV2::GetIdentityInfo(()))
-                    .map_err(|e| format!("encode GetIdentityInfo failed: {e}"))?;
-                send_frame(stream, &req).await?;
-                pending.insert(id_req, PendingKind::IdentityInfo);
-            }
+            request_identity_info(stream, ids, pending, meta).await?;
             slot.wake_saved();
         }
         (PendingKind::IssueGrantForSend { peer_id }, BodyV2::FileGrant(token)) => {

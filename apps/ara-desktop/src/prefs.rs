@@ -39,6 +39,8 @@ pub struct UiPrefs {
     pub close_behavior: CloseBehavior,
     pub start_hidden_to_tray: bool,
     pub auto_reconnect_last_room: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     pub default_save_dir: String,
     pub receive_mode: ReceiveMode,
     pub alert_volume: u8,
@@ -48,6 +50,10 @@ pub struct UiPrefs {
     pub enable_tun: bool,
     #[serde(default)]
     pub language: Option<Language>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for UiPrefs {
@@ -66,6 +72,7 @@ impl Default for UiPrefs {
             close_behavior: CloseBehavior::Ask,
             start_hidden_to_tray: false,
             auto_reconnect_last_room: false,
+            auto_check_updates: true,
             default_save_dir: default_downloads_dir().to_string_lossy().into_owned(),
             receive_mode: ReceiveMode::Prompt,
             alert_volume: 50,

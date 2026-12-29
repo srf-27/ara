@@ -10,11 +10,11 @@ use std::{
     collections::{HashMap, VecDeque},
     fmt,
     io::{self, IoSliceMut},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     pin::Pin,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     task::{Context, Poll, Waker},
     time::Duration,
@@ -84,6 +84,7 @@ fn relay_key_fingerprint(tx_key: &[u8; 32], rx_key: &[u8; 32]) -> [u8; 32] {
 
 struct TcpBridgeRouteEntry {
     pair_id: [u8; 16],
+    dead: Arc<std::sync::atomic::AtomicBool>,
     tx: mpsc::Sender<Vec<u8>>,
     rx_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
     reader_abort: AbortHandle,
@@ -155,11 +156,24 @@ struct PendingCtrl {
 pub struct RelayMuxUdpSocket {
     udp: Arc<TokioUdpSocket>,
     local_addr: SocketAddr,
-    routes: RwLock<Routes>,
+    dual_stack: bool,
+    routes: Arc<RwLock<Routes>>,
     pending: Mutex<PendingCtrl>,
     known_ctrl_relay: Mutex<Option<SocketAddr>>,
     tcp_rx_waker: Arc<Mutex<Option<Waker>>>,
+    tcp_tx_waker: Arc<Mutex<Option<Waker>>>,
+    tcp_backpressured: Arc<std::sync::atomic::AtomicBool>,
+    tcp_route_count: Arc<std::sync::atomic::AtomicUsize>,
+    tcp_rx_pending: Arc<std::sync::atomic::AtomicUsize>,
+    tcp_rr_cursor: std::sync::atomic::AtomicUsize,
+    tcp_close_notify: Mutex<Option<Arc<tokio::sync::Notify>>>,
     may_fragment: bool,
+    wire_tx_bytes: AtomicU64,
+    wire_rx_bytes: AtomicU64,
+    relay_encap_bytes: AtomicU64,
+    relay_egress_bytes: AtomicU64,
+    tcp_bridge_tx_bytes: AtomicU64,
+    tcp_bridge_rx_bytes: AtomicU64,
 }
 
 impl fmt::Debug for RelayMuxUdpSocket {
@@ -604,6 +618,12 @@ impl RelayMuxUdpSocket {
             Some(Protocol::UDP),
         )?;
         sock.set_nonblocking(true)?;
+        let dual_stack = if bind_addr.is_ipv6() && bind_addr.ip().is_unspecified() {
+            let _ = sock.set_only_v6(false);
+            sock.only_v6().map(|only| !only).unwrap_or(false)
+        } else {
+            false
+        };
         let df_ok = configure_dont_fragment(&sock, bind_addr.is_ipv4());
         for size in [
             8 * 1024 * 1024,
@@ -632,16 +652,58 @@ impl RelayMuxUdpSocket {
         Ok(Arc::new(Self {
             udp,
             local_addr,
-            routes: RwLock::new(Routes::default()),
+            dual_stack,
+            routes: Arc::new(RwLock::new(Routes::default())),
             pending: Mutex::new(PendingCtrl::default()),
             known_ctrl_relay: Mutex::new(None),
             tcp_rx_waker: Arc::new(Mutex::new(None)),
+            tcp_tx_waker: Arc::new(Mutex::new(None)),
+            tcp_backpressured: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            tcp_route_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            tcp_rx_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            tcp_rr_cursor: std::sync::atomic::AtomicUsize::new(0),
+            tcp_close_notify: Mutex::new(None),
             may_fragment: !df_ok,
+            wire_tx_bytes: AtomicU64::new(0),
+            wire_rx_bytes: AtomicU64::new(0),
+            relay_encap_bytes: AtomicU64::new(0),
+            relay_egress_bytes: AtomicU64::new(0),
+            tcp_bridge_tx_bytes: AtomicU64::new(0),
+            tcp_bridge_rx_bytes: AtomicU64::new(0),
         }))
+    }
+
+    pub fn traffic_counters_snapshot(&self) -> crate::metrics_collector::WireCountersSnapshot {
+        crate::metrics_collector::WireCountersSnapshot {
+            wire_tx_bytes: self.wire_tx_bytes.load(Ordering::Relaxed),
+            wire_rx_bytes: self.wire_rx_bytes.load(Ordering::Relaxed),
+            relay_encap_bytes: self.relay_encap_bytes.load(Ordering::Relaxed),
+            relay_egress_bytes: self.relay_egress_bytes.load(Ordering::Relaxed),
+            tcp_bridge_tx_bytes: self.tcp_bridge_tx_bytes.load(Ordering::Relaxed),
+            tcp_bridge_rx_bytes: self.tcp_bridge_rx_bytes.load(Ordering::Relaxed),
+        }
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    pub fn is_dual_stack(&self) -> bool {
+        self.dual_stack
+    }
+
+    pub fn can_reach_addr(&self, addr: SocketAddr) -> bool {
+        addr.is_ipv4() == self.local_addr.is_ipv4()
+            || (self.local_addr.is_ipv6() && self.dual_stack)
+    }
+
+    fn map_tx_addr(&self, addr: SocketAddr) -> SocketAddr {
+        match (self.dual_stack, addr) {
+            (true, SocketAddr::V4(v4)) => {
+                SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+            }
+            _ => addr,
+        }
     }
 
     /// Send a 16-byte UDP NAT hole-punch probe (`ARAPUNCH || token`) from this exact socket.
@@ -649,7 +711,7 @@ impl RelayMuxUdpSocket {
         let mut pkt = [0u8; UDP_PUNCH_LEN];
         pkt[..8].copy_from_slice(UDP_PUNCH_MAGIC);
         pkt[8..16].copy_from_slice(&token);
-        let _ = self.udp.send_to(&pkt, target).await?;
+        let _ = self.udp.send_to(&pkt, self.map_tx_addr(target)).await?;
         Ok(())
     }
 
@@ -760,6 +822,23 @@ impl RelayMuxUdpSocket {
             .copied()
     }
 
+    pub fn set_tcp_close_notify(&self, notify: Arc<tokio::sync::Notify>) {
+        *self
+            .tcp_close_notify
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(notify);
+    }
+
+    pub fn has_live_tcp_bridge_route(&self, peer_id: PeerId) -> bool {
+        let guard = self.routes.read().unwrap_or_else(|e| e.into_inner());
+        guard.tcp_synth_by_peer.get(&peer_id).is_some_and(|synth| {
+            guard
+                .tcp_entries
+                .get(synth)
+                .is_some_and(|entry| !entry.dead.load(Ordering::Acquire) && !entry.tx.is_closed())
+        })
+    }
+
     /// Connect to `ara-tcp-bridge --paired`, present a 51-byte ticket, verify the 0x00 ack,
     /// and mount length-prefixed framing behind a synthetic `198.19.x.y:<port>` address.
     pub async fn install_tcp_bridge_route(
@@ -777,6 +856,7 @@ impl RelayMuxUdpSocket {
             if let Some(synth) = guard.tcp_synth_by_peer.get(&peer_id).copied()
                 && let Some(entry) = guard.tcp_entries.get(&synth)
                 && entry.pair_id == pair_id
+                && !entry.dead.load(Ordering::Acquire)
                 && !entry.tx.is_closed()
             {
                 return Ok(synth);
@@ -793,7 +873,7 @@ impl RelayMuxUdpSocket {
             .map_err(|_| ErrorCode::NotFound)?;
         let _ = timeout(Duration::from_secs(5), tcp.flush()).await;
         let mut ack = [0u8; 1];
-        timeout(Duration::from_secs(12), tcp.read_exact(&mut ack))
+        timeout(Duration::from_secs(16), tcp.read_exact(&mut ack))
             .await
             .map_err(|_| ErrorCode::Expired)?
             .map_err(|_| ErrorCode::NotFound)?;
@@ -801,14 +881,91 @@ impl RelayMuxUdpSocket {
             return Err(ErrorCode::Forbidden);
         }
 
+        let synth = {
+            let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
+            if guard.tcp_entries.len() >= MAX_RELAY_ROUTES {
+                return Err(ErrorCode::Busy);
+            }
+            let id = guard.next_tcp_id.wrapping_add(1).max(1);
+            guard.next_tcp_id = id;
+            let synth_ip = Ipv4Addr::new(198, 19, ((id >> 8) & 0xff) as u8, (id & 0xff) as u8);
+            let synth_port = 40_000u16.wrapping_add((id % 20_000) as u16);
+            SocketAddr::new(IpAddr::V4(synth_ip), synth_port)
+        };
+
         let (mut rd, mut wr) = tcp.into_split();
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
         let rx_queue = Arc::new(Mutex::new(VecDeque::<Vec<u8>>::with_capacity(64)));
         let rx_queue_r = rx_queue.clone();
+        let rx_queue_d = rx_queue.clone();
         let waker_r = self.tcp_rx_waker.clone();
-
+        let tx_waker_w = self.tcp_tx_waker.clone();
+        let backpressured_w = self.tcp_backpressured.clone();
+        let route_count_d = self.tcp_route_count.clone();
+        let rx_pending_r = self.tcp_rx_pending.clone();
+        let rx_pending_d = self.tcp_rx_pending.clone();
+        let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let close_notify = self
+            .tcp_close_notify
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mark_dead = move |routes: &Arc<RwLock<Routes>>,
+                              dead: &Arc<std::sync::atomic::AtomicBool>,
+                              notify: &Option<Arc<tokio::sync::Notify>>| {
+            dead.store(true, Ordering::Release);
+            let mut removed = false;
+            {
+                let mut guard = routes.write().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .tcp_entries
+                    .get(&synth)
+                    .is_some_and(|e| Arc::ptr_eq(&e.dead, dead))
+                {
+                    guard.tcp_entries.remove(&synth);
+                    if guard.tcp_synth_by_peer.get(&peer_id) == Some(&synth) {
+                        guard.tcp_synth_by_peer.remove(&peer_id);
+                    }
+                    route_count_d.store(guard.tcp_entries.len(), Ordering::SeqCst);
+                    removed = true;
+                }
+            }
+            if removed {
+                let mut q = rx_queue_d.lock().unwrap_or_else(|e| e.into_inner());
+                let dropped = q.len();
+                q.clear();
+                drop(q);
+                if dropped > 0 {
+                    let _ = rx_pending_d.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| {
+                        Some(c.saturating_sub(dropped))
+                    });
+                }
+            }
+            if backpressured_w.swap(false, Ordering::SeqCst)
+                && let Some(w) = tx_waker_w.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                w.wake();
+            }
+            if let Some(n) = notify {
+                n.notify_waiters();
+            }
+        };
+        let routes_w = self.routes.clone();
+        let dead_w = dead.clone();
+        let notify_w = close_notify.clone();
+        let tx_waker_loop = self.tcp_tx_waker.clone();
+        let backpressured_loop = self.tcp_backpressured.clone();
+        let mark_dead_w = mark_dead.clone();
         let writer = tokio::spawn(async move {
             while let Some(pkt) = rx.recv().await {
+                if backpressured_loop.swap(false, Ordering::SeqCst)
+                    && let Some(w) = tx_waker_loop
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                {
+                    w.wake();
+                }
                 if pkt.is_empty() || pkt.len() > 2048 {
                     continue;
                 }
@@ -820,7 +977,11 @@ impl RelayMuxUdpSocket {
                     break;
                 }
             }
+            mark_dead_w(&routes_w, &dead_w, &notify_w);
         });
+        let routes_r = self.routes.clone();
+        let dead_r = dead.clone();
+        let notify_r = close_notify;
         let reader = tokio::spawn(async move {
             let mut len_buf = [0u8; 2];
             loop {
@@ -835,35 +996,50 @@ impl RelayMuxUdpSocket {
                 if rd.read_exact(&mut pkt).await.is_err() {
                     break;
                 }
+                let mut evicted = false;
                 {
                     let mut q = rx_queue_r.lock().unwrap_or_else(|e| e.into_inner());
                     if q.len() >= 512 {
                         q.pop_front();
+                        evicted = true;
                     }
                     q.push_back(pkt);
+                }
+                if !evicted {
+                    rx_pending_r.fetch_add(1, Ordering::SeqCst);
                 }
                 if let Some(w) = waker_r.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     w.wake();
                 }
             }
+            mark_dead(&routes_r, &dead_r, &notify_r);
         });
 
         let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev_synth) = guard.tcp_synth_by_peer.remove(&peer_id) {
-            guard.tcp_entries.remove(&prev_synth);
+        if let Some(prev_synth) = guard.tcp_synth_by_peer.remove(&peer_id)
+            && let Some(prev) = guard.tcp_entries.remove(&prev_synth)
+        {
+            let dropped = prev
+                .rx_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            if dropped > 0 {
+                let _ = self
+                    .tcp_rx_pending
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| {
+                        Some(c.saturating_sub(dropped))
+                    });
+            }
         }
         if guard.tcp_entries.len() >= MAX_RELAY_ROUTES {
             reader.abort();
             writer.abort();
             return Err(ErrorCode::Busy);
         }
-        let id = guard.next_tcp_id.wrapping_add(1).max(1);
-        guard.next_tcp_id = id;
-        let synth_ip = Ipv4Addr::new(198, 19, ((id >> 8) & 0xff) as u8, (id & 0xff) as u8);
-        let synth_port = 40_000u16.wrapping_add((id % 20_000) as u16);
-        let synth = SocketAddr::new(IpAddr::V4(synth_ip), synth_port);
         let entry = Arc::new(TcpBridgeRouteEntry {
             pair_id,
+            dead,
             tx,
             rx_queue,
             reader_abort: reader.abort_handle(),
@@ -871,6 +1047,17 @@ impl RelayMuxUdpSocket {
         });
         guard.tcp_synth_by_peer.insert(peer_id, synth);
         guard.tcp_entries.insert(synth, entry);
+        self.tcp_route_count
+            .store(guard.tcp_entries.len(), Ordering::SeqCst);
+        drop(guard);
+        if let Some(w) = self
+            .tcp_rx_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            w.wake();
+        }
         Ok(synth)
     }
 
@@ -883,8 +1070,19 @@ impl RelayMuxUdpSocket {
             guard.remove_relay_addr(old.relay_udp);
         }
         guard.drop_prev_rx_for_peer(peer_id);
-        if let Some(synth) = guard.tcp_synth_by_peer.remove(&peer_id) {
-            guard.tcp_entries.remove(&synth);
+        if let Some(synth) = guard.tcp_synth_by_peer.remove(&peer_id)
+            && let Some(old) = guard.tcp_entries.remove(&synth)
+        {
+            let dropped = old.rx_queue.lock().unwrap_or_else(|e| e.into_inner()).len();
+            if dropped > 0 {
+                let _ = self
+                    .tcp_rx_pending
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| {
+                        Some(c.saturating_sub(dropped))
+                    });
+            }
+            self.tcp_route_count
+                .store(guard.tcp_entries.len(), Ordering::SeqCst);
         }
     }
 
@@ -911,11 +1109,23 @@ impl RelayMuxUdpSocket {
             .copied()
             .filter(|peer_id| !keep.contains(peer_id))
             .collect();
+        let mut dropped_total = 0usize;
         for peer_id in departed_tcp {
-            if let Some(synth) = guard.tcp_synth_by_peer.remove(&peer_id) {
-                guard.tcp_entries.remove(&synth);
+            if let Some(synth) = guard.tcp_synth_by_peer.remove(&peer_id)
+                && let Some(old) = guard.tcp_entries.remove(&synth)
+            {
+                dropped_total += old.rx_queue.lock().unwrap_or_else(|e| e.into_inner()).len();
             }
         }
+        if dropped_total > 0 {
+            let _ = self
+                .tcp_rx_pending
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| {
+                    Some(c.saturating_sub(dropped_total))
+                });
+        }
+        self.tcp_route_count
+            .store(guard.tcp_entries.len(), Ordering::SeqCst);
     }
 
     pub fn synthetic_addr_for(&self, peer_id: PeerId) -> Option<SocketAddr> {
@@ -937,6 +1147,9 @@ impl RelayMuxUdpSocket {
         guard.tcp_synth_by_peer.clear();
         guard.tcp_entries.clear();
         guard.known_relays.clear();
+        self.tcp_route_count.store(0, Ordering::SeqCst);
+        self.tcp_rx_pending.store(0, Ordering::SeqCst);
+        self.tcp_backpressured.store(false, Ordering::SeqCst);
     }
 
     /// Ask `ara-relayd` for this socket's observed public `(ip, port)` via `UDP_REQ_REFLEXIVE`.
@@ -968,7 +1181,12 @@ impl RelayMuxUdpSocket {
         req[..8].copy_from_slice(UDP_CTRL_MAGIC);
         req[8] = UDP_REQ_REFLEXIVE;
         req[9..17].copy_from_slice(&nonce.to_be_bytes());
-        if self.udp.send_to(&req, relay_addr).await.is_err() {
+        if self
+            .udp
+            .send_to(&req, self.map_tx_addr(relay_addr))
+            .await
+            .is_err()
+        {
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1018,7 +1236,12 @@ impl RelayMuxUdpSocket {
         ch_req[..8].copy_from_slice(UDP_CTRL_MAGIC);
         ch_req[8] = UDP_REQ_CHALLENGE;
         ch_req[9..41].copy_from_slice(&peer_id.0);
-        if self.udp.send_to(&ch_req, relay_addr).await.is_err() {
+        if self
+            .udp
+            .send_to(&ch_req, self.map_tx_addr(relay_addr))
+            .await
+            .is_err()
+        {
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1059,7 +1282,12 @@ impl RelayMuxUdpSocket {
         cfm_req[41..49].copy_from_slice(&ch.nonce.to_be_bytes());
         cfm_req[49..57].copy_from_slice(&ch.expiry_ms.to_be_bytes());
         cfm_req[57..73].copy_from_slice(&ch.token);
-        if self.udp.send_to(&cfm_req, relay_addr).await.is_err() {
+        if self
+            .udp
+            .send_to(&cfm_req, self.map_tx_addr(relay_addr))
+            .await
+            .is_err()
+        {
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1208,6 +1436,10 @@ impl RelayMuxUdpSocket {
                 let payload = &data[RelayHeader::LEN..];
                 let take = payload.len().min(out_buf.len());
                 out_buf[..take].copy_from_slice(&payload[..take]);
+                self.wire_rx_bytes
+                    .fetch_add(data.len() as u64, Ordering::Relaxed);
+                self.relay_encap_bytes
+                    .fetch_add(RelayHeader::LEN as u64, Ordering::Relaxed);
                 return Some(RecvMeta {
                     addr: synth,
                     len: take,
@@ -1224,6 +1456,8 @@ impl RelayMuxUdpSocket {
         let take = data.len().min(out_buf.len());
         out_buf[..take].copy_from_slice(&data[..take]);
         unmask_long_header_if_wan(from, &mut out_buf[..take]);
+        self.wire_rx_bytes
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
         Some(RecvMeta {
             addr: from,
             len: take,
@@ -1236,6 +1470,8 @@ impl RelayMuxUdpSocket {
 
 struct RelayUdpPoller {
     udp: Arc<TokioUdpSocket>,
+    tcp_backpressured: Arc<std::sync::atomic::AtomicBool>,
+    tcp_tx_waker: Arc<Mutex<Option<Waker>>>,
 }
 
 impl fmt::Debug for RelayUdpPoller {
@@ -1246,7 +1482,14 @@ impl fmt::Debug for RelayUdpPoller {
 
 impl UdpPoller for RelayUdpPoller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // Zero-allocation readiness polling.
+        if self.tcp_backpressured.load(Ordering::SeqCst) {
+            let mut slot = self.tcp_tx_waker.lock().unwrap_or_else(|e| e.into_inner());
+            // Re-check under the lock so a concurrent drain cannot lose the wakeup.
+            if self.tcp_backpressured.load(Ordering::SeqCst) {
+                *slot = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+        }
         self.udp.poll_send_ready(cx)
     }
 }
@@ -1290,6 +1533,16 @@ fn is_ignorable_udp_send_error(err: &io::Error) -> bool {
     }
 }
 
+fn unmap_rx_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, v6.port())),
+            None => addr,
+        },
+        v4 => v4,
+    }
+}
+
 fn map_udp_send_result(res: io::Result<usize>) -> io::Result<()> {
     match res {
         Ok(_) => Ok(()),
@@ -1302,6 +1555,8 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         Box::pin(RelayUdpPoller {
             udp: self.udp.clone(),
+            tcp_backpressured: self.tcp_backpressured.clone(),
+            tcp_tx_waker: self.tcp_tx_waker.clone(),
         })
     }
 
@@ -1310,6 +1565,23 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
             .segment_size
             .unwrap_or(transmit.contents.len())
             .max(1);
+        let mut stack = [0u8; 2048];
+        // Lock-free fast path for Direct UDP packets (non-synthetic destination).
+        if !is_synthetic_relay_addr(transmit.destination) {
+            for chunk in transmit.contents.chunks(seg_size) {
+                let slice = match mask_long_header_if_wan(transmit.destination, chunk, &mut stack) {
+                    Some(n) => &stack[..n],
+                    None => chunk,
+                };
+                map_udp_send_result(
+                    self.udp
+                        .try_send_to(slice, self.map_tx_addr(transmit.destination)),
+                )?;
+                self.wire_tx_bytes
+                    .fetch_add(slice.len() as u64, Ordering::Relaxed);
+            }
+            return Ok(());
+        }
         let (route, tcp_route) = {
             let guard = self.routes.read().unwrap_or_else(|e| e.into_inner());
             (
@@ -1318,10 +1590,32 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
             )
         };
         if let Some(entry) = tcp_route {
+            if entry.dead.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "tcp bridge route closed",
+                ));
+            }
             for chunk in transmit.contents.chunks(seg_size) {
                 match entry.tx.try_send(chunk.to_vec()) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        self.tcp_bridge_tx_bytes
+                            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                    }
                     Err(mpsc::error::TrySendError::Full(_)) => {
+                        self.tcp_backpressured.store(true, Ordering::SeqCst);
+                        // If writer drained to empty or exited concurrently before store(true), clear to avoid deadlock.
+                        if entry.tx.capacity() > 0 || entry.tx.is_closed() {
+                            self.tcp_backpressured.store(false, Ordering::SeqCst);
+                            if let Some(w) = self
+                                .tcp_tx_waker
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                            {
+                                w.wake();
+                            }
+                        }
                         return Err(io::Error::from(io::ErrorKind::WouldBlock));
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -1334,7 +1628,6 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
             }
             return Ok(());
         }
-        let mut stack = [0u8; 2048];
         if let Some(entry) = route {
             for chunk in transmit.contents.chunks(seg_size) {
                 let frame_len = RelayHeader::LEN + chunk.len();
@@ -1348,24 +1641,24 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
                 let hdr = entry.signer.sign(ctr, chunk);
                 stack[..RelayHeader::LEN].copy_from_slice(&hdr.encode());
                 stack[RelayHeader::LEN..frame_len].copy_from_slice(chunk);
-                map_udp_send_result(self.udp.try_send_to(&stack[..frame_len], entry.relay_udp))?;
+                map_udp_send_result(
+                    self.udp
+                        .try_send_to(&stack[..frame_len], self.map_tx_addr(entry.relay_udp)),
+                )?;
+                let hops = u64::from(entry.relay_hops.max(1));
+                self.wire_tx_bytes
+                    .fetch_add(frame_len as u64, Ordering::Relaxed);
+                self.relay_encap_bytes
+                    .fetch_add(RelayHeader::LEN as u64, Ordering::Relaxed);
+                self.relay_egress_bytes
+                    .fetch_add((frame_len as u64).saturating_mul(hops), Ordering::Relaxed);
             }
             return Ok(());
         }
-        if is_synthetic_relay_addr(transmit.destination) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "missing relay route",
-            ));
-        }
-        for chunk in transmit.contents.chunks(seg_size) {
-            let slice = match mask_long_header_if_wan(transmit.destination, chunk, &mut stack) {
-                Some(n) => &stack[..n],
-                None => chunk,
-            };
-            map_udp_send_result(self.udp.try_send_to(slice, transmit.destination))?;
-        }
-        Ok(())
+        Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "missing relay route",
+        ))
     }
 
     fn poll_recv(
@@ -1379,72 +1672,113 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
             return Poll::Ready(Ok(0));
         }
         let mut scratch = [0u8; 2048];
-        let mut count = 0usize;
-        *self.tcp_rx_waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
-        {
-            let guard = self.routes.read().unwrap_or_else(|e| e.into_inner());
-            for (&synth, entry) in &guard.tcp_entries {
-                if count >= cap {
-                    break;
+        let mut retried_after_waker = false;
+        'outer: loop {
+            let mut count = 0usize;
+            let mut tcp_more_pending = false;
+            if self.tcp_route_count.load(Ordering::SeqCst) > 0
+                && self.tcp_rx_pending.load(Ordering::SeqCst) > 0
+            {
+                let tcp_cap = (cap / 2).max(1);
+                let guard = self.routes.read().unwrap_or_else(|e| e.into_inner());
+                let entry_count = guard.tcp_entries.len();
+                if entry_count > 0 {
+                    let start = self.tcp_rr_cursor.fetch_add(1, Ordering::Relaxed) % entry_count;
+                    let mut popped_tcp = 0usize;
+                    for (&synth, entry) in guard
+                        .tcp_entries
+                        .iter()
+                        .skip(start)
+                        .chain(guard.tcp_entries.iter().take(start))
+                    {
+                        if count >= tcp_cap {
+                            break;
+                        }
+                        let mut q = entry.rx_queue.lock().unwrap_or_else(|e| e.into_inner());
+                        while count < tcp_cap {
+                            let Some(pkt) = q.pop_front() else {
+                                break;
+                            };
+                            let take = pkt.len().min(bufs[count].len());
+                            bufs[count][..take].copy_from_slice(&pkt[..take]);
+                            self.tcp_bridge_rx_bytes
+                                .fetch_add(pkt.len() as u64, Ordering::Relaxed);
+                            meta[count] = RecvMeta {
+                                addr: synth,
+                                len: take,
+                                stride: take,
+                                ecn: None,
+                                dst_ip: None,
+                            };
+                            count += 1;
+                            popped_tcp += 1;
+                        }
+                    }
+                    if popped_tcp > 0 {
+                        let prev = self
+                            .tcp_rx_pending
+                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| {
+                                Some(c.saturating_sub(popped_tcp))
+                            })
+                            .unwrap_or(0);
+                        tcp_more_pending = prev > popped_tcp;
+                    } else {
+                        tcp_more_pending = self.tcp_rx_pending.load(Ordering::SeqCst) > 0;
+                    }
                 }
-                let mut q = entry.rx_queue.lock().unwrap_or_else(|e| e.into_inner());
+            }
+            loop {
                 while count < cap {
-                    let Some(pkt) = q.pop_front() else {
-                        break;
-                    };
-                    let take = pkt.len().min(bufs[count].len());
-                    bufs[count][..take].copy_from_slice(&pkt[..take]);
-                    meta[count] = RecvMeta {
-                        addr: synth,
-                        len: take,
-                        stride: take,
-                        ecn: None,
-                        dst_ip: None,
-                    };
-                    count += 1;
-                }
-            }
-        }
-        if count >= cap {
-            return Poll::Ready(Ok(count));
-        }
-        loop {
-            while count < cap {
-                let (len, from) = if count == 0 {
-                    let mut rb = ReadBuf::new(&mut scratch);
-                    match self.udp.poll_recv_from(cx, &mut rb) {
-                        Poll::Ready(Ok(addr)) => (rb.filled().len(), addr),
-                        Poll::Ready(Err(err))
-                            if cfg!(windows)
-                                && matches!(err.raw_os_error(), Some(10040 | 10054)) =>
-                        {
-                            continue;
+                    let (len, from) = if count == 0 {
+                        let mut rb = ReadBuf::new(&mut scratch);
+                        match self.udp.poll_recv_from(cx, &mut rb) {
+                            Poll::Ready(Ok(addr)) => (rb.filled().len(), unmap_rx_addr(addr)),
+                            Poll::Ready(Err(err))
+                                if cfg!(windows)
+                                    && matches!(err.raw_os_error(), Some(10040 | 10054)) =>
+                            {
+                                continue;
+                            }
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            Poll::Pending => {
+                                *self.tcp_rx_waker.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(cx.waker().clone());
+                                if !retried_after_waker
+                                    && self.tcp_route_count.load(Ordering::SeqCst) > 0
+                                    && self.tcp_rx_pending.load(Ordering::SeqCst) > 0
+                                {
+                                    retried_after_waker = true;
+                                    continue 'outer;
+                                }
+                                return Poll::Pending;
+                            }
                         }
-                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                        Poll::Pending => return Poll::Pending,
-                    }
-                } else {
-                    match self.udp.try_recv_from(&mut scratch) {
-                        Ok((n, addr)) => (n, addr),
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(err)
-                            if cfg!(windows)
-                                && matches!(err.raw_os_error(), Some(10040 | 10054)) =>
-                        {
-                            continue;
+                    } else {
+                        match self.udp.try_recv_from(&mut scratch) {
+                            Ok((n, addr)) => (n, unmap_rx_addr(addr)),
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(err)
+                                if cfg!(windows)
+                                    && matches!(err.raw_os_error(), Some(10040 | 10054)) =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break,
                         }
-                        Err(_) => break,
+                    };
+                    if let Some(m) =
+                        self.process_incoming_packet(from, &scratch[..len], &mut bufs[count])
+                    {
+                        meta[count] = m;
+                        count += 1;
                     }
-                };
-                if let Some(m) =
-                    self.process_incoming_packet(from, &scratch[..len], &mut bufs[count])
-                {
-                    meta[count] = m;
-                    count += 1;
                 }
-            }
-            if count > 0 {
-                return Poll::Ready(Ok(count));
+                if count > 0 {
+                    if tcp_more_pending {
+                        cx.waker().wake_by_ref();
+                    }
+                    return Poll::Ready(Ok(count));
+                }
             }
         }
     }
@@ -1861,6 +2195,121 @@ mod tests {
                 .expect("packet must be accepted");
             assert_eq!(meta.addr, synth1);
             assert_eq!(meta.len, 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn perf04_tcp_backpressure_poller_waits_without_spin_and_fair_poll_recv() {
+        let sock = RelayMuxUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let peer = PeerId([0x77; 32]);
+        let synth: SocketAddr = "198.19.0.1:40001".parse().unwrap();
+        // Polling while no TCP route exists must still register tcp_rx_waker on Pending.
+        {
+            let pre_woke = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            struct PreWaker(Arc<std::sync::atomic::AtomicBool>);
+            impl std::task::Wake for PreWaker {
+                fn wake(self: Arc<Self>) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let pre_waker = Waker::from(Arc::new(PreWaker(pre_woke.clone())));
+            let mut pre_cx = Context::from_waker(&pre_waker);
+            let mut meta = [RecvMeta::default(); 4];
+            let mut bufs: Vec<[u8; 64]> = vec![[0u8; 64]; 4];
+            let mut slices: Vec<IoSliceMut<'_>> =
+                bufs.iter_mut().map(|b| IoSliceMut::new(b)).collect();
+            assert!(matches!(
+                sock.poll_recv(&mut pre_cx, &mut slices, &mut meta),
+                Poll::Pending
+            ));
+            if let Some(w) = sock.tcp_rx_waker.lock().unwrap().take() {
+                w.wake();
+            }
+            assert!(pre_woke.load(Ordering::Acquire));
+        }
+        let (tx, _rx) = mpsc::channel::<Vec<u8>>(1);
+        let dummy_r = tokio::spawn(std::future::pending::<()>());
+        let dummy_w = tokio::spawn(std::future::pending::<()>());
+        let rx_queue = Arc::new(Mutex::new(VecDeque::new()));
+        {
+            let mut q = rx_queue.lock().unwrap();
+            for i in 0..16u8 {
+                q.push_back(vec![0xaa, i]);
+            }
+        }
+        {
+            let mut guard = sock.routes.write().unwrap();
+            guard.tcp_synth_by_peer.insert(peer, synth);
+            guard.tcp_entries.insert(
+                synth,
+                Arc::new(TcpBridgeRouteEntry {
+                    pair_id: [1; 16],
+                    dead: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    tx,
+                    rx_queue,
+                    reader_abort: dummy_r.abort_handle(),
+                    writer_abort: dummy_w.abort_handle(),
+                }),
+            );
+            sock.tcp_route_count.store(1, Ordering::Release);
+            sock.tcp_rx_pending.store(16, Ordering::Release);
+        }
+
+        // Backpressured TCP route makes RelayUdpPoller return Pending instead of spinning on UDP.
+        let mut poller = sock.clone().create_io_poller();
+        sock.tcp_backpressured.store(true, Ordering::Release);
+        let woke = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct FlagWaker(Arc<std::sync::atomic::AtomicBool>);
+        impl std::task::Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let waker = Waker::from(Arc::new(FlagWaker(woke.clone())));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            poller.as_mut().poll_writable(&mut cx),
+            Poll::Pending
+        ));
+        // Clearing backpressure and waking notifies the registered waker.
+        sock.tcp_backpressured.store(false, Ordering::Release);
+        if let Some(w) = sock.tcp_tx_waker.lock().unwrap().take() {
+            w.wake();
+        }
+        assert!(woke.load(Ordering::Acquire));
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)),
+        )
+        .await
+        .expect("poller should become writable once TCP backpressure clears")
+        .unwrap();
+
+        // Send 2 UDP packets; poll_recv with cap=8 must cap TCP at 4 and deliver both UDP packets.
+        let sender = TokUdpSocketExt::bind().await;
+        let target = sock.local_addr();
+        sender.send_to(b"u1", target).await.unwrap();
+        sender.send_to(b"u2", target).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut meta = [RecvMeta::default(); 8];
+        let mut bufs: Vec<[u8; 64]> = vec![[0u8; 64]; 8];
+        let mut slices: Vec<IoSliceMut<'_>> = bufs.iter_mut().map(|b| IoSliceMut::new(b)).collect();
+        let n = match sock.poll_recv(&mut cx, &mut slices, &mut meta) {
+            Poll::Ready(Ok(n)) => n,
+            other => panic!("expected Ready batch, got {other:?}"),
+        };
+        let tcp_n = meta[..n].iter().filter(|m| m.addr == synth).count();
+        let udp_n = meta[..n].iter().filter(|m| m.addr != synth).count();
+        assert_eq!(tcp_n, 4);
+        assert_eq!(udp_n, 2);
+        dummy_r.abort();
+        dummy_w.abort();
+    }
+
+    struct TokUdpSocketExt;
+    impl TokUdpSocketExt {
+        async fn bind() -> TokioUdpSocket {
+            TokioUdpSocket::bind("127.0.0.1:0").await.unwrap()
         }
     }
 }

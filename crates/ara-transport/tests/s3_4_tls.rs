@@ -90,6 +90,8 @@ fn membership(client: &DeviceKey, server: &DeviceKey) -> (BindContext, SnapshotV
                 allow_files: true,
             })
             .collect(),
+        subnet_cidr: None,
+        denied_pairs: Vec::new(),
     };
     trust
         .apply(&authority.sign_snapshot(&snap).unwrap(), now)

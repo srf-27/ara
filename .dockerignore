@@ -1,0 +1,16 @@
+.git
+target
+target-harness
+tmp-bench-data
+*.key
+*.pem
+*.arakey
+deploy/control/.env
+deploy/control/secrets
+deploy/control/*.sql
+deploy/control/*.bak
+apps/ara-web
+docs
+bench
+AGENTS.md
+**/__pycache__

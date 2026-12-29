@@ -427,6 +427,24 @@ impl ControlTrace {
     }
 }
 
+fn set_tcp_notsent_lowat(fd: RawFd, bytes: u32) -> io::Result<()> {
+    const TCP_NOTSENT_LOWAT: nix::libc::c_int = 25;
+    // SAFETY: fd is a live TCP socket borrowed by the caller; bytes is valid for size_of::<u32>().
+    let rc = unsafe {
+        nix::libc::setsockopt(
+            fd,
+            nix::libc::IPPROTO_TCP,
+            TCP_NOTSENT_LOWAT,
+            (&bytes as *const u32).cast(),
+            size_of::<u32>() as nix::libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub(super) async fn drive(
     host: Host,
     i: usize,
@@ -516,11 +534,25 @@ pub(super) async fn drive(
         if i == 1 && COALESCE_FIN.get() {
             socket2::SockRef::from(&stream).set_tcp_cork(true)?;
         }
+        let mut last_lowat = if split && meter.is_some() {
+            let initial = 16_384u32;
+            set_tcp_notsent_lowat(stream.as_raw_fd(), initial)?;
+            Some(initial)
+        } else {
+            None
+        };
         let (mut rd, mut wr) = stream.into_split();
         let send = async {
             while let Some(b) = app.rx.recv().await {
                 if b.is_empty() {
                     return wr.shutdown().await;
+                }
+                if let (Some(prev), Some(m)) = (&mut last_lowat, meter) {
+                    let next = m.write_limit.get().clamp(16_384, bdp::HOST) as u32;
+                    if next != *prev {
+                        set_tcp_notsent_lowat(wr.as_ref().as_raw_fd(), next)?;
+                        *prev = next;
+                    }
                 }
                 wr.write_all(&b).await?;
             }

@@ -20,10 +20,25 @@ use std::{
 thread_local! {
     static RECV_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
+#[cfg(target_os = "linux")]
+struct LinuxRxOffloadScratch {
+    input: Vec<u8>,
+    segs: Vec<Vec<u8>>,
+    sizes: [usize; tun_rs::IDEAL_BATCH_SIZE],
+}
+#[cfg(target_os = "linux")]
+struct LinuxTxOffloadScratch {
+    gro: tun_rs::GROTable,
+    bufs: Vec<Vec<u8>>,
+}
+#[cfg(target_os = "linux")]
+thread_local! {
+    static LINUX_RX_SCRATCH: RefCell<Option<LinuxRxOffloadScratch>> = const { RefCell::new(None) };
+    static LINUX_TX_SCRATCH: RefCell<Option<LinuxTxOffloadScratch>> = const { RefCell::new(None) };
+}
 use tokio::sync::broadcast;
 use tun_rs::{DeviceBuilder, InterruptEvent, Layer, SyncDevice};
 
-#[cfg(any(windows, target_os = "linux"))]
 pub mod app_routing;
 
 /// Experimental, not a new frozen device contract.
@@ -34,6 +49,7 @@ pub mod linux_route;
 pub mod recovery;
 #[cfg(windows)]
 pub mod windows_observation;
+pub mod wintun_verify;
 
 pub const MIN_IPV4_MTU: u16 = 576;
 pub const MIN_IPV6_MTU: u16 = 1280;
@@ -116,6 +132,10 @@ pub struct OsTunDevice {
     mtu: AtomicU16,
     generation: DeviceGeneration,
     #[cfg(target_os = "linux")]
+    offload_active: bool,
+    #[cfg(target_os = "linux")]
+    rx_overflow: Mutex<VecDeque<PacketBuffer>>,
+    #[cfg(target_os = "linux")]
     isolated_route_netns: Option<std::path::PathBuf>,
 }
 
@@ -130,28 +150,63 @@ impl OsTunDevice {
         }
         desired.validate()?;
         let normalized = desired.normalized();
+        #[cfg(windows)]
+        let verified_wintun_dll = wintun_verify::verified_wintun_dll_for_current_exe()?;
 
-        let mut builder = DeviceBuilder::new().layer(Layer::L3).mtu(normalized.mtu);
-        if let Some(name) = name {
-            builder = builder.name(name);
-        }
-
-        let mut extra_v4 = Vec::new();
-        let mut primary_v4_set = false;
-        for net in &normalized.addresses {
-            match net {
-                IpNet::V4(v4) if !primary_v4_set => {
-                    builder = builder.ipv4(v4.addr(), v4.prefix_len(), Option::<Ipv4Addr>::None);
-                    primary_v4_set = true;
-                }
-                IpNet::V4(v4) => extra_v4.push(*v4),
-                IpNet::V6(v6) => {
-                    builder = builder.ipv6(v6.addr(), v6.prefix_len());
+        let make_builder = |offload: bool| {
+            let mut builder = DeviceBuilder::new().layer(Layer::L3).mtu(normalized.mtu);
+            if let Some(name) = name {
+                builder = builder.name(name);
+            }
+            #[cfg(windows)]
+            {
+                builder = builder.wintun_file(verified_wintun_dll.to_string_lossy().into_owned());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                builder = builder.offload(offload);
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = offload;
+            let mut extra_v4 = Vec::new();
+            let mut primary_v4_set = false;
+            for net in &normalized.addresses {
+                match net {
+                    IpNet::V4(v4) if !primary_v4_set => {
+                        builder =
+                            builder.ipv4(v4.addr(), v4.prefix_len(), Option::<Ipv4Addr>::None);
+                        primary_v4_set = true;
+                    }
+                    IpNet::V4(v4) => extra_v4.push(*v4),
+                    IpNet::V6(v6) => {
+                        builder = builder.ipv6(v6.addr(), v6.prefix_len());
+                    }
                 }
             }
-        }
+            (builder, extra_v4)
+        };
 
-        let device = builder.build_sync()?;
+        #[cfg(target_os = "linux")]
+        let (device, extra_v4) = if !normalized.disable_offload {
+            let (b_on, extra_on) = make_builder(true);
+            match b_on.build_sync() {
+                Ok(dev) => (dev, extra_on),
+                Err(err) => {
+                    tracing::warn!(error = %err, "TUN offload unavailable; falling back to offload=false");
+                    let (b_off, extra_off) = make_builder(false);
+                    (b_off.build_sync()?, extra_off)
+                }
+            }
+        } else {
+            let (b_off, extra_off) = make_builder(false);
+            (b_off.build_sync()?, extra_off)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (device, extra_v4) = {
+            let (b, extra) = make_builder(false);
+            (b.build_sync()?, extra)
+        };
+
         #[cfg(unix)]
         device.set_nonblocking(true)?;
         for v4 in extra_v4 {
@@ -160,14 +215,31 @@ impl OsTunDevice {
 
         let interrupt = InterruptEvent::new()?;
         let actual_mtu = device.mtu().unwrap_or(normalized.mtu);
+        #[cfg(target_os = "linux")]
+        let offload_active = device.tcp_gso();
         Ok(Self {
             inner: device,
             interrupt,
             mtu: AtomicU16::new(actual_mtu),
             generation,
             #[cfg(target_os = "linux")]
+            offload_active,
+            #[cfg(target_os = "linux")]
+            rx_overflow: Mutex::new(VecDeque::new()),
+            #[cfg(target_os = "linux")]
             isolated_route_netns: None,
         })
+    }
+
+    pub fn offload_active(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.offload_active
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     /// Open a fresh unnamed device only in the pre-provisioned private Linux TUN lab.
@@ -302,6 +374,64 @@ impl OsTunDevice {
             return Err(ErrorKind::Interrupted.into());
         }
 
+        #[cfg(target_os = "linux")]
+        if self.offload_active {
+            {
+                let mut ovf = self.rx_overflow.lock().unwrap_or_else(|e| e.into_inner());
+                let mut count = 0;
+                while count < packets.len() {
+                    let Some(pkt) = ovf.pop_front() else {
+                        break;
+                    };
+                    packets[count] = pkt;
+                    count += 1;
+                }
+                if count > 0 {
+                    return Ok(count);
+                }
+            }
+            let mtu = usize::from(self.mtu().max(MIN_IPV6_MTU));
+            return LINUX_RX_SCRATCH.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                let st = slot.get_or_insert_with(|| LinuxRxOffloadScratch {
+                    input: vec![0u8; tun_rs::VIRTIO_NET_HDR_LEN + usize::from(u16::MAX)],
+                    segs: vec![vec![0u8; mtu]; tun_rs::IDEAL_BATCH_SIZE],
+                    sizes: [0usize; tun_rs::IDEAL_BATCH_SIZE],
+                });
+                for seg in &mut st.segs {
+                    if seg.len() < mtu {
+                        seg.resize(mtu, 0);
+                    }
+                }
+                let n = loop {
+                    match self
+                        .inner
+                        .recv_multiple(&mut st.input, &mut st.segs, &mut st.sizes, 0)
+                    {
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            self.inner
+                                .wait_readable_intr_timeout(&self.interrupt, timeout)?;
+                        }
+                        other => break self.finish_read(other)?,
+                    }
+                };
+                if n == 0 {
+                    return Err(ErrorKind::UnexpectedEof.into());
+                }
+                let take = n.min(packets.len());
+                for (i, dst) in packets.iter_mut().enumerate().take(take) {
+                    *dst = PacketBuffer::copy_from_slice(&st.segs[i][..st.sizes[i]]);
+                }
+                if n > take {
+                    let mut ovf = self.rx_overflow.lock().unwrap_or_else(|e| e.into_inner());
+                    for i in take..n {
+                        ovf.push_back(PacketBuffer::copy_from_slice(&st.segs[i][..st.sizes[i]]));
+                    }
+                }
+                Ok(take)
+            });
+        }
+
         RECV_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             if scratch.len() < usize::from(u16::MAX) {
@@ -344,6 +474,66 @@ impl TunDevice for OsTunDevice {
     }
 
     fn send_batch(&self, packets: &[PacketBuffer]) -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        if self.offload_active {
+            if packets.is_empty() {
+                return Ok(0);
+            }
+            if self.interrupt.is_trigger() {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            let mtu = usize::from(self.mtu());
+            let mut valid_len = 0usize;
+            for pkt in packets {
+                if pkt.is_empty() || pkt.len() > mtu {
+                    break;
+                }
+                valid_len += 1;
+            }
+            if valid_len == 0 {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            let offset = tun_rs::VIRTIO_NET_HDR_LEN;
+            return LINUX_TX_SCRATCH.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                let st = slot.get_or_insert_with(|| LinuxTxOffloadScratch {
+                    gro: tun_rs::GROTable::default(),
+                    bufs: (0..tun_rs::IDEAL_BATCH_SIZE)
+                        .map(|_| Vec::with_capacity(offset + mtu))
+                        .collect(),
+                });
+                let mut sent = 0usize;
+                for chunk in packets[..valid_len].chunks(tun_rs::IDEAL_BATCH_SIZE) {
+                    if self.interrupt.is_trigger() {
+                        return if sent == 0 {
+                            Err(ErrorKind::Interrupted.into())
+                        } else {
+                            Ok(sent)
+                        };
+                    }
+                    let bufs = &mut st.bufs[..chunk.len()];
+                    for (buf, pkt) in bufs.iter_mut().zip(chunk) {
+                        buf.clear();
+                        buf.resize(offset, 0);
+                        buf.extend_from_slice(pkt);
+                    }
+                    match self.inner.send_multiple(&mut st.gro, bufs, offset) {
+                        Ok(bytes) if bytes > 0 => sent += chunk.len(),
+                        Ok(_) => {
+                            return if sent == 0 {
+                                Err(ErrorKind::WriteZero.into())
+                            } else {
+                                Ok(sent)
+                            };
+                        }
+                        Err(err) => {
+                            return if sent == 0 { Err(err) } else { Ok(sent) };
+                        }
+                    }
+                }
+                Ok(sent)
+            });
+        }
         send_packets(
             packets,
             self.mtu(),

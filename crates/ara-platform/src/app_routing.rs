@@ -619,6 +619,12 @@ enum BackendSession {
     Windows(windows::WindowsWfpSession),
     #[cfg(target_os = "linux")]
     Linux(linux::LinuxAppRouter),
+    #[cfg(not(any(windows, target_os = "linux")))]
+    Unsupported(std::convert::Infallible),
+}
+
+pub const fn is_os_supported(os: &str) -> bool {
+    matches!(os.as_bytes(), b"windows" | b"linux")
 }
 
 /// Active OS-level per-process forced routing session.
@@ -691,6 +697,8 @@ impl AppRoutingSession {
             BackendSession::Windows(_) => "Windows WFP (dynamic)",
             #[cfg(target_os = "linux")]
             BackendSession::Linux(_) => "Linux cgroup v2 + fwmark",
+            #[cfg(not(any(windows, target_os = "linux")))]
+            BackendSession::Unsupported(never) => match *never {},
         }
     }
 
@@ -718,6 +726,8 @@ impl AppRoutingSession {
                     "仅定期跟踪，启动初期需重连"
                 },
             ),
+            #[cfg(not(any(windows, target_os = "linux")))]
+            BackendSession::Unsupported(never) => match *never {},
         }
     }
 
@@ -1038,5 +1048,13 @@ mod tests {
             build_linux_routing_plan("ara0", IpAddr::V4(Ipv4Addr::LOCALHOST), "bad\"quote")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn imp09_app_routing_os_support_matrix() {
+        assert!(is_os_supported("windows"));
+        assert!(is_os_supported("linux"));
+        assert!(!is_os_supported("macos"));
+        assert!(!is_os_supported("freebsd"));
     }
 }

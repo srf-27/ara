@@ -9,6 +9,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY apps/ apps/
+COPY migrations/*.sql migrations/
 RUN cargo +1.95.0 fetch --locked --target x86_64-unknown-linux-gnu
 RUN --network=none cargo +1.95.0 build --release --frozen -p ara-control
 

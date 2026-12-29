@@ -96,22 +96,29 @@ def check_no_tracked_secrets(tracked_files=None):
         raise ValueError(f"forbidden tracked secret/scratch files: {sorted(bad)}")
 
 
-def check_native(directory, max_glibc=None):
+def check_native(directory, max_glibc=None, binaries=None, target=None):
     if Path(".git").exists():
         check_no_tracked_secrets()
     version = subprocess.check_output(["rustc", "+1.95.0", "-vV"], timeout=15, encoding="utf-8")
-    target, = [line.removeprefix("host: ") for line in version.splitlines() if line.startswith("host: ")]
-    tree = subprocess.check_output([
-        "cargo", "+1.95.0", "tree", "--color", "never", "--locked", "--workspace", "--target", target,
-        "--edges", "normal,build", "--prefix", "none", "--format", "{p}|{f}",
-    ], timeout=120)
-    print(target, "Cargo.lock", digest(Path("Cargo.lock")), "tree", hashlib.sha256(tree).hexdigest())
-    lines = tree.decode("utf-8").splitlines()
-    check_tree(lines)
-    for line in sorted(set(lines)):
-        if line.startswith(("rustls ", "quinn ", "quinn-udp ", "ring ")) and not line.endswith(" (*)"):
-            print(line)
-    for name in sorted(APPS | {"ara-tcp-bridge"}):
+    host, = [line.removeprefix("host: ") for line in version.splitlines() if line.startswith("host: ")]
+    tree_target = target or host
+    if binaries is None:
+        tree = subprocess.check_output([
+            "cargo", "+1.95.0", "tree", "--color", "never", "--locked", "--workspace", "--target", tree_target,
+            "--edges", "normal,build", "--prefix", "none", "--format", "{p}|{f}",
+        ], timeout=120)
+        print(tree_target, "Cargo.lock", digest(Path("Cargo.lock")), "tree", hashlib.sha256(tree).hexdigest())
+        lines = tree.decode("utf-8").splitlines()
+        check_tree(lines)
+        for line in sorted(set(lines)):
+            if line.startswith(("rustls ", "quinn ", "quinn-udp ", "ring ")) and not line.endswith(" (*)"):
+                print(line)
+        names = sorted(APPS | {"ara-tcp-bridge"})
+    else:
+        names = [n.strip() for n in binaries.split(",") if n.strip()]
+        if not names:
+            raise ValueError("--binaries must list at least one binary")
+    for name in names:
         binary = directory / (name + ".exe" if os.name == "nt" else name)
         print(name, digest(binary))
         check_help(binary)
@@ -125,6 +132,13 @@ def check_native(directory, max_glibc=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--max-glibc", default=None, help="Fail if any Linux binary requires GLIBC > X.Y")
+    parser.add_argument("--max-glibc", default=None, help="Fail if any Linux binary requires GLIBC > X.Y (use 0.0 for static musl)")
+    parser.add_argument("--binaries", default=None, help="Comma-separated subset of binaries to verify (skips full workspace tree check)")
+    parser.add_argument("--target", default=None, help="Target triple for cargo tree (defaults to host)")
     args = parser.parse_args()
-    check_native(args.directory.resolve(strict=True), max_glibc=args.max_glibc)
+    check_native(
+        args.directory.resolve(strict=True),
+        max_glibc=args.max_glibc,
+        binaries=args.binaries,
+        target=args.target,
+    )

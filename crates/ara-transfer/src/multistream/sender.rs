@@ -167,10 +167,52 @@ impl MultistreamSender {
 
         let mut coord_pending = BytesMut::new();
         let mut reply_byte = [0u8; 1];
-        coord_rx
-            .read_exact(&mut reply_byte)
-            .await
-            .map_err(|_| ErrorCode::InvalidLength)?;
+        let offer_deadline = self
+            .config
+            .offer_timeout
+            .map(|d| tokio::time::Instant::now() + d);
+        loop {
+            let sleep_fut = async {
+                match offer_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                sig = recv_ctrl(&mut ctrl_rx) => match sig {
+                    None | Some(ControlSignal::Cancel) => {
+                        let _ = write_coord_frame(
+                            &mut coord_tx,
+                            &CoordFrame::V1(FileMessage {
+                                transfer_id,
+                                body: Some(File::Cancel(ErrorCode::Unspecified as i32)),
+                            }),
+                        )
+                        .await;
+                        let _ = coord_tx.shutdown().await;
+                        return Err(ErrorCode::Unspecified);
+                    }
+                    Some(ControlSignal::Pause | ControlSignal::Resume) => continue,
+                },
+                () = sleep_fut => {
+                    let _ = write_coord_frame(
+                        &mut coord_tx,
+                        &CoordFrame::V1(FileMessage {
+                            transfer_id,
+                            body: Some(File::Cancel(ErrorCode::Expired as i32)),
+                        }),
+                    )
+                    .await;
+                    let _ = coord_tx.shutdown().await;
+                    return Err(ErrorCode::Expired);
+                }
+                res = coord_rx.read_exact(&mut reply_byte) => {
+                    res.map_err(|_| ErrorCode::InvalidLength)?;
+                    break;
+                }
+            }
+        }
         let reply = CoordLaneReply::decode_reply(reply_byte[0], source.lane_pref.requested)?;
         let agreed_lanes = match reply {
             CoordLaneReply::Zero => {

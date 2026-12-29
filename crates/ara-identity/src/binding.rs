@@ -170,6 +170,9 @@ fn bound_members<'a>(
     if snapshot.network_id.as_ref() != context.network_id {
         return Err(ErrorCode::Forbidden);
     }
+    if !SnapshotVerifier::pair_allowed(snapshot, context.client, context.server) {
+        return Err(ErrorCode::Forbidden);
+    }
     let find = |peer: PeerId| {
         snapshot
             .members
@@ -254,6 +257,9 @@ impl SnapshotVerifier {
         }
         if snapshot.version < peer.snapshot_floor {
             return Err(ErrorCode::Rollback);
+        }
+        if !SnapshotVerifier::pair_allowed(snapshot, peer.context().client, peer.context().server) {
+            return Err(ErrorCode::Forbidden);
         }
         Ok(snapshot.version)
     }

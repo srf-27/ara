@@ -239,6 +239,8 @@ async fn cancelled_file_quinn_open_stream_skips_or_reclaims_stream_slot() {
                 allow_files: true,
             })
             .collect(),
+        subnet_cidr: None,
+        denied_pairs: Vec::new(),
     };
     trust
         .apply(&authority.sign_snapshot(&snapshot).unwrap(), now)

@@ -455,4 +455,54 @@ mod tests {
         base.reset();
         assert_eq!(base.queue_delay(Duration::from_millis(50)), Duration::ZERO);
     }
+
+    #[test]
+    fn peer_drr_yield_is_scoped_to_class_and_allows_realtime_spill() {
+        let t0 = Instant::now();
+        let mut sched = PeerDrrScheduler::new(16);
+        let p = peer(7);
+        for seq in 1..=6u64 {
+            sched
+                .enqueue(
+                    p,
+                    ScheduledItem {
+                        flow_id: FlowId(1),
+                        class: TrafficClass::Realtime,
+                        wire_bytes: 1_024,
+                        enqueued_at: t0,
+                        sequence: seq,
+                    },
+                )
+                .unwrap();
+        }
+        sched
+            .enqueue(
+                p,
+                ScheduledItem {
+                    flow_id: FlowId(2),
+                    class: TrafficClass::Interactive,
+                    wire_bytes: 1_024,
+                    enqueued_at: t0,
+                    sequence: 100,
+                },
+            )
+            .unwrap();
+        let mut rt_sent = Vec::new();
+        let mut interactive_attempts = 0usize;
+        let _ = sched.run_round(t0, 64, ROUND_MAX_BYTES, Duration::MAX, |_, it| {
+            if it.class == TrafficClass::Interactive {
+                interactive_attempts += 1;
+                SendAttemptOutcome::Yield
+            } else {
+                rt_sent.push(it.sequence);
+                SendAttemptOutcome::Sent {
+                    actual_bytes: it.wire_bytes,
+                }
+            }
+        });
+        assert_eq!(rt_sent, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(interactive_attempts, 1);
+        assert_eq!(sched.pending_count(p, TrafficClass::Realtime), 0);
+        assert_eq!(sched.pending_count(p, TrafficClass::Interactive), 1);
+    }
 }

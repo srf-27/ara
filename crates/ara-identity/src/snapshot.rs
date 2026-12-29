@@ -1,4 +1,8 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    net::{Ipv4Addr, Ipv6Addr},
+    sync::Arc,
+};
 
 use ara_proto::{
     ErrorCode, Message, PeerId,
@@ -10,6 +14,102 @@ use ed25519_dalek::{Signature, Signer, VerifyingKey};
 use crate::{DeviceKey, verifying_key};
 
 const DOMAIN: &[u8] = b"Ara-Network-Snapshot-v1\0";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParsedOverlaySubnet {
+    V4 { network: u32, prefix: u8 },
+    V6 { network: u128, prefix: u8 },
+}
+
+fn is_allowed_v4_addr(addr: u32) -> bool {
+    let [a, b, _, _] = addr.to_be_bytes();
+    (a == 100 && (64..=127).contains(&b))
+        || a == 10
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+}
+
+fn parse_overlay_subnet(raw: &str) -> Result<ParsedOverlaySubnet, ErrorCode> {
+    let (ip_str, pfx_str) = raw.split_once('/').ok_or(ErrorCode::InvalidFrame)?;
+    if pfx_str.is_empty()
+        || !pfx_str.bytes().all(|b| b.is_ascii_digit())
+        || (pfx_str.len() > 1 && pfx_str.starts_with('0'))
+    {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    let prefix: u8 = pfx_str.parse().map_err(|_| ErrorCode::InvalidFrame)?;
+    if let Ok(v4) = ip_str.parse::<Ipv4Addr>() {
+        if !(8..=30).contains(&prefix) {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let mask = u32::MAX << (32 - prefix);
+        let net = u32::from(v4);
+        let bcast = net | !mask;
+        if (net & mask) != net
+            || raw != format!("{v4}/{prefix}")
+            || !is_allowed_v4_addr(net)
+            || !is_allowed_v4_addr(bcast)
+        {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        return Ok(ParsedOverlaySubnet::V4 {
+            network: net,
+            prefix,
+        });
+    }
+    if let Ok(v6) = ip_str.parse::<Ipv6Addr>() {
+        if !(48..=126).contains(&prefix) {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let mask = u128::MAX << (128 - prefix);
+        let net = u128::from(v6);
+        let first_byte = (net >> 120) as u8;
+        let bcast = net | !mask;
+        let last_byte = (bcast >> 120) as u8;
+        if (net & mask) != net
+            || raw != format!("{v6}/{prefix}")
+            || (first_byte & 0xfe) != 0xfc
+            || (last_byte & 0xfe) != 0xfc
+        {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        return Ok(ParsedOverlaySubnet::V6 {
+            network: net,
+            prefix,
+        });
+    }
+    Err(ErrorCode::InvalidFrame)
+}
+
+fn member_ip_in_subnet(vip: &[u8], subnet: ParsedOverlaySubnet) -> bool {
+    match (subnet, vip.len()) {
+        (ParsedOverlaySubnet::V4 { network, prefix }, 4) => {
+            let mask = u32::MAX << (32 - prefix);
+            let bcast = network | !mask;
+            let addr = u32::from_be_bytes(vip.try_into().expect("4 bytes"));
+            (addr & mask) == network && addr != network && addr != bcast
+        }
+        (ParsedOverlaySubnet::V6 { network, prefix }, 16) => {
+            let mask = u128::MAX << (128 - prefix);
+            let addr = u128::from_be_bytes(vip.try_into().expect("16 bytes"));
+            (addr & mask) == network && addr != network
+        }
+        _ => false,
+    }
+}
+
+fn pair_is_denied(snapshot: &NetworkSnapshot, a: PeerId, b: PeerId) -> bool {
+    let (lo, hi) = if a.0 <= b.0 { (a.0, b.0) } else { (b.0, a.0) };
+    snapshot
+        .denied_pairs
+        .binary_search_by(|p| {
+            p.peer_a
+                .as_ref()
+                .cmp(lo.as_slice())
+                .then_with(|| p.peer_b.as_ref().cmp(hi.as_slice()))
+        })
+        .is_ok()
+}
 
 fn check_length(len: usize) -> Result<(), ErrorCode> {
     if len == 0 || len > SignedSnapshot::MAX_PAYLOAD {
@@ -82,6 +182,10 @@ impl SnapshotVerifier {
         if snapshot.expires_at_unix_secs <= now {
             return Err(ErrorCode::Expired);
         }
+        let parsed_subnet = match snapshot.subnet_cidr.as_deref() {
+            Some(raw) => Some(parse_overlay_subnet(raw)?),
+            None => None,
+        };
         let mut peers = HashSet::new();
         let mut addresses = HashSet::new();
         for member in &snapshot.members {
@@ -102,9 +206,49 @@ impl SnapshotVerifier {
             {
                 return Err(ErrorCode::InvalidFrame);
             }
+            if let Some(sub) = parsed_subnet
+                && !member_ip_in_subnet(member.virtual_ip.as_ref(), sub)
+            {
+                return Err(ErrorCode::InvalidFrame);
+            }
+        }
+        let mut prev_pair: Option<([u8; 32], [u8; 32])> = None;
+        for pair in &snapshot.denied_pairs {
+            let a: [u8; 32] = pair
+                .peer_a
+                .as_ref()
+                .try_into()
+                .map_err(|_| ErrorCode::InvalidLength)?;
+            let b: [u8; 32] = pair
+                .peer_b
+                .as_ref()
+                .try_into()
+                .map_err(|_| ErrorCode::InvalidLength)?;
+            if a >= b
+                || prev_pair.is_some_and(|prev| prev >= (a, b))
+                || !peers.contains(&PeerId(a))
+                || !peers.contains(&PeerId(b))
+            {
+                return Err(ErrorCode::InvalidFrame);
+            }
+            prev_pair = Some((a, b));
         }
         self.highest_version = snapshot.version;
         Ok(self.current.insert(snapshot))
+    }
+
+    pub fn is_pair_denied(&self, a: PeerId, b: PeerId, now: u64) -> Result<bool, ErrorCode> {
+        let snapshot = self.current(now)?;
+        Ok(pair_is_denied(snapshot, a, b))
+    }
+
+    pub fn subnet_cidr(&self, now: u64) -> Result<Option<String>, ErrorCode> {
+        let snapshot = self.current(now)?;
+        Ok(snapshot.subnet_cidr.clone())
+    }
+
+    pub(crate) fn pair_allowed(snapshot: &NetworkSnapshot, a: PeerId, b: PeerId) -> bool {
+        !pair_is_denied(snapshot, a, b)
     }
 
     pub(crate) fn source(&self) -> &Arc<()> {

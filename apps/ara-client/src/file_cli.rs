@@ -655,6 +655,8 @@ mod tests {
                 virtual_ip: Bytes::copy_from_slice(&[10, 0, 0, 1]),
                 allow_files: false,
             }],
+            subnet_cidr: None,
+            denied_pairs: Vec::new(),
         };
         let signed = authority.sign_snapshot(&snap).unwrap();
         let auth_path = dir.join("auth.id");

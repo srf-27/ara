@@ -3,6 +3,7 @@
 pub mod control;
 pub mod file;
 pub mod file_v2;
+pub mod folder;
 pub mod ipc;
 pub mod mux;
 pub mod passkey;

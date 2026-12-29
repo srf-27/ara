@@ -45,6 +45,12 @@ pub const DEFAULT_PAIRED_CONNECTS_PER_SEC_PER_IP: u32 = 64;
 pub const BRIDGE_TICKET_LEN: usize = 1 + 1 + 1 + 8 + 16 + 8 + 16; // 51 B
 const TICKET_VERSION: u8 = 1;
 const TICKET_DOMAIN: &[u8] = b"Ara-Tcp-Bridge-Ticket-v1\0";
+pub const BOOT_ID_REQ_DOMAIN: &[u8] = b"Ara-Tcp-Bridge-BootId-Req-v1\0";
+pub const BOOT_ID_RESP_DOMAIN: &[u8] = b"Ara-Tcp-Bridge-BootId-Resp-v1\0";
+pub const BOOT_ID_CTRL_VER: u8 = 1;
+pub const BOOT_ID_CTRL_NONCE_LEN: usize = 16;
+pub const BOOT_ID_REQ_LEN: usize = 1 + BOOT_ID_CTRL_NONCE_LEN + 16; // 33 B
+pub const BOOT_ID_RESP_LEN: usize = 1 + BOOT_ID_CTRL_NONCE_LEN + 8 + 16; // 41 B
 const STATUS_OK: u8 = 0x00;
 pub const STATUS_EXPIRED: u8 = 0x01;
 const STATUS_CAPACITY: u8 = 0x02;
@@ -532,6 +538,7 @@ pub struct PairedTcpBridgeConfig {
     pub connects_per_sec_per_ip: NonZeroU32,
     pub ticket_secret: [u8; 32],
     pub boot_id: Option<u64>,
+    pub control_bind: Option<SocketAddr>,
 }
 
 impl fmt::Debug for PairedTcpBridgeConfig {
@@ -547,6 +554,7 @@ impl fmt::Debug for PairedTcpBridgeConfig {
             .field("connects_per_sec_per_ip", &self.connects_per_sec_per_ip)
             .field("ticket_secret", &"[redacted]")
             .field("boot_id", &self.boot_id)
+            .field("control_bind", &self.control_bind)
             .finish()
     }
 }
@@ -565,6 +573,7 @@ impl PairedTcpBridgeConfig {
                 .expect("non-zero"),
             ticket_secret,
             boot_id: None,
+            control_bind: None,
         }
     }
 
@@ -581,6 +590,11 @@ impl PairedTcpBridgeConfig {
             || self.boot_id == Some(0)
         {
             return Err(ErrorCode::InvalidFrame);
+        }
+        if let Some(addr) = self.control_bind
+            && !addr.ip().is_loopback()
+        {
+            return Err(ErrorCode::Forbidden);
         }
         Ok(())
     }
@@ -780,9 +794,93 @@ impl Drop for GaugeGuard<'_> {
     }
 }
 
+/// Query the live `boot_id` from a paired bridge's loopback-only authenticated control port.
+pub async fn query_paired_bridge_boot_id(
+    control_addr: SocketAddr,
+    ticket_secret: &[u8; 32],
+    io_timeout: Duration,
+) -> io::Result<u64> {
+    if !control_addr.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "paired bridge control address must be loopback",
+        ));
+    }
+    let mut nonce = [0u8; BOOT_ID_CTRL_NONCE_LEN];
+    getrandom::fill(&mut nonce).map_err(|_| io::Error::other("OS secure random failed"))?;
+    let mut req = [0u8; BOOT_ID_REQ_LEN];
+    req[0] = BOOT_ID_CTRL_VER;
+    req[1..1 + BOOT_ID_CTRL_NONCE_LEN].copy_from_slice(&nonce);
+    let req_mac = hmac_sha256_128(ticket_secret, &[BOOT_ID_REQ_DOMAIN, &req[..17]]);
+    req[17..].copy_from_slice(&req_mac);
+
+    let mut stream = timeout(io_timeout, TcpStream::connect(control_addr))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bridge control connect timeout"))??;
+    let _ = stream.set_nodelay(true);
+    timeout(io_timeout, stream.write_all(&req))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bridge control write timeout"))??;
+    let _ = timeout(io_timeout, stream.flush()).await;
+
+    let mut resp = [0u8; BOOT_ID_RESP_LEN];
+    timeout(io_timeout, stream.read_exact(&mut resp))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bridge control read timeout"))??;
+    verify_hmac_sha256_128(
+        ticket_secret,
+        &[BOOT_ID_RESP_DOMAIN, &resp[..25]],
+        &resp[25..],
+    )
+    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid bridge control MAC"))?;
+    if resp[0] != BOOT_ID_CTRL_VER || resp[1..1 + BOOT_ID_CTRL_NONCE_LEN] != nonce {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bridge control response mismatch",
+        ));
+    }
+    let boot_id = u64::from_be_bytes(resp[17..25].try_into().expect("8 bytes"));
+    if boot_id == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bridge returned zero boot_id",
+        ));
+    }
+    Ok(boot_id)
+}
+
+async fn handle_boot_id_query(
+    mut stream: TcpStream,
+    secret: Arc<Zeroizing<[u8; 32]>>,
+    boot_id: u64,
+    io_timeout: Duration,
+) {
+    let mut req = [0u8; BOOT_ID_REQ_LEN];
+    if !matches!(
+        timeout(io_timeout, stream.read_exact(&mut req)).await,
+        Ok(Ok(_))
+    ) {
+        return;
+    }
+    if req[0] != BOOT_ID_CTRL_VER
+        || verify_hmac_sha256_128(&**secret, &[BOOT_ID_REQ_DOMAIN, &req[..17]], &req[17..]).is_err()
+    {
+        return;
+    }
+    let mut resp = [0u8; BOOT_ID_RESP_LEN];
+    resp[0] = BOOT_ID_CTRL_VER;
+    resp[1..17].copy_from_slice(&req[1..17]);
+    resp[17..25].copy_from_slice(&boot_id.to_be_bytes());
+    let mac = hmac_sha256_128(&**secret, &[BOOT_ID_RESP_DOMAIN, &resp[..25]]);
+    resp[25..].copy_from_slice(&mac);
+    let _ = timeout(io_timeout, stream.write_all(&resp)).await;
+    let _ = timeout(io_timeout, stream.flush()).await;
+}
+
 /// Ticket-paired transparent TCP 443 bridge with separate handshake, waiting, control, and bridge caps.
 pub struct PairedTcpBridgeServer {
     listener: TcpListener,
+    control_listener: Option<TcpListener>,
     config: PairedTcpBridgeConfig,
     ticket_secret: Arc<Zeroizing<[u8; 32]>>,
     boot_id: u64,
@@ -808,6 +906,10 @@ impl PairedTcpBridgeServer {
             None => random_nonzero_boot_id()?,
         };
         let listener = TcpListener::bind(bind_addr).await?;
+        let control_listener = match config.control_bind {
+            Some(addr) => Some(TcpListener::bind(addr).await?),
+            None => None,
+        };
         let max_waiting = config.max_bridges.min(config.max_handshakes);
         let max_handshakes = config.max_handshakes;
         let max_control_conns = config.max_control_conns;
@@ -819,6 +921,7 @@ impl PairedTcpBridgeServer {
         scrubbed_cfg.ticket_secret = [0u8; 32];
         Ok(Self {
             listener,
+            control_listener,
             config: scrubbed_cfg,
             ticket_secret,
             boot_id,
@@ -838,6 +941,13 @@ impl PairedTcpBridgeServer {
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
+    }
+
+    pub fn control_local_addr(&self) -> io::Result<Option<SocketAddr>> {
+        self.control_listener
+            .as_ref()
+            .map(TcpListener::local_addr)
+            .transpose()
     }
 
     pub fn boot_id(&self) -> u64 {
@@ -868,6 +978,23 @@ impl PairedTcpBridgeServer {
                         guard.waiting.len()
                     };
                     self.stats.waiting_pairs.store(expired_slots, Ordering::Relaxed);
+                    continue;
+                }
+                ctrl = async {
+                    match &self.control_listener {
+                        Some(l) => l.accept().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Ok((ctrl_stream, _)) = ctrl {
+                        let _ = ctrl_stream.set_nodelay(true);
+                        tokio::spawn(handle_boot_id_query(
+                            ctrl_stream,
+                            Arc::clone(&self.ticket_secret),
+                            self.boot_id,
+                            self.config.handshake_timeout,
+                        ));
+                    }
                     continue;
                 }
                 res = self.listener.accept() => res,

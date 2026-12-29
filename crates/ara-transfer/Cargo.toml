@@ -22,6 +22,7 @@ tracing = { workspace = true }
 [dev-dependencies]
 quinn = { workspace = true }
 rustls = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

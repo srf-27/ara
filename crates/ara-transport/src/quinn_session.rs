@@ -218,6 +218,8 @@ pub fn quinn_mesh_configs(
     Ok((server_cfg, client_cfg))
 }
 
+pub const DATAGRAM_SEND_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
 /// Shared high-throughput, low-bufferbloat QUIC transport configuration using `AraBbr`.
 pub fn ara_transport_config() -> Result<Arc<quinn::TransportConfig>, ErrorCode> {
     let mut transport = quinn::TransportConfig::default();
@@ -233,7 +235,7 @@ pub fn ara_transport_config() -> Result<Arc<quinn::TransportConfig>, ErrorCode> 
     transport.stream_receive_window(quinn::VarInt::from_u32(2 * 1024 * 1024));
     transport.send_window(8 * 1024 * 1024);
     transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
-    transport.datagram_send_buffer_size(2 * 1024 * 1024);
+    transport.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_BYTES);
     transport.max_concurrent_bidi_streams(128u32.into());
     transport.max_concurrent_uni_streams(0u32.into());
     let mut ack_cfg = quinn::AckFrequencyConfig::default();
@@ -944,6 +946,7 @@ impl BoundQuinnSession {
             udp_rx_datagrams: stats.udp_rx.datagrams,
             udp_rx_bytes: stats.udp_rx.bytes,
             lost_packets: stats.path.lost_packets,
+            lost_bytes: stats.path.lost_bytes,
             cwnd: stats.path.cwnd,
         }
     }
@@ -967,6 +970,17 @@ impl BoundQuinnSession {
     /// Await buffer space without replacing an already-queued datagram.
     pub async fn send_datagram(&self, packet: Bytes) -> Result<(), quinn::SendDatagramError> {
         self.connection.send_datagram_wait(packet).await
+    }
+
+    /// Non-blocking poll for one already-queued datagram without suspending the task.
+    pub fn try_read_datagram(&self) -> Result<Option<Bytes>, quinn::ConnectionError> {
+        let mut fut = std::pin::pin!(self.connection.read_datagram());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(fut.as_mut(), &mut cx) {
+            std::task::Poll::Ready(Ok(pkt)) => Ok(Some(pkt)),
+            std::task::Poll::Ready(Err(err)) => Err(err),
+            std::task::Poll::Pending => Ok(None),
+        }
     }
 
     pub async fn read_datagram(&self) -> Result<Bytes, quinn::ConnectionError> {

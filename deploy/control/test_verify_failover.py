@@ -47,6 +47,7 @@ class DeploymentSafety(unittest.TestCase):
             "COPY Cargo.toml Cargo.lock ./",
             "COPY crates/ crates/",
             "COPY apps/ apps/",
+            "COPY migrations/*.sql migrations/",
             f"FROM {rust}",
             "COPY --from=builder /src/target/release/ara-control /app/ara-control",
             "COPY migrations/*.sql /app/migrations/",

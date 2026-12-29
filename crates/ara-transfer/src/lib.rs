@@ -3,6 +3,7 @@
 pub mod budget;
 mod chunk_dispatch;
 pub use chunk_dispatch::{ChunkDispatch, DEFAULT_CHUNK_LANES, MAX_CHUNK_LANES};
+pub mod folder;
 pub mod multistream;
 pub use multistream::{
     AttemptPauseState, ControlSignal, DEFAULT_IDLE_TIMEOUT, LanePreference, MissingChunkMap,

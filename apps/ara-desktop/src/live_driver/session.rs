@@ -9,7 +9,8 @@ use std::{
 };
 
 use ara_client::ipc::{
-    connect_daemon_stream, encode_c7_request, encode_c7_v2_request, write_c7_frame,
+    connect_daemon_stream, encode_c7_request, encode_c7_v2_request, encode_c7_v3_request,
+    write_c7_frame,
 };
 use ara_proto::{
     ErrorCode,
@@ -19,7 +20,9 @@ use ara_proto::{
             BodyV2, CommandV2, EnvelopeV2, GrantPurpose, IssueFileGrant, SetPeerFileGrant,
             SetPolicyCas, peek_version,
         },
+        v3::{BodyV3, CommandV3, EnvelopeV3},
     },
+    version::{DESKTOP_IPC_RANGE, ProtocolRange},
 };
 use bytes::{Buf, Bytes, BytesMut};
 use tokio::{
@@ -39,14 +42,18 @@ const MAX_PENDING_OPS: usize = 16;
 pub(super) enum IncomingResponse {
     V1(u64, Body),
     V2(u64, BodyV2),
+    V3(u64, BodyV3),
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum PendingKind {
     Snapshot,
     PolicyState,
-    VersionInfo,
     IdentityInfo,
+    IdentityInfoV3,
+    CreateRoomV3,
+    SetPeerFileGrantV3,
+    SetLanDiscovery,
     RedeemDiagnostics,
     Subscribe(u64),
     OwnerAction,
@@ -58,6 +65,7 @@ pub(super) enum PendingKind {
     SetPeerFileGrant,
     PingPeer,
     GetNetStatus,
+    GetMetricsSnapshot,
     Write(WriteKind),
 }
 
@@ -137,6 +145,9 @@ async fn read_c7_response_buffered<R: AsyncRead + Unpin>(
                     Ok(2) => EnvelopeV2::decode_response(&frame)
                         .map(|(id, body)| Some(IncomingResponse::V2(id, body)))
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+                    Ok(3) => EnvelopeV3::decode_response(&frame)
+                        .map(|(id, body)| Some(IncomingResponse::V3(id, body)))
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
                     Ok(_) | Err(_) => Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         ErrorCode::UnsupportedVersion,
@@ -205,6 +216,60 @@ async fn allocate_range<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     Err("exhausted request ID range allocation retries".to_owned())
+}
+
+async fn negotiate_version<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    rx_buf: &mut BytesMut,
+    state: &mut SessionState,
+) -> Result<ProtocolRange, String> {
+    let ver_id = state.ids.take().ok_or("missing ID for GetVersionInfo")?;
+    let ver_req = encode_c7_v2_request(ver_id, CommandV2::GetVersionInfo(()))
+        .map_err(|e| format!("encode GetVersionInfo failed: {e}"))?;
+    send_frame(stream, &ver_req).await?;
+    let resp = timeout(IO_TIMEOUT, read_c7_response_buffered(stream, rx_buf))
+        .await
+        .map_err(|_| "GetVersionInfo timeout".to_owned())?
+        .map_err(|e| format!("GetVersionInfo read failed: {e}"))?
+        .ok_or_else(|| "daemon closed connection during version negotiation".to_owned())?;
+    match resp {
+        IncomingResponse::V2(id, BodyV2::VersionInfo(info)) if id == ver_id => {
+            let remote_range = ProtocolRange::new(info.ipc_min, info.ipc_max);
+            DESKTOP_IPC_RANGE
+                .negotiate_named("ipc", remote_range)
+                .map_err(|_| {
+                    format!(
+                        "协议不兼容：桌面端 IPC {} 与守护进程 v{} IPC {} 冲突，请更新客户端或桌面端",
+                        DESKTOP_IPC_RANGE.format_header(),
+                        info.component_version,
+                        remote_range.format_header(),
+                    )
+                })?;
+            if let Ok(mut m) = state.meta.lock() {
+                m.daemon_version = Some(info.component_version);
+                m.daemon_ipc_range = Some(remote_range);
+                m.daemon_update_available = info.update_available;
+            }
+            state.slot.wake_saved();
+            Ok(ProtocolRange::new(
+                DESKTOP_IPC_RANGE.min.max(remote_range.min),
+                DESKTOP_IPC_RANGE.max.min(remote_range.max),
+            ))
+        }
+        IncomingResponse::V2(id, BodyV2::Error(code))
+            if id == ver_id
+                && (code == ErrorCode::InvalidFrame as i32
+                    || code == ErrorCode::UnsupportedVersion as i32) =>
+        {
+            let legacy = ProtocolRange::new(2, 2);
+            if let Ok(mut m) = state.meta.lock() {
+                m.daemon_ipc_range = Some(legacy);
+            }
+            state.slot.wake_saved();
+            Ok(legacy)
+        }
+        _ => Err("unexpected response to GetVersionInfo".to_owned()),
+    }
 }
 
 pub(super) struct SessionState {
@@ -418,21 +483,84 @@ async fn dispatch_command<S: AsyncWrite + Unpin>(
             send_frame(stream, &f).await?;
             state.pending.insert(id, PendingKind::OwnerAction);
         }
-        LiveCommand::SetPeerFileGrant {
+        LiveCommand::SetPeerFileGrantV3 {
+            scope,
             peer_id,
             allow_files,
+            mode,
+            ttl_secs,
         } => {
-            let f = encode_c7_v2_request(
-                id,
-                CommandV2::SetPeerFileGrant(SetPeerFileGrant {
-                    peer_id: Bytes::copy_from_slice(&peer_id),
-                    allow_files,
-                    ttl_secs: if allow_files { 3600 } else { 0 },
-                }),
-            )
-            .map_err(|e| format!("encode SetPeerFileGrant failed: {e}"))?;
+            use ara_proto::ipc::v3::{FileGrantScope, FileGrantTtlMode, SetPeerFileGrantV3};
+            let supports_v3 = state
+                .meta
+                .lock()
+                .ok()
+                .and_then(|m| m.daemon_ipc_range)
+                .is_some_and(|r| r.max >= 3);
+            if supports_v3 {
+                let f = encode_c7_v3_request(
+                    id,
+                    CommandV3::SetPeerFileGrantV3(SetPeerFileGrantV3 {
+                        scope: scope as i32,
+                        peer_id: peer_id
+                            .map(|p| Bytes::copy_from_slice(&p))
+                            .unwrap_or_default(),
+                        allow_files,
+                        mode: mode as i32,
+                        ttl_secs,
+                    }),
+                )
+                .map_err(|e| format!("encode SetPeerFileGrantV3 failed: {e}"))?;
+                send_frame(stream, &f).await?;
+                state.pending.insert(id, PendingKind::SetPeerFileGrantV3);
+            } else if matches!(scope, FileGrantScope::AllCurrentMembers)
+                || matches!(mode, FileGrantTtlMode::MembershipLifetime)
+            {
+                enqueue_reply(
+                    &state.reply_tx,
+                    id,
+                    Some("当前守护进程不支持批量或成员期内文件授权（需要 C7 IPC v3）".to_owned()),
+                );
+                state.slot.wake_saved();
+                return Ok(());
+            } else {
+                let f = encode_c7_v2_request(
+                    id,
+                    CommandV2::SetPeerFileGrant(SetPeerFileGrant {
+                        peer_id: Bytes::copy_from_slice(&peer_id.unwrap_or([0; 32])),
+                        allow_files,
+                        ttl_secs: if allow_files {
+                            if ttl_secs == 0 { 3600 } else { ttl_secs }
+                        } else {
+                            0
+                        },
+                    }),
+                )
+                .map_err(|e| format!("encode SetPeerFileGrant failed: {e}"))?;
+                send_frame(stream, &f).await?;
+                state.pending.insert(id, PendingKind::SetPeerFileGrant);
+            }
+        }
+        LiveCommand::SetLanDiscovery(enabled) => {
+            let supports_v3 = state
+                .meta
+                .lock()
+                .ok()
+                .and_then(|m| m.daemon_ipc_range)
+                .is_some_and(|r| r.max >= 3);
+            if !supports_v3 {
+                enqueue_reply(
+                    &state.reply_tx,
+                    id,
+                    Some("当前守护进程不支持局域网发现开关（需要 C7 IPC v3）".to_owned()),
+                );
+                state.slot.wake_saved();
+                return Ok(());
+            }
+            let f = encode_c7_v3_request(id, CommandV3::SetLanDiscovery(enabled))
+                .map_err(|e| format!("encode SetLanDiscovery failed: {e}"))?;
             send_frame(stream, &f).await?;
-            state.pending.insert(id, PendingKind::SetPeerFileGrant);
+            state.pending.insert(id, PendingKind::SetLanDiscovery);
         }
         LiveCommand::PingPeer(peer_id) => {
             let f = encode_c7_v2_request(id, CommandV2::PingPeer(Bytes::copy_from_slice(&peer_id)))
@@ -440,15 +568,43 @@ async fn dispatch_command<S: AsyncWrite + Unpin>(
             send_frame(stream, &f).await?;
             state.pending.insert(id, PendingKind::PingPeer);
         }
-        LiveCommand::CreateRoom(name) => {
-            send_v1_write(
-                stream,
-                state,
-                id,
-                Command::CreateRoom(name),
-                WriteKind::CreateRoom,
-            )
-            .await?;
+        LiveCommand::CreateRoom { name, subnet_cidr } => {
+            if let Some(subnet) = subnet_cidr {
+                let supports_v3 = state
+                    .meta
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.daemon_ipc_range)
+                    .is_some_and(|r| r.max >= 3);
+                if !supports_v3 {
+                    enqueue_reply(
+                        &state.reply_tx,
+                        id,
+                        Some("当前守护进程不支持自定义网段（需要 C7 IPC v3）".to_owned()),
+                    );
+                    state.slot.wake_saved();
+                    return Ok(());
+                }
+                let f = ara_client::ipc::encode_c7_v3_request(
+                    id,
+                    ara_proto::ipc::v3::CommandV3::CreateRoomV3(ara_proto::ipc::v3::CreateRoomV3 {
+                        room_name: name,
+                        subnet_cidr: Some(subnet),
+                    }),
+                )
+                .map_err(|e| format!("encode CreateRoomV3 failed: {e}"))?;
+                send_frame(stream, &f).await?;
+                state.pending.insert(id, PendingKind::CreateRoomV3);
+            } else {
+                send_v1_write(
+                    stream,
+                    state,
+                    id,
+                    Command::CreateRoom(name),
+                    WriteKind::CreateRoom,
+                )
+                .await?;
+            }
         }
         LiveCommand::JoinRoom(code) => {
             send_v1_write(
@@ -569,7 +725,10 @@ pub(super) async fn run_live_session(
     // 1. Allocate first non-overlapping request ID range.
     allocate_range(&mut stream, &mut rx_buf, &mut state.ids).await?;
 
-    // 2. Initial full GetSnapshot + GetPolicyState + SubscribeTelemetry(1).
+    // 1.5 Negotiate protocol range before sending any initial requests.
+    let negotiated = negotiate_version(&mut stream, &mut rx_buf, &mut state).await?;
+
+    // 2. Initial full GetSnapshot + GetPolicyState + SubscribeTelemetry(1) honoring negotiated range.
     let snap_id = state
         .ids
         .take()
@@ -595,13 +754,20 @@ pub(super) async fn run_live_session(
     state.pending.insert(pol_id, PendingKind::PolicyState);
     send_frame(&mut stream, &sub_req).await?;
     state.pending.insert(sub_id, PendingKind::Subscribe(sub_id));
-    if let Some(ver_id) = state.ids.take() {
-        let ver_req = encode_c7_v2_request(ver_id, CommandV2::GetVersionInfo(()))
-            .map_err(|e| format!("encode GetVersionInfo failed: {e}"))?;
-        send_frame(&mut stream, &ver_req).await?;
-        state.pending.insert(ver_id, PendingKind::VersionInfo);
-    }
-    if let Some(id_req) = state.ids.take() {
+    if negotiated.max >= 3 {
+        if let Some(id_req) = state.ids.take() {
+            let id_frame = encode_c7_v3_request(id_req, CommandV3::GetIdentityInfoV3(()))
+                .map_err(|e| format!("encode GetIdentityInfoV3 failed: {e}"))?;
+            send_frame(&mut stream, &id_frame).await?;
+            state.pending.insert(id_req, PendingKind::IdentityInfoV3);
+        }
+        if let Some(mid) = state.ids.take() {
+            let m_frame = encode_c7_v3_request(mid, CommandV3::GetMetricsSnapshot(()))
+                .map_err(|e| format!("encode GetMetricsSnapshot failed: {e}"))?;
+            send_frame(&mut stream, &m_frame).await?;
+            state.pending.insert(mid, PendingKind::GetMetricsSnapshot);
+        }
+    } else if let Some(id_req) = state.ids.take() {
         let id_frame = encode_c7_v2_request(id_req, CommandV2::GetIdentityInfo(()))
             .map_err(|e| format!("encode GetIdentityInfo failed: {e}"))?;
         send_frame(&mut stream, &id_frame).await?;
@@ -656,5 +822,179 @@ pub(super) async fn run_live_session(
                 state.flush_visibility_subscription(&mut stream).await?;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod imp11_tests {
+    use super::*;
+    use crate::ipc_driver::COMMAND_REPLY_QUEUE_CAP;
+    use ara_client::ipc::{encode_c7_v2_response, encode_c7_v3_response};
+    use ara_proto::ipc::v2::VersionInfo;
+    use tokio::io::duplex;
+
+    fn make_state() -> (
+        SessionState,
+        mpsc::Receiver<crate::ipc_driver::CommandReply>,
+        Arc<Mutex<LiveDriverSnapshot>>,
+    ) {
+        let slot = Arc::new(LatestSnapshotSlot::new());
+        let (reply_tx, reply_rx) = mpsc::channel(COMMAND_REPLY_QUEUE_CAP);
+        let meta = Arc::new(Mutex::new(LiveDriverSnapshot::default()));
+        let mut state = SessionState::new(1, slot, reply_tx, meta.clone());
+        state.ids.install(1, 2, 64);
+        (state, reply_rx, meta)
+    }
+
+    async fn read_req_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Vec<u8> {
+        let len = reader.read_u32().await.unwrap() as usize;
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).await.unwrap();
+        buf
+    }
+
+    #[tokio::test]
+    async fn imp11_desktop_negotiates_v2_legacy_and_rejects_custom_subnet() {
+        let (mut client, mut server) = duplex(8192);
+        let mut rx_buf = BytesMut::new();
+        let (mut state, mut reply_rx, meta) = make_state();
+
+        let neg_task = tokio::spawn(async move {
+            let range = negotiate_version(&mut client, &mut rx_buf, &mut state)
+                .await
+                .unwrap();
+            assert_eq!(range, ProtocolRange::new(2, 2));
+            dispatch_command(
+                &mut client,
+                &mut state,
+                LiveCommand::CreateRoom {
+                    name: "lab".to_owned(),
+                    subnet_cidr: Some("10.200.0.0/24".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+            (client, state)
+        });
+
+        let ver_req = read_req_frame(&mut server).await;
+        let (req_id, cmd) = EnvelopeV2::decode_request(&ver_req).unwrap();
+        assert_eq!(cmd, CommandV2::GetVersionInfo(()));
+        let ver_resp =
+            encode_c7_v2_response(req_id, BodyV2::Error(ErrorCode::InvalidFrame as i32)).unwrap();
+        write_c7_frame(&mut server, &ver_resp, MAX_RESPONSE_LEN)
+            .await
+            .unwrap();
+
+        let (_client, _state) = neg_task.await.unwrap();
+        assert_eq!(
+            meta.lock().unwrap().daemon_ipc_range,
+            Some(ProtocolRange::new(2, 2))
+        );
+        let reply = reply_rx.try_recv().unwrap();
+        assert!(reply.error.as_deref().is_some_and(|e| e.contains("v3")));
+    }
+
+    #[tokio::test]
+    async fn imp11_desktop_negotiates_v3_and_sends_create_room_v3() {
+        let (mut client, mut server) = duplex(8192);
+        let mut rx_buf = BytesMut::new();
+        let (mut state, mut reply_rx, meta) = make_state();
+
+        let neg_task = tokio::spawn(async move {
+            let range = negotiate_version(&mut client, &mut rx_buf, &mut state)
+                .await
+                .unwrap();
+            assert_eq!(range, ProtocolRange::new(2, 3));
+            dispatch_command(
+                &mut client,
+                &mut state,
+                LiveCommand::CreateRoom {
+                    name: "lab".to_owned(),
+                    subnet_cidr: Some("10.200.0.0/24".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+            let resp = read_c7_response_buffered(&mut client, &mut rx_buf)
+                .await
+                .unwrap()
+                .unwrap();
+            handle_incoming(&mut client, resp, &mut state)
+                .await
+                .unwrap();
+        });
+
+        let ver_req = read_req_frame(&mut server).await;
+        let (vid, _) = EnvelopeV2::decode_request(&ver_req).unwrap();
+        let ver_resp = encode_c7_v2_response(
+            vid,
+            BodyV2::VersionInfo(VersionInfo {
+                component: "client".to_owned(),
+                component_version: "0.2.7".to_owned(),
+                ipc_min: 1,
+                ipc_max: 3,
+                control_api_min: 1,
+                control_api_max: 2,
+                update_available: None,
+            }),
+        )
+        .unwrap();
+        write_c7_frame(&mut server, &ver_resp, MAX_RESPONSE_LEN)
+            .await
+            .unwrap();
+
+        let create_req = read_req_frame(&mut server).await;
+        assert_eq!(peek_version(&create_req), Ok(3));
+        let (cid, cmd) = EnvelopeV3::decode_request(&create_req).unwrap();
+        assert_eq!(
+            cmd,
+            CommandV3::CreateRoomV3(ara_proto::ipc::v3::CreateRoomV3 {
+                room_name: "lab".to_owned(),
+                subnet_cidr: Some("10.200.0.0/24".to_owned()),
+            })
+        );
+        let ok = encode_c7_v3_response(cid, BodyV3::RoomCode("123456".to_owned())).unwrap();
+        write_c7_frame(&mut server, &ok, MAX_RESPONSE_LEN)
+            .await
+            .unwrap();
+
+        neg_task.await.unwrap();
+        assert_eq!(
+            meta.lock().unwrap().created_room_code.as_deref(),
+            Some("123456")
+        );
+        assert!(reply_rx.try_recv().unwrap().error.is_none());
+    }
+
+    #[tokio::test]
+    async fn imp11_desktop_rejects_incompatible_ipc_range() {
+        let (mut client, mut server) = duplex(8192);
+        let mut rx_buf = BytesMut::new();
+        let (mut state, _reply_rx, _meta) = make_state();
+
+        let neg_task =
+            tokio::spawn(
+                async move { negotiate_version(&mut client, &mut rx_buf, &mut state).await },
+            );
+        let ver_req = read_req_frame(&mut server).await;
+        let (vid, _) = EnvelopeV2::decode_request(&ver_req).unwrap();
+        let ver_resp = encode_c7_v2_response(
+            vid,
+            BodyV2::VersionInfo(VersionInfo {
+                component: "client".to_owned(),
+                component_version: "2.0.0".to_owned(),
+                ipc_min: 4,
+                ipc_max: 5,
+                control_api_min: 1,
+                control_api_max: 2,
+                update_available: None,
+            }),
+        )
+        .unwrap();
+        write_c7_frame(&mut server, &ver_resp, MAX_RESPONSE_LEN)
+            .await
+            .unwrap();
+        assert!(neg_task.await.unwrap().is_err());
     }
 }

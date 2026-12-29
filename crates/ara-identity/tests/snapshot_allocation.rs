@@ -82,6 +82,8 @@ fn apply_checks_payload_length_before_allocating_and_preserves_state() {
                     virtual_ip: Bytes::from_static(&[10, 0, 0, 1]),
                     allow_files: true,
                 }],
+                subnet_cidr: None,
+                denied_pairs: Vec::new(),
             })
             .unwrap()
     };

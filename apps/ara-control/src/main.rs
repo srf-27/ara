@@ -181,9 +181,13 @@ struct Cli {
     #[arg(long)]
     tcp_bridge_ticket_key_file: Option<PathBuf>,
 
-    /// Live `boot_id` printed by `ara-tcp-bridge --paired`.
-    #[arg(long)]
+    /// Live `boot_id` printed by `ara-tcp-bridge --paired` (static mode).
+    #[arg(long, conflicts_with = "tcp_bridge_control_addr")]
     tcp_bridge_boot_id: Option<u64>,
+
+    /// Loopback control address of `ara-tcp-bridge --paired --control-bind` (dynamic `boot_id`).
+    #[arg(long, conflicts_with = "tcp_bridge_boot_id")]
+    tcp_bridge_control_addr: Option<SocketAddr>,
 
     /// Automatically download, verify, install, and restart on compatible GitHub Release updates.
     #[arg(long)]
@@ -816,8 +820,13 @@ fn read_hex_key_file(path: &Path) -> Result<[u8; 32], Box<dyn std::error::Error>
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "linux")]
-        const O_NOFOLLOW: i32 = 0x20000;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW: i32 = 0o100000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        const O_NOFOLLOW: i32 = 0o400000;
         #[cfg(not(target_os = "linux"))]
         const O_NOFOLLOW: i32 = 0x0100;
         opts.custom_flags(O_NOFOLLOW);
@@ -1589,16 +1598,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tcp_bridge_broker = match (
         cli.tcp_bridge_addr,
         cli.tcp_bridge_ticket_key_file.as_deref(),
+        cli.tcp_bridge_control_addr,
         cli.tcp_bridge_boot_id,
     ) {
-        (Some(addr), Some(key_file), Some(boot_id)) => {
+        (Some(addr), Some(key_file), Some(ctrl_addr), None) => {
+            let key = read_hex_key_file(key_file)?;
+            Some(Arc::new(TcpBridgeBroker::new_dynamic(
+                addr, ctrl_addr, key,
+            )?))
+        }
+        (Some(addr), Some(key_file), None, Some(boot_id)) => {
             let key = read_hex_key_file(key_file)?;
             Some(Arc::new(TcpBridgeBroker::new(addr, key, boot_id)?))
         }
-        (None, None, None) => None,
+        (None, None, None, None) => None,
         _ => {
             return Err(
-                "tcp bridge broker requires --tcp-bridge-addr, --tcp-bridge-ticket-key-file, and --tcp-bridge-boot-id"
+                "tcp bridge broker requires --tcp-bridge-addr, --tcp-bridge-ticket-key-file, and one of --tcp-bridge-control-addr or --tcp-bridge-boot-id"
                     .into(),
             );
         }

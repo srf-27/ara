@@ -320,6 +320,8 @@ async fn tcp_bridge_forwards_end_to_end_tls13_without_terminating_tls() {
                 allow_files: false,
             },
         ],
+        subnet_cidr: None,
+        denied_pairs: Vec::new(),
     };
     let signed = authority.sign_snapshot(&snapshot).unwrap();
     let mut client_trust = SnapshotVerifier::new(authority.peer_id(), [9; 16], 0).unwrap();
@@ -1218,4 +1220,176 @@ async fn paired_bridge_respects_configured_connects_per_sec_per_ip() {
 
     let _ = shutdown_tx.send(true);
     task.await.unwrap().unwrap();
+}
+
+#[test]
+fn perf07_slow_target_and_dual_hop_renewal_and_restart_preserve_healthy_forwarding() {
+    let t0 = Instant::now();
+    let slow: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+    let fast: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+    let mut sched =
+        EgressScheduler::with_limits(64 * 1024, 16 * 1024, 4, Duration::from_millis(20)).unwrap();
+    // Fill slow destination queue to cap (4) and confirm 5th packet counts dropped_dest_packets.
+    for i in 0..4u8 {
+        sched
+            .enqueue_tagged_at(slow, slow, (1, 1), Bytes::from(vec![i; 64]), t0)
+            .unwrap();
+    }
+    assert_eq!(
+        sched.enqueue_tagged_at(slow, slow, (1, 1), Bytes::from(vec![9; 64]), t0),
+        Err(ErrorCode::Busy)
+    );
+    assert_eq!(sched.counters().dropped_dest_packets, 1);
+    // Healthy destination packets still flow when slow returns WouldBlock.
+    for i in 0..2u8 {
+        sched
+            .enqueue_tagged_at(fast, fast, (2, 1), Bytes::from(vec![i; 64]), t0)
+            .unwrap();
+    }
+    let mut fast_sent = 0usize;
+    let st = sched.flush_batch_validated(
+        16,
+        Duration::from_millis(10),
+        t0,
+        |_| true,
+        |dst, _, _| {
+            if dst == slow {
+                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            } else {
+                fast_sent += 1;
+                Ok(())
+            }
+        },
+    );
+    assert_eq!(fast_sent, 2);
+    assert!(st.would_block >= 1);
+    // Revoke slow route -> dropped_revoked accounts for queued slow frames; expire accounts separately.
+    sched
+        .enqueue_tagged_at(fast, fast, (3, 1), Bytes::from(vec![7; 64]), t0)
+        .unwrap();
+    let st2 = sched.flush_batch_validated(
+        16,
+        Duration::from_millis(10),
+        t0 + Duration::from_millis(25),
+        |(h, _)| h != 1,
+        |_, _, _| Ok(()),
+    );
+    assert_eq!(st2.revoked_packets, 4);
+    assert_eq!(st2.expired_packets, 1);
+    assert_eq!(sched.counters().dropped_revoked, 4);
+    assert_eq!(sched.counters().dropped_expired, 1);
+    assert_eq!(sched.counters().pending_packets, 0);
+
+    // Dual-hop renewal + fresh restart keeps forwarding healthy with fresh state.
+    let cfg = RelayEngineConfig {
+        max_allocations: 16,
+        max_allocations_per_ip: 16,
+        max_routes: 32,
+        control_ops_per_sec: NonZeroU32::new(64).unwrap(),
+        global_bytes_per_sec: NonZeroU32::new(10_000_000).unwrap(),
+    };
+    let a_addr: SocketAddr = "127.0.0.1:42001".parse().unwrap();
+    let b_addr: SocketAddr = "127.0.0.1:42002".parse().unwrap();
+    let r2_addr: SocketAddr = "127.0.0.1:42003".parse().unwrap();
+    let r1_addr: SocketAddr = "127.0.0.1:42004".parse().unwrap();
+    let peer_a = PeerId([0x11; 32]);
+    let peer_b = PeerId([0x22; 32]);
+    let run_dual_hop = |secret_seed: u8, t_base: Instant| {
+        let mut r1_eng = RelayEngine::new([secret_seed; 32], cfg, t_base).unwrap();
+        let mut r2_eng = RelayEngine::new([secret_seed + 1; 32], cfg, t_base).unwrap();
+        let ch_a = r1_eng.issue_challenge(peer_a, a_addr, t_base).unwrap();
+        let alloc_a = r1_eng
+            .confirm_allocation(peer_a, a_addr, &ch_a, t_base)
+            .unwrap()
+            .allocation_id;
+        let ch_b = r2_eng.issue_challenge(peer_b, b_addr, t_base).unwrap();
+        let alloc_b = r2_eng
+            .confirm_allocation(peer_b, b_addr, &ch_b, t_base)
+            .unwrap()
+            .allocation_id;
+        let reg1 = RegionId::new("r1").unwrap();
+        let reg2 = RegionId::new("r2").unwrap();
+        let mut r1_br = StaticRegionBridge::new(
+            reg1.clone(),
+            vec![RegionPeer {
+                region: reg2.clone(),
+                addr: r2_addr,
+            }],
+            RegionBridgeConfig {
+                max_routes: 16,
+                global_bytes_per_sec: NonZeroU32::new(10_000_000).unwrap(),
+            },
+            t_base,
+        )
+        .unwrap();
+        let mut r2_br = StaticRegionBridge::new(
+            reg2.clone(),
+            vec![RegionPeer {
+                region: reg1.clone(),
+                addr: r1_addr,
+            }],
+            RegionBridgeConfig {
+                max_routes: 16,
+                global_bytes_per_sec: NonZeroU32::new(10_000_000).unwrap(),
+            },
+            t_base,
+        )
+        .unwrap();
+        r1_br
+            .install_outbound(
+                &r1_eng,
+                OutboundPeerRouteInstall {
+                    source_allocation: alloc_a,
+                    dest_region: reg2,
+                    final_destination: Some(b_addr),
+                    incoming_handle: 100,
+                    incoming_key: [0x31; 32],
+                    outgoing_handle: 200,
+                    outgoing_key: [0x32; 32],
+                    bytes_per_second: NonZeroU32::new(10_000_000).unwrap(),
+                },
+                t_base,
+            )
+            .unwrap();
+        r2_br
+            .install_inbound(
+                &r2_eng,
+                InboundPeerRouteInstall {
+                    source_region: reg1,
+                    dest_allocation: alloc_b,
+                    incoming_handle: 200,
+                    incoming_key: [0x32; 32],
+                    outgoing_handle: 300,
+                    outgoing_key: [0x33; 32],
+                    bytes_per_second: NonZeroU32::new(10_000_000).unwrap(),
+                },
+                t_base,
+            )
+            .unwrap();
+        for wave in 0..5u64 {
+            let tw = t_base + Duration::from_secs(wave * 45);
+            r1_eng
+                .renew_allocation(alloc_a, peer_a, a_addr, tw)
+                .unwrap();
+            r2_eng
+                .renew_allocation(alloc_b, peer_b, b_addr, tw)
+                .unwrap();
+            r1_br.renew_route(&r1_eng, 100, None, tw).unwrap();
+            r2_br.renew_route(&r2_eng, 200, None, tw).unwrap();
+            let mut pkt = build_frame(&[0x31; 32], 100, wave as u32 + 1, b"hop-ok");
+            let (nh1, _) = r1_br
+                .forward_with_target(&r1_eng, a_addr, &mut pkt, tw)
+                .unwrap();
+            assert_eq!(nh1, r2_addr);
+            let (nh2, tgt2) = r2_br
+                .forward_with_target(&r2_eng, r1_addr, &mut pkt, tw)
+                .unwrap();
+            assert_eq!((nh2, tgt2), (b_addr, b_addr));
+        }
+        assert_eq!(r1_eng.allocation_count(), 1);
+        assert_eq!(r2_eng.allocation_count(), 1);
+    };
+    run_dual_hop(1, t0);
+    // Simulated restart with fresh keys/boot state continues forwarding cleanly.
+    run_dual_hop(9, t0 + Duration::from_secs(200));
 }

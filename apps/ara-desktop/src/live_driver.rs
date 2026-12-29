@@ -20,7 +20,10 @@ use std::sync::{
 use std::thread::JoinHandle;
 
 use ara_proto::{
-    ipc::v2::{NetStatus, PingResult},
+    ipc::{
+        v2::{NetStatus, PingResult},
+        v3::MetricsSnapshot,
+    },
     version::ProtocolRange,
 };
 use tokio::sync::mpsc;
@@ -44,7 +47,10 @@ pub enum LiveEndpoint {
 
 #[derive(Debug, Clone)]
 pub enum LiveCommand {
-    CreateRoom(String),
+    CreateRoom {
+        name: String,
+        subnet_cidr: Option<String>,
+    },
     JoinRoom(String),
     LeaveRoom,
     SetAppRoutes(Vec<String>),
@@ -67,10 +73,14 @@ pub enum LiveCommand {
         transfer_id: u64,
         dest_path: String,
     },
-    SetPeerFileGrant {
-        peer_id: [u8; 32],
+    SetPeerFileGrantV3 {
+        scope: ara_proto::ipc::v3::FileGrantScope,
+        peer_id: Option<[u8; 32]>,
         allow_files: bool,
+        mode: ara_proto::ipc::v3::FileGrantTtlMode,
+        ttl_secs: u64,
     },
+    SetLanDiscovery(bool),
     PingPeer([u8; 32]),
     RepairNetwork,
     ExportDiagnostics,
@@ -93,13 +103,18 @@ pub struct LiveDriverSnapshot {
     pub daemon_update_available: Option<String>,
     pub local_peer_hex: Option<String>,
     pub local_virtual_ip: Option<String>,
+    pub local_allow_files: bool,
+    pub lan_discovery_enabled: bool,
     pub room_code: Option<String>,
+    pub subnet_cidr: Option<String>,
     pub is_room_owner: bool,
     pub peer_virtual_ips: std::collections::HashMap<[u8; 32], String>,
     pub peer_allow_files: std::collections::HashMap<[u8; 32], bool>,
+    pub peer_network_blocked: std::collections::HashMap<[u8; 32], bool>,
     pub last_ping: Option<PingResult>,
     pub app_routes: Option<ara_proto::ipc::v2::AppRouteStatus>,
     pub net_status: Option<NetStatus>,
+    pub metrics: Option<MetricsSnapshot>,
 }
 
 pub struct LiveC7Driver {
@@ -205,6 +220,22 @@ impl LiveC7Driver {
 
     pub fn try_recv_reply(&mut self) -> Option<CommandReply> {
         self.replies.try_recv()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn closed_for_test() -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel(1);
+        drop(cmd_rx);
+        Self {
+            cmd_tx,
+            slot: Arc::new(LatestSnapshotSlot::new()),
+            has_waker: AtomicBool::new(false),
+            replies: CommandReplyQueue::new(1),
+            meta: Arc::new(Mutex::new(LiveDriverSnapshot::default())),
+            shutdown: Arc::new(AtomicBool::new(true)),
+            #[cfg(feature = "test-harness")]
+            worker: None,
+        }
     }
 
     pub fn meta(&self) -> LiveDriverSnapshot {

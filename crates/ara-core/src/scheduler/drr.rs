@@ -99,6 +99,13 @@ impl PeerDrrScheduler {
             .map_or(0, |p| p.queues[PeerQueues::class_index(class)].len())
     }
 
+    pub fn oldest_enqueued_at(&self, peer_id: PeerId, class: TrafficClass) -> Option<Instant> {
+        self.peers
+            .get(&peer_id)
+            .and_then(|p| p.queues[PeerQueues::class_index(class)].front())
+            .map(|item| item.enqueued_at)
+    }
+
     pub fn p1_remaining_budget(
         enqueued_at: Instant,
         now: Instant,
@@ -218,8 +225,12 @@ impl PeerDrrScheduler {
             // Priority order within a peer: P1 Realtime first, then P0 Control, P2 Interactive, P3 Bulk.
             let mut budget_exhausted = false;
             // First serve each ready class up to its own deficit; then allow unused Peer credit to spill.
+            let mut class_yielded = [false; 4];
             'peer: for pass in 0..2 {
                 for cidx in [1usize, 0, 2, 3] {
+                    if class_yielded[cidx] {
+                        continue;
+                    }
                     while let Some(head) = pq.queues[cidx].front().copied() {
                         if res.attempts >= max_attempts
                             || res.bytes_sent >= max_bytes
@@ -250,7 +261,8 @@ impl PeerDrrScheduler {
                                 pq.queues[cidx].pop_front();
                             }
                             SendAttemptOutcome::Yield => {
-                                break 'peer;
+                                class_yielded[cidx] = true;
+                                break;
                             }
                         }
                     }

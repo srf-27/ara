@@ -3,13 +3,13 @@
 
 use std::{
     io::ErrorKind,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ara_platform::{
@@ -17,7 +17,6 @@ use ara_platform::{
     app_routing::{AppRoutingSession, normalize_app_paths},
 };
 use ara_proto::PacketBuffer;
-use etherparse::SlicedPacket;
 use ipnet::IpNet;
 use tokio::sync::mpsc;
 
@@ -62,39 +61,170 @@ struct AppRouteState {
     summary: AppRouteSummary,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunConfig {
+    pub network_id: [u8; 16],
+    pub local_ip: IpAddr,
+    pub subnet_cidr: Option<IpNet>,
+    pub peer_ips: Vec<IpAddr>,
+    pub exclude_addrs: Vec<IpAddr>,
+    pub disable_offload: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunKey {
+    pub network_id: [u8; 16],
+    pub local_ip: IpAddr,
+    pub subnet_cidr: Option<IpNet>,
+    pub host_route_ips: Vec<IpAddr>,
+    pub disable_offload: bool,
+}
+
+impl TunConfig {
+    pub fn key(&self) -> TunKey {
+        let mut host_route_ips = if self.subnet_cidr.is_none() {
+            self.peer_ips
+                .iter()
+                .copied()
+                .filter(|ip| ip.is_ipv4() == self.local_ip.is_ipv4() && *ip != self.local_ip)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        host_route_ips.sort();
+        host_route_ips.dedup();
+        TunKey {
+            network_id: self.network_id,
+            local_ip: self.local_ip,
+            subnet_cidr: self.subnet_cidr,
+            host_route_ips,
+            disable_offload: self.disable_offload,
+        }
+    }
+}
+
+pub fn ipnets_overlap(a: IpNet, b: IpNet) -> bool {
+    a.contains(&b.network()) || b.contains(&a.network())
+}
+
+/// Detect overlap against non-Ara local interface subnets or control/relay endpoint IPs.
+pub fn detect_subnet_conflict(
+    target: IpNet,
+    local_prefixes: &[IpNet],
+    exclude_addrs: &[IpAddr],
+) -> Option<String> {
+    for &existing in local_prefixes {
+        if existing.prefix_len() > 0 && ipnets_overlap(target, existing) {
+            return Some(format!("本机/其他隧道网段 {existing}"));
+        }
+    }
+    for &addr in exclude_addrs {
+        if !addr.is_loopback() && target.contains(&addr) {
+            return Some(format!("控制面或中继地址 {addr}"));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn host_interface_prefixes(exclude_iface: &str) -> Vec<IpNet> {
+    let mut out = Vec::new();
+    let Ok(txt) = std::fs::read_to_string("/proc/net/route") else {
+        return out;
+    };
+    for line in txt.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let (Some(iface), Some(dest_hex), _, _, _, _, _, Some(mask_hex)) = (
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+        ) else {
+            continue;
+        };
+        if iface == exclude_iface || iface == "lo" {
+            continue;
+        }
+        let (Ok(dest_le), Ok(mask_le)) = (
+            u32::from_str_radix(dest_hex, 16),
+            u32::from_str_radix(mask_hex, 16),
+        ) else {
+            continue;
+        };
+        if mask_le == 0 {
+            continue;
+        }
+        let dest = Ipv4Addr::from(dest_le.swap_bytes());
+        let mask = mask_le.swap_bytes();
+        let prefix = mask.count_ones() as u8;
+        if let Ok(net) = ipnet::Ipv4Net::new(dest, prefix) {
+            out.push(IpNet::V4(net.trunc()));
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn host_interface_prefixes(_exclude_iface: &str) -> Vec<IpNet> {
+    Vec::new()
+}
+
 pub struct OptionalTunBridge {
     tun: Arc<OsTunDevice>,
     local_ip: IpAddr,
+    subnet_cidr: Option<IpNet>,
+    directed_broadcast_v4: Option<Ipv4Addr>,
     last_inject_warn_sec: AtomicU64,
     app_routing: Mutex<AppRouteState>,
 }
 
-/// Extract `(src_ip, dst_ip)` from a raw L3 IPv4/IPv6 packet.
+/// Extract `(src_ip, dst_ip)` from a raw L3 IPv4/IPv6 packet without full slice parsing.
 pub fn parse_ip_endpoints(raw: &[u8]) -> Option<(IpAddr, IpAddr)> {
-    let pkt = SlicedPacket::from_ip(raw).ok()?;
-    match pkt.net? {
-        etherparse::NetSlice::Ipv4(v4) => {
-            let h = v4.header();
+    let first = *raw.first()?;
+    match first >> 4 {
+        4 => {
+            if raw.len() < 20 {
+                return None;
+            }
+            let ihl = usize::from(first & 0x0f) * 4;
+            let total_len = usize::from(u16::from_be_bytes([raw[2], raw[3]]));
+            if ihl < 20 || total_len < ihl || total_len > raw.len() {
+                return None;
+            }
             Some((
-                IpAddr::V4(h.source_addr()),
-                IpAddr::V4(h.destination_addr()),
+                IpAddr::V4(Ipv4Addr::new(raw[12], raw[13], raw[14], raw[15])),
+                IpAddr::V4(Ipv4Addr::new(raw[16], raw[17], raw[18], raw[19])),
             ))
         }
-        etherparse::NetSlice::Ipv6(v6) => {
-            let h = v6.header();
+        6 => {
+            if raw.len() < 40 {
+                return None;
+            }
+            let payload_len = usize::from(u16::from_be_bytes([raw[4], raw[5]]));
+            if 40usize.saturating_add(payload_len) > raw.len() {
+                return None;
+            }
+            let src: [u8; 16] = raw[8..24].try_into().ok()?;
+            let dst: [u8; 16] = raw[24..40].try_into().ok()?;
             Some((
-                IpAddr::V6(h.source_addr()),
-                IpAddr::V6(h.destination_addr()),
+                IpAddr::V6(std::net::Ipv6Addr::from(src)),
+                IpAddr::V6(std::net::Ipv6Addr::from(dst)),
             ))
         }
         _ => None,
     }
 }
 
+pub type TunRxBatch = (Instant, Vec<PacketBuffer>);
+
 impl OptionalTunBridge {
-    /// Attempt to open an OS L3 TUN adapter bound to `local_vip`.
+    /// Attempt to open an OS L3 TUN adapter bound to `local_vip` using a safe host prefix.
     /// Never fails daemon startup: returns `(None, TunStatus { active: false, ... })` on error.
-    pub fn try_open(local_vip: &str) -> (Option<(Self, mpsc::Receiver<PacketBuffer>)>, TunStatus) {
+    pub fn try_open(local_vip: &str) -> (Option<(Self, mpsc::Receiver<TunRxBatch>)>, TunStatus) {
         let Ok(local_ip) = local_vip.parse::<IpAddr>() else {
             return (
                 None,
@@ -105,19 +235,89 @@ impl OptionalTunBridge {
                 },
             );
         };
-        let prefix = match local_ip {
-            IpAddr::V4(v4) if v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]) => 10,
-            IpAddr::V4(_) => 24,
-            IpAddr::V6(_) => 64,
-        };
-        let Ok(net) = IpNet::new(local_ip, prefix) else {
-            return (None, TunStatus::disabled(Some(local_vip.to_owned())));
+        Self::try_open_with_config(&TunConfig {
+            network_id: [0u8; 16],
+            local_ip,
+            subnet_cidr: None,
+            peer_ips: Vec::new(),
+            exclude_addrs: Vec::new(),
+            disable_offload: false,
+        })
+    }
+
+    /// Open an OS L3 TUN adapter scoped strictly to the signed room `subnet_cidr`, or
+    /// `/32`/`/128` host routes for signed peers when connected to a legacy snapshot.
+    pub fn try_open_with_config(
+        cfg: &TunConfig,
+    ) -> (Option<(Self, mpsc::Receiver<TunRxBatch>)>, TunStatus) {
+        let local_ip = cfg.local_ip;
+        let local_vip = local_ip.to_string();
+        let (addr_net, routes, directed_broadcast_v4, mode_note) = match cfg.subnet_cidr {
+            Some(subnet) => {
+                if matches!(subnet, IpNet::V4(_)) != local_ip.is_ipv4()
+                    || !subnet.contains(&local_ip)
+                {
+                    return (
+                        None,
+                        TunStatus {
+                            active: false,
+                            address: Some(local_vip),
+                            detail: format!("用户态模式（房间网段 {subnet} 与本机 VIP 不匹配）"),
+                        },
+                    );
+                }
+                let local_prefixes = host_interface_prefixes("ara0");
+                if let Some(reason) =
+                    detect_subnet_conflict(subnet, &local_prefixes, &cfg.exclude_addrs)
+                {
+                    return (
+                        None,
+                        TunStatus {
+                            active: false,
+                            address: Some(local_vip),
+                            detail: format!(
+                                "网段冲突（{subnet} 与{reason}重叠），已保留用户态连接，请更换房间网段"
+                            ),
+                        },
+                    );
+                }
+                let Ok(net) = IpNet::new(local_ip, subnet.prefix_len()) else {
+                    return (None, TunStatus::disabled(Some(local_vip)));
+                };
+                let bcast = match subnet {
+                    IpNet::V4(v4) if v4.prefix_len() < 31 => Some(v4.broadcast()),
+                    _ => None,
+                };
+                (net, Vec::new(), bcast, format!("{subnet}"))
+            }
+            None => {
+                let host_pfx = if local_ip.is_ipv4() { 32 } else { 128 };
+                let Ok(net) = IpNet::new(local_ip, host_pfx) else {
+                    return (None, TunStatus::disabled(Some(local_vip)));
+                };
+                let mut host_routes = Vec::new();
+                for &peer_ip in &cfg.peer_ips {
+                    if peer_ip.is_ipv4() == local_ip.is_ipv4()
+                        && peer_ip != local_ip
+                        && let Ok(r) = IpNet::new(peer_ip, host_pfx)
+                        && !host_routes.contains(&r)
+                    {
+                        host_routes.push(r);
+                    }
+                }
+                (
+                    net,
+                    host_routes,
+                    None,
+                    format!("兼容主机路由 /{host_pfx}，建议升级控制面"),
+                )
+            }
         };
         let desired = DesiredNetwork {
-            addresses: vec![net],
-            routes: vec![],
+            addresses: vec![addr_net],
+            routes,
             mtu: TUN_MTU,
-            disable_offload: !cfg!(target_os = "linux"),
+            disable_offload: cfg.disable_offload,
         };
         let dev = match OsTunDevice::open(Some("ara0"), &desired, DeviceGeneration::INITIAL) {
             Ok(d) => Arc::new(d),
@@ -126,28 +326,38 @@ impl OptionalTunBridge {
                     None,
                     TunStatus {
                         active: false,
-                        address: Some(local_vip.to_owned()),
+                        address: Some(local_vip),
                         detail: format!("用户态模式（TUN 不可用：{err}）"),
                     },
                 );
             }
         };
-        let (tx, rx) = mpsc::channel(128);
+        let offload_label = if dev.offload_active() {
+            "offload=on"
+        } else {
+            "offload=off"
+        };
+        let (tx, rx) = mpsc::channel(4);
         let reader = dev.clone();
         thread::Builder::new()
             .name("ara-tun-rx".to_owned())
             .spawn(move || {
-                let mut batch: Vec<PacketBuffer> = (0..32).map(|_| PacketBuffer::new()).collect();
+                let batch_cap = if cfg!(target_os = "linux") { 64 } else { 32 };
+                let mut batch: Vec<PacketBuffer> =
+                    (0..batch_cap).map(|_| PacketBuffer::new()).collect();
                 loop {
                     match reader.recv_batch(&mut batch) {
-                        Ok(n) => {
+                        Ok(n) if n > 0 => {
+                            let rx_at = Instant::now();
+                            let mut pkts = Vec::with_capacity(n);
                             for slot in &mut batch[..n] {
-                                let pkt = std::mem::take(slot);
-                                if tx.blocking_send(pkt).is_err() {
-                                    return;
-                                }
+                                pkts.push(std::mem::take(slot));
+                            }
+                            if tx.blocking_send((rx_at, pkts)).is_err() {
+                                return;
                             }
                         }
+                        Ok(_) => continue,
                         Err(e)
                             if matches!(
                                 e.kind(),
@@ -167,14 +377,16 @@ impl OptionalTunBridge {
             .ok();
         let status = TunStatus {
             active: true,
-            address: Some(local_vip.to_owned()),
-            detail: format!("L3 TUN 已启用 (ara0, MTU {TUN_MTU})"),
+            address: Some(local_vip),
+            detail: format!("L3 TUN 已启用 (ara0, {mode_note}, MTU {TUN_MTU}, {offload_label})"),
         };
         (
             Some((
                 Self {
                     tun: dev,
                     local_ip,
+                    subnet_cidr: cfg.subnet_cidr,
+                    directed_broadcast_v4,
                     last_inject_warn_sec: AtomicU64::new(0),
                     app_routing: Mutex::new(AppRouteState {
                         session: None,
@@ -191,8 +403,20 @@ impl OptionalTunBridge {
         self.tun.mtu()
     }
 
+    pub fn disable_offload_effective(&self) -> bool {
+        !self.tun.offload_active()
+    }
+
     pub fn local_ip(&self) -> IpAddr {
         self.local_ip
+    }
+
+    pub fn subnet_cidr(&self) -> Option<IpNet> {
+        self.subnet_cidr
+    }
+
+    pub fn directed_broadcast_v4(&self) -> Option<Ipv4Addr> {
+        self.directed_broadcast_v4
     }
 
     /// Apply or tear down OS-level per-process forced routing for `app_paths` on this TUN device.
@@ -292,6 +516,15 @@ impl OptionalTunBridge {
         }
     }
 
+    pub fn active_app_route_paths(&self) -> Vec<String> {
+        let state = self.app_routing.lock().unwrap_or_else(|e| e.into_inner());
+        if state.summary.active {
+            state.summary.app_paths.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn app_route_status(&self) -> AppRouteSummary {
         self.app_routing
             .lock()
@@ -300,21 +533,46 @@ impl OptionalTunBridge {
             .clone()
     }
 
-    /// Inject a verified remote IP packet into the local TUN device.
+    /// Inject a verified remote IP packet into the local TUN device without copying.
+    pub fn write_packet_from_peer(
+        &self,
+        expected_src: IpAddr,
+        pkt: PacketBuffer,
+    ) -> TunWriteOutcome {
+        self.write_batch_from_peer(expected_src, &[pkt])
+    }
+
+    /// Inject a batch of verified remote IP packets into the local TUN device.
     /// Drops spoofed packets whose source != `expected_src` or destination != `self.local_ip`.
-    pub fn write_from_peer(&self, expected_src: IpAddr, payload: &[u8]) {
-        if payload.is_empty() || payload.len() > usize::from(self.tun.mtu().max(TUN_MTU)) {
-            return;
+    pub fn write_batch_from_peer(
+        &self,
+        expected_src: IpAddr,
+        pkts: &[PacketBuffer],
+    ) -> TunWriteOutcome {
+        if pkts.is_empty() {
+            return TunWriteOutcome::default();
         }
-        let Some((src, dst)) = parse_ip_endpoints(payload) else {
-            return;
-        };
-        if src != expected_src || dst != self.local_ip {
-            return;
+        let max_len = usize::from(self.tun.mtu().max(TUN_MTU));
+        let mut valid: Vec<PacketBuffer> = Vec::with_capacity(pkts.len());
+        for pkt in pkts {
+            if pkt.is_empty() || pkt.len() > max_len {
+                continue;
+            }
+            let Some((src, dst)) = parse_ip_endpoints(pkt) else {
+                continue;
+            };
+            if src != expected_src || dst != self.local_ip {
+                continue;
+            }
+            valid.push(pkt.clone());
         }
-        let pkt = PacketBuffer::copy_from_slice(payload);
-        if let Err(err) = self.tun.send_batch(&[pkt]) {
-            metrics::counter!("ara_tun_rx_inject_errors_total").increment(1);
+        if valid.is_empty() {
+            return TunWriteOutcome::default();
+        }
+        let (outcome, last_err) =
+            inject_batch_with_retry(&valid, |slice| self.tun.send_batch(slice));
+        if outcome.dropped_packets > 0 {
+            metrics::counter!("ara_tun_rx_inject_errors_total").increment(outcome.dropped_packets);
             let now_sec = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
@@ -325,10 +583,120 @@ impl OptionalTunBridge {
                     .compare_exchange(prev, now_sec, Ordering::Relaxed, Ordering::Relaxed)
                     .is_ok()
             {
-                tracing::warn!(error = %err, len = payload.len(), "failed to inject packet into TUN");
+                let err_detail = last_err
+                    .as_ref()
+                    .map_or_else(|| "short write".to_owned(), ToString::to_string);
+                tracing::warn!(
+                    error = %err_detail,
+                    written = outcome.written_packets,
+                    dropped = outcome.dropped_packets,
+                    "failed to inject full packet batch into TUN"
+                );
+            }
+        }
+        outcome
+    }
+
+    /// Inject a verified remote IP packet slice into the local TUN device.
+    pub fn write_from_peer(&self, expected_src: IpAddr, payload: &[u8]) {
+        if payload.is_empty() || payload.len() > usize::from(self.tun.mtu().max(TUN_MTU)) {
+            return;
+        }
+        let _ = self.write_packet_from_peer(expected_src, PacketBuffer::copy_from_slice(payload));
+    }
+
+    /// Inject one allowlisted IPv4 UDP LAN discovery packet without relaxing unicast checks.
+    pub fn write_lan_discovery_from_peer(
+        &self,
+        expected_src: std::net::Ipv4Addr,
+        pkt: PacketBuffer,
+    ) {
+        let max_len = usize::from(self.tun.mtu().max(TUN_MTU))
+            .min(crate::lan_discovery::LAN_DISCOVERY_MAX_IP_BYTES);
+        if pkt.is_empty() || pkt.len() > max_len {
+            return;
+        }
+        if crate::lan_discovery::validate_lan_discovery_ipv4(
+            &pkt,
+            expected_src,
+            self.directed_broadcast_v4,
+        )
+        .is_none()
+        {
+            return;
+        }
+        match self.tun.send_batch(&[pkt]) {
+            Ok(n) if n > 0 => {}
+            Ok(_) => {
+                metrics::counter!("ara_tun_rx_inject_errors_total").increment(1);
+                tracing::debug!("LAN discovery packet TUN write returned 0");
+            }
+            Err(err) => {
+                metrics::counter!("ara_tun_rx_inject_errors_total").increment(1);
+                tracing::debug!(error = %err, "failed to inject LAN discovery packet into TUN");
             }
         }
     }
+}
+
+const MAX_TUN_WRITE_RETRIES: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TunWriteOutcome {
+    pub written_packets: u64,
+    pub written_bytes: usize,
+    pub dropped_packets: u64,
+}
+
+/// Retry only the unwritten suffix after partial writes or transient `Interrupted`/`WouldBlock`.
+pub(crate) fn inject_batch_with_retry<F>(
+    valid: &[PacketBuffer],
+    mut send_fn: F,
+) -> (TunWriteOutcome, Option<std::io::Error>)
+where
+    F: FnMut(&[PacketBuffer]) -> std::io::Result<usize>,
+{
+    let mut offset = 0usize;
+    let mut retries = 0usize;
+    let mut outcome = TunWriteOutcome::default();
+    let mut last_err = None;
+    while offset < valid.len() {
+        match send_fn(&valid[offset..]) {
+            Ok(n) if n > 0 => {
+                let step = n.min(valid.len() - offset);
+                outcome.written_packets = outcome.written_packets.saturating_add(step as u64);
+                for pkt in &valid[offset..offset + step] {
+                    outcome.written_bytes = outcome.written_bytes.saturating_add(pkt.len());
+                }
+                offset += step;
+                if offset < valid.len() {
+                    retries += 1;
+                    if retries > MAX_TUN_WRITE_RETRIES {
+                        break;
+                    }
+                }
+            }
+            Ok(_) => {
+                retries += 1;
+                if retries > MAX_TUN_WRITE_RETRIES {
+                    break;
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {
+                last_err = Some(e);
+                retries += 1;
+                if retries > MAX_TUN_WRITE_RETRIES {
+                    break;
+                }
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    outcome.dropped_packets = (valid.len() - offset) as u64;
+    (outcome, last_err)
 }
 
 impl Drop for OptionalTunBridge {
@@ -337,5 +705,138 @@ impl Drop for OptionalTunBridge {
             state.session = None;
         }
         let _ = self.tun.interrupt();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    fn sample_pkts(sizes: &[usize]) -> Vec<PacketBuffer> {
+        sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &sz)| PacketBuffer::from(vec![(i + 1) as u8; sz]))
+            .collect()
+    }
+
+    #[test]
+    fn inject_batch_full_write_succeeds_once() {
+        let pkts = sample_pkts(&[10, 20, 30]);
+        let mut calls = 0usize;
+        let (out, err) = inject_batch_with_retry(&pkts, |slice| {
+            calls += 1;
+            assert_eq!(slice.len(), 3);
+            Ok(slice.len())
+        });
+        assert_eq!(calls, 1);
+        assert!(err.is_none());
+        assert_eq!(
+            out,
+            TunWriteOutcome {
+                written_packets: 3,
+                written_bytes: 60,
+                dropped_packets: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn inject_batch_partial_write_retries_only_unwritten_suffix() {
+        let pkts = sample_pkts(&[11, 22, 33, 44]);
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        let (out, err) = inject_batch_with_retry(&pkts, |slice| {
+            seen.push(slice.iter().map(|p| p[0]).collect());
+            if seen.len() == 1 {
+                Ok(2)
+            } else {
+                Ok(slice.len())
+            }
+        });
+        assert_eq!(seen, vec![vec![1, 2, 3, 4], vec![3, 4]]);
+        assert!(err.is_none());
+        assert_eq!(
+            out,
+            TunWriteOutcome {
+                written_packets: 4,
+                written_bytes: 110,
+                dropped_packets: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn inject_batch_partial_write_retry_exhaustion_drops_suffix() {
+        let pkts = sample_pkts(&[10, 20, 30, 40]);
+        let mut calls = 0usize;
+        let (out, err) = inject_batch_with_retry(&pkts, |slice| {
+            calls += 1;
+            if calls == 1 {
+                Ok(1)
+            } else {
+                assert_eq!(slice.len(), 3);
+                Ok(0)
+            }
+        });
+        assert_eq!(calls, 3);
+        assert!(err.is_none());
+        assert_eq!(
+            out,
+            TunWriteOutcome {
+                written_packets: 1,
+                written_bytes: 10,
+                dropped_packets: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn inject_batch_retries_transient_interrupted_and_would_block() {
+        let pkts = sample_pkts(&[15, 25]);
+        let mut calls = 0usize;
+        let (out, err) = inject_batch_with_retry(&pkts, |slice| {
+            calls += 1;
+            match calls {
+                1 => Err(io::Error::from(ErrorKind::Interrupted)),
+                2 => Err(io::Error::from(ErrorKind::WouldBlock)),
+                _ => Ok(slice.len()),
+            }
+        });
+        assert_eq!(calls, 3);
+        assert!(err.is_some());
+        assert_eq!(
+            out,
+            TunWriteOutcome {
+                written_packets: 2,
+                written_bytes: 40,
+                dropped_packets: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn inject_batch_fatal_error_drops_only_remaining_suffix() {
+        let pkts = sample_pkts(&[12, 24, 36]);
+        let mut calls = 0usize;
+        let (out, err) = inject_batch_with_retry(&pkts, |slice| {
+            calls += 1;
+            if calls == 1 {
+                Ok(1)
+            } else {
+                assert_eq!(slice.len(), 2);
+                Err(io::Error::from(ErrorKind::BrokenPipe))
+            }
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(err.unwrap().kind(), ErrorKind::BrokenPipe);
+        assert_eq!(
+            out,
+            TunWriteOutcome {
+                written_packets: 1,
+                written_bytes: 12,
+                dropped_packets: 2,
+            }
+        );
     }
 }

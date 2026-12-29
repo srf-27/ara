@@ -81,6 +81,8 @@ fn make_trust(a: &DeviceKey, b: &DeviceKey, net: [u8; 16]) -> SnapshotVerifier {
                 allow_files: true,
             })
             .collect(),
+        subnet_cidr: None,
+        denied_pairs: Vec::new(),
     };
     trust
         .apply(&authority.sign_snapshot(&snap).unwrap(), now)
