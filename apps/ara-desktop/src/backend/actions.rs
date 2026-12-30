@@ -228,28 +228,205 @@ impl AppBackend {
     }
 
     #[cfg(any(target_os = "linux", windows))]
-    pub fn set_app_routes(&mut self, paths: Vec<std::path::PathBuf>, now: f64) {
-        let Some(paths) = paths
-            .into_iter()
-            .map(|p| p.into_os_string().into_string().ok())
-            .collect::<Option<Vec<_>>>()
-        else {
-            self.notify("应用路径必须是有效的 Unicode", now);
+    pub fn last_app_route_result(&self) -> Option<ara_proto::ipc::v2::AppRouteStatus> {
+        self.live_driver.as_ref()?.meta().app_routes
+    }
+
+    pub fn apply_app_route_policy(&mut self, now: f64) {
+        self.app_route_dirty = false;
+        #[cfg(feature = "test-harness")]
+        if self.demo_mode {
+            self.app_route_detail = Some("已应用按应用路由策略（演示）".to_owned());
+            self.notify("已应用按应用路由策略（演示）", now);
             return;
-        };
-        if let Err(err) = self
-            .live_driver
-            .as_ref()
-            .ok_or("请先连接守护进程并启用 TUN")
-            .and_then(|driver| driver.send(LiveCommand::SetAppRoutes(paths)))
-        {
-            self.notify(err, now);
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver {
+            let cmd = LiveCommand::SetAppRoutePolicyV3 {
+                mode: self.app_route_mode,
+                app_paths: self.app_route_paths.clone(),
+                exit_peer_id: self.exit_peer_id,
+                dns_via_exit: self.dns_via_exit,
+            };
+            match driver.send(cmd) {
+                Ok(()) => self.notify("已提交按应用路由策略", now),
+                Err(e) => self.notify(e, now),
+            }
+        } else {
+            self.notify("请先连接守护进程并启用 TUN", now);
         }
     }
 
-    #[cfg(any(target_os = "linux", windows))]
-    pub fn last_app_route_result(&self) -> Option<ara_proto::ipc::v2::AppRouteStatus> {
-        self.live_driver.as_ref()?.meta().app_routes
+    pub fn set_exit_service(&mut self, allow_exit: bool, now: f64) {
+        #[cfg(feature = "test-harness")]
+        if self.demo_mode {
+            self.allow_exit = allow_exit;
+            self.notify(
+                if allow_exit {
+                    "已开启出口节点（演示）"
+                } else {
+                    "已关闭出口节点（演示）"
+                },
+                now,
+            );
+            return;
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver {
+            match driver.send(LiveCommand::SetExitServiceV3 { allow_exit }) {
+                Ok(()) => self.notify(
+                    if allow_exit {
+                        "已请求开启本机出口节点"
+                    } else {
+                        "已请求关闭本机出口节点"
+                    },
+                    now,
+                ),
+                Err(e) => self.notify(e, now),
+            }
+        } else {
+            self.notify("请先连接守护进程", now);
+        }
+    }
+
+    pub fn apply_lan_discovery_config(&mut self, now: f64) {
+        let mut extra_udp_ports = Vec::new();
+        for tok in self.extra_lan_ports_input.split([',', ' ', ';']) {
+            let t = tok.trim();
+            if t.is_empty() {
+                continue;
+            }
+            match t.parse::<u16>() {
+                Ok(p) if p != 0 => {
+                    if !extra_udp_ports.contains(&p) && extra_udp_ports.len() < 64 {
+                        extra_udp_ports.push(p);
+                    }
+                }
+                _ => {
+                    self.notify(format!("无效端口：{t}"), now);
+                    return;
+                }
+            }
+        }
+        self.lan_cfg_dirty = false;
+        #[cfg(feature = "test-harness")]
+        if self.demo_mode {
+            self.notify("已更新局域网发现端口（演示）", now);
+            return;
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver {
+            let cmd = LiveCommand::SetLanDiscoveryV3 {
+                enabled: self.lan_discovery_enabled,
+                extra_udp_ports,
+                allow_mdns: self.allow_mdns,
+            };
+            match driver.send(cmd) {
+                Ok(()) => self.notify("已提交局域网发现配置", now),
+                Err(e) => self.notify(e, now),
+            }
+        } else {
+            self.notify("请先加入房间", now);
+        }
+    }
+
+    pub fn send_folder_path(&mut self, peer_id: [u8; 32], dir: PathBuf, now: f64) {
+        let Some(source_dir) = dir.into_os_string().into_string().ok() else {
+            self.notify("文件夹路径必须是有效的 Unicode", now);
+            return;
+        };
+        #[cfg(feature = "test-harness")]
+        if self.demo_mode {
+            let msg = format!("已发送文件夹（演示）：{source_dir}");
+            self.push_log(LogLevel::Info, "ara::xfer", msg.clone(), now);
+            self.notify(msg, now);
+            return;
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver {
+            match driver.send(LiveCommand::SendFolder {
+                peer_id,
+                source_dir,
+            }) {
+                Ok(()) => self.notify("已提交文件夹发送请求", now),
+                Err(e) => self.notify(e, now),
+            }
+        } else {
+            self.notify("请先连接守护进程", now);
+        }
+    }
+
+    pub fn accept_folder(&mut self, folder_id: u64, dest_dir: PathBuf, now: f64) {
+        let Some(dest_str) = dest_dir.into_os_string().into_string().ok() else {
+            self.notify("目标目录路径必须是有效的 Unicode", now);
+            return;
+        };
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver {
+            match driver.send(LiveCommand::AcceptFolder {
+                folder_id,
+                dest_dir: dest_str,
+            }) {
+                Ok(()) => self.notify("已接受文件夹接收", now),
+                Err(e) => self.notify(e, now),
+            }
+        }
+    }
+
+    pub fn decline_folder(&mut self, folder_id: u64, now: f64) {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver
+            && let Err(e) = driver.send(LiveCommand::DeclineFolder(folder_id))
+        {
+            self.notify(e, now);
+        }
+    }
+
+    pub fn cancel_folder(&mut self, folder_id: u64, now: f64) {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver
+            && let Err(e) = driver.send(LiveCommand::CancelFolder(folder_id))
+        {
+            self.notify(e, now);
+        }
+    }
+
+    pub fn peer_network_allowed(&self, peer_id: &[u8; 32]) -> bool {
+        !*self.peer_network_blocked.get(peer_id).unwrap_or(&false)
+    }
+
+    pub fn toggle_peer_network_acl(&mut self, peer_id: [u8; 32], now: f64) {
+        let allow_network = !self.peer_network_allowed(&peer_id);
+        #[cfg(feature = "test-harness")]
+        if self.demo_mode {
+            self.peer_network_blocked.insert(peer_id, !allow_network);
+            self.notify(
+                if allow_network {
+                    "已允许网络互通（演示）"
+                } else {
+                    "已阻断网络互通（演示）"
+                },
+                now,
+            );
+            return;
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(driver) = &self.live_driver {
+            match driver.send(LiveCommand::SetPeerNetworkAcl {
+                peer_id,
+                allow_network,
+            }) {
+                Ok(()) => self.notify(
+                    if allow_network {
+                        "已请求允许该节点网络互通"
+                    } else {
+                        "已请求阻断该节点网络互通"
+                    },
+                    now,
+                ),
+                Err(e) => self.notify(e, now),
+            }
+        }
     }
 
     #[cfg(any(target_os = "linux", windows))]
@@ -347,11 +524,10 @@ impl AppBackend {
     }
 
     pub fn enqueue_send_files(&mut self, peer_id: [u8; 32], paths: Vec<PathBuf>, now: f64) {
-        let mut skipped_dirs = 0usize;
         let mut dropped_overflow = 0usize;
         for path in paths {
             if path.is_dir() {
-                skipped_dirs += 1;
+                self.send_folder_path(peer_id, path, now);
                 continue;
             }
             if self.outbound_send_queue.len() >= super::MAX_DESKTOP_SEND_QUEUE {
@@ -359,11 +535,6 @@ impl AppBackend {
                 continue;
             }
             self.outbound_send_queue.push_back((peer_id, path));
-        }
-        if skipped_dirs > 0 {
-            let msg = format!("已跳过 {skipped_dirs} 个文件夹（当前仅支持发送文件）");
-            self.push_log(LogLevel::Warn, "ara::xfer", msg.clone(), now);
-            self.notify(msg, now);
         }
         if dropped_overflow > 0 {
             let msg = format!(

@@ -29,8 +29,6 @@ FLAG_KEYS = (
     "rust_transfer",
     "client_control_tests",
     "client_relay_tests",
-    "control_transfer_tests",
-    "linux_snapshot",
     "s8_stress",
     "py_mixed",
     "py_control",
@@ -142,8 +140,6 @@ def _rust_changes(flags, member):
         flags["run_windows"] = flags["run_python"] = flags["py_desktop"] = True
     if "ara-client" in affected:
         flags["py_harness"] = flags["run_python"] = True
-    if changed == "ara-client":
-        flags["linux_snapshot"] = True
     if "ara-control" in affected:
         flags["py_control"] = flags["run_python"] = True
     # Dev-dependencies trigger the consuming test target, not its downstream apps.
@@ -154,7 +150,7 @@ def _rust_changes(flags, member):
             if consumer == "ara-client" and dep in {"ara-relay", "ara-relayd", "ara-control"}:
                 flags["client_control_tests" if dep == "ara-control" else "client_relay_tests"] = True
             elif consumer == "ara-control" and dep == "ara-transfer":
-                flags["control_transfer_tests"] = True
+                continue
             else:
                 _enable_full(flags)
 
@@ -188,8 +184,8 @@ def classify_paths(paths: list[str], event_name: str = "push") -> dict[str, bool
             _enable_full(flags)
             continue
 
-        if path.startswith(("apps/", "crates/", "migrations/")):
-            member = "apps/ara-control" if path.startswith("migrations/") else "/".join(path.split("/")[:2])
+        if path.startswith(("apps/", "crates/")):
+            member = "/".join(path.split("/")[:2])
             _rust_changes(flags, member)
             continue
 

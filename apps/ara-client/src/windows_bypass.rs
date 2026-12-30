@@ -1,0 +1,293 @@
+//! Cross-platform app-route policy config and Windows physical-NIC bypass proxy.
+
+use std::path::PathBuf;
+
+use ara_platform::app_routing::AppRouteMode;
+use ara_proto::PeerId;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppRoutePolicyConfig {
+    pub mode: AppRouteMode,
+    pub app_paths: Vec<String>,
+    pub exit_peer_id: Option<PeerId>,
+    pub dns_via_exit: bool,
+}
+
+impl AppRoutePolicyConfig {
+    pub fn normalized_entries(&self) -> Vec<PathBuf> {
+        ara_platform::app_routing::normalize_app_entries(&self.app_paths).unwrap_or_default()
+    }
+}
+
+#[cfg(windows)]
+pub use win::DirectBypassProxy;
+
+#[cfg(windows)]
+mod win {
+    use std::{
+        collections::HashMap,
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+        os::windows::io::AsRawSocket,
+        sync::{Arc, Mutex as StdMutex, Weak},
+        time::{Duration, Instant},
+    };
+
+    use ara_platform::app_routing::windows_routes::bind_socket_to_interface;
+    use ara_proto::{ErrorCode, FlowId, mux::SplitOpenReply};
+    use bytes::Bytes;
+    use socket2::{Domain, Protocol, Socket, Type};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpStream, UdpSocket},
+        sync::{Semaphore, mpsc},
+    };
+
+    use crate::{
+        daemon::SplitFlowEvent,
+        exit_nat::{EXIT_UDP_IDLE_TTL, MAX_EXIT_UDP_PAYLOAD},
+        peer_tun::OptionalTunBridge,
+    };
+
+    const MAX_DIRECT_UDP_FLOWS: usize = 512;
+    const BYPASS_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+
+    struct DirectUdpEntry {
+        socket: Arc<UdpSocket>,
+        last_active: Instant,
+    }
+
+    /// Binds bypassed TCP/UDP flows directly to the physical NIC using big-endian `IP_UNICAST_IF`
+    /// so unmatched apps (and `PreferExit` fallback traffic) never re-enter Wintun.
+    pub struct DirectBypassProxy {
+        physical_if_index: u32,
+        udp_flows: Arc<StdMutex<HashMap<(u16, SocketAddr), DirectUdpEntry>>>,
+    }
+
+    impl DirectBypassProxy {
+        pub fn new(physical_if_index: u32) -> Self {
+            Self {
+                physical_if_index,
+                udp_flows: Arc::new(StdMutex::new(HashMap::new())),
+            }
+        }
+
+        pub fn physical_if_index(&self) -> u32 {
+            self.physical_if_index
+        }
+
+        pub(crate) fn spawn_tcp_bypass(
+            &self,
+            dst: SocketAddr,
+            flow_id: FlowId,
+            mut up_rx: mpsc::Receiver<Bytes>,
+            evt_tx: mpsc::Sender<SplitFlowEvent>,
+        ) {
+            let if_index = self.physical_if_index;
+            tokio::spawn(async move {
+                let connect_res = tokio::time::timeout(BYPASS_TCP_CONNECT_TIMEOUT, async {
+                    let tcp_sock = if dst.is_ipv6() {
+                        tokio::net::TcpSocket::new_v6()
+                    } else {
+                        tokio::net::TcpSocket::new_v4()
+                    }
+                    .map_err(|_| ErrorCode::NotFound)?;
+                    bind_socket_to_interface(tcp_sock.as_raw_socket(), dst.is_ipv6(), if_index)
+                        .map_err(|_| ErrorCode::NotFound)?;
+                    let stream = tcp_sock
+                        .connect(dst)
+                        .await
+                        .map_err(|_| ErrorCode::NotFound)?;
+                    let _ = stream.set_nodelay(true);
+                    Ok::<TcpStream, ErrorCode>(stream)
+                })
+                .await;
+                let stream: TcpStream = match connect_res {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(code)) => {
+                        let _ = evt_tx
+                            .send(SplitFlowEvent::OpenResult {
+                                flow_id,
+                                reply: SplitOpenReply::Err(code),
+                            })
+                            .await;
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = evt_tx
+                            .send(SplitFlowEvent::OpenResult {
+                                flow_id,
+                                reply: SplitOpenReply::Err(ErrorCode::Expired),
+                            })
+                            .await;
+                        return;
+                    }
+                };
+                if evt_tx
+                    .send(SplitFlowEvent::OpenResult {
+                        flow_id,
+                        reply: SplitOpenReply::Ok,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let (mut r, mut w) = stream.into_split();
+                let up_fut = async {
+                    while let Some(chunk) = up_rx.recv().await {
+                        if w.write_all(&chunk).await.is_err() {
+                            return Err(ErrorCode::NotFound);
+                        }
+                    }
+                    let _ = w.shutdown().await;
+                    Ok(())
+                };
+                let down_tx = evt_tx.clone();
+                let credits = Arc::new(Semaphore::new(32));
+                let down_fut = async {
+                    let mut buf = vec![0u8; 8 * 1024];
+                    loop {
+                        let credit = credits
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| ErrorCode::NotFound)?;
+                        match r.read(&mut buf).await {
+                            Ok(0) => {
+                                let _ = down_tx.send(SplitFlowEvent::RemoteEof { flow_id }).await;
+                                return Ok(());
+                            }
+                            Ok(n) => {
+                                if down_tx
+                                    .send(SplitFlowEvent::RemoteData {
+                                        flow_id,
+                                        data: Bytes::copy_from_slice(&buf[..n]),
+                                        credit,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    return Ok(());
+                                }
+                            }
+                            Err(_) => return Err(ErrorCode::NotFound),
+                        }
+                    }
+                };
+                if let Err(code) = tokio::try_join!(up_fut, down_fut) {
+                    let _ = evt_tx
+                        .send(SplitFlowEvent::Abort {
+                            flow_id,
+                            reason: code,
+                        })
+                        .await;
+                }
+            });
+        }
+
+        pub fn send_udp(
+            &self,
+            src_port: u16,
+            dst: SocketAddr,
+            payload: &[u8],
+            bridge: Weak<OptionalTunBridge>,
+        ) {
+            if src_port == 0
+                || dst.port() == 0
+                || payload.is_empty()
+                || payload.len() > MAX_EXIT_UDP_PAYLOAD
+            {
+                return;
+            }
+            let payload_vec = payload.to_vec();
+            let key = (src_port, dst);
+            let now = Instant::now();
+            let existing = {
+                let mut g = self.udp_flows.lock().unwrap_or_else(|e| e.into_inner());
+                g.retain(|_, e| now.saturating_duration_since(e.last_active) < EXIT_UDP_IDLE_TTL);
+                if let Some(entry) = g.get_mut(&key) {
+                    entry.last_active = now;
+                    Some(entry.socket.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(sock) = existing {
+                if sock.try_send_to(&payload_vec, dst).is_err() {
+                    tokio::spawn(async move {
+                        let _ = sock.send_to(&payload_vec, dst).await;
+                    });
+                }
+                return;
+            }
+            let if_index = self.physical_if_index;
+            let flows = self.udp_flows.clone();
+            tokio::spawn(async move {
+                let sock =
+                    match Socket::new(Domain::for_address(dst), Type::DGRAM, Some(Protocol::UDP)) {
+                        Ok(s) => s,
+                        Err(_) => return,
+                    };
+                if bind_socket_to_interface(sock.as_raw_socket(), dst.is_ipv6(), if_index).is_err()
+                {
+                    return;
+                }
+                let bind_addr = match dst.ip() {
+                    IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                    IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+                };
+                if sock.set_nonblocking(true).is_err() || sock.bind(&bind_addr.into()).is_err() {
+                    return;
+                }
+                let Ok(udp) = UdpSocket::from_std(sock.into()) else {
+                    return;
+                };
+                let udp = Arc::new(udp);
+                let inserted = {
+                    let mut g = flows.lock().unwrap_or_else(|e| e.into_inner());
+                    let ts = Instant::now();
+                    g.retain(|_, e| {
+                        ts.saturating_duration_since(e.last_active) < EXIT_UDP_IDLE_TTL
+                    });
+                    if g.contains_key(&key) || g.len() >= MAX_DIRECT_UDP_FLOWS {
+                        false
+                    } else {
+                        g.insert(
+                            key,
+                            DirectUdpEntry {
+                                socket: udp.clone(),
+                                last_active: ts,
+                            },
+                        );
+                        true
+                    }
+                };
+                if !inserted {
+                    return;
+                }
+                let _ = udp.send_to(&payload_vec, dst).await;
+                let mut buf = vec![0u8; MAX_EXIT_UDP_PAYLOAD + 64];
+                loop {
+                    let Some(b) = bridge.upgrade() else {
+                        break;
+                    };
+                    match tokio::time::timeout(EXIT_UDP_IDLE_TTL, udp.recv_from(&mut buf)).await {
+                        Ok(Ok((n, from))) if from == dst && n > 0 && n <= MAX_EXIT_UDP_PAYLOAD => {
+                            if let Some(entry) = flows
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_mut(&key)
+                            {
+                                entry.last_active = Instant::now();
+                            }
+                            let _ = b.write_exit_udp_packet(from, src_port, &buf[..n]);
+                        }
+                        Ok(Ok(_)) => continue,
+                        Ok(Err(_)) | Err(_) => break,
+                    }
+                }
+                flows.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            });
+        }
+    }
+}

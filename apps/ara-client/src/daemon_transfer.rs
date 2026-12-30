@@ -63,7 +63,7 @@ pub const MAX_PENDING_FOLDER_OFFERS: usize = 16;
 pub const MAX_STREAM_PEEK_TASKS: usize = 32;
 pub const MAX_PER_PEER_PEEK_TASKS: usize = 8;
 pub const MAX_CONCURRENT_SPLIT_STREAMS: usize = 256;
-pub const MAX_PER_PEER_SPLIT_STREAMS: usize = 64;
+pub const MAX_PER_PEER_SPLIT_STREAMS: usize = 128;
 pub const SPLIT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const STREAM_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 pub const INCOMING_OFFER_TIMEOUT: Duration = Duration::from_secs(180);
@@ -160,6 +160,7 @@ enum IncomingFolderDecision {
 struct AcceptedFolderState {
     folder_id: u64,
     dest_root: PathBuf,
+    dest_root_dir_hash: [u8; 32],
     local_user_id: [u8; 32],
     total_files: usize,
     cancelled: AtomicBool,
@@ -411,22 +412,34 @@ impl MultistreamTransport for PreopenedSessionTransport {
 }
 
 /// Strict anti-SSRF authorization for incoming `StreamHeader::Split` streams:
-/// only allow authorized room peers to connect to this node's own active TUN virtual IP.
+/// allows authorized room peers to connect to this node's own active TUN virtual IP, or —
+/// only when `allow_exit` is explicitly enabled — to SSRF-checked exit destinations.
+#[cfg(test)]
 pub(crate) fn authorize_split_target(
     local_vip: Option<IpAddr>,
     peer_authorized: bool,
     dst: SocketAddr,
 ) -> Result<(), ErrorCode> {
-    if !peer_authorized || !is_valid_remote_target(dst) {
+    authorize_split_target_with_exit(local_vip, peer_authorized, dst, false, &[])
+}
+
+pub(crate) fn authorize_split_target_with_exit(
+    local_vip: Option<IpAddr>,
+    peer_authorized: bool,
+    dst: SocketAddr,
+    allow_exit: bool,
+    allow_local_ports: &[u16],
+) -> Result<(), ErrorCode> {
+    if !peer_authorized || dst.port() == 0 {
         return Err(ErrorCode::Forbidden);
     }
-    let Some(vip) = local_vip else {
-        return Err(ErrorCode::Forbidden);
-    };
-    if dst.ip() != vip {
-        return Err(ErrorCode::Forbidden);
+    if local_vip == Some(dst.ip()) && is_valid_remote_target(dst) {
+        return Ok(());
     }
-    Ok(())
+    if allow_exit && crate::exit_nat::is_allowed_exit_dst(dst, allow_local_ports) {
+        return Ok(());
+    }
+    Err(ErrorCode::Forbidden)
 }
 
 struct SessionStreamRouter {
@@ -1048,10 +1061,16 @@ impl DaemonTransferCoordinator {
             }
             ParsedIncoming::Split(lead) => {
                 let Ok(_peer_split_permit) = router.split_sem.clone().try_acquire_owned() else {
+                    if let Ok(b) = ara_proto::mux::SplitOpenReply::Err(ErrorCode::Busy).encode() {
+                        let _ = tx.write_all(&[b]).await;
+                    }
                     let _ = tx.shutdown().await;
                     return;
                 };
                 let Ok(_global_split_permit) = self.split_sem.clone().try_acquire_owned() else {
+                    if let Ok(b) = ara_proto::mux::SplitOpenReply::Err(ErrorCode::Busy).encode() {
+                        let _ = tx.write_all(&[b]).await;
+                    }
                     let _ = tx.shutdown().await;
                     return;
                 };
@@ -1059,6 +1078,7 @@ impl DaemonTransferCoordinator {
                     Box::new(io::Cursor::new(lead.to_vec()).chain(rx));
                 let split_stream = join(chained_rx, tx);
                 let control = self.control.clone();
+                let mesh_exit = self.mesh.clone();
                 let sess_auth = session.clone();
                 let _ = RemoteSplitConnector::serve_split_stream(
                     split_stream,
@@ -1078,7 +1098,14 @@ impl DaemonTransferCoordinator {
                             .identity_snapshot()
                             .0
                             .and_then(|s| s.parse::<IpAddr>().ok());
-                        authorize_split_target(local_vip, peer_authorized, dst)
+                        let exit_cfg = mesh_exit.exit_config();
+                        authorize_split_target_with_exit(
+                            local_vip,
+                            peer_authorized,
+                            dst,
+                            exit_cfg.allow_exit,
+                            &exit_cfg.allow_local_ports,
+                        )
                     },
                     SPLIT_CONNECT_TIMEOUT,
                 )
@@ -1344,13 +1371,35 @@ impl DaemonTransferCoordinator {
                     return;
                 }
 
+                let dest_root_dir_hash = match crate::ipc::grants::hash_dir_identity(&grant.path) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        let _ = write_folder_frame(
+                            &mut tx,
+                            &FolderFrame {
+                                body: Some(FolderBody::Cancel(ErrorCode::Forbidden as i32)),
+                            },
+                        )
+                        .await;
+                        self.service.lock().await.backend_mut().finish_folder(
+                            folder_id,
+                            0,
+                            0,
+                            0,
+                            TransferState::Failed,
+                            Some(ErrorCode::Forbidden),
+                        );
+                        return;
+                    }
+                };
                 let mut next_attempts = Vec::with_capacity(offer.entries.len());
                 for entry in &offer.entries {
-                    let xfer_state_dir = self.transfers_state_dir.join(format!(
-                        "{}-{:016x}",
-                        hex::encode(peer_id.0),
-                        entry.file_transfer_id
-                    ));
+                    let xfer_state_dir = folder_child_state_dir(
+                        &self.transfers_state_dir,
+                        peer_id,
+                        entry.file_transfer_id,
+                        dest_root_dir_hash,
+                    );
                     let next_attempt = peek_highest_attempt(&xfer_state_dir)
                         .map_or(1, |a| a.saturating_add(1).max(1));
                     next_attempts.push(next_attempt);
@@ -1359,6 +1408,7 @@ impl DaemonTransferCoordinator {
                 let folder_state = Arc::new(AcceptedFolderState {
                     folder_id,
                     dest_root: grant.path.clone(),
+                    dest_root_dir_hash,
                     local_user_id: grant.user_id_hash,
                     total_files: offer.entries.len(),
                     cancelled: AtomicBool::new(false),
@@ -2383,11 +2433,12 @@ impl DaemonTransferCoordinator {
             queue: data_queue.clone(),
         };
 
-        let xfer_state_dir = self.transfers_state_dir.join(format!(
-            "{}-{:016x}",
-            hex::encode(peer_id.0),
-            hdr.transfer_id
-        ));
+        let xfer_state_dir = folder_child_state_dir(
+            &self.transfers_state_dir,
+            peer_id,
+            hdr.transfer_id,
+            child.folder.dest_root_dir_hash,
+        );
         if let Err(err) = crate::ipc::service::ensure_private_dir(&xfer_state_dir) {
             child
                 .folder
@@ -3386,6 +3437,22 @@ pub async fn ping_bound_session(
     .map_err(|_| ErrorCode::Expired)?
 }
 
+fn folder_child_state_dir(
+    root: &std::path::Path,
+    peer_id: PeerId,
+    transfer_id: u64,
+    dest_root_dir_hash: [u8; 32],
+) -> PathBuf {
+    // Key folder child stores by dest_root identity so resending the same folder to a new
+    // directory starts clean while crash-restart resume in the same directory reuses state.
+    root.join(format!(
+        "{}-{:016x}-{}",
+        hex::encode(peer_id.0),
+        transfer_id,
+        hex::encode(&dest_root_dir_hash[..8])
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3437,5 +3504,52 @@ mod tests {
             authorize_split_target(None, true, "100.64.0.7:8080".parse().unwrap()),
             Err(ErrorCode::Forbidden)
         );
+    }
+
+    #[test]
+    fn authorize_split_target_with_exit_gates_public_and_blocks_ssrf() {
+        let local_vip: IpAddr = "100.64.0.7".parse().unwrap();
+        assert_eq!(
+            authorize_split_target_with_exit(
+                Some(local_vip),
+                true,
+                "1.1.1.1:443".parse().unwrap(),
+                false,
+                &[],
+            ),
+            Err(ErrorCode::Forbidden)
+        );
+        assert_eq!(
+            authorize_split_target_with_exit(
+                Some(local_vip),
+                true,
+                "1.1.1.1:443".parse().unwrap(),
+                true,
+                &[],
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_split_target_with_exit(
+                Some(local_vip),
+                true,
+                "127.0.0.1:25565".parse().unwrap(),
+                true,
+                &[25565],
+            ),
+            Ok(())
+        );
+        for blocked in ["127.0.0.1:8080", "192.168.1.1:80", "169.254.169.254:80"] {
+            assert_eq!(
+                authorize_split_target_with_exit(
+                    Some(local_vip),
+                    true,
+                    blocked.parse().unwrap(),
+                    true,
+                    &[25565],
+                ),
+                Err(ErrorCode::Forbidden)
+            );
+        }
     }
 }

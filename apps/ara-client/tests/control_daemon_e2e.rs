@@ -264,7 +264,12 @@ async fn spawn_stub(state: Arc<Mutex<StubState>>) -> (SocketAddr, tokio::task::J
                                             )
                                         }
                                     }
-                                    ("GET", p) if p.ends_with("/snapshots/latest.pb") => {
+                                    ("GET", p)
+                                        if p.split('?')
+                                            .next()
+                                            .unwrap_or(p)
+                                            .ends_with("/snapshots/latest.pb") =>
+                                    {
                                         if let Some((code, bytes)) = g.poll_override.take() {
                                             (
                                                 code,
@@ -974,7 +979,10 @@ async fn spawn_mesh_stub(
                                         )
                                     }
                                     ("GET", p)
-                                        if p.ends_with("/snapshots/latest.pb")
+                                        if p.split('?')
+                                            .next()
+                                            .unwrap_or(p)
+                                            .ends_with("/snapshots/latest.pb")
                                             || p.ends_with("/snapshots/latest") =>
                                     {
                                         let caller = caller_peer.unwrap();
@@ -995,7 +1003,7 @@ async fn spawn_mesh_stub(
                                                 members,
                                                 g.allow_files,
                                             );
-                                            if p.ends_with(".pb") {
+                                            if p.split('?').next().unwrap_or(p).ends_with(".pb") {
                                                 (200u16, "application/octet-stream", frame)
                                             } else {
                                                 let payload = serde_json::json!({"network_id":hex::encode(g.network_id),"authority_peer_id":hex::encode(auth_id.0),"signed_snapshot_hex":hex::encode(frame)});
@@ -2012,7 +2020,12 @@ async fn set_file_grant_tolerates_concurrent_poll_advance_but_rejects_stale_repl
                                         serde_json::to_vec(&payload).unwrap(),
                                     )
                                 }
-                                ("GET", p) if p.ends_with("/snapshots/latest.pb") => {
+                                ("GET", p)
+                                    if p.split('?')
+                                        .next()
+                                        .unwrap_or(p)
+                                        .ends_with("/snapshots/latest.pb") =>
+                                {
                                     let bytes = st.lock().unwrap().poll_bytes.clone();
                                     (200u16, "application/octet-stream", bytes)
                                 }
@@ -3249,7 +3262,12 @@ async fn spawn_https_control_stub(
                                             )
                                         }
                                     }
-                                    ("GET", p) if p.ends_with("/snapshots/latest.pb") => {
+                                    ("GET", p)
+                                        if p.split('?')
+                                            .next()
+                                            .unwrap_or(p)
+                                            .ends_with("/snapshots/latest.pb") =>
+                                    {
                                         let members: Vec<(PeerId, [u8; 4])> = g
                                             .members
                                             .iter()

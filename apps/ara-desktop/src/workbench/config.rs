@@ -260,26 +260,202 @@ impl AraWorkbenchApp {
                         });
                         ui.end_row();
 
-                        #[cfg(any(target_os="linux", windows))]
+                        #[cfg(any(target_os = "linux", windows))]
                         {
-                            ui.label(lang.tr("应用路由", "App routing"));
+                            ui.label(lang.tr("按应用优先走 Ara", "Per-app routing"));
                             ui.vertical(|ui| {
-                                ui.weak(lang.tr("仅限房间内通信，保留 DNS 和回环。应用后请重连。", "Room traffic only. DNS and loopback are exempt. Reconnect after applying."));
+                                let mode_label = |m: u32| match m {
+                                    1 => lang.tr("仅局域网优先 (推荐)", "LAN Only (Recommended)"),
+                                    2 => lang.tr("优先走出口节点", "Prefer Exit (Fail-Open)"),
+                                    3 => lang.tr("严格走出口节点", "Strict Exit (Fail-Closed)"),
+                                    _ => lang.tr("关闭", "Off"),
+                                };
+                                egui::ComboBox::from_id_salt("ara_app_route_mode_combo")
+                                    .selected_text(mode_label(self.backend.app_route_mode))
+                                    .width(210.0)
+                                    .show_ui(ui, |ui| {
+                                        for m in [0u32, 1, 2, 3] {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.backend.app_route_mode,
+                                                    m,
+                                                    mode_label(m),
+                                                )
+                                                .changed()
+                                            {
+                                                self.backend.app_route_dirty = true;
+                                            }
+                                        }
+                                    });
+                                ui.weak(lang.tr(
+                                    "无需付费证书：LAN Only 仅降低 ara0 跃点；Exit 模式按进程树分流。",
+                                    "Zero-cert: LanOnly tunes ara0 metric; Exit modes split by PID tree.",
+                                ));
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.button(lang.tr("选择并应用…", "Select and apply…")).clicked()
+                                    if ui.small_button(lang.tr("添加程序…", "Add .exe…")).clicked()
                                         && let Some(paths) = rfd::FileDialog::new().pick_files()
-                                        && !paths.is_empty()
                                     {
-                                        self.backend.set_app_routes(paths, now);
+                                        for p in paths {
+                                            let s = p.to_string_lossy().into_owned();
+                                            if !self.backend.app_route_paths.contains(&s) {
+                                                self.backend.app_route_paths.push(s);
+                                                self.backend.app_route_dirty = true;
+                                            }
+                                        }
                                     }
-                                    if ui.button(lang.tr("关闭应用路由", "Disable app routing")).clicked() {
-                                        self.backend.set_app_routes(Vec::new(), now);
+                                    if ui.small_button(lang.tr("添加游戏目录…", "Add folder…")).clicked()
+                                        && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                                    {
+                                        let s = dir.to_string_lossy().into_owned();
+                                        if !self.backend.app_route_paths.contains(&s) {
+                                            self.backend.app_route_paths.push(s);
+                                            self.backend.app_route_dirty = true;
+                                        }
+                                    }
+                                    if ui.small_button(lang.tr("清空", "Clear")).clicked() {
+                                        self.backend.app_route_paths.clear();
+                                        self.backend.app_route_dirty = true;
                                     }
                                 });
-                                if let Some(status) = self.backend.last_app_route_result() {
-                                    ui.weak(format!("{} {}", lang.tr("上次操作", "Last action"), status.detail))
-                                        .on_hover_text(status.app_paths.join("\n"));
+                                let mut remove_idx = None;
+                                for (idx, p) in self.backend.app_route_paths.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("✕").clicked() {
+                                            remove_idx = Some(idx);
+                                        }
+                                        ui.add(egui::Label::new(p).truncate()).on_hover_text(p);
+                                    });
                                 }
+                                if let Some(idx) = remove_idx {
+                                    self.backend.app_route_paths.remove(idx);
+                                    self.backend.app_route_dirty = true;
+                                }
+                                if self.backend.app_route_mode >= 2 {
+                                    let selected_exit_label = self
+                                        .backend
+                                        .exit_peer_id
+                                        .and_then(|id| {
+                                            self.backend
+                                                .peers
+                                                .iter()
+                                                .find(|p| p.peer_id == id)
+                                                .map(|p| p.label.clone())
+                                        })
+                                        .unwrap_or_else(|| {
+                                            lang.tr("未选择出口节点", "Select exit peer").to_owned()
+                                        });
+                                    egui::ComboBox::from_id_salt("ara_exit_peer_combo")
+                                        .selected_text(selected_exit_label)
+                                        .width(210.0)
+                                        .show_ui(ui, |ui| {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.backend.exit_peer_id,
+                                                    None,
+                                                    lang.tr("未选择", "None"),
+                                                )
+                                                .changed()
+                                            {
+                                                self.backend.app_route_dirty = true;
+                                            }
+                                            for p in &self.backend.peers {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut self.backend.exit_peer_id,
+                                                        Some(p.peer_id),
+                                                        &p.label,
+                                                    )
+                                                    .changed()
+                                                {
+                                                    self.backend.app_route_dirty = true;
+                                                }
+                                            }
+                                        });
+                                    if ui
+                                        .checkbox(
+                                            &mut self.backend.dns_via_exit,
+                                            lang.tr("DNS 也走出口节点", "Route DNS via exit"),
+                                        )
+                                        .changed()
+                                    {
+                                        self.backend.app_route_dirty = true;
+                                    }
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button(lang.tr("应用路由策略", "Apply routing")).clicked() {
+                                        self.backend.apply_app_route_policy(now);
+                                    }
+                                    if ui.button(lang.tr("关闭", "Disable")).clicked() {
+                                        self.backend.app_route_mode = 0;
+                                        self.backend.app_route_paths.clear();
+                                        self.backend.apply_app_route_policy(now);
+                                    }
+                                });
+                                if let Some(detail) = self.backend.app_route_detail.as_deref() {
+                                    ui.weak(detail);
+                                } else if let Some(status) = self.backend.last_app_route_result() {
+                                    ui.weak(format!(
+                                        "{} {}",
+                                        lang.tr("上次操作", "Last action"),
+                                        status.detail
+                                    ))
+                                    .on_hover_text(status.app_paths.join("\n"));
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(lang.tr("出口节点服务", "Exit node"));
+                            ui.vertical(|ui| {
+                                let mut exit_on = self.backend.allow_exit;
+                                if ui
+                                    .checkbox(
+                                        &mut exit_on,
+                                        lang.tr(
+                                            "允许本机作为房间出口节点 (默认关闭)",
+                                            "Allow this device as room exit node (opt-in)",
+                                        ),
+                                    )
+                                    .changed()
+                                {
+                                    self.backend.set_exit_service(exit_on, now);
+                                }
+                                ui.weak(lang.tr(
+                                    "开启后授权成员可经本机访问公网；内网、环回与云元数据地址默认拦截。",
+                                    "Authorized peers may reach the public internet; RFC1918/loopback/metadata blocked.",
+                                ));
+                            });
+                            ui.end_row();
+
+                            ui.label(lang.tr("局域网发现端口", "LAN discovery"));
+                            ui.vertical(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.backend.extra_lan_ports_input,
+                                        )
+                                        .desired_width(160.0)
+                                        .hint_text("25565, 8211"),
+                                    );
+                                    if resp.changed() {
+                                        self.backend.lan_cfg_dirty = true;
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut self.backend.allow_mdns,
+                                            lang.tr("允许 mDNS (5353)", "Allow mDNS (5353)"),
+                                        )
+                                        .changed()
+                                    {
+                                        self.backend.lan_cfg_dirty = true;
+                                    }
+                                    if ui.small_button(lang.tr("应用", "Apply")).clicked() {
+                                        self.backend.apply_lan_discovery_config(now);
+                                    }
+                                });
+                                ui.weak(lang.tr(
+                                    "最多 64 个自定义游戏 UDP 端口；53/67/68/137-139/1900/5355 始终拦截。",
+                                    "Up to 64 custom UDP game ports; OS noise ports always blocked.",
+                                ));
                             });
                             ui.end_row();
                         }

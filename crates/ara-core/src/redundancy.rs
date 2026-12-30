@@ -14,11 +14,13 @@ use ara_proto::{
     },
 };
 
-use crate::fragment::SequenceWindow;
-
 pub const REDUNDANCY_MAX_PAYLOAD_BYTES: usize = 300;
 pub const REDUNDANCY_MAX_FLOW_BPS: u64 = 200_000;
 pub const REDUNDANCY_MAX_FLOW_PPS: u64 = 120;
+pub const SINGLE_PATH_P1_MAX_BPS: u64 = 150_000;
+pub const SINGLE_PATH_P1_MAX_PPS: u64 = 60;
+pub const SINGLE_PATH_P1_MIN_LOSS_PCT: u64 = 3;
+pub const SLIDING_MIN_RTT_WINDOW: Duration = Duration::from_secs(30);
 pub const REDUNDANCY_MAX_PEER_EXTRA_BPS: u64 = 384_000;
 pub const REDUNDANCY_MAX_DEVICE_EXTRA_BPS: u64 = 1_000_000;
 pub const REDUNDANCY_MAX_FLOWS_PER_PEER: usize = 256;
@@ -263,6 +265,7 @@ impl RedundancyBudgetGate {
 pub struct ReceiverArrivalLog {
     clock_epoch: u64,
     tracking_start_ns: Option<u64>,
+    created_at: Instant,
     entries: BTreeMap<(u32, u64, u64), (u64, Instant)>, // (flow_id, seq, path_id) -> (arrival_ns, recorded_at)
     flow_counts: HashMap<u32, usize>,
     incomplete_until: HashMap<u32, Instant>,
@@ -273,6 +276,7 @@ impl ReceiverArrivalLog {
         Self {
             clock_epoch,
             tracking_start_ns: None,
+            created_at: Instant::now(),
             entries: BTreeMap::new(),
             flow_counts: HashMap::new(),
             incomplete_until: HashMap::new(),
@@ -283,10 +287,75 @@ impl ReceiverArrivalLog {
         Self {
             clock_epoch,
             tracking_start_ns: Some(start_ns),
+            created_at: Instant::now(),
             entries: BTreeMap::new(),
             flow_counts: HashMap::new(),
             incomplete_until: HashMap::new(),
         }
+    }
+
+    /// Answer a `VerifyRequest` using ONLY the receiver's own monotonic clock and arrival table,
+    /// avoiding cross-host wall-clock subtraction skew on consumer PCs.
+    pub fn answer_verify_request_local(
+        &mut self,
+        flow_id: FlowId,
+        first_seq: u64,
+        clock_epoch: u64,
+        items: &[VerifyEntry],
+        now: Instant,
+    ) -> Result<ControlRecord, ErrorCode> {
+        if items.is_empty() || items.len() > MAX_FEEDBACK_BATCH {
+            return Err(ErrorCode::InvalidLength);
+        }
+        first_seq
+            .checked_add((items.len() - 1) as u64)
+            .ok_or(ErrorCode::InvalidFrame)?;
+        self.expire(now);
+        let flow_complete = !self.incomplete_until.contains_key(&flow_id.0);
+        let obs_ready = self.tracking_start_ns.is_some()
+            && now.saturating_duration_since(self.created_at) >= REDUNDANCY_OBSERVATION_WINDOW;
+        let mut out = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let seq = first_seq
+                .checked_add(idx as u64)
+                .ok_or(ErrorCode::InvalidFrame)?;
+            let lookup = |pid: PathId| -> FeedbackPath {
+                if pid.0 == 0 || clock_epoch != self.clock_epoch {
+                    return FeedbackPath {
+                        path_id: pid,
+                        arrival_ns: 0,
+                        outcome: DeliveryOutcome::Unknown,
+                    };
+                }
+                match self.entries.get(&(flow_id.0, seq, pid.0)) {
+                    Some(&(arrival_ns, _)) => FeedbackPath {
+                        path_id: pid,
+                        arrival_ns,
+                        outcome: DeliveryOutcome::Arrived,
+                    },
+                    None if flow_complete && obs_ready => FeedbackPath {
+                        path_id: pid,
+                        arrival_ns: 0,
+                        outcome: DeliveryOutcome::Missed,
+                    },
+                    None => FeedbackPath {
+                        path_id: pid,
+                        arrival_ns: 0,
+                        outcome: DeliveryOutcome::Unknown,
+                    },
+                }
+            };
+            out.push(FeedbackEntry {
+                primary: lookup(item.primary),
+                backup: lookup(item.backup),
+            });
+        }
+        Ok(ControlRecord::DeliveryFeedback {
+            flow_id,
+            first_seq,
+            clock_epoch,
+            items: out,
+        })
     }
 
     pub fn mark_flow_incomplete(&mut self, flow_id: FlowId, now: Instant) {
@@ -841,6 +910,82 @@ pub enum TransportMode {
     TcpFallback { tr_ready: bool, tb_ready: bool },
 }
 
+/// Two-bucket sliding minimum RTT tracker (30 s window) so post-roam RTT shifts
+/// never leave a permanently stale baseline.
+#[derive(Debug, Clone, Copy)]
+pub struct SlidingMinRtt {
+    bucket_start: Instant,
+    curr_min: Duration,
+    prev_min: Option<Duration>,
+}
+
+impl SlidingMinRtt {
+    pub fn new(sample: Duration, now: Instant) -> Self {
+        Self {
+            bucket_start: now,
+            curr_min: sample,
+            prev_min: None,
+        }
+    }
+
+    pub fn observe(&mut self, sample: Duration, now: Instant) -> Duration {
+        let half = SLIDING_MIN_RTT_WINDOW / 2;
+        let elapsed = now.saturating_duration_since(self.bucket_start);
+        if elapsed >= SLIDING_MIN_RTT_WINDOW {
+            self.prev_min = None;
+            self.curr_min = sample;
+            self.bucket_start = now;
+        } else if elapsed >= half {
+            self.prev_min = Some(self.curr_min);
+            self.curr_min = sample;
+            self.bucket_start = now;
+        } else if sample < self.curr_min {
+            self.curr_min = sample;
+        }
+        self.prev_min
+            .map_or(self.curr_min, |p| p.min(self.curr_min))
+    }
+}
+
+/// Bounded per-peer single-path P1 duplication gate for `Mode::LowLatency` when no independent
+/// backup path is available and the primary path shows >=3% packet loss.
+#[derive(Debug, Default)]
+pub struct SinglePathP1Gate {
+    windows: HashMap<PeerId, RateWindow>,
+}
+
+impl SinglePathP1Gate {
+    pub fn allow(
+        &mut self,
+        peer_id: PeerId,
+        loss_pct: u64,
+        payload_len: usize,
+        wire_bytes: usize,
+        now: Instant,
+    ) -> bool {
+        if loss_pct < SINGLE_PATH_P1_MIN_LOSS_PCT || payload_len > REDUNDANCY_MAX_PAYLOAD_BYTES {
+            return false;
+        }
+        let bits = (wire_bytes as u64).saturating_mul(8);
+        let win = self.windows.entry(peer_id).or_default();
+        if win.would_fit(
+            now,
+            bits,
+            SINGLE_PATH_P1_MAX_BPS,
+            Some(SINGLE_PATH_P1_MAX_PPS),
+        ) {
+            win.record(now, bits);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn retain_peers(&mut self, keep: impl Fn(&PeerId) -> bool) {
+        self.windows.retain(|p, _| keep(p));
+    }
+}
+
 pub fn is_auth_failure(code: ErrorCode) -> bool {
     matches!(
         code,
@@ -852,100 +997,4 @@ pub fn is_auth_failure(code: ErrorCode) -> bool {
             | ErrorCode::Replay
             | ErrorCode::UnsupportedVersion
     )
-}
-
-/// Coordinates UDP <-> TCP/TLS 443 fallback while keeping auth failures closed and preserving `SequenceWindow`.
-#[derive(Debug)]
-pub struct FallbackCoordinator {
-    mode: TransportMode,
-    features: FeatureSwitches,
-    udp_recovery_probes: u32,
-    recv_windows: HashMap<FlowId, SequenceWindow>,
-}
-
-impl Default for FallbackCoordinator {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl FallbackCoordinator {
-    pub fn new() -> Self {
-        Self {
-            mode: TransportMode::Udp,
-            features: FeatureSwitches::default(),
-            udp_recovery_probes: 0,
-            recv_windows: HashMap::new(),
-        }
-    }
-
-    pub fn mode(&self) -> TransportMode {
-        self.mode
-    }
-
-    pub fn features(&self) -> FeatureSwitches {
-        self.features
-    }
-
-    pub fn set_features(&mut self, features: FeatureSwitches) {
-        self.features = features;
-    }
-
-    pub fn accept_packet(&mut self, flow_id: FlowId, sequence: u64) -> bool {
-        self.recv_windows
-            .entry(flow_id)
-            .or_default()
-            .accept(sequence)
-    }
-
-    /// Enter TCP/TLS 443 fallback only when both UDP paths fail for transport (non-auth) reasons.
-    pub fn on_udp_paths_status(
-        &mut self,
-        direct_err: Option<ErrorCode>,
-        relay_err: Option<ErrorCode>,
-    ) -> Result<TransportMode, ErrorCode> {
-        if let Some(err) = direct_err.filter(|&e| is_auth_failure(e)) {
-            return Err(err);
-        }
-        if let Some(err) = relay_err.filter(|&e| is_auth_failure(e)) {
-            return Err(err);
-        }
-        if direct_err.is_some() && relay_err.is_some() && matches!(self.mode, TransportMode::Udp) {
-            self.mode = TransportMode::TcpFallback {
-                tr_ready: false,
-                tb_ready: false,
-            };
-            self.udp_recovery_probes = 0;
-        }
-        Ok(self.mode)
-    }
-
-    pub fn set_fallback_ready(&mut self, tr_ready: bool, tb_ready: bool) {
-        if let TransportMode::TcpFallback {
-            tr_ready: tr,
-            tb_ready: tb,
-        } = &mut self.mode
-        {
-            *tr = tr_ready;
-            *tb = tb_ready;
-        }
-    }
-
-    /// Return from TCP fallback to UDP only after 2 timely UDP probes; preserves `SequenceWindow`.
-    pub fn record_udp_recovery_probe(&mut self, timely: bool) -> bool {
-        if !matches!(self.mode, TransportMode::TcpFallback { .. }) {
-            return false;
-        }
-        if !timely {
-            self.udp_recovery_probes = 0;
-            return false;
-        }
-        self.udp_recovery_probes = self.udp_recovery_probes.saturating_add(1);
-        if self.udp_recovery_probes >= 2 {
-            self.mode = TransportMode::Udp;
-            self.udp_recovery_probes = 0;
-            return true;
-        }
-        false
-    }
 }

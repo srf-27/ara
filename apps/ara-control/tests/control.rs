@@ -3,7 +3,6 @@ use std::{
     io::{self, Write},
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
-    path::Path,
     str::FromStr,
     sync::{
         Arc, Mutex, OnceLock,
@@ -12,13 +11,13 @@ use std::{
 };
 
 use ara_control::{
-    AclRuleDto, CandidateEndpoint, CandidateLeaseDto, ControlConfig, ControlState,
-    DirectoryResponse, FileGrantRequest, MemStore, NatTransport, PgStore, RateLimitConfig,
-    RedactedRoomCode, Store, build_router, load_migrator,
+    ControlConfig, ControlState, RateLimitConfig, SqliteStore, Store, build_router,
     model::{
-        BootstrapDirectoryConfig, CreateRoomRequest, CreateRoomResponse, ErrorBody,
-        JoinRoomResponse, PublishSnapshotRequest, RegisterDeviceRequest, RegisterDeviceResponse,
-        SnapshotEnvelopeDto, UpsertCandidatesRequest, parse_network_id,
+        AclRuleDto, BootstrapDirectoryConfig, CandidateEndpoint, CandidateLeaseDto,
+        CreateRoomRequest, CreateRoomResponse, DirectoryResponse, ErrorBody, FileGrantRequest,
+        IngressEndpoint, JoinRoomResponse, NatTransport, PublishSnapshotRequest, RedactedRoomCode,
+        RegisterDeviceRequest, RegisterDeviceResponse, RelayDirectoryEntry,
+        RelayInterconnectPolicy, SnapshotEnvelopeDto, UpsertCandidatesRequest, parse_network_id,
     },
 };
 use ara_identity::{DeviceKey, SnapshotVerifier};
@@ -35,6 +34,69 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 use tracing_subscriber::fmt::MakeWriter;
 
+fn sample_bootstrap_directory() -> BootstrapDirectoryConfig {
+    let relay_a = hex::encode(DeviceKey::from_seed(&[0xA1; 32]).peer_id().0);
+    let relay_b = hex::encode(DeviceKey::from_seed(&[0xA2; 32]).peer_id().0);
+    BootstrapDirectoryConfig {
+        ingresses: vec![
+            IngressEndpoint {
+                ingress_id: "ing-a-1".to_owned(),
+                region: "region-a".to_owned(),
+                endpoint_url: "https://ctrl-a1.example.com:8443".to_owned(),
+                priority: 10,
+                healthy: true,
+            },
+            IngressEndpoint {
+                ingress_id: "ing-b-2".to_owned(),
+                region: "region-b".to_owned(),
+                endpoint_url: "https://ctrl-b2.example.com:8443".to_owned(),
+                priority: 20,
+                healthy: true,
+            },
+        ],
+        relays: vec![
+            RelayDirectoryEntry {
+                relay_id: "relay-a".to_owned(),
+                region: "region-a".to_owned(),
+                peer_id: relay_a,
+                udp_endpoint: "198.51.100.10:4443".to_owned(),
+                tcp_endpoint: Some("198.51.100.10:443".to_owned()),
+                capacity_mbps: 1000,
+                healthy: true,
+                lease_expires_at_unix_secs: 2_000_000_000,
+            },
+            RelayDirectoryEntry {
+                relay_id: "relay-b".to_owned(),
+                region: "region-b".to_owned(),
+                peer_id: relay_b,
+                udp_endpoint: "203.0.113.10:4443".to_owned(),
+                tcp_endpoint: Some("203.0.113.10:443".to_owned()),
+                capacity_mbps: 1000,
+                healthy: true,
+                lease_expires_at_unix_secs: 2_000_000_000,
+            },
+        ],
+        interconnect_policies: vec![
+            RelayInterconnectPolicy {
+                src_relay_id: "relay-a".to_owned(),
+                dst_relay_id: "relay-b".to_owned(),
+                interconnect_endpoint: "203.0.113.10:5443".to_owned(),
+                route_cost: 10,
+                max_bandwidth_mbps: 500,
+                enabled: true,
+            },
+            RelayInterconnectPolicy {
+                src_relay_id: "relay-b".to_owned(),
+                dst_relay_id: "relay-a".to_owned(),
+                interconnect_endpoint: "198.51.100.10:5443".to_owned(),
+                route_cost: 10,
+                max_bandwidth_mbps: 500,
+                enabled: true,
+            },
+        ],
+    }
+}
+
 struct TestHarness {
     state: ControlState,
     app: Router,
@@ -43,17 +105,18 @@ struct TestHarness {
 }
 
 impl TestHarness {
-    fn new() -> Self {
+    async fn new() -> Self {
         Self::with_rate_limit(RateLimitConfig {
             api_per_second: NonZeroU32::new(1_000).unwrap(),
             api_burst: NonZeroU32::new(2_000).unwrap(),
             join_per_minute: NonZeroU32::new(1_000).unwrap(),
             join_burst: NonZeroU32::new(1_000).unwrap(),
         })
+        .await
     }
 
-    fn with_rate_limit(rate_limit: RateLimitConfig) -> Self {
-        Self::with_store_and_rate_limit(Store::Memory(MemStore::new()), rate_limit)
+    async fn with_rate_limit(rate_limit: RateLimitConfig) -> Self {
+        Self::with_store_and_rate_limit(Store::open_in_memory().await.unwrap(), rate_limit)
     }
 
     fn with_store_and_rate_limit(store: Store, rate_limit: RateLimitConfig) -> Self {
@@ -147,82 +210,66 @@ fn decode_signed_snapshot(hex_frame: &str) -> SignedSnapshot {
 }
 
 #[tokio::test]
-async fn migrations_and_bootstrap_directory_validate_cleanly() {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root");
-    let migrations_dir = workspace_root.join("migrations");
-    let migrator = load_migrator(&migrations_dir)
-        .await
-        .expect("resolve sqlx migrations");
-    assert!(!migrator.migrations.is_empty());
-
-    let claims = &migrator
-        .migrations
-        .iter()
-        .find(|m| m.version == 2)
-        .expect("role and code migration")
-        .sql;
-    for clause in [
-        "CREATE TABLE peer_roles",
-        "REFERENCES peer_roles(peer_id,role)",
-        "try_assign_room_code",
-        "EXCEPTION WHEN unique_violation",
-    ] {
-        assert!(
-            claims.as_ref().contains(clause),
-            "missing migration 2 clause: {clause}"
-        );
-    }
-    let sql = &migrator.migrations[0].sql;
-    for required in [
-        "CREATE TABLE IF NOT EXISTS devices",
-        "CREATE TABLE IF NOT EXISTS rooms",
-        "room_code_mac",
-        "CREATE TABLE IF NOT EXISTS room_members",
-        "CONSTRAINT uq_room_member_virtual_ip UNIQUE (network_id, virtual_ip)",
-        "CREATE TABLE IF NOT EXISTS room_acl_rules",
-        "CREATE TABLE IF NOT EXISTS room_file_grants",
-        "CREATE TABLE IF NOT EXISTS room_snapshots",
-        "trg_room_snapshots_no_rollback",
-        "CREATE TABLE IF NOT EXISTS nat_candidate_leases",
-        "CREATE TABLE IF NOT EXISTS control_ingresses",
-        "CREATE TABLE IF NOT EXISTS relay_nodes",
-        "CREATE TABLE IF NOT EXISTS relay_interconnect_policies",
-    ] {
-        assert!(
-            sql.as_ref().contains(required),
-            "migration missing expected schema clause: {required}"
-        );
-    }
-    assert!(
-        !sql.as_ref().contains("room_code TEXT"),
-        "migration must never store plaintext room_code"
-    );
-
-    let bootstrap_path = workspace_root.join("deploy/control/bootstrap-directory.json");
-    let raw_bootstrap = tokio::fs::read_to_string(&bootstrap_path)
-        .await
-        .expect("read bootstrap-directory.json");
-    let bootstrap: BootstrapDirectoryConfig =
-        serde_json::from_str(&raw_bootstrap).expect("parse bootstrap-directory.json");
-
+async fn sqlite_file_persistence_rollback_guard_and_bootstrap_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("control.db");
     let authority = DeviceKey::from_seed(&[0x99; 32]);
-    let store = Store::Memory(MemStore::new());
+    let bootstrap = sample_bootstrap_directory();
+
+    let store = SqliteStore::open_file(&db_path)
+        .await
+        .expect("open sqlite file");
     reject_invalid_directory(&store, &authority, &bootstrap).await;
     store
         .seed_directory(&bootstrap, authority.peer_id(), 1_700_000_000)
         .await
         .expect("seed bootstrap directory with RFC 8032 relay keys");
-    let dir = store
-        .get_directory("region-b", authority.peer_id(), 1_700_000_000)
+
+    let owner = DeviceKey::from_seed(&[0x88; 32]).peer_id();
+    let reg = store
+        .register_device(
+            owner,
+            "owner",
+            None,
+            authority.peer_id(),
+            &[0x11; 32],
+            1_700_000_000,
+        )
         .await
-        .expect("get directory");
-    assert_eq!(dir.ingresses.len(), 2);
-    assert_eq!(dir.ingresses[0].region, "region-b");
-    assert_eq!(dir.relays.len(), 2);
-    assert_eq!(dir.interconnect_policies.len(), 2);
+        .expect("register owner");
+    let room = store
+        .create_room(
+            owner,
+            CreateRoomRequest {
+                room_name: "persist-room".to_owned(),
+                subnet_cidr: Some("100.64.250.0/28".to_owned()),
+                snapshot_ttl_secs: Some(120),
+                offline_grace_secs: Some(300),
+                room_code_ttl_secs: None,
+            },
+            &authority,
+            &[0x11; 32],
+            1_700_000_000,
+        )
+        .await
+        .expect("create room");
+    let net_id = parse_network_id(&room.network_id).unwrap();
+
+    // Anti-rollback trigger rejects inserting a duplicate/lower snapshot version.
+    let dup = store
+        .publish_snapshot(
+            owner,
+            net_id,
+            ara_control::model::PublishSnapshotRequest {
+                version: Some(1),
+                snapshot_ttl_secs: None,
+                offline_grace_secs: None,
+            },
+            &authority,
+            1_700_000_001,
+        )
+        .await;
+    assert!(dup.is_err());
 
     // Squatting a seeded relay PeerId via device registration must be rejected.
     let relay_pid = ara_control::model::parse_peer_id(&bootstrap.relays[0].peer_id).unwrap();
@@ -238,6 +285,26 @@ async fn migrations_and_bootstrap_directory_validate_cleanly() {
         .await
         .unwrap_err();
     assert_eq!(squat_err.code, ErrorCode::Forbidden);
+    store.close().await;
+    drop(store);
+
+    // Reopen from disk and confirm directory, device, and room persisted.
+    let reopened = SqliteStore::open_file(&db_path)
+        .await
+        .expect("reopen sqlite file");
+    reopened
+        .authenticate_device(owner, &hex::decode(&reg.auth_token).unwrap(), &[0x11; 32])
+        .await
+        .expect("device persists across reopen");
+    assert_eq!(reopened.list_rooms(owner).await.unwrap().len(), 1);
+    let dir = reopened
+        .get_directory("region-b", authority.peer_id(), 1_700_000_000)
+        .await
+        .expect("get directory");
+    assert_eq!(dir.ingresses.len(), 2);
+    assert_eq!(dir.ingresses[0].region, "region-b");
+    assert_eq!(dir.relays.len(), 2);
+    assert_eq!(dir.interconnect_policies.len(), 2);
 }
 
 async fn reject_invalid_directory(
@@ -266,7 +333,7 @@ async fn reject_invalid_directory(
 
 #[tokio::test]
 async fn concurrent_virtual_ip_uniqueness_and_pool_exhaustion() {
-    let harness = Arc::new(TestHarness::new());
+    let harness = Arc::new(TestHarness::new().await);
     let (_, owner_reg) = harness.register_seed(1, "owner").await;
 
     let (status, _, room_bytes) = harness
@@ -415,7 +482,7 @@ async fn concurrent_virtual_ip_uniqueness_and_pool_exhaustion() {
 
 #[tokio::test]
 async fn snapshot_version_anti_rollback_matches_snapshot_verifier() {
-    let harness = TestHarness::new();
+    let harness = TestHarness::new().await;
     let (_, owner) = harness.register_seed(10, "owner").await;
     let (_, member) = harness.register_seed(11, "member").await;
 
@@ -518,7 +585,7 @@ async fn snapshot_version_anti_rollback_matches_snapshot_verifier() {
 
 #[tokio::test]
 async fn offline_authorization_window_expiration_and_file_grant_ttl() {
-    let harness = TestHarness::new();
+    let harness = TestHarness::new().await;
     let (_, owner) = harness.register_seed(20, "owner").await;
     let (member_key, member) = harness.register_seed(21, "member").await;
     let (_, late_peer) = harness.register_seed(22, "late-peer").await;
@@ -589,7 +656,8 @@ async fn offline_authorization_window_expiration_and_file_grant_ttl() {
     );
 
     // 2. Advance to exact expiration boundary t0 + 180 (`expires_at_unix_secs <= now`):
-    // Both SnapshotVerifier::current(now) AND ara-control GET /snapshots/latest reject with Expired!
+    // Offline SnapshotVerifier still rejects stale cached snapshots, while ara-control performs
+    // sliding renewal on GET /snapshots/latest (no 20-minute 410 room self-destruct!).
     let t_expired = harness.advance_secs(85);
     assert_eq!(t_expired, t0 + 180);
     assert_eq!(verifier.current(t_expired), Err(ErrorCode::Expired));
@@ -598,7 +666,7 @@ async fn offline_authorization_window_expiration_and_file_grant_ttl() {
         Err(ErrorCode::Rollback)
     );
 
-    let (st_snap_exp, _, exp_bytes) = harness
+    let (st_snap_renewed, _, renewed_bytes) = harness
         .call_json::<()>(
             Method::GET,
             &latest_uri,
@@ -606,11 +674,26 @@ async fn offline_authorization_window_expiration_and_file_grant_ttl() {
             None,
         )
         .await;
-    assert_eq!(st_snap_exp, StatusCode::GONE);
+    assert_eq!(st_snap_renewed, StatusCode::OK);
+    let renewed_dto: SnapshotEnvelopeDto = decode_json(&renewed_bytes);
+    assert!(renewed_dto.version > 2);
+    assert!(renewed_dto.expires_at_unix_secs > t_expired);
+    let renewed_signed = decode_signed_snapshot(&renewed_dto.signed_snapshot_hex);
     assert_eq!(
-        decode_json::<ErrorBody>(&exp_bytes).error_code,
-        ErrorCode::Expired as i32
+        verifier.apply(&renewed_signed, t_expired).unwrap().version,
+        renewed_dto.version
     );
+
+    // `?since_version=<current>` returns 304 Not Modified while fresh.
+    let (st_304, _, _) = harness
+        .call_json::<()>(
+            Method::GET,
+            &format!("{latest_uri}.pb?since_version={}", renewed_dto.version),
+            Some((&member.peer_id, &member.auth_token)),
+            None,
+        )
+        .await;
+    assert_eq!(st_304, StatusCode::NOT_MODIFIED);
 
     // 3. Grant short-lived independent file permission expiring at t_expired + 40 (shorter than 60+120=180s):
     // SignedSnapshot.expires_at_unix_secs is clamped to t_expired + 40 so `allow_files = true` never outlives grant TTL!
@@ -693,7 +776,7 @@ async fn offline_authorization_window_expiration_and_file_grant_ttl() {
 
 #[tokio::test]
 async fn unauthorized_access_and_privilege_escalation_rejected() {
-    let harness = TestHarness::new();
+    let harness = TestHarness::new().await;
     let (_, owner) = harness.register_seed(30, "owner").await;
     let (member_key, member) = harness.register_seed(31, "member").await;
     let (_, outsider) = harness.register_seed(32, "outsider").await;
@@ -1065,7 +1148,7 @@ async fn room_code_is_redacted_and_never_written_to_logs() {
     assert!(!format!("{code:?}").contains("482915"));
     assert!(!format!("{code}").contains("482915"));
 
-    let harness = TestHarness::new();
+    let harness = TestHarness::new().await;
     let (_, owner) = harness.register_seed(40, "owner").await;
     let (_, joiner) = harness.register_seed(41, "joiner").await;
     assert!(!format!("{owner:?}").contains(&owner.auth_token));
@@ -1156,18 +1239,9 @@ async fn room_code_is_redacted_and_never_written_to_logs() {
 
 #[tokio::test]
 async fn multi_region_single_instance_failover_nat_lease_rebuild_and_directory() {
-    let shared_store = Store::Memory(MemStore::new());
+    let shared_store = Store::open_in_memory().await.unwrap();
     let now = Arc::new(AtomicU64::new(1_700_000_000));
-
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .unwrap();
-    let raw_bootstrap =
-        tokio::fs::read_to_string(workspace_root.join("deploy/control/bootstrap-directory.json"))
-            .await
-            .unwrap();
-    let mut bootstrap: BootstrapDirectoryConfig = serde_json::from_str(&raw_bootstrap).unwrap();
+    let mut bootstrap = sample_bootstrap_directory();
 
     let authority_a = DeviceKey::from_seed(&[0x77; 32]);
     let authority_b = DeviceKey::from_seed(&[0x77; 32]);
@@ -1506,7 +1580,8 @@ async fn governor_rate_limiter_throttles_bursts_with_retry_after() {
         api_burst: NonZeroU32::new(5).unwrap(),
         join_per_minute: NonZeroU32::new(1).unwrap(),
         join_burst: NonZeroU32::new(2).unwrap(),
-    });
+    })
+    .await;
     let (_, peer) = harness.register_seed(60, "rate-limited-peer").await;
 
     // Join endpoint has burst = 2: first 2 attempts execute (returning 404 for unknown code), 3rd gets 429,
@@ -1538,465 +1613,6 @@ async fn governor_rate_limiter_throttles_bursts_with_retry_after() {
 }
 
 #[tokio::test]
-#[ignore = "requires an opted-in disposable local ara_test_* PostgreSQL database"]
-async fn optional_live_postgres_parity_when_configured() {
-    let db_url = std::env::var("ARA_TEST_DATABASE_URL").expect("dedicated test database required");
-    let options = sqlx::postgres::PgConnectOptions::from_str(&db_url).expect("invalid test URL");
-    assert!(matches!(
-        options.get_host(),
-        "127.0.0.1" | "::1" | "localhost"
-    ));
-    assert!(
-        options
-            .get_database()
-            .is_some_and(|db| db.starts_with("ara_test_"))
-    );
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        sqlx::query_scalar::<_, String>("SELECT current_database()")
-            .fetch_one(&admin)
-            .await
-            .unwrap(),
-        options.get_database().unwrap()
-    );
-    // The identifier is generated locally from random bytes, never from environment or HTTP input.
-    let schema = format!(
-        "ara_run_{}",
-        hex::encode(ara_control::model::random_bytes::<16>().unwrap())
-    );
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(8)
-        .connect_with(options.options([("search_path", schema.as_str())]))
-        .await
-        .unwrap();
-    let pg = PgStore::new(pool);
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .unwrap();
-    pg.migrate(&workspace_root.join("migrations"))
-        .await
-        .expect("run migrations on test pg");
-
-    let harness = Arc::new(TestHarness::with_store_and_rate_limit(
-        Store::Postgres(pg.clone()),
-        RateLimitConfig {
-            join_burst: NonZeroU32::new(16).unwrap(),
-            ..Default::default()
-        },
-    ));
-    let (_, owner) = harness.register_seed(90, "pg-owner").await;
-    let (st, _, room_bytes) = harness
-        .call_json(
-            Method::POST,
-            "/v1/rooms",
-            Some((&owner.peer_id, &owner.auth_token)),
-            Some(&CreateRoomRequest {
-                room_name: "pg-room".to_owned(),
-                subnet_cidr: Some("100.64.200.0/28".to_owned()),
-                snapshot_ttl_secs: Some(120),
-                offline_grace_secs: Some(300),
-                room_code_ttl_secs: None,
-            }),
-        )
-        .await;
-    assert_eq!(st, StatusCode::CREATED);
-    let room: CreateRoomResponse = decode_json(&room_bytes);
-
-    let mut tasks = Vec::new();
-    for i in 91..=98 {
-        let (_, p) = harness.register_seed(i, "pg-peer").await;
-        let h = Arc::clone(&harness);
-        let code = room.room_code.clone();
-        tasks.push(tokio::spawn(async move {
-            let (s, _, b) = h
-                .call_json(
-                    Method::POST,
-                    "/v1/rooms/join",
-                    Some((&p.peer_id, &p.auth_token)),
-                    Some(&serde_json::json!({ "room_code": code })),
-                )
-                .await;
-            assert_eq!(s, StatusCode::OK);
-            decode_json::<JoinRoomResponse>(&b).virtual_ip
-        }));
-    }
-    let mut ips = HashSet::new();
-    ips.insert(room.virtual_ip.clone());
-    for t in tasks {
-        assert!(ips.insert(t.await.unwrap()));
-    }
-    let auth = &harness.authority_key;
-    let secret = &[0x5A; 32];
-    let now = harness.now.load(Ordering::SeqCst);
-    let net = parse_network_id(&room.network_id).unwrap();
-    let owner_id = ara_control::model::parse_peer_id(&owner.peer_id).unwrap();
-    let code = RedactedRoomCode::parse(room.room_code.clone()).unwrap();
-    let repeated = pg
-        .join_room(owner_id, &code, auth, secret, now)
-        .await
-        .unwrap();
-    assert_eq!(repeated.virtual_ip, room.virtual_ip);
-    assert_eq!(repeated.snapshot.version, 9);
-    let mut bootstrap: BootstrapDirectoryConfig = serde_json::from_str(include_str!(
-        "../../../deploy/control/bootstrap-directory.json"
-    ))
-    .unwrap();
-    reject_invalid_directory(&Store::Postgres(pg.clone()), auth, &bootstrap).await;
-    bootstrap.interconnect_policies.clear();
-    bootstrap.relays.truncate(1);
-    bootstrap.relays[0].peer_id = owner.peer_id.clone();
-    assert_eq!(
-        pg.seed_directory(&bootstrap, auth.peer_id(), now)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::Forbidden
-    );
-    let relay = DeviceKey::from_seed(&[66; 32]).peer_id();
-    bootstrap.relays[0].peer_id = hex::encode(relay.0);
-    pg.seed_directory(&bootstrap, auth.peer_id(), now)
-        .await
-        .unwrap();
-    assert_eq!(
-        pg.register_device(relay, "relay", None, auth.peer_id(), secret, now)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::Forbidden
-    );
-    let racer = DeviceKey::from_seed(&[67; 32]).peer_id();
-    bootstrap.relays[0].peer_id = hex::encode(racer.0);
-    bootstrap.relays[0].relay_id = "race".to_owned();
-    let (device, seed) = tokio::join!(
-        pg.register_device(racer, "device", None, auth.peer_id(), secret, now),
-        pg.seed_directory(&bootstrap, auth.peer_id(), now)
-    );
-    assert_ne!(device.is_ok(), seed.is_ok());
-    assert_eq!(
-        device.err().or_else(|| seed.err()).unwrap().code,
-        ErrorCode::Forbidden
-    );
-    let reader = DeviceKey::from_seed(&[69; 32]).peer_id();
-    pg.register_device(reader, "reader", None, auth.peer_id(), secret, now)
-        .await
-        .unwrap();
-    assert_eq!(
-        pg.leave_room(owner_id, net, auth, now)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::Busy
-    );
-    let initial = pg
-        .join_room(reader, &code, auth, secret, now)
-        .await
-        .unwrap();
-    let left = pg
-        .leave_room(reader, net, auth, now)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(left.version, initial.snapshot.version + 1);
-    assert!(pg.list_rooms(reader).await.unwrap().is_empty());
-    let reader_ip = pg
-        .join_room(reader, &code, auth, secret, now)
-        .await
-        .unwrap()
-        .virtual_ip;
-    let peer = DeviceKey::from_seed(&[68; 32]).peer_id();
-    pg.register_device(peer, "revoked", None, auth.peer_id(), secret, now)
-        .await
-        .unwrap();
-    let old = pg
-        .join_room(peer, &code, auth, secret, now)
-        .await
-        .unwrap()
-        .snapshot;
-    sqlx::query("UPDATE devices SET revoked_at_unix_secs=$2 WHERE peer_id=$1")
-        .bind(&peer.0[..])
-        .bind(now as i64)
-        .execute(pg.pool())
-        .await
-        .unwrap();
-    assert_eq!(
-        pg.join_room(peer, &code, auth, secret, now)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::Forbidden
-    );
-    assert_eq!(
-        pg.get_latest_snapshot(peer, net, auth, now)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::Forbidden
-    );
-
-    // Neither read may leak the stale signed record, even when verification fails.
-    let wrong = DeviceKey::from_seed(&[55; 32]);
-    assert!(
-        pg.get_latest_snapshot(reader, net, &wrong, now)
-            .await
-            .is_err()
-    );
-    assert!(
-        pg.join_room(reader, &code, &wrong, secret, now)
-            .await
-            .is_err()
-    );
-    let (latest, repeat) = tokio::join!(
-        pg.get_latest_snapshot(reader, net, auth, now),
-        pg.join_room(reader, &code, auth, secret, now),
-    );
-    let snap = latest.unwrap();
-    let repeat = repeat.unwrap();
-    assert_eq!(snap.version, old.version + 1);
-    assert_eq!(repeat.virtual_ip, reader_ip);
-    assert_eq!(repeat.snapshot.version, snap.version);
-    assert_eq!(
-        repeat.snapshot.signed_snapshot_hex,
-        hex::encode(&snap.encoded_frame)
-    );
-    let mut verifier = SnapshotVerifier::new(auth.peer_id(), net, old.version).unwrap();
-    let verified = verifier.apply(&snap.signed, now).unwrap();
-    assert_eq!(verified.members.len(), 10);
-    assert!(!verified.members.iter().any(|m| m.peer_id[..] == peer.0));
-
-    let grant = pg
-        .set_file_grant(
-            owner_id,
-            net,
-            FileGrantRequest {
-                target_peer_id: hex::encode(reader.0),
-                allow_files: true,
-                expires_at_unix_secs: Some(now + 60),
-            },
-            auth,
-            now,
-        )
-        .await
-        .unwrap();
-    let revoked = pg
-        .revoke_member(owner_id, net, reader, auth, now)
-        .await
-        .unwrap();
-    assert_eq!(revoked.version, grant.version + 1);
-    assert_eq!(
-        pg.join_room(reader, &code, auth, secret, now)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::Forbidden
-    );
-    assert_eq!(
-        pg.revoke_member(owner_id, net, reader, auth, now)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::Forbidden
-    );
-    let current = pg
-        .get_latest_snapshot(owner_id, net, auth, now)
-        .await
-        .unwrap();
-    assert_eq!(current.version, revoked.version);
-    assert!(
-        sqlx::query_scalar::<_, bool>(
-            "SELECT NOT m.allow_files AND m.file_grant_expires_at_unix_secs IS NULL
-                AND NOT g.allow_files AND g.expires_at_unix_secs IS NULL
-         FROM room_members m JOIN room_file_grants g
-           ON g.network_id=m.network_id AND g.target_peer_id=m.peer_id
-         WHERE m.network_id=$1 AND m.peer_id=$2",
-        )
-        .bind(&net[..])
-        .bind(&reader.0[..])
-        .fetch_one(pg.pool())
-        .await
-        .unwrap()
-    );
-    // Force a deterministic collision without relying on the six-digit RNG.
-    let expires = room.room_code_expires_at_unix_secs;
-    let mut targets = vec![];
-    for name in ["left", "right"] {
-        let new = pg
-            .create_room(
-                owner_id,
-                CreateRoomRequest {
-                    room_name: name.into(),
-                    subnet_cidr: None,
-                    snapshot_ttl_secs: None,
-                    offline_grace_secs: None,
-                    room_code_ttl_secs: Some(30),
-                },
-                auth,
-                secret,
-                expires - 1,
-            )
-            .await
-            .unwrap();
-        let id = parse_network_id(&new.network_id).unwrap();
-        sqlx::query("UPDATE rooms SET room_code_mac=NULL WHERE network_id=$1")
-            .bind(&id[..])
-            .execute(pg.pool())
-            .await
-            .unwrap();
-        targets.push(id);
-    }
-    let mac = ara_control::model::compute_room_code_mac(secret, &code);
-    let assign = |id: [u8; 16], at: u64| {
-        let pool = pg.pool();
-        async move {
-            sqlx::query_scalar::<_, bool>("SELECT try_assign_room_code($1,$2,$3)")
-                .bind(&id[..])
-                .bind(&mac[..])
-                .bind(at as i64)
-                .fetch_one(pool)
-                .await
-                .unwrap()
-        }
-    };
-    assert!(!assign(targets[0], expires - 1).await);
-    let (left, right) = tokio::join!(assign(targets[0], expires), assign(targets[1], expires));
-    assert_ne!(left, right);
-    let reused = pg
-        .join_room(owner_id, &code, auth, secret, expires)
-        .await
-        .unwrap();
-    assert_eq!(reused.network_id, hex::encode(targets[usize::from(right)]));
-    assert_ne!(reused.network_id, room.network_id);
-
-    // F15 parity: revoking an enrollment passkey cascades to derived devices & bumps snapshots.
-    let pk = pg
-        .create_passkey(
-            None,
-            None,
-            ara_control::model::CreatePasskeyRequest {
-                label: "pg-cascade".to_owned(),
-                ttl_secs: Some(300),
-                max_uses: Some(2),
-            },
-            "https://ctrl.example.com:8443",
-            auth.peer_id(),
-            secret,
-            expires,
-        )
-        .await
-        .unwrap();
-    let pk_tok = ara_proto::passkey::PasskeyToken::decode_token(&pk.passkey_token).unwrap();
-    let derived_redeem = DeviceKey::from_seed(&[71; 32]).peer_id();
-    let derived_reg = DeviceKey::from_seed(&[72; 32]).peer_id();
-    pg.redeem_passkey_with_policy(
-        derived_redeem,
-        "pg-derived-redeem",
-        None,
-        &pk_tok.secret,
-        auth,
-        secret,
-        true,
-        expires,
-    )
-    .await
-    .unwrap();
-    pg.register_device_with_passkey(
-        derived_reg,
-        "pg-derived-reg",
-        None,
-        true,
-        Some(&pk_tok.secret),
-        auth.peer_id(),
-        secret,
-        expires,
-        None,
-    )
-    .await
-    .unwrap();
-    let pg_room = pg
-        .create_room(
-            owner_id,
-            CreateRoomRequest {
-                room_name: "pg-pk-revoke".into(),
-                subnet_cidr: Some("100.64.210.0/28".into()),
-                snapshot_ttl_secs: Some(120),
-                offline_grace_secs: Some(300),
-                room_code_ttl_secs: None,
-            },
-            auth,
-            secret,
-            expires,
-        )
-        .await
-        .unwrap();
-    let pg_net = parse_network_id(&pg_room.network_id).unwrap();
-    let pg_code = RedactedRoomCode::parse(pg_room.room_code).unwrap();
-    pg.join_room(derived_redeem, &pg_code, auth, secret, expires)
-        .await
-        .unwrap();
-    let joined_reg = pg
-        .join_room(derived_reg, &pg_code, auth, secret, expires)
-        .await
-        .unwrap();
-    assert_eq!(joined_reg.snapshot.version, 3);
-    let outcome = pg
-        .revoke_passkey(None, None, pk_tok.key_id, auth, expires + 1)
-        .await
-        .unwrap();
-    assert_eq!(outcome.snapshots_bumped, 1);
-    assert!(outcome.revoked_peers.contains(&derived_redeem));
-    assert!(outcome.revoked_peers.contains(&derived_reg));
-    for revoked_peer in [derived_redeem, derived_reg] {
-        assert_eq!(
-            pg.list_rooms(revoked_peer).await.unwrap_err().code,
-            ErrorCode::Forbidden
-        );
-    }
-    let after_revoke = pg
-        .get_latest_snapshot(owner_id, pg_net, auth, expires + 1)
-        .await
-        .unwrap();
-    assert_eq!(after_revoke.version, 4);
-    let mut verifier = SnapshotVerifier::new(auth.peer_id(), pg_net, 3).unwrap();
-    let verified = verifier.apply(&after_revoke.signed, expires + 1).unwrap();
-    assert_eq!(verified.members.len(), 1);
-    assert_eq!(verified.members[0].peer_id.as_ref(), &owner_id.0[..]);
-    let repeat_outcome = pg
-        .revoke_passkey(None, None, pk_tok.key_id, auth, expires + 2)
-        .await
-        .unwrap();
-    assert_eq!(repeat_outcome.snapshots_bumped, 0);
-
-    let latest_expiry: i64 =
-        sqlx::query_scalar("SELECT MAX(expires_at_unix_secs) FROM room_snapshots")
-            .fetch_one(pg.pool())
-            .await
-            .unwrap();
-    harness
-        .now
-        .store(latest_expiry as u64 + 60, Ordering::SeqCst);
-    assert_eq!(harness.state.collect_idle_rooms(0).await.unwrap(), 0);
-    let removed = harness.state.collect_idle_rooms(60).await.unwrap();
-    assert!(removed >= 2);
-    assert!(pg.list_rooms(owner_id).await.unwrap().is_empty());
-    assert_eq!(harness.state.collect_idle_rooms(60).await.unwrap(), 0);
-
-    pg.pool().close().await;
-    // Scope cleanup strictly to the new random schema created by this test.
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
 async fn readiness_requires_verified_transport_or_explicit_isolation() {
     for (isolated, expected) in [
         (false, StatusCode::SERVICE_UNAVAILABLE),
@@ -2004,7 +1620,10 @@ async fn readiness_requires_verified_transport_or_explicit_isolation() {
     ] {
         let mut cfg = ControlConfig::new("probe", DeviceKey::from_seed(&[2; 32]), [1; 32]);
         cfg.isolated_development = isolated;
-        let app = build_router(ControlState::new(Store::Memory(MemStore::new()), cfg));
+        let app = build_router(ControlState::new(
+            Store::open_in_memory().await.unwrap(),
+            cfg,
+        ));
         for (path, status) in [("/healthz", StatusCode::OK), ("/readyz", expected)] {
             let probe = Request::get(path)
                 .header("x-forwarded-client-cert", "untrusted")
@@ -2012,27 +1631,12 @@ async fn readiness_requires_verified_transport_or_explicit_isolation() {
                 .unwrap();
             assert_eq!(app.clone().oneshot(probe).await.unwrap().status(), status);
         }
-        let session_probe = Request::get("/v1/session/ready")
-            .header("x-forwarded-client-cert", "untrusted")
-            .header("x-ara-peer-id", "untrusted")
-            .header(header::AUTHORIZATION, "Bearer untrusted")
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(
-            app.oneshot(session_probe).await.unwrap().status(),
-            if isolated {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                StatusCode::UNAUTHORIZED
-            }
-        );
     }
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
-    pool.close().await;
+    let closed = Store::open_in_memory().await.unwrap();
+    closed.close().await;
     let mut cfg = ControlConfig::new("probe", DeviceKey::from_seed(&[2; 32]), [1; 32]);
     cfg.isolated_development = true;
-    let app = build_router(ControlState::new(Store::Postgres(PgStore::new(pool)), cfg));
+    let app = build_router(ControlState::new(closed, cfg));
     let req = Request::get("/readyz").body(Body::empty()).unwrap();
     assert_eq!(
         app.oneshot(req).await.unwrap().status(),
@@ -2043,7 +1647,10 @@ async fn readiness_requires_verified_transport_or_explicit_isolation() {
 #[tokio::test]
 async fn untrusted_public_key_cannot_enroll_by_default() {
     let cfg = ControlConfig::new("secure", DeviceKey::from_seed(&[2; 32]), [1; 32]);
-    let app = build_router(ControlState::new(Store::Memory(MemStore::new()), cfg));
+    let app = build_router(ControlState::new(
+        Store::open_in_memory().await.unwrap(),
+        cfg,
+    ));
     let peer_id = hex::encode(DeviceKey::from_seed(&[3; 32]).peer_id().0);
     let req = Request::post("/v1/devices")
         .header(header::CONTENT_TYPE, "application/json")
@@ -2057,23 +1664,25 @@ async fn untrusted_public_key_cannot_enroll_by_default() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
 
-#[test]
-fn failed_seed_is_atomic_even_when_a_device_claims_the_last_relay() {
+#[tokio::test]
+async fn failed_seed_is_atomic_even_when_a_device_claims_the_last_relay() {
     let auth = DeviceKey::from_seed(&[99; 32]).peer_id();
-    let store = MemStore::new();
-    let cfg: BootstrapDirectoryConfig = serde_json::from_str(include_str!(
-        "../../../deploy/control/bootstrap-directory.json"
-    ))
-    .unwrap();
+    let store = Store::open_in_memory().await.unwrap();
+    let cfg = sample_bootstrap_directory();
     let collision = ara_control::model::parse_peer_id(&cfg.relays[1].peer_id).unwrap();
     store
         .register_device(collision, "device", None, auth, &[11; 32], 100)
+        .await
         .unwrap();
     assert_eq!(
-        store.seed_directory(&cfg, auth, 100).unwrap_err().code,
+        store
+            .seed_directory(&cfg, auth, 100)
+            .await
+            .unwrap_err()
+            .code,
         ErrorCode::Forbidden
     );
-    let directory = store.get_directory("region-a", auth, 100);
+    let directory = store.get_directory("region-a", auth, 100).await.unwrap();
     assert!(directory.ingresses.is_empty());
     assert!(directory.relays.is_empty());
     assert!(directory.interconnect_policies.is_empty());
@@ -2082,16 +1691,20 @@ fn failed_seed_is_atomic_even_when_a_device_claims_the_last_relay() {
     assert_eq!(
         store
             .seed_directory(&bad_policy, auth, 100)
+            .await
             .unwrap_err()
             .code,
         ErrorCode::NotFound
     );
-    assert_eq!(store.get_directory("region-a", auth, 100), directory);
+    assert_eq!(
+        store.get_directory("region-a", auth, 100).await.unwrap(),
+        directory
+    );
 }
 
 #[tokio::test]
 async fn failed_snapshot_does_not_commit_grant_or_revocation() {
-    let h = TestHarness::new();
+    let h = TestHarness::new().await;
     let (_, owner) = h.register_seed(1, "owner").await;
     let (peer_key, peer) = h.register_seed(2, "member").await;
     let owner_auth = Some((owner.peer_id.as_str(), owner.auth_token.as_str()));
@@ -2176,7 +1789,7 @@ async fn failed_snapshot_does_not_commit_grant_or_revocation() {
 
 #[tokio::test]
 async fn version_endpoint_and_cross_version_compatibility() {
-    let harness = TestHarness::new();
+    let harness = TestHarness::new().await;
     let app = harness.app;
 
     let ver_resp = app
@@ -2259,9 +1872,9 @@ async fn version_endpoint_and_cross_version_compatibility() {
 async fn new_control_endpoints_and_acl_cleanup_on_revoke() {
     use ara_control::model::{BootstrapDirectoryConfig, DeleteAclRuleRequest, RelayDirectoryEntry};
 
-    let store = MemStore::new();
+    let store = Store::open_in_memory().await.unwrap();
     let harness = TestHarness::with_store_and_rate_limit(
-        Store::Memory(store.clone()),
+        store.clone(),
         RateLimitConfig {
             api_per_second: NonZeroU32::new(1_000).unwrap(),
             api_burst: NonZeroU32::new(2_000).unwrap(),
@@ -2297,6 +1910,7 @@ async fn new_control_endpoints_and_acl_cleanup_on_revoke() {
             auth_id,
             now,
         )
+        .await
         .unwrap();
 
     // Create room, rotate code, join member via rotated code.
@@ -2491,9 +2105,9 @@ async fn new_control_endpoints_and_acl_cleanup_on_revoke() {
 }
 
 #[tokio::test]
-async fn memstore_idempotency_evicts_instead_of_wedging() {
+async fn sqlite_idempotency_evicts_instead_of_wedging() {
     use ara_control::idempotency::{IdempotencyKey, MAX_IDEMPOTENCY_ENTRIES};
-    let store = ara_control::MemStore::new();
+    let store = Store::open_in_memory().await.unwrap();
     let auth = DeviceKey::from_seed(&[0x91; 32]);
     let secret = [0x93; 32];
     for i in 0..=MAX_IDEMPOTENCY_ENTRIES {
@@ -2512,6 +2126,7 @@ async fn memstore_idempotency_evicts_instead_of_wedging() {
                 100 + i as u64,
                 Some(&key),
             )
+            .await
             .unwrap();
     }
 }
@@ -2540,7 +2155,7 @@ async fn passkey_lifecycle_enrollment_limits_expiry_revoke_and_hijack_guard() {
         join_per_minute: NonZeroU32::new(1_000).unwrap(),
         join_burst: NonZeroU32::new(1_000).unwrap(),
     };
-    let state = ControlState::new(Store::Memory(MemStore::new()), cfg);
+    let state = ControlState::new(Store::open_in_memory().await.unwrap(), cfg);
     let app = build_router(state.clone());
 
     let call =
@@ -2941,7 +2556,10 @@ async fn public_https_readiness_gate() {
         ControlConfig::new("region-tls", DeviceKey::from_seed(&[0xD1; 32]), [0xD2; 32]);
     cfg_tls.isolated_development = false;
     cfg_tls.public_https = true;
-    let app_tls = build_router(ControlState::new(Store::Memory(MemStore::new()), cfg_tls));
+    let app_tls = build_router(ControlState::new(
+        Store::open_in_memory().await.unwrap(),
+        cfg_tls,
+    ));
 
     let resp = app_tls
         .clone()
@@ -2976,7 +2594,10 @@ async fn public_https_readiness_gate() {
     );
     cfg_plain.isolated_development = false;
     cfg_plain.public_https = false;
-    let app_plain = build_router(ControlState::new(Store::Memory(MemStore::new()), cfg_plain));
+    let app_plain = build_router(ControlState::new(
+        Store::open_in_memory().await.unwrap(),
+        cfg_plain,
+    ));
 
     let resp_plain = app_plain
         .oneshot(
@@ -3253,80 +2874,6 @@ async fn operator_passkey_create_loopback_https_pin_enforcement() {
 }
 
 #[tokio::test]
-async fn embedded_migrations_match_workspace_and_fallback_when_default_dir_absent() {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root");
-    let migrations_dir = workspace_root.join("migrations");
-    let disk = load_migrator(&migrations_dir)
-        .await
-        .expect("load disk migrations");
-    let embedded = PgStore::embedded_migrator();
-
-    assert_eq!(
-        embedded.migrations.len(),
-        disk.migrations.len(),
-        "embedded migration count must match workspace migrations/"
-    );
-    assert!(
-        disk.migrations.len() >= 8,
-        "expected at least 8 migrations including 0008_passkey_redemptions.sql"
-    );
-    for (emb, dsk) in embedded.migrations.iter().zip(disk.migrations.iter()) {
-        assert_eq!(emb.version, dsk.version);
-        assert_eq!(emb.description, dsk.description);
-        assert_eq!(emb.migration_type, dsk.migration_type);
-        assert_eq!(emb.sql.as_ref(), dsk.sql.as_ref());
-        assert_eq!(emb.checksum.as_ref(), dsk.checksum.as_ref());
-        assert_eq!(emb.no_tx, dsk.no_tx);
-    }
-
-    let mig8 = embedded
-        .migrations
-        .iter()
-        .find(|m| m.version == 8)
-        .expect("migration 0008_passkey_redemptions");
-    for clause in [
-        "CREATE TABLE IF NOT EXISTS passkey_redemptions",
-        "REFERENCES passkeys(key_id) ON DELETE CASCADE",
-        "PRIMARY KEY (key_id, peer_id)",
-        "idx_passkey_redemptions_key_id",
-    ] {
-        assert!(
-            mig8.sql.as_ref().contains(clause),
-            "migration 8 missing clause: {clause}"
-        );
-    }
-
-    let missing_dir = std::env::temp_dir().join(format!(
-        "ara-nonexistent-migrations-{}-{}",
-        std::process::id(),
-        ara_control::model::random_bytes::<4>().unwrap()[0]
-    ));
-    let _ = std::fs::remove_dir_all(&missing_dir);
-
-    // Default dir absent + no explicit dir -> automatic fallback to embedded migrations.
-    let fallback = PgStore::resolve_migrator(None, &missing_dir)
-        .await
-        .expect("fallback to embedded migrations");
-    assert_eq!(fallback.migrations.len(), disk.migrations.len());
-
-    // Explicit --migrations-dir absent -> strict failure (never silently falls back).
-    assert!(
-        PgStore::resolve_migrator(Some(&missing_dir), &migrations_dir)
-            .await
-            .is_err()
-    );
-
-    // Default dir present -> loads from disk and matches embedded.
-    let from_default = PgStore::resolve_migrator(None, &migrations_dir)
-        .await
-        .expect("load from existing default migrations dir");
-    assert_eq!(from_default.migrations.len(), disk.migrations.len());
-}
-
-#[tokio::test]
 async fn revoking_enrollment_passkey_revokes_derived_devices_and_bumps_room_snapshots() {
     use ara_control::model::{
         CreatePasskeyRequest, CreatePasskeyResponse, FileGrantEntryDto, RedeemPasskeyResponse,
@@ -3350,7 +2897,7 @@ async fn revoking_enrollment_passkey_revokes_derived_devices_and_bumps_room_snap
         join_per_minute: NonZeroU32::new(1_000).unwrap(),
         join_burst: NonZeroU32::new(1_000).unwrap(),
     };
-    let state = ControlState::new(Store::Memory(MemStore::new()), cfg);
+    let state = ControlState::new(Store::open_in_memory().await.unwrap(), cfg);
     let app = build_router(state.clone());
 
     let seed_key = |seed_byte: u8| {
@@ -3822,7 +3369,7 @@ async fn revoke_device_immediately_removes_peer_from_rooms_and_bumps_snapshots()
     let mut cfg = ControlConfig::new("region-devrev", authority_key, hmac_secret);
     cfg.isolated_development = true;
     cfg.clock = Arc::new(move || clock_now.load(Ordering::SeqCst));
-    let state = ControlState::new(Store::Memory(MemStore::new()), cfg);
+    let state = ControlState::new(Store::open_in_memory().await.unwrap(), cfg);
     let app = build_router(state.clone());
 
     let owner = DeviceKey::from_seed(&[0x11; 32]);
@@ -3995,7 +3542,7 @@ async fn admin_device_list_tracks_passkey_provenance_and_flags_legacy_untracked(
     strict_cfg.require_passkey = true;
     strict_cfg.clock = Arc::new(move || clock_now.load(Ordering::SeqCst));
     let strict_app = build_router(ControlState::new(
-        Store::Memory(MemStore::new()),
+        Store::open_in_memory().await.unwrap(),
         strict_cfg,
     ));
     let unauth = strict_app
@@ -4024,7 +3571,10 @@ async fn admin_device_list_tracks_passkey_provenance_and_flags_legacy_untracked(
     cfg.require_passkey = false;
     cfg.public_url = Some("https://ctrl.example.com:8443".to_owned());
     cfg.clock = Arc::new(move || clock_now2.load(Ordering::SeqCst));
-    let app = build_router(ControlState::new(Store::Memory(MemStore::new()), cfg));
+    let app = build_router(ControlState::new(
+        Store::open_in_memory().await.unwrap(),
+        cfg,
+    ));
 
     let legacy = DeviceKey::from_seed(&[0x31; 32]);
     let tracked = DeviceKey::from_seed(&[0x32; 32]);
@@ -4123,9 +3673,9 @@ async fn imp12_acl_snapshot_refresh_revoke_and_426_gate() {
     use ara_control::relay_broker::TcpBridgeBroker;
     use ara_proto::PeerId;
 
-    let store = MemStore::new();
+    let store = Store::open_in_memory().await.unwrap();
     let harness = TestHarness::with_store_and_rate_limit(
-        Store::Memory(store),
+        store,
         RateLimitConfig {
             api_per_second: NonZeroU32::new(1_000).unwrap(),
             api_burst: NonZeroU32::new(2_000).unwrap(),
@@ -4365,7 +3915,7 @@ fn dev_c_peer_id(hex_id: &str) -> [u8; 32] {
 
 #[tokio::test]
 async fn imp02_subnet_cidr_embedded_across_create_join_refresh() {
-    let harness = TestHarness::new();
+    let harness = TestHarness::new().await;
     let (_, owner) = harness.register_seed(20, "owner").await;
     let (_, guest) = harness.register_seed(21, "guest").await;
     let owner_auth = (owner.peer_id.as_str(), owner.auth_token.as_str());
@@ -4550,7 +4100,7 @@ async fn imp05_tcp_bridge_broker_dynamic_boot_id_security_and_ordering() {
 
 #[tokio::test]
 async fn imp07_room_code_expiry_rotate_idle_gc_and_member_recovery() {
-    let harness = TestHarness::new();
+    let harness = TestHarness::new().await;
     let (_, owner) = harness.register_seed(1, "owner").await;
     let (_, member) = harness.register_seed(2, "member").await;
     let (_, outsider) = harness.register_seed(3, "outsider").await;

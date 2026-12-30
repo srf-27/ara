@@ -14,7 +14,7 @@ use std::{
 
 use ara_platform::{
     DesiredNetwork, DeviceGeneration, OsTunDevice, TunDevice,
-    app_routing::{AppRoutingSession, normalize_app_paths},
+    app_routing::{AppRouteMode, AppRoutingSession, normalize_app_entries},
 };
 use ara_proto::PacketBuffer;
 use ipnet::IpNet;
@@ -58,6 +58,8 @@ impl AppRouteSummary {
 
 struct AppRouteState {
     session: Option<AppRoutingSession>,
+    #[cfg(windows)]
+    win_routes: Option<ara_platform::app_routing::windows_routes::WindowsRouteSession>,
     summary: AppRouteSummary,
 }
 
@@ -168,7 +170,12 @@ pub(crate) fn host_interface_prefixes(exclude_iface: &str) -> Vec<IpNet> {
     out
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub(crate) fn host_interface_prefixes(exclude_iface: &str) -> Vec<IpNet> {
+    ara_platform::host_interface_prefixes(exclude_iface)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) fn host_interface_prefixes(_exclude_iface: &str) -> Vec<IpNet> {
     Vec::new()
 }
@@ -390,6 +397,8 @@ impl OptionalTunBridge {
                     last_inject_warn_sec: AtomicU64::new(0),
                     app_routing: Mutex::new(AppRouteState {
                         session: None,
+                        #[cfg(windows)]
+                        win_routes: None,
                         summary: AppRouteSummary::disabled("未启用按程序路由"),
                     }),
                 },
@@ -423,95 +432,212 @@ impl OptionalTunBridge {
     ///
     /// Never panics and degrades gracefully when unprivileged (Administrator / `CAP_NET_ADMIN`).
     pub fn apply_app_routes(&self, enabled: bool, app_paths: &[String]) -> AppRouteSummary {
+        let mode = if enabled && !app_paths.is_empty() {
+            AppRouteMode::LanOnly
+        } else {
+            AppRouteMode::Off
+        };
+        self.apply_app_route_policy(
+            &crate::windows_bypass::AppRoutePolicyConfig {
+                mode,
+                app_paths: app_paths.to_vec(),
+                exit_peer_id: None,
+                dns_via_exit: false,
+            },
+            &[],
+        )
+        .0
+    }
+
+    /// Apply zero-cert Wintun route policy (Windows) or cgroup v2 + fwmark routing (Linux).
+    /// Returns `(summary, physical_if_index)` where `physical_if_index` is set for Windows split-default modes.
+    pub fn apply_app_route_policy(
+        &self,
+        policy: &crate::windows_bypass::AppRoutePolicyConfig,
+        bypass_ips: &[IpAddr],
+    ) -> (AppRouteSummary, Option<u32>) {
         let mut state = self.app_routing.lock().unwrap_or_else(|e| e.into_inner());
 
-        if !enabled || app_paths.is_empty() {
+        if policy.mode == AppRouteMode::Off {
             state.session = None;
-            state.summary = AppRouteSummary::disabled(if !enabled {
-                "未启用按程序路由"
-            } else {
-                "未选择需要强制路由的程序"
-            });
-            return state.summary.clone();
+            #[cfg(windows)]
+            {
+                state.win_routes = None;
+            }
+            state.summary = AppRouteSummary::disabled("未启用按程序路由");
+            return (state.summary.clone(), None);
         }
 
-        let normalized = match normalize_app_paths(app_paths) {
-            Ok(paths) => paths,
-            Err(err) => {
-                return AppRouteSummary {
-                    active: false,
-                    app_paths: app_paths.to_vec(),
-                    detail: format!("按程序路由路径无效，原设置不变：{err}"),
-                };
+        let normalized = if policy.app_paths.is_empty() {
+            if cfg!(windows) && policy.mode == AppRouteMode::LanOnly {
+                Vec::new()
+            } else {
+                return (
+                    AppRouteSummary::disabled("未选择需要优先路由的程序或文件夹"),
+                    None,
+                );
+            }
+        } else {
+            match normalize_app_entries(&policy.app_paths) {
+                Ok(paths) => paths,
+                Err(err) => {
+                    return (
+                        AppRouteSummary {
+                            active: false,
+                            app_paths: policy.app_paths.clone(),
+                            detail: format!("按程序路由路径无效，原设置不变：{err}"),
+                        },
+                        None,
+                    );
+                }
             }
         };
-
-        if let Some(existing) = &state.session
-            && existing.app_paths() == normalized.as_slice()
-        {
-            return AppRouteSummary {
-                active: true,
-                app_paths: existing.app_path_strings(),
-                detail: existing.summary_detail(),
-            };
-        }
-
-        let previous = state
-            .session
-            .as_ref()
-            .map(AppRoutingSession::app_path_strings);
-        // Tear down any previous session before installing the updated set.
-        state.session = None;
-
         let normalized_strings: Vec<String> = normalized
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
 
-        match AppRoutingSession::for_tun_device(&self.tun, self.local_ip, app_paths) {
-            Ok(session) => {
-                let summary = AppRouteSummary {
-                    active: true,
-                    app_paths: session.app_path_strings(),
-                    detail: session.summary_detail(),
-                };
-                state.summary = summary.clone();
-                state.session = Some(session);
-                summary
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to apply OS per-app routing; degrading gracefully");
-                let mut detail = match err.kind() {
-                    ErrorKind::PermissionDenied => {
-                        format!("按程序路由需要管理员/CAP_NET_ADMIN 权限（已降级）：{err}")
-                    }
-                    ErrorKind::Unsupported => format!("当前平台不支持按程序路由：{err}"),
-                    _ => format!("按程序路由未能启用（已降级）：{err}"),
-                };
-                if let Some(paths) = previous {
-                    match AppRoutingSession::for_tun_device(&self.tun, self.local_ip, &paths) {
-                        Ok(session) => {
-                            state.session = Some(session);
-                            detail.push_str("。已恢复原设置");
-                            return AppRouteSummary {
+        #[cfg(windows)]
+        {
+            state.session = None;
+            state.win_routes = None;
+            match policy.mode {
+                AppRouteMode::LanOnly => {
+                    match ara_platform::app_routing::windows_routes::WindowsRouteSession::install_lan_only(
+                        &self.tun,
+                    ) {
+                        Ok(routes) => {
+                            let summary = AppRouteSummary {
+                                active: true,
+                                app_paths: normalized_strings,
+                                detail: "已启用仅局域网优先（降低 ara0 路由跃点至 15，不影响公网与 DNS，无需付费证书）".to_owned(),
+                            };
+                            state.win_routes = Some(routes);
+                            state.summary = summary.clone();
+                            (summary, None)
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to lower ara0 metric in LanOnly mode");
+                            let summary = AppRouteSummary {
                                 active: false,
                                 app_paths: normalized_strings,
-                                detail,
+                                detail: format!("局域网优先设置失败（需要管理员权限）：{err}"),
                             };
-                        }
-                        Err(rollback) => {
-                            tracing::error!(%rollback,"failed to restore prior app routing rules");
-                            detail.push_str("。恢复原设置失败，路由已关闭");
+                            state.summary = summary.clone();
+                            (summary, None)
                         }
                     }
                 }
-                let summary = AppRouteSummary {
-                    active: false,
-                    app_paths: normalized_strings,
-                    detail,
-                };
-                state.summary = summary.clone();
-                summary
+                AppRouteMode::PreferExit | AppRouteMode::StrictExit => {
+                    match ara_platform::app_routing::windows_routes::WindowsRouteSession::install_split_default(
+                        &self.tun,
+                        bypass_ips,
+                    ) {
+                        Ok((routes, uplink)) => {
+                            let mode_label = if policy.mode == AppRouteMode::StrictExit {
+                                "严格出口"
+                            } else {
+                                "优先出口"
+                            };
+                            let summary = AppRouteSummary {
+                                active: true,
+                                app_paths: normalized_strings,
+                                detail: format!(
+                                    "已启用按应用 {mode_label}（{} 个条目，物理出口 if#{}，无需付费证书）",
+                                    normalized.len(),
+                                    uplink.if_index
+                                ),
+                            };
+                            state.win_routes = Some(routes);
+                            state.summary = summary.clone();
+                            (summary, Some(uplink.if_index))
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to install split-default Wintun routes");
+                            let summary = AppRouteSummary {
+                                active: false,
+                                app_paths: normalized_strings,
+                                detail: format!("按应用出口路由启用失败（需要管理员权限）：{err}"),
+                            };
+                            state.summary = summary.clone();
+                            (summary, None)
+                        }
+                    }
+                }
+                AppRouteMode::Off => unreachable!(),
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = bypass_ips;
+            if let Some(existing) = &state.session
+                && existing.app_paths() == normalized.as_slice()
+            {
+                return (
+                    AppRouteSummary {
+                        active: true,
+                        app_paths: existing.app_path_strings(),
+                        detail: existing.summary_detail(),
+                    },
+                    None,
+                );
+            }
+
+            let previous = state
+                .session
+                .as_ref()
+                .map(AppRoutingSession::app_path_strings);
+            state.session = None;
+
+            match AppRoutingSession::for_tun_device(&self.tun, self.local_ip, &policy.app_paths) {
+                Ok(session) => {
+                    let summary = AppRouteSummary {
+                        active: true,
+                        app_paths: session.app_path_strings(),
+                        detail: session.summary_detail(),
+                    };
+                    state.summary = summary.clone();
+                    state.session = Some(session);
+                    (summary, None)
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to apply OS per-app routing; degrading gracefully");
+                    let mut detail = match err.kind() {
+                        ErrorKind::PermissionDenied => {
+                            format!("按程序路由需要管理员/CAP_NET_ADMIN 权限（已降级）：{err}")
+                        }
+                        ErrorKind::Unsupported => format!("当前平台不支持按程序路由：{err}"),
+                        _ => format!("按程序路由未能启用（已降级）：{err}"),
+                    };
+                    if let Some(paths) = previous {
+                        match AppRoutingSession::for_tun_device(&self.tun, self.local_ip, &paths) {
+                            Ok(session) => {
+                                state.session = Some(session);
+                                detail.push_str("。已恢复原设置");
+                                return (
+                                    AppRouteSummary {
+                                        active: false,
+                                        app_paths: normalized_strings,
+                                        detail,
+                                    },
+                                    None,
+                                );
+                            }
+                            Err(rollback) => {
+                                tracing::error!(%rollback,"failed to restore prior app routing rules");
+                                detail.push_str("。恢复原设置失败，路由已关闭");
+                            }
+                        }
+                    }
+                    let summary = AppRouteSummary {
+                        active: false,
+                        app_paths: normalized_strings,
+                        detail,
+                    };
+                    state.summary = summary.clone();
+                    (summary, None)
+                }
             }
         }
     }
@@ -611,15 +737,29 @@ impl OptionalTunBridge {
         expected_src: std::net::Ipv4Addr,
         pkt: PacketBuffer,
     ) {
+        self.write_lan_discovery_from_peer_with_config(
+            expected_src,
+            pkt,
+            &crate::lan_discovery::LanDiscoveryConfig::default(),
+        );
+    }
+
+    pub fn write_lan_discovery_from_peer_with_config(
+        &self,
+        expected_src: std::net::Ipv4Addr,
+        pkt: PacketBuffer,
+        cfg: &crate::lan_discovery::LanDiscoveryConfig,
+    ) {
         let max_len = usize::from(self.tun.mtu().max(TUN_MTU))
             .min(crate::lan_discovery::LAN_DISCOVERY_MAX_IP_BYTES);
         if pkt.is_empty() || pkt.len() > max_len {
             return;
         }
-        if crate::lan_discovery::validate_lan_discovery_ipv4(
+        if crate::lan_discovery::validate_lan_discovery_ipv4_with_config(
             &pkt,
             expected_src,
             self.directed_broadcast_v4,
+            cfg,
         )
         .is_none()
         {
@@ -636,6 +776,54 @@ impl OptionalTunBridge {
                 tracing::debug!(error = %err, "failed to inject LAN discovery packet into TUN");
             }
         }
+    }
+
+    /// Inject one exit-node UDP reply synthesized as a valid L3 IP+UDP packet addressed to `self.local_ip`.
+    pub fn write_exit_udp_packet(
+        &self,
+        src: std::net::SocketAddr,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> TunWriteOutcome {
+        let Some(pkt) = crate::exit_nat::build_udp_ip_packet(
+            src,
+            std::net::SocketAddr::new(self.local_ip, dst_port),
+            payload,
+        ) else {
+            return TunWriteOutcome::default();
+        };
+        if pkt.len() > usize::from(self.tun.mtu().max(TUN_MTU)) {
+            return TunWriteOutcome::default();
+        }
+        let (outcome, _) = inject_batch_with_retry(&[pkt], |slice| self.tun.send_batch(slice));
+        outcome
+    }
+
+    /// Inject locally synthesized `smoltcp` proxy reply packets (for active Exit/DirectBypass TCP flows).
+    /// Only allows packets addressed to `self.local_ip`.
+    pub fn write_local_proxy_batch(&self, pkts: &[PacketBuffer]) -> TunWriteOutcome {
+        if pkts.is_empty() {
+            return TunWriteOutcome::default();
+        }
+        let max_len = usize::from(self.tun.mtu().max(TUN_MTU));
+        let valid: Vec<PacketBuffer> = pkts
+            .iter()
+            .filter(|pkt| {
+                !pkt.is_empty()
+                    && pkt.len() <= max_len
+                    && parse_ip_endpoints(pkt).is_some_and(|(_, dst)| dst == self.local_ip)
+            })
+            .cloned()
+            .collect();
+        if valid.is_empty() {
+            return TunWriteOutcome::default();
+        }
+        let (outcome, _) = inject_batch_with_retry(&valid, |slice| self.tun.send_batch(slice));
+        outcome
+    }
+
+    pub fn tun_device(&self) -> &Arc<OsTunDevice> {
+        &self.tun
     }
 }
 
@@ -703,6 +891,10 @@ impl Drop for OptionalTunBridge {
     fn drop(&mut self) {
         if let Ok(state) = self.app_routing.get_mut() {
             state.session = None;
+            #[cfg(windows)]
+            {
+                state.win_routes = None;
+            }
         }
         let _ = self.tun.interrupt();
     }

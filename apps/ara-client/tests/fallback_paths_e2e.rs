@@ -24,7 +24,7 @@ use ara_client::{
     ipc::{encode_c7_request, read_c7_response, write_c7_frame},
 };
 use ara_control::{
-    ControlConfig, ControlState, MemStore, Store, build_router,
+    ControlConfig, ControlState, Store, build_router,
     relay_broker::{RelayBroker, RelayNodeConfig, TcpBridgeBroker},
 };
 use ara_identity::DeviceKey;
@@ -74,7 +74,10 @@ async fn spawn_control(
     cfg.isolated_development = true;
     cfg.relay_broker = relay_broker;
     cfg.tcp_bridge_broker = tcp_bridge_broker;
-    let app = build_router(ControlState::new(Store::Memory(MemStore::new()), cfg));
+    let app = build_router(ControlState::new(
+        Store::open_in_memory().await.unwrap(),
+        cfg,
+    ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {

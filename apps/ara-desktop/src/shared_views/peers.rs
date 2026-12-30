@@ -67,7 +67,9 @@ pub fn peer_table_ui(ui: &mut Ui, backend: &mut AppBackend, id_salt: &str) -> bo
 
     let mut open_inspector = false;
     let mut pending_toggle_acl: Option<[u8; 32]> = None;
+    let mut pending_toggle_net_acl: Option<[u8; 32]> = None;
     let mut pending_send_file: Option<[u8; 32]> = None;
+    let mut pending_send_folder: Option<[u8; 32]> = None;
     let mut pending_copy_hex: Option<String> = None;
     let mut pending_copy_ip: Option<String> = None;
 
@@ -154,6 +156,7 @@ pub fn peer_table_ui(ui: &mut Ui, backend: &mut AppBackend, id_salt: &str) -> bo
                             let peer_id = peer.peer_id;
                             let vip = backend.peer_virtual_ip(peer);
                             let allow = backend.peer_allows_files(&peer_id);
+                            let net_allowed = backend.peer_network_allowed(&peer_id);
                             let row_idx = row.index();
                             let switch_note = backend.peer_switch_notes.get(&peer_id);
                             row.set_selected(backend.selected_peer_id == Some(peer_id));
@@ -248,6 +251,13 @@ pub fn peer_table_ui(ui: &mut Ui, backend: &mut AppBackend, id_salt: &str) -> bo
                                             pending_send_file = Some(peer_id);
                                             ui.close();
                                         }
+                                        if ui
+                                            .button(lang.tr("发送文件夹…", "Send folder…"))
+                                            .clicked()
+                                        {
+                                            pending_send_folder = Some(peer_id);
+                                            ui.close();
+                                        }
                                     },
                                 );
                                 let self_label = if local_allow_files {
@@ -267,6 +277,15 @@ pub fn peer_table_ui(ui: &mut Ui, backend: &mut AppBackend, id_salt: &str) -> bo
                                     };
                                     if ui.button(label).clicked() {
                                         pending_toggle_acl = Some(peer_id);
+                                        ui.close();
+                                    }
+                                    let net_label = if net_allowed {
+                                        lang.tr("✓ 允许网络互通", "✓ Allow network traffic")
+                                    } else {
+                                        lang.tr("允许网络互通", "Allow network traffic")
+                                    };
+                                    if ui.button(net_label).clicked() {
+                                        pending_toggle_net_acl = Some(peer_id);
                                         ui.close();
                                     }
                                 } else {
@@ -308,12 +327,22 @@ pub fn peer_table_ui(ui: &mut Ui, backend: &mut AppBackend, id_salt: &str) -> bo
     if let Some(id) = pending_toggle_acl {
         backend.toggle_peer_acl(id, now);
     }
+    if let Some(id) = pending_toggle_net_acl {
+        backend.toggle_peer_network_acl(id, now);
+    }
     if let Some(id) = pending_send_file
         && let Some(paths) = rfd::FileDialog::new()
             .set_title(lang.tr("选择要发送的文件", "Select files to send"))
             .pick_files()
     {
         backend.enqueue_send_files(id, paths, now);
+    }
+    if let Some(id) = pending_send_folder
+        && let Some(dir) = rfd::FileDialog::new()
+            .set_title(lang.tr("选择要发送的文件夹", "Select folder to send"))
+            .pick_folder()
+    {
+        backend.send_folder_path(id, dir, now);
     }
     if let Some(ip) = pending_copy_ip {
         ui.ctx().copy_text(ip);
@@ -343,11 +372,14 @@ pub fn peer_inspector_ui(ui: &mut Ui, backend: &mut AppBackend) {
     };
     let vip = backend.peer_virtual_ip(peer);
     let allow = backend.peer_allows_files(&peer_id);
+    let net_allowed = backend.peer_network_allowed(&peer_id);
     let switch_note = backend.peer_switch_notes.get(&peer_id).map(String::as_str);
     let last_ping = backend.peer_ping_results.get(&peer_id).copied();
     let mut copied_toast: Option<&str> = None;
     let mut do_toggle_acl = false;
+    let mut do_toggle_net_acl = false;
     let mut do_send_file = false;
+    let mut do_send_folder = false;
     let mut do_ping = false;
 
     egui::ScrollArea::vertical()
@@ -439,6 +471,15 @@ pub fn peer_inspector_ui(ui: &mut Ui, backend: &mut AppBackend) {
                         }
                     });
                     ui.end_row();
+
+                    ui.label(lang.tr("允许网络互通", "Allow network"));
+                    let mut net_mut = net_allowed;
+                    ui.add_enabled_ui(can_edit_acl, |ui| {
+                        if ui.add(toggle(&mut net_mut)).changed() {
+                            do_toggle_net_acl = true;
+                        }
+                    });
+                    ui.end_row();
                 });
 
             if let Some(note) = switch_note {
@@ -451,6 +492,9 @@ pub fn peer_inspector_ui(ui: &mut Ui, backend: &mut AppBackend) {
                 ui.add_enabled_ui(!frozen && peer.path != PathKind::Offline, |ui| {
                     if ui.button(lang.tr("发送文件…", "Send file…")).clicked() {
                         do_send_file = true;
+                    }
+                    if ui.button(lang.tr("发送文件夹…", "Send folder…")).clicked() {
+                        do_send_folder = true;
                     }
                     if ui.button(lang.tr("Ping 测试", "Ping")).clicked() {
                         do_ping = true;
@@ -473,12 +517,22 @@ pub fn peer_inspector_ui(ui: &mut Ui, backend: &mut AppBackend) {
     if do_toggle_acl {
         backend.toggle_peer_acl(peer_id, now);
     }
+    if do_toggle_net_acl {
+        backend.toggle_peer_network_acl(peer_id, now);
+    }
     if do_send_file
         && let Some(paths) = rfd::FileDialog::new()
             .set_title(lang.tr("选择要发送的文件", "Select files to send"))
             .pick_files()
     {
         backend.enqueue_send_files(peer_id, paths, now);
+    }
+    if do_send_folder
+        && let Some(dir) = rfd::FileDialog::new()
+            .set_title(lang.tr("选择要发送的文件夹", "Select folder to send"))
+            .pick_folder()
+    {
+        backend.send_folder_path(peer_id, dir, now);
     }
     if do_ping {
         backend.ping_peer(peer_id, now);

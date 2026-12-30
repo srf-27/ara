@@ -5,7 +5,6 @@
 
 use std::{
     fs,
-    num::NonZeroU64,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -17,11 +16,6 @@ use ara_client::{
         C7Backend, ConnectionState, PolicyRevisionStore, encode_c7_request, encode_c7_v2_request,
         read_c7_response, read_c7_v2_response, write_c7_frame,
     },
-};
-use ara_platform::{
-    DeviceGeneration,
-    coordinator::{IntentJournal, IntentState, JournalRecord},
-    recovery::RouteOwner,
 };
 use ara_proto::{
     ErrorCode, PeerId, SessionId, VERSION,
@@ -147,35 +141,6 @@ async fn daemon_backend_controls_real_handles_journal_and_redacted_diagnostics()
     assert_eq!(backend.repair_network(), Err(ErrorCode::NotFound));
     backend.attach_repair_hook(Box::new(|| Ok(())));
     assert_eq!(backend.repair_network(), Ok(()));
-    let journal = IntentJournal::new(dir.join("platform").join("intent.journal"));
-    let owner = RouteOwner {
-        service: NonZeroU64::new(9).unwrap(),
-        interface: NonZeroU64::new(3).unwrap(),
-        generation: DeviceGeneration(1),
-    };
-    journal
-        .write(&JournalRecord {
-            owner,
-            state: IntentState::Applying,
-            planned_add: vec!["198.19.0.0/24".parse().unwrap()],
-            planned_remove: Vec::new(),
-            applied_add: Vec::new(),
-            applied_remove: Vec::new(),
-        })
-        .unwrap();
-    assert_eq!(backend.repair_network(), Err(ErrorCode::Busy));
-    // ResidualConflict must also fail closed rather than reporting healthy repair.
-    journal
-        .write(&JournalRecord {
-            owner,
-            state: IntentState::ResidualConflict,
-            planned_add: vec!["198.19.0.0/24".parse().unwrap()],
-            planned_remove: Vec::new(),
-            applied_add: Vec::new(),
-            applied_remove: Vec::new(),
-        })
-        .unwrap();
-    assert_eq!(backend.repair_network(), Err(ErrorCode::Busy));
 
     // Diagnostics export contains allowlisted counters only (never room code or state dir path).
     let (diag_path, diag_bytes) = backend.export_diagnostics(1).unwrap();

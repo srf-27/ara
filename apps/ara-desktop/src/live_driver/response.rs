@@ -50,19 +50,30 @@ async fn maybe_request_metrics<S: AsyncRead + AsyncWrite + Unpin>(
         .ok()
         .and_then(|m| m.daemon_ipc_range)
         .is_some_and(|r| r.max >= 3);
-    if !supports_v3
-        || state
-            .pending
-            .values()
-            .any(|k| matches!(k, PendingKind::GetMetricsSnapshot))
-    {
+    if !supports_v3 {
         return Ok(());
     }
-    if let Some(mid) = state.ids.take() {
+    if !state
+        .pending
+        .values()
+        .any(|k| matches!(k, PendingKind::GetMetricsSnapshot))
+        && let Some(mid) = state.ids.take()
+    {
         let req = encode_c7_v3_request(mid, CommandV3::GetMetricsSnapshot(()))
             .map_err(|e| format!("encode GetMetricsSnapshot failed: {e}"))?;
         send_frame(stream, &req).await?;
         state.pending.insert(mid, PendingKind::GetMetricsSnapshot);
+    }
+    if !state
+        .pending
+        .values()
+        .any(|k| matches!(k, PendingKind::ListFolders))
+        && let Some(fid) = state.ids.take()
+    {
+        let req = encode_c7_v3_request(fid, CommandV3::ListFolders(()))
+            .map_err(|e| format!("encode ListFolders failed: {e}"))?;
+        send_frame(stream, &req).await?;
+        state.pending.insert(fid, PendingKind::ListFolders);
     }
     Ok(())
 }
@@ -120,6 +131,20 @@ async fn handle_v3_response<S: AsyncRead + AsyncWrite + Unpin>(
                 m.local_virtual_ip = info.local_virtual_ip;
                 m.local_allow_files = info.local_allow_files;
                 m.lan_discovery_enabled = info.lan_discovery_enabled;
+                m.allow_exit = info.allow_exit;
+                m.app_route_mode = info.app_route_mode;
+                m.exit_peer_id = info
+                    .exit_peer_id
+                    .as_deref()
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok());
+                m.dns_via_exit = info.dns_via_exit;
+                m.extra_lan_ports = info
+                    .extra_lan_ports
+                    .into_iter()
+                    .filter_map(|p| u16::try_from(p).ok())
+                    .collect();
+                m.allow_mdns = info.allow_mdns;
+                m.app_route_paths = info.app_route_paths;
                 m.subnet_cidr = info.subnet_cidr;
                 m.is_room_owner = info.is_room_owner;
                 m.room_code = info.room_code;
@@ -178,16 +203,126 @@ async fn handle_v3_response<S: AsyncRead + AsyncWrite + Unpin>(
             request_identity_info(stream, &mut state.ids, &mut state.pending, &state.meta).await?;
             state.slot.wake_saved();
         }
-        (PendingKind::SetLanDiscovery, BodyV3::LanDiscovery(enabled)) => {
+        (
+            PendingKind::SetLanDiscovery | PendingKind::SetLanDiscoveryV3,
+            BodyV3::LanDiscovery(enabled),
+        ) => {
             if let Ok(mut m) = state.meta.lock() {
                 m.lan_discovery_enabled = enabled;
             }
             enqueue_reply(&state.reply_tx, id, None);
+            request_identity_info(stream, &mut state.ids, &mut state.pending, &state.meta).await?;
             state.slot.wake_saved();
         }
-        (PendingKind::SetLanDiscovery, BodyV3::Error(code)) => {
+        (PendingKind::SetLanDiscovery | PendingKind::SetLanDiscoveryV3, BodyV3::Error(code)) => {
             enqueue_reply(&state.reply_tx, id, Some(error_label(code)));
             request_identity_info(stream, &mut state.ids, &mut state.pending, &state.meta).await?;
+            state.slot.wake_saved();
+        }
+        (PendingKind::ListFolders, BodyV3::FolderList(list)) => {
+            if let Ok(mut m) = state.meta.lock() {
+                m.folders = list.folders;
+            }
+            state.slot.wake_saved();
+        }
+        (PendingKind::ListFolders, BodyV3::Error(_)) => {}
+        (PendingKind::IssueFolderGrantForSend { peer_id }, BodyV3::FolderGrant(token)) => {
+            use ara_proto::ipc::v3::SendFolder;
+            let Some(sid) = state.ids.take() else {
+                enqueue_reply(&state.reply_tx, id, Some("请求编号耗尽，请重试".to_owned()));
+                state.slot.wake_saved();
+                return Ok(());
+            };
+            let f = encode_c7_v3_request(
+                sid,
+                CommandV3::SendFolder(SendFolder {
+                    peer_id: Bytes::copy_from_slice(&peer_id),
+                    source_root_grant: token,
+                }),
+            )
+            .map_err(|e| format!("encode SendFolder failed: {e}"))?;
+            send_frame(stream, &f).await?;
+            state.pending.insert(sid, PendingKind::FolderOp);
+        }
+        (PendingKind::IssueFolderGrantForAccept { folder_id }, BodyV3::FolderGrant(token)) => {
+            use ara_proto::ipc::v3::AcceptFolder;
+            let Some(aid) = state.ids.take() else {
+                enqueue_reply(&state.reply_tx, id, Some("请求编号耗尽，请重试".to_owned()));
+                state.slot.wake_saved();
+                return Ok(());
+            };
+            let f = encode_c7_v3_request(
+                aid,
+                CommandV3::AcceptFolder(AcceptFolder {
+                    folder_id,
+                    dest_root_grant: token,
+                }),
+            )
+            .map_err(|e| format!("encode AcceptFolder failed: {e}"))?;
+            send_frame(stream, &f).await?;
+            state.pending.insert(aid, PendingKind::FolderOp);
+        }
+        (
+            PendingKind::IssueFolderGrantForSend { .. }
+            | PendingKind::IssueFolderGrantForAccept { .. },
+            BodyV3::Error(code),
+        ) => {
+            enqueue_reply(&state.reply_tx, id, Some(error_label(code)));
+            state.slot.wake_saved();
+        }
+        (PendingKind::FolderOp, BodyV3::FolderId(_) | BodyV3::Success(())) => {
+            enqueue_reply(&state.reply_tx, id, None);
+            if let Some(lid) = state.ids.take() {
+                let req = encode_c7_v3_request(lid, CommandV3::ListFolders(()))
+                    .map_err(|e| format!("encode ListFolders failed: {e}"))?;
+                send_frame(stream, &req).await?;
+                state.pending.insert(lid, PendingKind::ListFolders);
+            }
+            state.slot.wake_saved();
+        }
+        (PendingKind::FolderOp, BodyV3::Error(code)) => {
+            enqueue_reply(&state.reply_tx, id, Some(error_label(code)));
+            state.slot.wake_saved();
+        }
+        (PendingKind::SetPeerNetworkAcl, BodyV3::Success(())) => {
+            enqueue_reply(&state.reply_tx, id, None);
+            request_identity_info(stream, &mut state.ids, &mut state.pending, &state.meta).await?;
+            state.slot.wake_saved();
+        }
+        (PendingKind::SetPeerNetworkAcl, BodyV3::Error(code)) => {
+            enqueue_reply(&state.reply_tx, id, Some(error_label(code)));
+            request_identity_info(stream, &mut state.ids, &mut state.pending, &state.meta).await?;
+            state.slot.wake_saved();
+        }
+        (PendingKind::SetAppRoutePolicyV3(want_active), BodyV3::AppRoutePolicyStatusV3(st)) => {
+            let err = (st.active != want_active).then(|| st.detail.clone());
+            if let Ok(mut m) = state.meta.lock() {
+                m.app_route_policy_active = st.active;
+                m.app_route_policy_detail = Some(st.detail);
+                m.app_route_mode = st.mode as u32;
+                m.app_route_paths = st.app_paths;
+                m.exit_peer_id = st
+                    .exit_peer_id
+                    .as_deref()
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok());
+                m.dns_via_exit = st.dns_via_exit;
+            }
+            enqueue_reply(&state.reply_tx, id, err);
+            state.slot.wake_saved();
+        }
+        (PendingKind::SetAppRoutePolicyV3(_), BodyV3::Error(code)) => {
+            enqueue_reply(&state.reply_tx, id, Some(error_label(code)));
+            state.slot.wake_saved();
+        }
+        (PendingKind::SetExitServiceV3(allow_exit), BodyV3::Success(())) => {
+            if let Ok(mut m) = state.meta.lock() {
+                m.allow_exit = allow_exit;
+            }
+            enqueue_reply(&state.reply_tx, id, None);
+            state.slot.wake_saved();
+        }
+        (PendingKind::SetExitServiceV3(_), BodyV3::Error(code)) => {
+            enqueue_reply(&state.reply_tx, id, Some(error_label(code)));
             state.slot.wake_saved();
         }
         _ => return Err(format!("mismatched C7 v3 response for id={id}")),
@@ -452,14 +587,6 @@ async fn handle_v2_response<S: AsyncRead + AsyncWrite + Unpin>(
             enqueue_reply(reply_tx, id, None);
             slot.wake_saved();
         }
-        (PendingKind::AppRoutes(enabled), BodyV2::AppRouteStatus(status)) => {
-            let error = (status.active != enabled).then(|| status.detail.clone());
-            if let Ok(mut m) = meta.lock() {
-                m.app_routes = Some(status);
-            }
-            enqueue_reply(reply_tx, id, error);
-            slot.wake_saved();
-        }
         (PendingKind::OwnerAction, BodyV2::RoomCode(code)) => {
             if let Ok(mut m) = meta.lock() {
                 m.room_code = Some(code.clone());
@@ -487,7 +614,7 @@ async fn handle_v2_response<S: AsyncRead + AsyncWrite + Unpin>(
             slot.wake_saved();
         }
         (PendingKind::GetNetStatus, BodyV2::Error(_)) => {}
-        (PendingKind::AppRoutes(_) | PendingKind::OwnerAction, BodyV2::Error(code))
+        (PendingKind::OwnerAction, BodyV2::Error(code))
         | (PendingKind::PingPeer, BodyV2::Error(code))
         | (PendingKind::PolicyState, BodyV2::Error(code))
         | (PendingKind::IssueGrantForSend { .. }, BodyV2::Error(code))

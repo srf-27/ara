@@ -294,7 +294,57 @@ impl ReceiverTaskStore {
     /// Same name + same SHA-256 with a DIFFERENT `FileIdentity` is reported as `PublishConflict`.
     pub fn reconcile_on_open(&mut self, dest_path: &Path) -> Result<StoreRecoveryState, ErrorCode> {
         if let Some(receipt) = self.load_receipt()? {
-            return Ok(StoreRecoveryState::Published(receipt));
+            // Re-receiving into a new destination directory or after the old output was deleted
+            // must write the file instead of short-circuiting on a stale receipt.
+            let matches_dest = match fs::symlink_metadata(dest_path) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => OpenOptions::new()
+                    .read(true)
+                    .open(dest_path)
+                    .ok()
+                    .and_then(|f| file_identity(&f).ok())
+                    .is_some_and(|id| id == receipt.published_file_id),
+                _ => false,
+            };
+            if matches_dest {
+                return Ok(StoreRecoveryState::Published(receipt));
+            }
+            let _ = fs::remove_file(self.dir.join("publish.receipt"));
+            let _ = fs::remove_file(self.dir.join("publish.intent"));
+            if let Ok(entries) = fs::read_dir(&self.dir) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str()
+                        && name.starts_with("page-")
+                        && name.ends_with(".bmp")
+                    {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+            if self.staging.is_none() {
+                let staging = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&self.staging_path)
+                    .map_err(Self::map_io_err)?;
+                staging.sync_all().map_err(Self::map_io_err)?;
+                self.binding.staging_file_id = file_identity(&staging).map_err(Self::map_io_err)?;
+                self.binding.commit_seq = self
+                    .binding
+                    .commit_seq
+                    .checked_add(1)
+                    .ok_or(ErrorCode::Busy)?;
+                atomic_write_record(
+                    &self.dir,
+                    "binding.bin",
+                    self.binding.commit_seq,
+                    &self.binding.encode(),
+                )
+                .map_err(Self::map_io_err)?;
+                self.staging = Some(staging);
+            }
+            return Ok(StoreRecoveryState::Unpublished);
         }
         let Some(intent) = self.load_intent()? else {
             return Ok(StoreRecoveryState::Unpublished);
@@ -705,5 +755,74 @@ mod tests {
             ReceiverTaskStore::map_io_err(io::Error::other("other io")),
             ErrorCode::Unspecified
         );
+    }
+
+    #[test]
+    fn reconcile_on_open_reopens_staging_when_published_dest_changes() {
+        let dir = std::env::temp_dir().join(format!("ara-stale-rcpt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("state");
+        let dst1 = dir.join("out1").join("hello.bin");
+        let dst2 = dir.join("out2").join("hello.bin");
+        fs::create_dir_all(dst1.parent().unwrap()).unwrap();
+        fs::create_dir_all(dst2.parent().unwrap()).unwrap();
+        let payload = b"hello ara resend";
+        let sha: [u8; 32] = Sha256::digest(payload).into();
+        let key = TransferTaskKey {
+            network_id: [1; 16],
+            sender: ara_proto::PeerId([2; 32]),
+            receiver: ara_proto::PeerId([3; 32]),
+            transfer_id: 42,
+        };
+        let principal = LocalPrincipalBinding {
+            local_user_id: [4; 32],
+            target_dir_id: [5; 32],
+            target_name_hash: [6; 32],
+        };
+        let mut store = ReceiverTaskStore::open_or_create(
+            state.clone(),
+            key,
+            payload.len() as u64,
+            sha,
+            principal,
+            1,
+        )
+        .unwrap();
+        let mut bm = store
+            .verify_page_against_manifest(0, &sha, |_| {})
+            .unwrap()
+            .0;
+        store
+            .write_and_commit_chunk(&mut bm, 0, &sha, &[(0, payload)])
+            .unwrap();
+        store.publish_verified(&dst1, 1, || Ok(()), |_| {}).unwrap();
+        drop(store);
+
+        // Same destination still hits Published fast-path.
+        let mut store_same =
+            ReceiverTaskStore::open_or_create(state, key, payload.len() as u64, sha, principal, 2)
+                .unwrap();
+        assert!(matches!(
+            store_same.reconcile_on_open(&dst1).unwrap(),
+            StoreRecoveryState::Published(_)
+        ));
+        // New destination clears stale receipt and recreates staging so the file is written.
+        assert!(matches!(
+            store_same.reconcile_on_open(&dst2).unwrap(),
+            StoreRecoveryState::Unpublished
+        ));
+        let mut bm2 = store_same
+            .verify_page_against_manifest(0, &sha, |_| {})
+            .unwrap()
+            .0;
+        store_same
+            .write_and_commit_chunk(&mut bm2, 0, &sha, &[(0, payload)])
+            .unwrap();
+        store_same
+            .publish_verified(&dst2, 2, || Ok(()), |_| {})
+            .unwrap();
+        assert_eq!(fs::read(&dst2).unwrap(), payload);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

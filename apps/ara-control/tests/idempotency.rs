@@ -1,16 +1,12 @@
-//! S4-1 transactional write-idempotency tests (MemStore HTTP + optional live PostgreSQL).
+//! Transactional write-idempotency tests over unified embedded SQLite store.
 
-use std::{
-    path::Path,
-    str::FromStr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
 use ara_control::{
-    ControlConfig, ControlState, MemStore, PgStore, RateLimitConfig, Store, build_router,
+    ControlConfig, ControlState, RateLimitConfig, SqliteStore, Store, build_router,
     idempotency::{HEADER_IDEMPOTENCY_KEY, HEADER_IDEMPOTENCY_REPLAYED},
     model::{
         AclRuleDto, CreateRoomRequest, CreateRoomResponse, FileGrantRequest, JoinRoomResponse,
@@ -391,119 +387,19 @@ async fn exercise_idempotency_suite(h: &IdemHarness) -> (String, String, String,
 }
 
 #[tokio::test]
-async fn memstore_http_idempotency_enforces_replay_conflict_redaction_and_revocation() {
-    let h = IdemHarness::new(Store::Memory(MemStore::new()));
+async fn sqlite_http_idempotency_enforces_replay_conflict_redaction_and_revocation() {
+    let h = IdemHarness::new(Store::open_in_memory().await.unwrap());
     let _ = exercise_idempotency_suite(&h).await;
 }
 
 #[tokio::test]
-#[ignore = "requires disposable local ara_test_* PostgreSQL database"]
-async fn postgres_http_idempotency_and_no_plaintext_secret_storage() {
-    let db_url = std::env::var("ARA_TEST_DATABASE_URL").expect("ARA_TEST_DATABASE_URL required");
-    let options = sqlx::postgres::PgConnectOptions::from_str(&db_url).unwrap();
-    assert!(matches!(
-        options.get_host(),
-        "127.0.0.1" | "::1" | "localhost"
-    ));
-    assert!(
-        options
-            .get_database()
-            .is_some_and(|db| db.starts_with("ara_test_"))
-    );
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    let schema = format!(
-        "ara_idem_{}",
-        hex::encode(ara_control::model::random_bytes::<16>().unwrap())
-    );
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(8)
-        .connect_with(options.options([("search_path", schema.as_str())]))
-        .await
-        .unwrap();
-    let pg = PgStore::new(pool.clone());
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .unwrap();
-    pg.migrate(&root.join("migrations")).await.unwrap();
-
-    let h = IdemHarness::new(Store::Postgres(pg));
-    let (network_id, room_code, owner_token, member_peer, member_token) =
-        exercise_idempotency_suite(&h).await;
-
-    // Verify neither plaintext room_code nor auth_token was persisted in control_write_idempotency.
-    let rows: Vec<Vec<u8>> =
-        sqlx::query_scalar("SELECT response_body FROM control_write_idempotency")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-    assert!(rows.len() >= 5);
-    for body in rows {
-        let s = String::from_utf8_lossy(&body);
-        assert!(!s.contains(&room_code), "plaintext room_code leaked in DB");
-        assert!(!s.contains(&owner_token), "bearer auth_token leaked in DB");
-    }
-
-    // Deleted room must fail closed (404) on join_room replay, never returning cached JoinRoomResponse.
-    let nid_bytes = hex::decode(&network_id).unwrap();
-    sqlx::query("DELETE FROM rooms WHERE network_id = $1")
-        .bind(&nid_bytes)
-        .execute(&pool)
-        .await
-        .unwrap();
-    let join_body = serde_json::json!({ "room_code": room_code });
-    let (st, _, _) = h
-        .call(
-            Method::POST,
-            "/v1/rooms/join",
-            Some((&member_peer, &member_token)),
-            Some("join-1"),
-            Some(&join_body),
-        )
-        .await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
-
-    // Corrupt stored network_id must fail closed (500), never skipping membership verification.
-    let corrupt_body = serde_json::to_vec(&serde_json::json!({
-        "network_id": "not-hex",
-        "room_name": "x",
-        "virtual_ip": "100.64.0.2",
-        "snapshot": {
-            "network_id": "00", "authority_peer_id": "00", "version": 1,
-            "issued_at_unix_secs": 0, "refresh_after_unix_secs": 1, "expires_at_unix_secs": 2,
-            "signed_snapshot_hex": "00"
-        }
-    }))
-    .unwrap();
-    let m_bytes = hex::decode(&member_peer).unwrap();
-    sqlx::query("UPDATE control_write_idempotency SET response_body = $3 WHERE operator_peer_id = $1 AND request_id = $2")
-        .bind(&m_bytes)
-        .bind("join-1")
-        .bind(&corrupt_body)
-        .execute(&pool)
-        .await
-        .unwrap();
-    let (st, _, _) = h
-        .call(
-            Method::POST,
-            "/v1/rooms/join",
-            Some((&member_peer, &member_token)),
-            Some("join-1"),
-            Some(&join_body),
-        )
-        .await;
-    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
-
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await
-        .unwrap();
+async fn sqlite_file_idempotency_persists_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("idem.db");
+    let store = SqliteStore::open_file(&db_path).await.unwrap();
+    let h = IdemHarness::new(store);
+    let _ = exercise_idempotency_suite(&h).await;
+    drop(h);
+    let reopened = SqliteStore::open_file(&db_path).await.unwrap();
+    reopened.health_check().await.unwrap();
 }

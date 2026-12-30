@@ -21,6 +21,31 @@ use std::{
 pub mod linux;
 #[cfg(windows)]
 pub mod windows;
+pub mod windows_pid;
+#[cfg(windows)]
+pub mod windows_routes;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum AppRouteMode {
+    #[default]
+    Off = 0,
+    LanOnly = 1,
+    PreferExit = 2,
+    StrictExit = 3,
+}
+
+impl AppRouteMode {
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Off),
+            1 => Some(Self::LanOnly),
+            2 => Some(Self::PreferExit),
+            3 => Some(Self::StrictExit),
+            _ => None,
+        }
+    }
+}
 
 pub const MAX_ROUTED_APPS: usize = 64;
 pub const DNS_PORT: u16 = 53;
@@ -117,7 +142,18 @@ impl AppRoutingSpec {
 ///
 /// Rejects empty strings, NUL bytes, relative paths, `..` traversal components,
 /// non-existent targets, directories, and inputs exceeding `MAX_ROUTED_APPS`.
+/// Validate and normalize executable OR directory entries at the trust boundary.
+/// Accepts regular files and directories (for selecting entire game install folders),
+/// while rejecting empty strings, NUL bytes, relative paths, `..`, missing paths, and >`MAX_ROUTED_APPS`.
+pub fn normalize_app_entries(raw: &[String]) -> io::Result<Vec<PathBuf>> {
+    normalize_app_inner(raw, true)
+}
+
 pub fn normalize_app_paths(raw: &[String]) -> io::Result<Vec<PathBuf>> {
+    normalize_app_inner(raw, false)
+}
+
+fn normalize_app_inner(raw: &[String], allow_dirs: bool) -> io::Result<Vec<PathBuf>> {
     if raw.len() > MAX_RAW_INPUT_PATHS {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -158,7 +194,7 @@ pub fn normalize_app_paths(raw: &[String]) -> io::Result<Vec<PathBuf>> {
             ));
         }
 
-        let canonical = canonicalize_existing_file(path)?;
+        let canonical = canonicalize_existing_entry(path, allow_dirs)?;
         let dedup_key = path_dedup_key(&canonical);
         if seen.insert(dedup_key) {
             if normalized.len() >= MAX_ROUTED_APPS {
@@ -175,6 +211,10 @@ pub fn normalize_app_paths(raw: &[String]) -> io::Result<Vec<PathBuf>> {
 }
 
 fn canonicalize_existing_file(path: &Path) -> io::Result<PathBuf> {
+    canonicalize_existing_entry(path, false)
+}
+
+fn canonicalize_existing_entry(path: &Path, allow_dirs: bool) -> io::Result<PathBuf> {
     let canonical = std::fs::canonicalize(path).map_err(|err| {
         io::Error::new(
             if err.kind() == ErrorKind::NotFound {
@@ -189,11 +229,17 @@ fn canonicalize_existing_file(path: &Path) -> io::Result<PathBuf> {
         )
     })?;
     let meta = std::fs::metadata(&canonical)?;
-    if !meta.is_file() {
+    let ok = meta.is_file() || (allow_dirs && meta.is_dir());
+    if !ok {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             format!(
-                "application path must refer to a regular file: {}",
+                "application path must refer to a {}: {}",
+                if allow_dirs {
+                    "regular file or directory"
+                } else {
+                    "regular file"
+                },
                 path.display()
             ),
         ));

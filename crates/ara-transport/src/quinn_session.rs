@@ -352,7 +352,7 @@ impl PeerQuinnEndpoint {
             .max_incoming(32)
             .incoming_buffer_size(64 * 1024)
             .incoming_buffer_size_total(2 * 1024 * 1024)
-            .migration(false)
+            .migration(true)
             .preferred_address_v4(None)
             .preferred_address_v6(None);
     }

@@ -1613,6 +1613,7 @@ pub trait C7Backend: Send {
     fn lan_discovery_enabled(&self) -> bool {
         false
     }
+    fn apply_runtime_v3_status(&self, _info: &mut IdentityInfoV3) {}
     fn list_folders(&self) -> Vec<FolderStatus> {
         Vec::new()
     }
@@ -1725,6 +1726,13 @@ impl<B: C7Backend> C7Service<B> {
                 is_room_owner: false,
                 peer_meta: Vec::new(),
                 lan_discovery_enabled: false,
+                allow_exit: false,
+                app_route_mode: 0,
+                exit_peer_id: None,
+                dns_via_exit: false,
+                extra_lan_ports: Vec::new(),
+                allow_mdns: false,
+                app_route_paths: Vec::new(),
             },
             backend,
         }
@@ -2254,6 +2262,7 @@ impl<B: C7Backend> C7Service<B> {
             CommandV3::GetIdentityInfoV3(()) => {
                 let mut info = self.identity_info_v3.clone();
                 info.lan_discovery_enabled = self.backend.lan_discovery_enabled();
+                self.backend.apply_runtime_v3_status(&mut info);
                 BodyV3::IdentityInfoV3(info)
             }
             CommandV3::ListFolders(()) => BodyV3::FolderList(FolderList {
@@ -2355,7 +2364,13 @@ impl<B: C7Backend> C7Service<B> {
             },
             CommandV3::CreateRoomV3(_)
             | CommandV3::SetPeerFileGrantV3(_)
-            | CommandV3::SetLanDiscovery(_) => BodyV3::Error(ErrorCode::UnsupportedVersion as i32),
+            | CommandV3::SetLanDiscovery(_)
+            | CommandV3::SetAppRoutePolicyV3(_)
+            | CommandV3::SetExitServiceV3(_)
+            | CommandV3::SetLanDiscoveryV3(_)
+            | CommandV3::SetPeerNetworkAclV3(_) => {
+                BodyV3::Error(ErrorCode::UnsupportedVersion as i32)
+            }
         };
         conn.record_v3_ctrl(request_id, digest, body.clone());
         body

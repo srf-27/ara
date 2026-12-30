@@ -1,12 +1,12 @@
 //! S3-4B tests covering P1 redundancy budgets, arrival log, non-additive rescue attribution,
-//! feedback circuit breaker, and UDP/TCP-443 fallback coordinator.
+//! and feedback circuit breaker.
 
 use std::time::{Duration, Instant};
 
 use ara_core::redundancy::{
-    AttributionOutcome, BreakerReason, ClockMapping, CopyRequest, FallbackCoordinator,
-    FeatureSwitches, REDUNDANCY_MAX_PAYLOAD_BYTES, ReceiverArrivalLog, RedundancyBudgetGate,
-    RedundancyController, RedundancyGoal, TransportMode,
+    AttributionOutcome, BreakerReason, ClockMapping, CopyRequest, REDUNDANCY_MAX_PAYLOAD_BYTES,
+    ReceiverArrivalLog, RedundancyBudgetGate, RedundancyController, RedundancyGoal,
+    SinglePathP1Gate, SlidingMinRtt,
 };
 use ara_proto::{
     ErrorCode, FlowId, PathId, PeerId, TrafficClass,
@@ -469,52 +469,6 @@ fn arrival_log_attribution_clock_uncertainty_and_breaker_recovery() {
 }
 
 #[test]
-fn fallback_coordinator_blocks_auth_bypass_and_preserves_sequence_window() {
-    let mut fb = FallbackCoordinator::new();
-    assert!(fb.accept_packet(FlowId(5), 10));
-    // Auth/security failures on either UDP path MUST fail closed without entering TcpFallback.
-    for code in [
-        ErrorCode::Unauthenticated,
-        ErrorCode::Forbidden,
-        ErrorCode::Rollback,
-        ErrorCode::Expired,
-        ErrorCode::Crypto,
-        ErrorCode::Replay,
-        ErrorCode::UnsupportedVersion,
-    ] {
-        assert_eq!(
-            fb.on_udp_paths_status(Some(code), Some(ErrorCode::NotFound)),
-            Err(code)
-        );
-        assert_eq!(fb.mode(), TransportMode::Udp);
-    }
-    // Both UDP paths unreachable (non-auth) enters TcpFallback.
-    assert_eq!(
-        fb.on_udp_paths_status(Some(ErrorCode::NotFound), Some(ErrorCode::Busy)),
-        Ok(TransportMode::TcpFallback {
-            tr_ready: false,
-            tb_ready: false,
-        })
-    );
-    fb.set_fallback_ready(true, true);
-    fb.set_features(FeatureSwitches {
-        split: false,
-        redundancy: false,
-        qb: false,
-        offload: false,
-    });
-    assert!(!fb.features().split);
-    // UDP recovery requires 2 timely probes and preserves SequenceWindow.
-    assert!(!fb.record_udp_recovery_probe(true));
-    assert!(!fb.record_udp_recovery_probe(false));
-    assert!(!fb.record_udp_recovery_probe(true));
-    assert!(fb.record_udp_recovery_probe(true));
-    assert_eq!(fb.mode(), TransportMode::Udp);
-    assert!(!fb.accept_packet(FlowId(5), 10));
-    assert!(fb.accept_packet(FlowId(5), 11));
-}
-
-#[test]
 fn perf05_budget_gate_check_then_commit_and_reclaim_over_256_flows() {
     let t0 = Instant::now();
     let peer = PeerId([9u8; 32]);
@@ -556,4 +510,60 @@ fn perf05_budget_gate_check_then_commit_and_reclaim_over_256_flows() {
         assert_eq!(gate.check_admit(req(fid, t1)), Ok(()));
         gate.commit_admitted(peer, FlowId(fid), 113, t1);
     }
+}
+
+#[test]
+fn sliding_min_rtt_local_verify_and_single_path_p1_gate() {
+    let t0 = Instant::now();
+    // SlidingMinRtt decays stale low baseline after 30 s window.
+    let mut min_rtt = SlidingMinRtt::new(Duration::from_millis(20), t0);
+    assert_eq!(
+        min_rtt.observe(Duration::from_millis(60), t0 + Duration::from_secs(5)),
+        Duration::from_millis(20)
+    );
+    assert_eq!(
+        min_rtt.observe(Duration::from_millis(60), t0 + Duration::from_secs(16)),
+        Duration::from_millis(20)
+    );
+    assert_eq!(
+        min_rtt.observe(Duration::from_millis(60), t0 + Duration::from_secs(32)),
+        Duration::from_millis(60)
+    );
+
+    // answer_verify_request_local ignores cross-host wall clock planned_ns skew.
+    let mut log = ReceiverArrivalLog::with_tracking_start(1, 0);
+    let flow = FlowId(42);
+    assert_eq!(log.record_arrival(flow, 1, PathId(10), 123, t0), Ok(true));
+    let fb = log
+        .answer_verify_request_local(
+            flow,
+            1,
+            1,
+            &[VerifyEntry {
+                primary: PathId(10),
+                backup: PathId(20),
+                planned_ns: u64::MAX - 10, // huge skewed remote wall clock must not break Missed
+            }],
+            t0 + Duration::from_millis(1200),
+        )
+        .unwrap();
+    let ControlRecord::DeliveryFeedback { items, .. } = fb else {
+        panic!("expected DeliveryFeedback");
+    };
+    assert_eq!(items[0].primary.outcome, DeliveryOutcome::Arrived);
+    assert_eq!(items[0].backup.outcome, DeliveryOutcome::Missed);
+
+    // SinglePathP1Gate requires >=3% loss, <=300B payload, and enforces 150 kbps / 60 pps cap.
+    let peer = PeerId([0x77; 32]);
+    let mut sp = SinglePathP1Gate::default();
+    assert!(!sp.allow(peer, 2, 120, 140, t0));
+    assert!(!sp.allow(peer, 5, 301, 321, t0));
+    let mut admitted = 0u32;
+    for _ in 0..100 {
+        if sp.allow(peer, 5, 100, 120, t0) {
+            admitted += 1;
+        }
+    }
+    assert!(admitted > 0 && admitted <= 60);
+    assert!(sp.allow(peer, 5, 100, 120, t0 + Duration::from_secs(1)));
 }

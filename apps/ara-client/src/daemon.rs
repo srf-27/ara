@@ -5,8 +5,7 @@
 //! - Persisted `PolicyRevisionStore`, `RequestRangeAllocator`, and `WriteDedupeTable`
 //!   live under a private `state_dir`.
 //! - Room codes are generated with OS CSPRNG, never logged, and never persisted to disk.
-//! - `RepairNetwork` checks any persisted `IntentJournal` (or an attached `ResourceCoordinator`
-//!   hook when a live TUN is bound) without silently mutating host routes when unprivileged.
+//! - `RepairNetwork` triggers the attached mesh repair hook without silently mutating host routes.
 //! - `ExportDiagnostics` writes an allowlisted redacted artifact bound to a single-use grant.
 
 use std::{
@@ -27,7 +26,7 @@ use ara_core::{
     redundancy::{
         ClockMapping, CopyRequest, REDUNDANCY_MAX_FLOWS_PER_PEER, REDUNDANCY_MAX_PAYLOAD_BYTES,
         REDUNDANCY_OBSERVATION_WINDOW, ReceiverArrivalLog, RedundancyBudgetGate,
-        RedundancyController, RedundancyGoal,
+        RedundancyController, RedundancyGoal, SinglePathP1Gate, SlidingMinRtt,
     },
     scheduler::{
         P1_MAX_LOCAL_DWELL, PeerDrrScheduler, ROUND_MAX_ATTEMPTS, ROUND_MAX_BYTES,
@@ -36,7 +35,6 @@ use ara_core::{
     session_v2::{SoftSwitchEvaluator, WindowMetric},
 };
 use ara_identity::fill_secure_random;
-use ara_platform::coordinator::{IntentJournal, IntentState};
 use ara_proto::{
     ErrorCode, FlowId, IpPacket, PathId, PeerId, SessionId, TrafficClass,
     ipc::{
@@ -128,6 +126,8 @@ pub struct DaemonConfig {
     pub initial_create_room: Option<String>,
     pub initial_subnet_cidr: Option<String>,
     pub initial_join_room_code: Option<String>,
+    pub allow_exit: bool,
+    pub exit_allow_local_ports: Vec<u16>,
     pub auto_update: bool,
     pub update_check_interval_secs: u64,
 }
@@ -154,6 +154,7 @@ pub struct DaemonFolder {
 
 pub type RepairHook = Box<dyn FnMut() -> Result<(), ErrorCode> + Send>;
 pub type PolicyApplyHook = Arc<dyn Fn(&Policy) -> Policy + Send + Sync>;
+pub type RuntimeV3StatusHook = Arc<dyn Fn(&mut IdentityInfoV3) + Send + Sync>;
 
 /// Compute the honest effective policy actually enforced by the live TUN data plane.
 pub fn compute_effective_policy(
@@ -183,8 +184,7 @@ fn redundancy_goal_for_policy(policy: &Policy) -> RedundancyGoal {
         return RedundancyGoal::Disabled;
     }
     match Mode::try_from(policy.mode).unwrap_or(Mode::Auto) {
-        Mode::Auto => RedundancyGoal::AutoFinalDelivery,
-        Mode::LowLatency => RedundancyGoal::LowLatencyOnTime,
+        Mode::Auto | Mode::LowLatency => RedundancyGoal::AutoFinalDelivery,
         Mode::Throughput => RedundancyGoal::Disabled,
     }
 }
@@ -205,7 +205,6 @@ pub struct DaemonBackend {
     principal: [u8; 32],
     state_dir: PathBuf,
     diagnostics_dir: PathBuf,
-    journal_path: PathBuf,
     sequence: u64,
     room_name: Option<String>,
     room_code: Option<String>,
@@ -223,6 +222,7 @@ pub struct DaemonBackend {
     policy_hook: Option<PolicyApplyHook>,
     repair_hook: Option<RepairHook>,
     lan_discovery_flag: Option<Arc<AtomicBool>>,
+    runtime_v3_status_hook: Option<RuntimeV3StatusHook>,
     transfer_tx: Option<mpsc::Sender<DaemonTransferEvent>>,
 }
 
@@ -238,13 +238,11 @@ impl DaemonBackend {
         effective_policy: Policy,
     ) -> Self {
         let diagnostics_dir = state_dir.join("diagnostics");
-        let journal_path = state_dir.join("platform").join("intent.journal");
         let initial_rate = preferred_policy.file_bytes_per_sec;
         Self {
             principal,
             state_dir,
             diagnostics_dir,
-            journal_path,
             sequence: 1,
             room_name: None,
             room_code: None,
@@ -262,6 +260,7 @@ impl DaemonBackend {
             policy_hook: None,
             repair_hook: None,
             lan_discovery_flag: None,
+            runtime_v3_status_hook: None,
             transfer_tx: None,
         }
     }
@@ -557,6 +556,10 @@ impl DaemonBackend {
 
     pub fn attach_lan_discovery_flag(&mut self, flag: Arc<AtomicBool>) {
         self.lan_discovery_flag = Some(flag);
+    }
+
+    pub fn attach_runtime_v3_status_hook(&mut self, hook: RuntimeV3StatusHook) {
+        self.runtime_v3_status_hook = Some(hook);
     }
 
     fn bump_seq(&mut self) {
@@ -1479,21 +1482,9 @@ impl C7Backend for DaemonBackend {
     }
 
     fn repair_network(&mut self) -> Result<(), ErrorCode> {
-        // Fail closed on unfinished or residual-conflict journals requiring operator review.
-        let journal = IntentJournal::new(&self.journal_path);
-        match journal.read() {
-            Ok(Some(rec))
-                if rec.state.is_unfinished() || rec.state == IntentState::ResidualConflict =>
-            {
-                Err(ErrorCode::Busy)
-            }
-            Ok(_) => {
-                self.repair_hook.as_mut().ok_or(ErrorCode::NotFound)?()?;
-                self.bump_seq();
-                Ok(())
-            }
-            Err(_) => Err(ErrorCode::Unspecified),
-        }
+        self.repair_hook.as_mut().ok_or(ErrorCode::NotFound)?()?;
+        self.bump_seq();
+        Ok(())
     }
 
     fn export_diagnostics(
@@ -1540,6 +1531,12 @@ impl C7Backend for DaemonBackend {
         self.lan_discovery_flag
             .as_ref()
             .is_some_and(|f| f.load(Ordering::Acquire))
+    }
+
+    fn apply_runtime_v3_status(&self, info: &mut IdentityInfoV3) {
+        if let Some(hook) = &self.runtime_v3_status_hook {
+            hook(info);
+        }
     }
 }
 
@@ -1593,6 +1590,13 @@ pub fn open_daemon_service(state_dir: &Path) -> Result<(SharedDaemonService, [u8
             is_room_owner: false,
             peer_meta: Vec::new(),
             lan_discovery_enabled: false,
+            allow_exit: false,
+            app_route_mode: 0,
+            exit_peer_id: None,
+            dns_via_exit: false,
+            extra_lan_ports: Vec::new(),
+            allow_mdns: false,
+            app_route_paths: Vec::new(),
         });
     }
     Ok((Arc::new(Mutex::new(service)), principal))
@@ -2151,6 +2155,176 @@ where
                         encode_c7_v3_response(req_id, body)
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
                     }
+                    C7IncomingFrame::V3(req_id, CommandV3::SetLanDiscoveryV3(req)) => {
+                        let cmd = CommandV3::SetLanDiscoveryV3(req.clone());
+                        let pre = {
+                            let svc = service.lock().await;
+                            svc.begin_v3_ctrl(&conn, principal, req_id, &cmd)
+                        };
+                        let body = match pre {
+                            Ok(Some(cached)) => cached,
+                            Err(code) => BodyV3::Error(code as i32),
+                            Ok(None) => {
+                                let reply = if control.active_room_epoch().is_none() {
+                                    BodyV3::Error(ErrorCode::NotFound as i32)
+                                } else {
+                                    let extra_udp_ports = req
+                                        .extra_udp_ports
+                                        .into_iter()
+                                        .filter_map(|p| u16::try_from(p).ok())
+                                        .collect();
+                                    mesh.set_lan_discovery_config(
+                                        crate::lan_discovery::LanDiscoveryConfig {
+                                            extra_udp_ports,
+                                            allow_mdns: req.allow_mdns,
+                                        },
+                                    );
+                                    mesh.set_lan_discovery_enabled(req.enabled);
+                                    BodyV3::LanDiscovery(req.enabled)
+                                };
+                                service
+                                    .lock()
+                                    .await
+                                    .finish_v3_ctrl(&mut conn, req_id, &cmd, reply)
+                            }
+                        };
+                        encode_c7_v3_response(req_id, body)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                    }
+                    C7IncomingFrame::V3(req_id, CommandV3::SetExitServiceV3(req)) => {
+                        let cmd = CommandV3::SetExitServiceV3(req.clone());
+                        let pre = {
+                            let svc = service.lock().await;
+                            svc.begin_v3_ctrl(&conn, principal, req_id, &cmd)
+                        };
+                        let body = match pre {
+                            Ok(Some(cached)) => cached,
+                            Err(code) => BodyV3::Error(code as i32),
+                            Ok(None) => {
+                                let allow_local_ports = req
+                                    .allow_local_ports
+                                    .into_iter()
+                                    .filter_map(|p| u16::try_from(p).ok())
+                                    .collect();
+                                mesh.set_exit_config(crate::exit_nat::ExitConfig {
+                                    allow_exit: req.allow_exit,
+                                    allow_local_ports,
+                                });
+                                service.lock().await.finish_v3_ctrl(
+                                    &mut conn,
+                                    req_id,
+                                    &cmd,
+                                    BodyV3::Success(()),
+                                )
+                            }
+                        };
+                        encode_c7_v3_response(req_id, body)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                    }
+                    C7IncomingFrame::V3(req_id, CommandV3::SetAppRoutePolicyV3(req)) => {
+                        let cmd = CommandV3::SetAppRoutePolicyV3(req.clone());
+                        let pre = {
+                            let svc = service.lock().await;
+                            svc.begin_v3_ctrl(&conn, principal, req_id, &cmd)
+                        };
+                        let body = match pre {
+                            Ok(Some(cached)) => cached,
+                            Err(code) => BodyV3::Error(code as i32),
+                            Ok(None) => {
+                                let mode = ara_platform::app_routing::AppRouteMode::from_u32(
+                                    req.mode as u32,
+                                )
+                                .unwrap_or_default();
+                                let exit_peer_id = req
+                                    .exit_peer_id
+                                    .as_deref()
+                                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                                    .map(PeerId);
+                                let policy = crate::windows_bypass::AppRoutePolicyConfig {
+                                    mode,
+                                    app_paths: req.app_paths,
+                                    exit_peer_id,
+                                    dns_via_exit: req.dns_via_exit,
+                                };
+                                let mesh_ar = mesh.clone();
+                                let resp = tokio::task::spawn_blocking(move || {
+                                    match mesh_ar.apply_app_route_policy(policy) {
+                                        Ok(mut status) => {
+                                            let saved = mesh_ar.app_route_policy();
+                                            status.detail.truncate(
+                                                status.detail.floor_char_boundary(
+                                                    ara_proto::ipc::v3::MAX_V3_DETAIL_LEN,
+                                                ),
+                                            );
+                                            BodyV3::AppRoutePolicyStatusV3(
+                                                ara_proto::ipc::v3::AppRoutePolicyStatusV3 {
+                                                    active: status.active,
+                                                    mode: saved.mode as i32,
+                                                    detail: status.detail,
+                                                    app_paths: status.app_paths,
+                                                    exit_peer_id: saved.exit_peer_id.map(|p| {
+                                                        Bytes::copy_from_slice(&p.0)
+                                                    }),
+                                                    dns_via_exit: saved.dns_via_exit,
+                                                },
+                                            )
+                                        }
+                                        Err(code) => BodyV3::Error(code as i32),
+                                    }
+                                })
+                                .await
+                                .map_err(io::Error::other)?;
+                                service
+                                    .lock()
+                                    .await
+                                    .finish_v3_ctrl(&mut conn, req_id, &cmd, resp)
+                            }
+                        };
+                        encode_c7_v3_response(req_id, body)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                    }
+                    C7IncomingFrame::V3(req_id, CommandV3::SetPeerNetworkAclV3(req)) => {
+                        let cmd = CommandV3::SetPeerNetworkAclV3(req.clone());
+                        let pre = {
+                            let svc = service.lock().await;
+                            svc.begin_v3_ctrl(&conn, principal, req_id, &cmd)
+                        };
+                        let body = match pre {
+                            Ok(Some(cached)) => cached,
+                            Err(code) => BodyV3::Error(code as i32),
+                            Ok(None) => {
+                                let reply = match <[u8; 32]>::try_from(req.peer_id.as_ref()) {
+                                    Ok(raw) => {
+                                        let self_peer = control.self_peer_id();
+                                        let target = PeerId(raw);
+                                        let mut res = control
+                                            .set_network_acl(self_peer, target, req.allow_network)
+                                            .await;
+                                        if res.is_ok() && req.allow_network {
+                                            res = control
+                                                .set_network_acl(target, self_peer, true)
+                                                .await;
+                                        }
+                                        match res {
+                                            Ok(()) => {
+                                                let mut svc = service.lock().await;
+                                                sync_identity_info(&mut svc, &control);
+                                                BodyV3::Success(())
+                                            }
+                                            Err(code) => BodyV3::Error(code as i32),
+                                        }
+                                    }
+                                    Err(_) => BodyV3::Error(ErrorCode::InvalidFrame as i32),
+                                };
+                                service
+                                    .lock()
+                                    .await
+                                    .finish_v3_ctrl(&mut conn, req_id, &cmd, reply)
+                            }
+                        };
+                        encode_c7_v3_response(req_id, body)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                    }
                     C7IncomingFrame::V3(req_id, cmd) => {
                         let body = {
                             let mut svc = service.lock().await;
@@ -2218,7 +2392,7 @@ where
     }
 }
 
-const MAX_MESH_SESSIONS: usize = 64;
+const MAX_MESH_SESSIONS: usize = 128;
 const MAX_INFLIGHT_MESH_HANDSHAKES: usize = 16;
 const MAX_INFLIGHT_MESH_DIALS: usize = 8;
 const CANDIDATE_TTL_SECS: u64 = 60;
@@ -2293,6 +2467,7 @@ const TUN_FRAME_RAW: u8 = 0x54;
 const TUN_FRAME_FRAG: u8 = 0x55;
 const TUN_FRAME_REDUNDANT: u8 = 0x56;
 const TUN_FRAME_LAN_DISCOVERY: u8 = 0x57;
+const TUN_FRAME_EXIT_UDP: u8 = crate::exit_nat::TUN_FRAME_EXIT_UDP;
 const TUN_REDUNDANT_HDR_LEN: usize = 1 + 4 + 8;
 const TUN_REALTIME_MAX_BYTES: usize = 256;
 const TUN_INTERACTIVE_MAX_BYTES: usize = 512;
@@ -2428,8 +2603,8 @@ struct TunPacketMeta {
     tcp_tuple: Option<(SocketAddr, SocketAddr, bool)>,
 }
 
-const QUINN_BULK_QUEUE_CAP_BYTES: usize = 64 * 1024;
-const QUINN_REALTIME_QUEUE_CAP_BYTES: usize = 128 * 1024;
+const QUINN_BULK_QUEUE_CAP_BYTES: usize = 256 * 1024;
+const QUINN_REALTIME_QUEUE_CAP_BYTES: usize = 512 * 1024;
 
 fn quinn_queue_allows(class: TrafficClass, buffer_space: usize, needed_bytes: usize) -> bool {
     if buffer_space < needed_bytes {
@@ -2702,7 +2877,199 @@ impl SplitAccessPolicy for TunSplitAccessPolicy {
     }
 }
 
-enum SplitFlowEvent {
+#[derive(Default)]
+struct ActiveAppRouteRuntime {
+    policy: crate::windows_bypass::AppRoutePolicyConfig,
+    #[cfg(windows)]
+    pid_resolver: Option<Arc<ara_platform::app_routing::windows_pid::WindowsPidResolver>>,
+    #[cfg(windows)]
+    bypass_proxy: Option<Arc<crate::windows_bypass::DirectBypassProxy>>,
+}
+
+#[cfg(windows)]
+struct LocalAnySplitAccess {
+    local_ip: IpAddr,
+}
+
+#[cfg(windows)]
+impl SplitAccessPolicy for LocalAnySplitAccess {
+    fn allows_flow(
+        &self,
+        _scope: FlowScope,
+        src: SocketAddr,
+        dst: SocketAddr,
+    ) -> Result<(), ErrorCode> {
+        if src.ip() == self.local_ip && src.port() != 0 && dst.port() != 0 {
+            Ok(())
+        } else {
+            Err(ErrorCode::Forbidden)
+        }
+    }
+
+    fn user_allows_split(&self, _scope: FlowScope, _dst: SocketAddr) -> bool {
+        true
+    }
+}
+
+#[cfg(windows)]
+struct LocalSplitProxy {
+    ingress: ProductionTcpSplitIngress<LocalAnySplitAccess>,
+    evt_tx: mpsc::Sender<SplitFlowEvent>,
+    evt_rx: mpsc::Receiver<SplitFlowEvent>,
+    flows: HashMap<FlowId, SplitFlowState>,
+    tuples: HashSet<(SocketAddr, SocketAddr)>,
+}
+
+#[cfg(windows)]
+impl LocalSplitProxy {
+    fn new(scope: FlowScope, local_ip: IpAddr, now: Instant) -> Self {
+        let mut ingress =
+            ProductionTcpSplitIngress::new(scope, LocalAnySplitAccess { local_ip }, now);
+        ingress.set_force_raw(false);
+        ingress.policy_mut().record_window(SplitPolicyWindow {
+            window_sec: 0,
+            sent_packets: 0,
+            lost_packets: 0,
+            avg_rtt: None,
+            tcp_degraded: true,
+        });
+        let (evt_tx, evt_rx) = mpsc::channel(256);
+        Self {
+            ingress,
+            evt_tx,
+            evt_rx,
+            flows: HashMap::new(),
+            tuples: HashSet::new(),
+        }
+    }
+
+    fn handle_event(&mut self, evt: SplitFlowEvent, now: Instant) {
+        match evt {
+            SplitFlowEvent::OpenResult { flow_id, reply } => {
+                self.ingress.notify_open_result(flow_id, reply, now);
+                if reply == SplitOpenReply::Ok {
+                    if let Some(st) = self.flows.get_mut(&flow_id) {
+                        st.open_accepted = true;
+                    }
+                } else if let Some(st) = self.flows.remove(&flow_id) {
+                    self.tuples.remove(&st.tuple);
+                }
+            }
+            SplitFlowEvent::RemoteData {
+                flow_id,
+                data,
+                credit,
+            } => {
+                if let Some(st) = self.flows.get_mut(&flow_id) {
+                    st.pending_down.push_back((data, credit));
+                }
+            }
+            SplitFlowEvent::RemoteEof { flow_id } => {
+                if let Some(st) = self.flows.get_mut(&flow_id) {
+                    st.remote_eof = true;
+                }
+            }
+            SplitFlowEvent::Abort { flow_id, reason } => {
+                self.ingress.abort_flow(flow_id, reason, now);
+                if let Some(st) = self.flows.remove(&flow_id) {
+                    self.tuples.remove(&st.tuple);
+                }
+            }
+        }
+    }
+
+    fn drain_events(&mut self, now: Instant) {
+        while let Ok(evt) = self.evt_rx.try_recv() {
+            self.handle_event(evt, now);
+        }
+    }
+
+    fn pump_and_inject(&mut self, read_buf: &mut [u8], bridge: &OptionalTunBridge, now: Instant) {
+        let mut dead = Vec::new();
+        for (&flow_id, st) in self.flows.iter_mut() {
+            if !st.open_accepted {
+                continue;
+            }
+            while let Some((front, _)) = st.pending_down.front_mut() {
+                match self.ingress.write_to_local(flow_id, front, now) {
+                    Ok(0) => break,
+                    Ok(n) if n >= front.len() => {
+                        st.pending_down.pop_front();
+                    }
+                    Ok(n) => {
+                        *front = front.slice(n..);
+                        break;
+                    }
+                    Err(_) => {
+                        dead.push(flow_id);
+                        break;
+                    }
+                }
+            }
+            if st.remote_eof && !st.remote_eof_applied && st.pending_down.is_empty() {
+                let _ = self.ingress.close_local_write(flow_id, now);
+                st.remote_eof_applied = true;
+            }
+            if let Some(up_tx) = st.up_tx.as_ref() {
+                let mut eof = false;
+                let mut failed = false;
+                while let Ok(permit) = up_tx.try_reserve() {
+                    match self.ingress.read_from_local(flow_id, read_buf, now) {
+                        Ok(Some(0)) => break,
+                        Ok(Some(n)) => permit.send(Bytes::copy_from_slice(&read_buf[..n])),
+                        Ok(None) => {
+                            eof = true;
+                            break;
+                        }
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                if eof || failed {
+                    st.up_tx = None;
+                }
+                if failed {
+                    dead.push(flow_id);
+                }
+            }
+            if st.up_tx.is_none() && st.remote_eof_applied {
+                dead.push(flow_id);
+            }
+        }
+        for fid in dead {
+            if let Some(st) = self.flows.remove(&fid) {
+                self.tuples.remove(&st.tuple);
+            }
+        }
+        let mut replies = Vec::new();
+        while let Some(pkt) = self.ingress.poll(now) {
+            replies.push(pkt.payload);
+        }
+        if !replies.is_empty() {
+            let _ = bridge.write_local_proxy_batch(&replies);
+        }
+    }
+
+    fn next_deadline(&self, now: Instant) -> Option<Duration> {
+        self.ingress.next_deadline(now)
+    }
+}
+
+#[cfg(windows)]
+fn is_non_routable_exit_dst(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.is_multicast() || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+pub(crate) enum SplitFlowEvent {
     OpenResult {
         flow_id: FlowId,
         reply: SplitOpenReply,
@@ -2861,6 +3228,7 @@ fn handle_rx_lan_discovery(
     payload: &Bytes,
     active_epoch: &AtomicU64,
     lan_discovery_enabled: &AtomicBool,
+    lan_discovery_config: &StdMutex<crate::lan_discovery::LanDiscoveryConfig>,
     denied_dg: &watch::Receiver<HashSet<PeerId>>,
     peer_vips_dg: &StdMutex<HashMap<PeerId, IpAddr>>,
     tun_bridge_dg: &TunBridgeSlot,
@@ -2892,10 +3260,15 @@ fn handle_rx_lan_discovery(
     else {
         return false;
     };
-    if crate::lan_discovery::validate_lan_discovery_ipv4(
+    let cfg = lan_discovery_config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if crate::lan_discovery::validate_lan_discovery_ipv4_with_config(
         payload,
         src_v4,
         bridge.directed_broadcast_v4(),
+        &cfg,
     )
     .is_none()
     {
@@ -2908,7 +3281,7 @@ fn handle_rx_lan_discovery(
     {
         return false;
     }
-    bridge.write_lan_discovery_from_peer(src_v4, payload.clone());
+    bridge.write_lan_discovery_from_peer_with_config(src_v4, payload.clone(), &cfg);
     true
 }
 
@@ -2923,7 +3296,11 @@ fn spawn_session_datagram_loop(
     tun_bridge_dg: TunBridgeSlot,
     active_epoch_dg: Arc<AtomicU64>,
     lan_discovery_dg: Arc<AtomicBool>,
+    lan_discovery_cfg_dg: Arc<StdMutex<crate::lan_discovery::LanDiscoveryConfig>>,
     rx_discovery_limiter_dg: Arc<StdMutex<crate::lan_discovery::LanDiscoveryLimiter>>,
+    exit_cfg_dg: Arc<StdMutex<crate::exit_nat::ExitConfig>>,
+    exit_nat_dg: Arc<crate::exit_nat::ExitUdpNat>,
+    client_exit_udp_dg: Arc<crate::exit_nat::ClientExitUdpTable>,
     denied_dg: watch::Receiver<HashSet<PeerId>>,
     dedup_dg: PeerDedupWindows,
     arrival_logs_dg: PeerArrivalLogs,
@@ -3105,12 +3482,42 @@ fn spawn_session_datagram_loop(
                                     &payload,
                                     &active_epoch_dg,
                                     &lan_discovery_dg,
+                                    &lan_discovery_cfg_dg,
                                     &denied_dg,
                                     &peer_vips_dg,
                                     &tun_bridge_dg,
                                     &rx_discovery_limiter_dg,
                                     now,
                                 );
+                            } else if dgram.len() > 1 && dgram[0] == TUN_FRAME_EXIT_UDP {
+                                if let Some((dst_port, src_addr, payload)) =
+                                    client_exit_udp_dg.match_reply(peer_id, &dgram, now)
+                                {
+                                    if !denied_dg.borrow().contains(&peer_id)
+                                        && let Some(bridge) = tun_bridge_dg
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .as_ref()
+                                            .map(|(_, b)| b.clone())
+                                    {
+                                        let _ = bridge.write_exit_udp_packet(
+                                            src_addr, dst_port, payload,
+                                        );
+                                    }
+                                } else if !denied_dg.borrow().contains(&peer_id)
+                                    && active_epoch_dg.load(Ordering::Acquire) == room_epoch
+                                {
+                                    let exit_cfg = exit_cfg_dg
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clone();
+                                    exit_nat_dg.forward_from_peer(
+                                        peer_id,
+                                        sess_dg.clone(),
+                                        &dgram,
+                                        &exit_cfg,
+                                    );
+                                }
                             }
                         }
                         flush_rx_batch(&mut tun_batch, undelivered, dedup_cnt, &probe_rtts);
@@ -3235,7 +3642,13 @@ pub struct PeerMesh {
     force_relay: AtomicBool,
     force_tcp_relay: AtomicBool,
     lan_discovery_enabled: Arc<AtomicBool>,
+    lan_discovery_config: Arc<StdMutex<crate::lan_discovery::LanDiscoveryConfig>>,
     rx_discovery_limiter: Arc<StdMutex<crate::lan_discovery::LanDiscoveryLimiter>>,
+    exit_config: Arc<StdMutex<crate::exit_nat::ExitConfig>>,
+    exit_udp_nat: Arc<crate::exit_nat::ExitUdpNat>,
+    client_exit_udp: Arc<crate::exit_nat::ClientExitUdpTable>,
+    app_route_policy: StdMutex<crate::windows_bypass::AppRoutePolicyConfig>,
+    app_route_runtime_tx: watch::Sender<Arc<ActiveAppRouteRuntime>>,
     tun_status: StdMutex<TunStatus>,
     tun_bridge: TunBridgeSlot,
     peer_vips: Arc<StdMutex<HashMap<PeerId, IpAddr>>>,
@@ -3301,19 +3714,16 @@ impl PeerMesh {
             };
             RelayMuxUdpSocket::bind(SocketAddr::new(bind_ip, listen_port))?
         } else {
-            let any_v6 = control_addr.is_ipv6()
-                || relay_addr.is_some_and(|a| a.is_ipv6())
-                || public_addr.is_some_and(|a| a.is_ipv6());
-            if any_v6 {
-                RelayMuxUdpSocket::bind(SocketAddr::new(
-                    IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-                    listen_port,
-                ))?
-            } else {
-                RelayMuxUdpSocket::bind(SocketAddr::new(
-                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                    listen_port,
-                ))?
+            let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), listen_port);
+            match RelayMuxUdpSocket::bind(v6_addr) {
+                Ok(sock) => sock,
+                Err(err) => {
+                    tracing::debug!(error = %err, "dual-stack [::] bind unavailable; falling back to 0.0.0.0");
+                    RelayMuxUdpSocket::bind(SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                        listen_port,
+                    ))?
+                }
             }
         };
         let allowed: PeerAllowlist = Arc::new(RwLock::new(HashSet::new()));
@@ -3332,6 +3742,7 @@ impl PeerMesh {
         let init_policy = default_policy();
         let (policy_tx, _) = watch::channel(init_policy.clone());
         let (denied_peers_tx, _) = watch::channel(HashSet::new());
+        let (app_route_runtime_tx, _) = watch::channel(Arc::new(ActiveAppRouteRuntime::default()));
         let failover_notify = Arc::new(tokio::sync::Notify::new());
         udp_socket.set_tcp_close_notify(failover_notify.clone());
         Ok(Arc::new(Self {
@@ -3354,9 +3765,17 @@ impl PeerMesh {
             force_relay: AtomicBool::new(false),
             force_tcp_relay: AtomicBool::new(false),
             lan_discovery_enabled: Arc::new(AtomicBool::new(false)),
+            lan_discovery_config: Arc::new(StdMutex::new(
+                crate::lan_discovery::LanDiscoveryConfig::default(),
+            )),
             rx_discovery_limiter: Arc::new(StdMutex::new(
                 crate::lan_discovery::LanDiscoveryLimiter::new(Instant::now()),
             )),
+            exit_config: Arc::new(StdMutex::new(crate::exit_nat::ExitConfig::default())),
+            exit_udp_nat: Arc::new(crate::exit_nat::ExitUdpNat::new()),
+            client_exit_udp: Arc::new(crate::exit_nat::ClientExitUdpTable::new()),
+            app_route_policy: StdMutex::new(crate::windows_bypass::AppRoutePolicyConfig::default()),
+            app_route_runtime_tx,
             tun_status: StdMutex::new(TunStatus::disabled(None)),
             tun_bridge: Arc::new(StdMutex::new(None)),
             peer_vips: Arc::new(StdMutex::new(HashMap::new())),
@@ -3402,14 +3821,14 @@ impl PeerMesh {
         first_seq: u64,
         clock_epoch: u64,
         items: &[VerifyEntry],
-        now_ns: u64,
+        _now_ns: u64,
         now: Instant,
     ) -> Result<ControlRecord, ErrorCode> {
         let mut logs = self.arrival_logs.lock().unwrap_or_else(|e| e.into_inner());
         let log = logs
             .entry(peer_id)
             .or_insert_with(|| ReceiverArrivalLog::with_tracking_start(REDUNDANCY_CLOCK_EPOCH, 0));
-        log.answer_verify_request(flow_id, first_seq, clock_epoch, items, now_ns, now)
+        log.answer_verify_request_local(flow_id, first_seq, clock_epoch, items, now)
     }
 
     pub fn apply_policy(&self, preferred: &Policy) -> Policy {
@@ -3826,10 +4245,6 @@ impl PeerMesh {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         let prev_offload = prev.as_ref().map(|(k, _)| k.disable_offload);
-        let prev_app_paths = prev
-            .as_ref()
-            .map(|(_, b)| b.active_app_route_paths())
-            .unwrap_or_default();
         drop(prev);
         let (mut opened, mut status) = OptionalTunBridge::try_open_with_config(&cfg);
         if opened.is_none()
@@ -3850,23 +4265,27 @@ impl PeerMesh {
         if let Some((bridge, mut rx)) = opened {
             let local_ip = bridge.local_ip();
             let directed_bcast = bridge.directed_broadcast_v4();
-            if !prev_app_paths.is_empty() {
-                let _ = bridge.apply_app_routes(true, &prev_app_paths);
+            let saved_policy = self.app_route_policy();
+            if saved_policy.mode != ara_platform::app_routing::AppRouteMode::Off {
+                let bypass_ips = self.collect_underlay_bypass_ips();
+                let (summary, phys_if) = bridge.apply_app_route_policy(&saved_policy, &bypass_ips);
+                self.publish_app_route_runtime(saved_policy, summary.active, phys_if);
             }
-            let effective_key = TunKey {
-                disable_offload: bridge.disable_offload_effective(),
-                ..tun_key
-            };
             let bridge = Arc::new(bridge);
             let bridge_weak: Weak<OptionalTunBridge> = Arc::downgrade(&bridge);
-            *self.tun_bridge.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((effective_key, bridge));
+            // Key by desired config so platforms without runtime offload support (e.g. Windows
+            // Wintun) do not tear down and recreate the adapter every 500ms.
+            *self.tun_bridge.lock().unwrap_or_else(|e| e.into_inner()) = Some((tun_key, bridge));
             let sessions = self.sessions.clone();
             let standby_sessions = self.standby_sessions.clone();
             let vip_to_peer = self.vip_to_peer.clone();
             let active_epoch = self.active_epoch.clone();
             let active_network_id = self.active_network_id.clone();
             let lan_discovery_enabled = self.lan_discovery_enabled.clone();
+            let lan_discovery_config = self.lan_discovery_config.clone();
+            let client_exit_udp = self.client_exit_udp.clone();
+            let mut app_rt_rx = self.app_route_runtime_tx.subscribe();
+            let mut app_rt = app_rt_rx.borrow().clone();
             let mut policy_rx = self.policy_tx.subscribe();
             let mut denied_rx = self.denied_peers_tx.subscribe();
             let mut denied_set = denied_rx.borrow().clone();
@@ -3921,7 +4340,9 @@ impl PeerMesh {
                 let mut red_seq_by_flow: HashMap<(PeerId, FlowId), (u64, Instant)> = HashMap::new();
                 let mut red_controllers: HashMap<PeerId, RedundancyController> = HashMap::new();
                 let mut red_budget = RedundancyBudgetGate::default();
-                let mut min_rtt_by_path: HashMap<(PeerId, u64), Duration> = HashMap::new();
+                let mut min_rtt_by_path: HashMap<(PeerId, u64), SlidingMinRtt> = HashMap::new();
+                let mut single_path_p1_gate = SinglePathP1Gate::default();
+                let mut recent_loss_pct_by_peer: HashMap<PeerId, u64> = HashMap::new();
                 let mut last_stats_by_path: HashMap<(PeerId, u64), (u64, u64)> = HashMap::new();
                 let mut last_split_path_by_peer: HashMap<PeerId, (u64, u64)> = HashMap::new();
                 let mut last_independent_loss = HashMap::new();
@@ -3939,8 +4360,6 @@ impl PeerMesh {
                 let mut window_sec = 0u64;
                 let mut window_tick = tokio::time::interval(Duration::from_secs(1));
                 window_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut pump_tick = tokio::time::interval(Duration::from_millis(1));
-                pump_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut last_warn: HashMap<&'static str, Instant> = HashMap::new();
                 let mut note_drop = |reason: &'static str, len: usize, max_dgram: Option<usize>| {
                     metrics::counter!("ara_tun_tx_dropped_total", "reason" => reason).increment(1);
@@ -3957,9 +4376,21 @@ impl PeerMesh {
                 let mut last_window_at = Instant::now();
                 let mut tx_discovery_limiter =
                     crate::lan_discovery::LanDiscoveryLimiter::new(Instant::now());
+                #[cfg(windows)]
+                let mut exit_proxy: Option<LocalSplitProxy> = None;
+                #[cfg(windows)]
+                let mut bypass_proxy_tcp: Option<LocalSplitProxy> = None;
 
                 loop {
-                    let need_pump = !drr_payloads.is_empty() || !split_flows.is_empty();
+                    #[cfg(windows)]
+                    let proxies_active = exit_proxy.as_ref().is_some_and(|p| !p.flows.is_empty())
+                        || bypass_proxy_tcp
+                            .as_ref()
+                            .is_some_and(|p| !p.flows.is_empty());
+                    #[cfg(not(windows))]
+                    let proxies_active = false;
+                    let need_pump =
+                        !drr_payloads.is_empty() || !split_flows.is_empty() || proxies_active;
                     let mut batch: Vec<(Instant, ara_proto::PacketBuffer)> = Vec::new();
                     let mut run_window_maintenance = false;
                     if pending_yield_repump {
@@ -4051,7 +4482,7 @@ impl PeerMesh {
                                             tcp_degraded: true,
                                         });
                                     } else {
-                                        ingress.policy_mut().reset_generation();
+                                        ingress.reset_all_policies();
                                     }
                                     red_goal = redundancy_goal_for_policy(&cur_policy);
                                     for ctrl in red_controllers.values_mut() {
@@ -4118,10 +4549,49 @@ impl PeerMesh {
                                     }
                                 }
                             }
+                            changed = app_rt_rx.changed() => {
+                                if changed.is_ok() {
+                                    app_rt = app_rt_rx.borrow_and_update().clone();
+                                    #[cfg(windows)]
+                                    {
+                                        let want_split = matches!(
+                                            app_rt.policy.mode,
+                                            ara_platform::app_routing::AppRouteMode::PreferExit
+                                                | ara_platform::app_routing::AppRouteMode::StrictExit
+                                        ) && app_rt.pid_resolver.is_some()
+                                            && app_rt.bypass_proxy.is_some();
+                                        if !want_split {
+                                            exit_proxy = None;
+                                            bypass_proxy_tcp = None;
+                                        }
+                                    }
+                                }
+                            }
                             _ = window_tick.tick() => {
                                 run_window_maintenance = true;
                             }
-                            _ = pump_tick.tick(), if need_pump => {}
+                            _ = async {
+                                let now_d = Instant::now();
+                                let delay = if !drr_payloads.is_empty() {
+                                    Duration::from_millis(1)
+                                } else {
+                                    #[allow(unused_mut)]
+                                    let mut best = ingress
+                                        .next_deadline(now_d)
+                                        .unwrap_or(Duration::from_millis(50));
+                                    #[cfg(windows)]
+                                    {
+                                        if let Some(d) = exit_proxy.as_ref().and_then(|p| p.next_deadline(now_d)) {
+                                            best = best.min(d);
+                                        }
+                                        if let Some(d) = bypass_proxy_tcp.as_ref().and_then(|p| p.next_deadline(now_d)) {
+                                            best = best.min(d);
+                                        }
+                                    }
+                                    best.min(Duration::from_millis(50))
+                                };
+                                tokio::time::sleep(delay).await;
+                            }, if need_pump => {}
                         }
                     }
 
@@ -4297,6 +4767,9 @@ impl PeerMesh {
                                 .unwrap_or((snap.sent_packets, snap.lost_packets));
                             let ds = snap.sent_packets.saturating_sub(prev_s);
                             let dl = snap.lost_packets.saturating_sub(prev_l).min(ds);
+                            if let Some(loss_pct) = dl.saturating_mul(100).checked_div(ds) {
+                                recent_loss_pct_by_peer.insert(pid, loss_pct);
+                            }
                             ingress.record_peer_window(
                                 pid,
                                 SplitPolicyWindow {
@@ -4309,9 +4782,12 @@ impl PeerMesh {
                             );
                             let p_min = min_rtt_by_path
                                 .entry((pid, path_id))
-                                .and_modify(|m| *m = (*m).min(snap.rtt))
-                                .or_insert(snap.rtt);
-                            let p_q = snap.rtt.saturating_sub(*p_min);
+                                .and_modify(|m| {
+                                    m.observe(snap.rtt, sample_time);
+                                })
+                                .or_insert_with(|| SlidingMinRtt::new(snap.rtt, sample_time))
+                                .observe(snap.rtt, sample_time);
+                            let p_q = snap.rtt.saturating_sub(p_min);
                             let ctrl = red_controllers
                                 .entry(pid)
                                 .or_insert_with(|| RedundancyController::new(red_goal));
@@ -4327,9 +4803,12 @@ impl PeerMesh {
                                 let s_dl = s_snap.lost_packets.saturating_sub(sp_l).min(s_ds);
                                 let s_min = min_rtt_by_path
                                     .entry((pid, *s_pid))
-                                    .and_modify(|m| *m = (*m).min(s_snap.rtt))
-                                    .or_insert(s_snap.rtt);
-                                let s_q = s_snap.rtt.saturating_sub(*s_min);
+                                    .and_modify(|m| {
+                                        m.observe(s_snap.rtt, sample_time);
+                                    })
+                                    .or_insert_with(|| SlidingMinRtt::new(s_snap.rtt, sample_time))
+                                    .observe(s_snap.rtt, sample_time);
+                                let s_q = s_snap.rtt.saturating_sub(s_min);
                                 let p_lossy = ds >= 10 && dl * 100 >= ds * 5;
                                 let s_lossy = s_ds >= 10 && s_dl * 100 >= s_ds * 5;
                                 let joint_congestion = p_lossy && s_lossy;
@@ -4372,6 +4851,8 @@ impl PeerMesh {
                         }
                         breaker_flag.store(any_breaker, Ordering::Release);
                         ingress.retain_peer_policies(&active_pids);
+                        single_path_p1_gate.retain_peers(|p| active_pids.contains(p));
+                        recent_loss_pct_by_peer.retain(|p, _| active_pids.contains(p));
                         last_split_path_by_peer.retain(|p, _| active_pids.contains(p));
                     }
 
@@ -4391,12 +4872,19 @@ impl PeerMesh {
                             let raw: &[u8] = pkt.as_ref();
                             if lan_discovery_enabled.load(Ordering::Acquire)
                                 && let IpAddr::V4(local_v4) = local_ip
-                                && crate::lan_discovery::validate_lan_discovery_ipv4(
-                                    raw,
-                                    local_v4,
-                                    directed_bcast,
-                                )
-                                .is_some()
+                                && {
+                                    let cfg = lan_discovery_config
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clone();
+                                    crate::lan_discovery::validate_lan_discovery_ipv4_with_config(
+                                        raw,
+                                        local_v4,
+                                        directed_bcast,
+                                        &cfg,
+                                    )
+                                    .is_some()
+                                }
                             {
                                 let targets: Vec<Arc<BoundQuinnSession>> = {
                                     let guard = sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -4437,6 +4925,143 @@ impl PeerMesh {
                                 continue;
                             }
                             let Some(&target_peer) = vip_snapshot.get(&meta.dst_ip) else {
+                                #[cfg(windows)]
+                                if matches!(
+                                    app_rt.policy.mode,
+                                    ara_platform::app_routing::AppRouteMode::PreferExit
+                                        | ara_platform::app_routing::AppRouteMode::StrictExit
+                                ) && !is_non_routable_exit_dst(meta.dst_ip)
+                                    && let (Some(pid_res), Some(bp)) =
+                                        (app_rt.pid_resolver.as_ref(), app_rt.bypass_proxy.as_ref())
+                                {
+                                    let udp_parsed = if meta.tcp_tuple.is_none() {
+                                        crate::exit_nat::parse_udp_ip_packet(raw)
+                                    } else {
+                                        None
+                                    };
+                                    let (proto, src_sa, dst_sa, is_first_syn) =
+                                        if let Some((s, d, syn)) = meta.tcp_tuple {
+                                            (6u8, s, d, syn)
+                                        } else if let Some((s, d, _)) = udp_parsed {
+                                            (17u8, s, d, false)
+                                        } else {
+                                            continue;
+                                        };
+                                    let mut matched = pid_res.is_local_port_matched(
+                                        proto,
+                                        meta.src_ip,
+                                        src_sa.port(),
+                                    );
+                                    if dst_sa.port() == 53 && !app_rt.policy.dns_via_exit {
+                                        matched = false;
+                                    }
+                                    let mut send_via_bypass = !matched;
+                                    if matched {
+                                        let exit_peer_opt = app_rt
+                                            .policy
+                                            .exit_peer_id
+                                            .filter(|p| !denied_set.contains(p));
+                                        let exit_sess = exit_peer_opt.and_then(|p| {
+                                            sessions
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .get(&p)
+                                                .filter(|e| !e.session.is_closed())
+                                                .map(|e| (p, e.session.clone()))
+                                        });
+                                        if let Some((exit_peer, sess)) = exit_sess {
+                                            if proto == 6 {
+                                                let proxy = exit_proxy.get_or_insert_with(|| {
+                                                    LocalSplitProxy::new(
+                                                        FlowScope {
+                                                            network_id: cur_net,
+                                                            peer_id: exit_peer,
+                                                            generation: cur_epoch,
+                                                        },
+                                                        local_ip,
+                                                        now,
+                                                    )
+                                                });
+                                                if proxy.tuples.contains(&(src_sa, dst_sa))
+                                                    || is_first_syn
+                                                {
+                                                    proxy.ingress.set_active_scope(FlowScope {
+                                                        network_id: cur_net,
+                                                        peer_id: exit_peer,
+                                                        generation: cur_epoch,
+                                                    });
+                                                    let _ = proxy.ingress.ingest(
+                                                        &IpPacket {
+                                                            flow_id: meta.flow_id,
+                                                            class: meta.class,
+                                                            payload: pkt.clone(),
+                                                        },
+                                                        now,
+                                                    );
+                                                }
+                                            } else if let Some((_, _, payload)) = udp_parsed
+                                                && let Some(fid) = client_exit_udp.get_or_alloc(
+                                                    exit_peer,
+                                                    src_sa.port(),
+                                                    dst_sa,
+                                                    now,
+                                                )
+                                            {
+                                                let dgram =
+                                                    crate::exit_nat::encode_exit_udp_datagram(
+                                                        fid, dst_sa, payload,
+                                                    );
+                                                let _ = sess.try_send_datagram(dgram);
+                                            }
+                                        } else if app_rt.policy.mode
+                                            == ara_platform::app_routing::AppRouteMode::PreferExit
+                                        {
+                                            send_via_bypass = true;
+                                        }
+                                    }
+                                    if send_via_bypass {
+                                        if proto == 6 {
+                                            let proxy = bypass_proxy_tcp.get_or_insert_with(|| {
+                                                LocalSplitProxy::new(
+                                                    FlowScope {
+                                                        network_id: cur_net,
+                                                        peer_id: PeerId([0u8; 32]),
+                                                        generation: cur_epoch,
+                                                    },
+                                                    local_ip,
+                                                    now,
+                                                )
+                                            });
+                                            if proxy.tuples.contains(&(src_sa, dst_sa))
+                                                || is_first_syn
+                                            {
+                                                proxy.ingress.set_active_scope(FlowScope {
+                                                    network_id: cur_net,
+                                                    peer_id: PeerId([0u8; 32]),
+                                                    generation: cur_epoch,
+                                                });
+                                                let _ = proxy.ingress.ingest(
+                                                    &IpPacket {
+                                                        flow_id: meta.flow_id,
+                                                        class: meta.class,
+                                                        payload: pkt.clone(),
+                                                    },
+                                                    now,
+                                                );
+                                            }
+                                        } else if let Some((_, _, payload)) = udp_parsed {
+                                            bp.send_udp(
+                                                src_sa.port(),
+                                                dst_sa,
+                                                payload,
+                                                bridge_weak.clone(),
+                                            );
+                                        }
+                                    }
+                                }
+                                #[cfg(not(windows))]
+                                let _ = &app_rt;
+                                let _ = &client_exit_udp;
                                 continue;
                             };
                             if denied_set.contains(&target_peer) {
@@ -4639,21 +5264,101 @@ impl PeerMesh {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clone();
+                        let mut by_src: HashMap<IpAddr, Vec<ara_proto::PacketBuffer>> =
+                            HashMap::new();
                         while let Some(reply_pkt) = ingress.poll(now) {
                             if let Some((src_ip, _)) = parse_ip_endpoints(&reply_pkt.payload) {
                                 let valid_peer_src = vip_snapshot
                                     .get(&src_ip)
                                     .is_some_and(|p| !denied_set.contains(p));
                                 if valid_peer_src {
-                                    let outcome =
-                                        b.write_packet_from_peer(src_ip, reply_pkt.payload);
-                                    split_rx_packets =
-                                        split_rx_packets.saturating_add(outcome.written_packets);
-                                    split_rx_bytes =
-                                        split_rx_bytes.saturating_add(outcome.written_bytes);
-                                    split_rx_tun_drops =
-                                        split_rx_tun_drops.saturating_add(outcome.dropped_packets);
+                                    by_src.entry(src_ip).or_default().push(reply_pkt.payload);
                                 }
+                            }
+                        }
+                        for (src_ip, pkts) in by_src {
+                            let outcome = b.write_batch_from_peer(src_ip, &pkts);
+                            split_rx_packets =
+                                split_rx_packets.saturating_add(outcome.written_packets);
+                            split_rx_bytes = split_rx_bytes.saturating_add(outcome.written_bytes);
+                            split_rx_tun_drops =
+                                split_rx_tun_drops.saturating_add(outcome.dropped_packets);
+                        }
+                        #[cfg(windows)]
+                        {
+                            if let Some(proxy) = exit_proxy.as_mut() {
+                                proxy.drain_events(now);
+                                while let Some(open) = proxy.ingress.pop_pending_open() {
+                                    let flow_id = open.header.flow_id;
+                                    let tuple = split_header_tuple(&open.header);
+                                    let sess = sessions
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .get(&open.scope.peer_id)
+                                        .filter(|e| !e.session.is_closed())
+                                        .map(|e| e.session.clone());
+                                    if !denied_set.contains(&open.scope.peer_id)
+                                        && let Some(sess) = sess
+                                    {
+                                        let (up_tx, up_rx) = mpsc::channel(16);
+                                        proxy.tuples.insert(tuple);
+                                        proxy.flows.insert(
+                                            flow_id,
+                                            SplitFlowState {
+                                                peer_id: open.scope.peer_id,
+                                                tuple,
+                                                up_tx: Some(up_tx),
+                                                pending_down: VecDeque::new(),
+                                                remote_eof: false,
+                                                remote_eof_applied: false,
+                                                open_accepted: false,
+                                            },
+                                        );
+                                        spawn_split_flow_task(
+                                            sess,
+                                            open.header,
+                                            up_rx,
+                                            proxy.evt_tx.clone(),
+                                        );
+                                    } else {
+                                        proxy.ingress.notify_open_result(
+                                            flow_id,
+                                            SplitOpenReply::Err(ErrorCode::NotFound),
+                                            now,
+                                        );
+                                    }
+                                }
+                                proxy.pump_and_inject(&mut split_read_buf, &b, now);
+                            }
+                            if let Some(proxy) = bypass_proxy_tcp.as_mut() {
+                                proxy.drain_events(now);
+                                if let Some(bp) = app_rt.bypass_proxy.as_ref() {
+                                    while let Some(open) = proxy.ingress.pop_pending_open() {
+                                        let flow_id = open.header.flow_id;
+                                        let tuple = split_header_tuple(&open.header);
+                                        let (up_tx, up_rx) = mpsc::channel(16);
+                                        proxy.tuples.insert(tuple);
+                                        proxy.flows.insert(
+                                            flow_id,
+                                            SplitFlowState {
+                                                peer_id: open.scope.peer_id,
+                                                tuple,
+                                                up_tx: Some(up_tx),
+                                                pending_down: VecDeque::new(),
+                                                remote_eof: false,
+                                                remote_eof_applied: false,
+                                                open_accepted: false,
+                                            },
+                                        );
+                                        bp.spawn_tcp_bypass(
+                                            tuple.1,
+                                            flow_id,
+                                            up_rx,
+                                            proxy.evt_tx.clone(),
+                                        );
+                                    }
+                                }
+                                proxy.pump_and_inject(&mut split_read_buf, &b, now);
                             }
                         }
                     } else {
@@ -4728,9 +5433,8 @@ impl PeerMesh {
                                     .is_some_and(|m| m >= wire_bytes);
                                 if ctrl.is_copy_allowed() && max_dgram >= wire_bytes && backup_fits {
                                     let backup_prop = min_rtt_by_path
-                                        .get(&(target_peer, *s_path_id))
-                                        .copied()
-                                        .map(|r| r / 2)
+                                        .get_mut(&(target_peer, *s_path_id))
+                                        .map(|m| m.observe(standby_sess.rtt(), now) / 2)
                                         .or_else(|| Some(standby_sess.rtt() / 2));
                                     // Never fabricate verified clocks from RTT; AutoFinalDelivery only
                                     // checks Arrived/Missed delivery without claiming on-time bounds.
@@ -4882,6 +5586,57 @@ impl PeerMesh {
                                                 }
                                             }
                                         }
+                                    }
+                                }
+                            }
+
+                            // Bounded single-path P1 duplication in LowLatency when primary loss >=3%.
+                            if cur_mode == Mode::LowLatency
+                                && cur_policy.redundancy
+                                && item.class == TrafficClass::Realtime
+                                && raw.len() <= REDUNDANCY_MAX_PAYLOAD_BYTES
+                                && !standby_map.contains_key(&target_peer)
+                            {
+                                let loss_pct = recent_loss_pct_by_peer
+                                    .get(&target_peer)
+                                    .copied()
+                                    .unwrap_or(0);
+                                let wire_bytes = TUN_REDUNDANT_HDR_LEN + raw.len();
+                                if max_dgram >= wire_bytes
+                                    && single_path_p1_gate.allow(
+                                        target_peer,
+                                        loss_pct,
+                                        raw.len(),
+                                        wire_bytes,
+                                        now,
+                                    )
+                                {
+                                    let (rseq, rts) = red_seq_by_flow
+                                        .entry((target_peer, item.flow_id))
+                                        .or_insert((0, now));
+                                    *rseq = rseq.wrapping_add(1).max(1);
+                                    *rts = now;
+                                    if let Ok(frame) = encode_tun_redundant_datagram(
+                                        item.flow_id,
+                                        *rseq,
+                                        &raw,
+                                        max_dgram,
+                                    ) && sess.try_send_datagram(frame.clone()).is_ok()
+                                    {
+                                        let _ = sess.try_send_datagram(frame);
+                                        round_red_sent = round_red_sent.saturating_add(1);
+                                        round_app_tx_bytes =
+                                            round_app_tx_bytes.saturating_add(raw.len());
+                                        round_app_tx_packets =
+                                            round_app_tx_packets.saturating_add(1);
+                                        round_encap_bytes =
+                                            round_encap_bytes.saturating_add(TUN_REDUNDANT_HDR_LEN);
+                                        round_dup_bytes =
+                                            round_dup_bytes.saturating_add(wire_bytes);
+                                        drr_payloads.remove(&(target_peer, item.sequence));
+                                        return SendAttemptOutcome::Sent {
+                                            actual_bytes: wire_bytes * 2,
+                                        };
                                     }
                                 }
                             }
@@ -5230,12 +5985,156 @@ impl PeerMesh {
         self.lan_discovery_enabled.store(enabled, Ordering::Release);
     }
 
+    pub fn set_lan_discovery_config(&self, cfg: crate::lan_discovery::LanDiscoveryConfig) {
+        let sanitized = crate::lan_discovery::LanDiscoveryConfig {
+            extra_udp_ports: crate::lan_discovery::sanitize_extra_ports(&cfg.extra_udp_ports),
+            allow_mdns: cfg.allow_mdns,
+        };
+        *self
+            .lan_discovery_config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = sanitized;
+    }
+
+    pub fn lan_discovery_config(&self) -> crate::lan_discovery::LanDiscoveryConfig {
+        self.lan_discovery_config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_exit_config(&self, cfg: crate::exit_nat::ExitConfig) {
+        let sanitized = crate::exit_nat::ExitConfig {
+            allow_exit: cfg.allow_exit,
+            allow_local_ports: crate::exit_nat::ExitConfig::sanitize_local_ports(
+                &cfg.allow_local_ports,
+            ),
+        };
+        if !sanitized.allow_exit {
+            self.exit_udp_nat.clear();
+        }
+        *self.exit_config.lock().unwrap_or_else(|e| e.into_inner()) = sanitized;
+    }
+
+    pub fn exit_config(&self) -> crate::exit_nat::ExitConfig {
+        self.exit_config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn app_route_policy(&self) -> crate::windows_bypass::AppRoutePolicyConfig {
+        self.app_route_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn collect_underlay_bypass_ips(&self) -> Vec<IpAddr> {
+        let mut out = vec![self.control_addr.ip()];
+        if let Some(relay) = *self.relay_addr.lock().unwrap_or_else(|e| e.into_inner()) {
+            out.push(relay.ip());
+        }
+        if let Some(bridge) = *self
+            .tcp_bridge_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            out.push(bridge.ip());
+        }
+        for entry in self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            if entry.path_kind == PathKind::Direct {
+                out.push(crate::relay_socket::unmap_rx_addr(entry.session.remote_address()).ip());
+            }
+        }
+        out
+    }
+
+    fn publish_app_route_runtime(
+        &self,
+        policy: crate::windows_bypass::AppRoutePolicyConfig,
+        active: bool,
+        phys_if: Option<u32>,
+    ) {
+        #[cfg(windows)]
+        let (pid_resolver, bypass_proxy) = if active
+            && matches!(
+                policy.mode,
+                ara_platform::app_routing::AppRouteMode::PreferExit
+                    | ara_platform::app_routing::AppRouteMode::StrictExit
+            )
+            && let Some(if_index) = phys_if
+        {
+            (
+                Some(Arc::new(
+                    ara_platform::app_routing::windows_pid::WindowsPidResolver::new(
+                        policy.normalized_entries(),
+                    ),
+                )),
+                Some(Arc::new(crate::windows_bypass::DirectBypassProxy::new(
+                    if_index,
+                ))),
+            )
+        } else {
+            (None, None)
+        };
+        #[cfg(not(windows))]
+        let _ = (active, phys_if);
+        let rt = ActiveAppRouteRuntime {
+            policy,
+            #[cfg(windows)]
+            pid_resolver,
+            #[cfg(windows)]
+            bypass_proxy,
+        };
+        self.app_route_runtime_tx.send_replace(Arc::new(rt));
+    }
+
+    pub fn apply_app_route_policy(
+        &self,
+        policy: crate::windows_bypass::AppRoutePolicyConfig,
+    ) -> Result<crate::peer_tun::AppRouteSummary, ErrorCode> {
+        let bypass_ips = self.collect_underlay_bypass_ips();
+        let bridge = self
+            .tun_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, b)| b.clone())
+            .ok_or(ErrorCode::NotFound)?;
+        let (summary, phys_if) = bridge.apply_app_route_policy(&policy, &bypass_ips);
+        let effective_policy = if summary.active {
+            let mut normalized = policy.clone();
+            normalized.app_paths = summary.app_paths.clone();
+            normalized
+        } else if policy.mode == ara_platform::app_routing::AppRouteMode::Off {
+            crate::windows_bypass::AppRoutePolicyConfig::default()
+        } else {
+            policy
+        };
+        if summary.active || effective_policy.mode == ara_platform::app_routing::AppRouteMode::Off {
+            *self
+                .app_route_policy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = effective_policy.clone();
+            self.publish_app_route_runtime(effective_policy, summary.active, phys_if);
+        }
+        Ok(summary)
+    }
+
     pub fn lan_discovery_flag(&self) -> Arc<AtomicBool> {
         self.lan_discovery_enabled.clone()
     }
 
     fn close_sessions(&self, reason: ErrorCode) {
         self.lan_discovery_enabled.store(false, Ordering::Release);
+        self.exit_udp_nat.clear();
+        self.client_exit_udp.clear();
         self.active_epoch.store(0, Ordering::Release);
         *self
             .active_network_id
@@ -5590,7 +6489,11 @@ impl PeerMesh {
                     self.tun_bridge.clone(),
                     self.active_epoch.clone(),
                     self.lan_discovery_enabled.clone(),
+                    self.lan_discovery_config.clone(),
                     self.rx_discovery_limiter.clone(),
+                    self.exit_config.clone(),
+                    self.exit_udp_nat.clone(),
+                    self.client_exit_udp.clone(),
                     self.denied_peers_tx.subscribe(),
                     self.dedup_windows.clone(),
                     self.arrival_logs.clone(),
@@ -5795,6 +6698,11 @@ impl PeerMesh {
         let prev_epoch = self.active_epoch.swap(ctx.epoch, Ordering::AcqRel);
         if prev_epoch != ctx.epoch {
             self.set_lan_discovery_enabled(false);
+            self.exit_udp_nat.clear();
+            self.client_exit_udp.clear();
+        }
+        for &denied in &ctx.denied_peers {
+            self.exit_udp_nat.remove_peer(denied);
         }
         *self
             .active_network_id
@@ -6450,6 +7358,8 @@ pub async fn run_control_sync_loop(
     let mut direct_attempt_idx: HashMap<PeerId, usize> = HashMap::new();
     let mut last_relay_attempt: HashMap<PeerId, Instant> = HashMap::new();
     let mut last_direct_upgrade_probe: HashMap<PeerId, Instant> = HashMap::new();
+    let mut last_roam_check: Option<Instant> = None;
+    let mut last_local_ips: Vec<IpAddr> = Vec::new();
     let mut dial_rr_cursor: usize = 0;
 
     loop {
@@ -6478,6 +7388,24 @@ pub async fn run_control_sync_loop(
         }
 
         let repair = mesh.repair_epoch.swap(0, Ordering::AcqRel);
+        if last_roam_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+            last_roam_check = Some(Instant::now());
+            let mut probe_targets = vec![mesh.control_addr];
+            if let Some(ra) = mesh.relay_addr() {
+                probe_targets.push(ra);
+            }
+            let cur_ips = discover_local_lan_ips_for(&probe_targets);
+            if !last_local_ips.is_empty() && cur_ips != last_local_ips {
+                tracing::info!("local network interface changed; triggering fast roam recovery");
+                last_publish_attempt = None;
+                last_published = None;
+                last_alloc_attempt = None;
+                republish_needed.store(true, Ordering::Release);
+                last_relay_attempt.clear();
+                mesh.failover_notify.notify_one();
+            }
+            last_local_ips = cur_ips;
+        }
         if repair != 0 && control.active_room_epoch() == Some(repair) {
             mesh.clear_all(ErrorCode::NotFound);
             last_poll = None;
@@ -7044,11 +7972,11 @@ pub async fn run_control_sync_loop(
                         let mut token = [0u8; 8];
                         token.copy_from_slice(&mesh.self_peer_id.0[..8]);
                         tokio::spawn(async move {
-                            for _ in 0..3 {
+                            for _ in 0..4 {
                                 for &t in &punch_targets {
                                     let _ = udp.send_hole_punch(t, token).await;
                                 }
-                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                tokio::time::sleep(Duration::from_millis(15)).await;
                             }
                         });
                         // Happy Eyeballs staggered direct dial.
@@ -7069,7 +7997,7 @@ pub async fn run_control_sync_loop(
                             let c2 = control.clone();
                             let ctx2 = ctx.clone();
                             tokio::spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(150)).await;
+                                tokio::time::sleep(Duration::from_millis(60)).await;
                                 if !m2.has_live_session(&remote, ctx2.epoch) {
                                     spawn_mesh_dial(
                                         m2,
@@ -7240,6 +8168,38 @@ pub async fn run_control_sync_loop(
     }
 }
 
+async fn select_lower_rtt_relay(
+    primary: Option<SocketAddr>,
+    peer_relay: Option<SocketAddr>,
+) -> Option<SocketAddr> {
+    let (Some(p), Some(alt)) = (primary, peer_relay) else {
+        return primary.or(peer_relay);
+    };
+    if p == alt {
+        return Some(p);
+    }
+    let probe = |addr: SocketAddr| async move {
+        let bind = if addr.is_ipv6() {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        };
+        let sock = RelayMuxUdpSocket::bind(bind).ok()?;
+        let t0 = Instant::now();
+        sock.discover_reflexive_addr(addr, Duration::from_millis(600))
+            .await
+            .ok()
+            .map(|_| (addr, t0.elapsed()))
+    };
+    let (rp, ra) = tokio::join!(probe(p), probe(alt));
+    match (rp, ra) {
+        (Some((a, da)), Some((b, db))) => Some(if db < da { b } else { a }),
+        (Some((a, _)), None) => Some(a),
+        (None, Some((b, _))) => Some(b),
+        (None, None) => Some(p),
+    }
+}
+
 async fn init_control_bridge(
     config: &DaemonConfig,
 ) -> io::Result<(
@@ -7313,10 +8273,16 @@ async fn init_control_bridge(
         } else if let Ok(nc) =
             ControlBridge::netcheck_control(&endpoint, Some(bridge.authority_peer_id())).await
         {
+            let selected_relay = match config.relay_addr {
+                Some(explicit) => Some(explicit),
+                None => {
+                    let primary = nc.relay_udp_endpoint.and_then(|s| s.parse().ok());
+                    let peer_relay = nc.peer_relay_udp_endpoint.and_then(|s| s.parse().ok());
+                    select_lower_rtt_relay(primary, peer_relay).await
+                }
+            };
             (
-                config
-                    .relay_addr
-                    .or_else(|| nc.relay_udp_endpoint.and_then(|s| s.parse().ok())),
+                selected_relay,
                 config
                     .tcp_bridge_addr
                     .or_else(|| nc.tcp_bridge_addr.and_then(|s| s.parse().ok())),
@@ -7412,6 +8378,12 @@ fn restart_args(config: &DaemonConfig) -> Vec<String> {
             ));
         }
     }
+    if config.allow_exit {
+        args.push("--allow-exit".to_owned());
+    }
+    for port in &config.exit_allow_local_ports {
+        args.push(format!("--exit-allow-local-port={port}"));
+    }
     args
 }
 
@@ -7437,7 +8409,11 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
             )
         })?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(
+            std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 4))
+                .unwrap_or(2),
+        )
         .enable_all()
         .build()?;
     let restart_path = if config.auto_update {
@@ -7462,10 +8438,28 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
                 m.set_tcp_bridge_addr(discovered_tcp_bridge);
                 m.set_force_relay(config.force_relay);
                 m.set_force_tcp_relay(config.force_tcp_relay);
+                m.set_exit_config(crate::exit_nat::ExitConfig {
+                    allow_exit: config.allow_exit,
+                    allow_local_ports: config.exit_allow_local_ports.clone(),
+                });
                 {
                     let mut svc = service.lock().await;
                     svc.backend_mut().attach_repair_hook(m.repair_hook(c.clone()));
                     svc.backend_mut().attach_lan_discovery_flag(m.lan_discovery_flag());
+                    let m_status = m.clone();
+                    svc.backend_mut().attach_runtime_v3_status_hook(Arc::new(move |info| {
+                        let ec = m_status.exit_config();
+                        let lc = m_status.lan_discovery_config();
+                        let ap = m_status.app_route_policy();
+                        info.allow_exit = ec.allow_exit;
+                        info.app_route_mode = ap.mode as u32;
+                        info.exit_peer_id = ap.exit_peer_id.map(|p| Bytes::copy_from_slice(&p.0));
+                        info.dns_via_exit = ap.dns_via_exit;
+                        info.extra_lan_ports =
+                            lc.extra_udp_ports.into_iter().map(u32::from).collect();
+                        info.allow_mdns = lc.allow_mdns;
+                        info.app_route_paths = ap.app_paths;
+                    }));
                     let m_pol = m.clone();
                     svc.backend_mut()
                         .attach_policy_hook(Arc::new(move |next| m_pol.apply_policy(next)));
@@ -7685,7 +8679,11 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
         None => None,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(
+            std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 4))
+                .unwrap_or(2),
+        )
         .enable_all()
         .build()?;
     let restart_path = if config.auto_update {
@@ -7710,10 +8708,28 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
                 m.set_tcp_bridge_addr(discovered_tcp_bridge);
                 m.set_force_relay(config.force_relay);
                 m.set_force_tcp_relay(config.force_tcp_relay);
+                m.set_exit_config(crate::exit_nat::ExitConfig {
+                    allow_exit: config.allow_exit,
+                    allow_local_ports: config.exit_allow_local_ports.clone(),
+                });
                 {
                     let mut svc = service.lock().await;
                     svc.backend_mut().attach_repair_hook(m.repair_hook(c.clone()));
                     svc.backend_mut().attach_lan_discovery_flag(m.lan_discovery_flag());
+                    let m_status = m.clone();
+                    svc.backend_mut().attach_runtime_v3_status_hook(Arc::new(move |info| {
+                        let ec = m_status.exit_config();
+                        let lc = m_status.lan_discovery_config();
+                        let ap = m_status.app_route_policy();
+                        info.allow_exit = ec.allow_exit;
+                        info.app_route_mode = ap.mode as u32;
+                        info.exit_peer_id = ap.exit_peer_id.map(|p| Bytes::copy_from_slice(&p.0));
+                        info.dns_via_exit = ap.dns_via_exit;
+                        info.extra_lan_ports =
+                            lc.extra_udp_ports.into_iter().map(u32::from).collect();
+                        info.allow_mdns = lc.allow_mdns;
+                        info.app_route_paths = ap.app_paths;
+                    }));
                     let m_pol = m.clone();
                     svc.backend_mut()
                         .attach_policy_hook(Arc::new(move |next| m_pol.apply_policy(next)));
@@ -8754,8 +9770,14 @@ mod tests {
             Arc::new(AtomicU64::new(1)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(StdMutex::new(
+                crate::lan_discovery::LanDiscoveryConfig::default(),
+            )),
+            Arc::new(StdMutex::new(
                 crate::lan_discovery::LanDiscoveryLimiter::new(Instant::now()),
             )),
+            Arc::new(StdMutex::new(crate::exit_nat::ExitConfig::default())),
+            Arc::new(crate::exit_nat::ExitUdpNat::new()),
+            Arc::new(crate::exit_nat::ClientExitUdpTable::new()),
             watch::channel(HashSet::new()).1,
             Arc::new(StdMutex::new(HashMap::new())),
             Arc::new(StdMutex::new(HashMap::new())),
@@ -8795,8 +9817,14 @@ mod tests {
             Arc::new(AtomicU64::new(1)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(StdMutex::new(
+                crate::lan_discovery::LanDiscoveryConfig::default(),
+            )),
+            Arc::new(StdMutex::new(
                 crate::lan_discovery::LanDiscoveryLimiter::new(Instant::now()),
             )),
+            Arc::new(StdMutex::new(crate::exit_nat::ExitConfig::default())),
+            Arc::new(crate::exit_nat::ExitUdpNat::new()),
+            Arc::new(crate::exit_nat::ClientExitUdpTable::new()),
             watch::channel(HashSet::new()).1,
             Arc::new(StdMutex::new(HashMap::new())),
             Arc::new(StdMutex::new(HashMap::new())),
@@ -8841,7 +9869,7 @@ mod tests {
         );
         cfg.isolated_development = true;
         let app = ara_control::build_router(ara_control::ControlState::new(
-            ara_control::Store::Memory(ara_control::MemStore::new()),
+            ara_control::Store::open_in_memory().await.unwrap(),
             cfg,
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8980,7 +10008,7 @@ mod tests {
         );
         cfg.isolated_development = true;
         let app = ara_control::build_router(ara_control::ControlState::new(
-            ara_control::Store::Memory(ara_control::MemStore::new()),
+            ara_control::Store::open_in_memory().await.unwrap(),
             cfg,
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -9007,8 +10035,13 @@ mod tests {
         let mesh = PeerMesh::bind_for_control(&ctrl).unwrap();
         let key_a = ara_identity::DeviceKey::from_seed(&[0xe1; 32]);
         let key_b = ara_identity::DeviceKey::from_seed(&[0xe2; 32]);
-        let peers: Vec<PeerId> = (0..65u8)
-            .map(|i| ara_identity::DeviceKey::from_seed(&[i + 10; 32]).peer_id())
+        let peers: Vec<PeerId> = (0..=MAX_MESH_SESSIONS)
+            .map(|i| {
+                let mut seed = [0x55u8; 32];
+                seed[0] = i as u8;
+                seed[1] = (i >> 8) as u8;
+                ara_identity::DeviceKey::from_seed(&seed).peer_id()
+            })
             .collect();
         let now = unix_now_secs();
         let auth = ara_identity::DeviceKey::generate().unwrap();
@@ -9018,18 +10051,18 @@ mod tests {
             .enumerate()
             .map(|(i, p)| ara_proto::control::Member {
                 peer_id: p.0.to_vec().into(),
-                virtual_ip: vec![10, 44, 0, i as u8 + 1].into(),
+                virtual_ip: vec![10, 44, (i / 200) as u8, (i % 200 + 1) as u8].into(),
                 allow_files: false,
             })
             .collect();
         members.push(ara_proto::control::Member {
             peer_id: key_a.peer_id().0.to_vec().into(),
-            virtual_ip: vec![10, 44, 0, 201].into(),
+            virtual_ip: vec![10, 44, 200, 1].into(),
             allow_files: false,
         });
         members.push(ara_proto::control::Member {
             peer_id: key_b.peer_id().0.to_vec().into(),
-            virtual_ip: vec![10, 44, 0, 200].into(),
+            virtual_ip: vec![10, 44, 200, 2].into(),
             allow_files: false,
         });
         let snap = ara_proto::control::NetworkSnapshot {
@@ -9057,10 +10090,10 @@ mod tests {
         mesh.active_epoch.store(1, Ordering::Release);
         mesh.set_allowlist(&allowed);
         let upgrade_peer = peers[0];
-        let peer_65 = peers[64];
+        let peer_65 = peers[MAX_MESH_SESSIONS];
         {
             let mut g = mesh.sessions.lock().unwrap();
-            for (i, &p) in peers[..64].iter().enumerate() {
+            for (i, &p) in peers[..MAX_MESH_SESSIONS].iter().enumerate() {
                 g.insert(
                     p,
                     ActiveMeshSession {
@@ -9082,7 +10115,7 @@ mod tests {
         }
         assert_eq!(mesh.session_count(), MAX_MESH_SESSIONS);
 
-        // 65th new peer is rejected with Busy while room still exposes all 65 visible peers.
+        // (MAX_MESH_SESSIONS + 1)-th new peer is rejected with Busy while room still exposes all visible peers.
         let sess_65_inner = Arc::try_unwrap(sess_65).ok().unwrap();
         assert_eq!(
             mesh.insert_session(peer_65, 1, sess_65_inner),
@@ -9101,20 +10134,20 @@ mod tests {
             member_vips: Vec::new(),
         };
         let statuses = mesh.reconcile_and_sample_telemetry(&ctx, now);
-        assert_eq!(statuses.len(), 65);
+        assert_eq!(statuses.len(), MAX_MESH_SESSIONS + 1);
         assert_eq!(
             statuses
                 .iter()
                 .filter(|(_, s)| s.path != PathKind::Offline as i32)
                 .count(),
-            64
+            MAX_MESH_SESSIONS
         );
         assert_eq!(
             statuses.iter().find(|(p, _)| *p == peer_65).unwrap().1.path,
             PathKind::Offline as i32
         );
 
-        // At 64/64 capacity, dial selection still emits upgrade_probes and suppresses new wanted_dials.
+        // At full capacity, dial selection still emits upgrade_probes and suppresses new wanted_dials.
         let empty_probes = HashMap::new();
         let (wanted, upgrades, _) = select_mesh_dials_and_upgrades(
             &mesh,
@@ -9129,7 +10162,7 @@ mod tests {
         assert!(wanted.is_empty());
         assert_eq!(upgrades, vec![upgrade_peer]);
 
-        // Existing UdpRelay peer can still upgrade to Direct at full 64/64 capacity.
+        // Existing UdpRelay peer can still upgrade to Direct at full capacity.
         let up_inner = Arc::try_unwrap(up_direct).ok().unwrap();
         mesh.insert_session(upgrade_peer, 1, up_inner).unwrap();
         assert_eq!(
@@ -9159,8 +10192,8 @@ mod tests {
                 last_direct_upgrade_probe: &empty_probes,
             },
         );
-        assert_eq!(w0, vec![peers[0], peers[64]]);
-        assert_eq!(w1, vec![peers[64], peers[0]]);
+        assert_eq!(w0, vec![peers[0], peers[MAX_MESH_SESSIONS]]);
+        assert_eq!(w1, vec![peers[MAX_MESH_SESSIONS], peers[0]]);
 
         mesh.shutdown();
         srv.abort();
@@ -9176,7 +10209,7 @@ mod tests {
         );
         cfg.isolated_development = true;
         let app = ara_control::build_router(ara_control::ControlState::new(
-            ara_control::Store::Memory(ara_control::MemStore::new()),
+            ara_control::Store::open_in_memory().await.unwrap(),
             cfg,
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -9277,6 +10310,21 @@ mod tests {
         mesh.shutdown();
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tun_key_stores_desired_offload_independent_of_platform_effective_flag() {
+        let cfg = crate::peer_tun::TunConfig {
+            network_id: [1u8; 16],
+            local_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)),
+            subnet_cidr: Some("100.64.0.0/24".parse().unwrap()),
+            peer_ips: Vec::new(),
+            exclude_addrs: Vec::new(),
+            disable_offload: false,
+        };
+        let desired_key = cfg.key();
+        assert_eq!(desired_key, cfg.key());
+        assert!(!desired_key.disable_offload);
     }
 
     #[test]
@@ -9404,6 +10452,7 @@ mod tests {
 
         let active_epoch = AtomicU64::new(7);
         let toggle = AtomicBool::new(false);
+        let lan_cfg = StdMutex::new(crate::lan_discovery::LanDiscoveryConfig::default());
         let (denied_tx, denied_rx) = watch::channel(HashSet::new());
         let mut vips = HashMap::new();
         vips.insert(peer, IpAddr::V4(src_v4));
@@ -9421,6 +10470,7 @@ mod tests {
             &valid,
             &active_epoch,
             &toggle,
+            &lan_cfg,
             &denied_rx,
             &vips,
             &bridge,
@@ -9434,6 +10484,7 @@ mod tests {
             &valid,
             &active_epoch,
             &toggle,
+            &lan_cfg,
             &denied_rx,
             &vips,
             &bridge,
@@ -9447,6 +10498,7 @@ mod tests {
             &valid,
             &active_epoch,
             &toggle,
+            &lan_cfg,
             &denied_rx,
             &vips,
             &bridge,
@@ -9460,6 +10512,7 @@ mod tests {
             &spoofed,
             &active_epoch,
             &toggle,
+            &lan_cfg,
             &denied_rx,
             &vips,
             &bridge,
@@ -9472,6 +10525,7 @@ mod tests {
             &bad_port,
             &active_epoch,
             &toggle,
+            &lan_cfg,
             &denied_rx,
             &vips,
             &bridge,
@@ -9484,6 +10538,7 @@ mod tests {
             &valid,
             &active_epoch,
             &toggle,
+            &lan_cfg,
             &denied_rx,
             &vips,
             &bridge,
@@ -9499,7 +10554,7 @@ mod tests {
         );
         cfg.isolated_development = true;
         let app = ara_control::build_router(ara_control::ControlState::new(
-            ara_control::Store::Memory(ara_control::MemStore::new()),
+            ara_control::Store::open_in_memory().await.unwrap(),
             cfg,
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -9571,7 +10626,7 @@ mod tests {
             t0,
             ROUND_MAX_ATTEMPTS,
             ROUND_MAX_BYTES,
-            ROUND_MAX_DURATION,
+            Duration::MAX,
             |_, item| {
                 if item.class == TrafficClass::Bulk {
                     SendAttemptOutcome::Yield

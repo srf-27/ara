@@ -72,9 +72,11 @@ pub fn normalized_collision_key(rel_path: &str) -> String {
     rel_path.to_lowercase()
 }
 
-/// Derive a deterministic non-zero 63-bit wire transfer ID for a folder entry so restarts
-/// resume the same receiver task store and preserve `AlreadyPublished` receipt shortcuts.
-pub fn derive_folder_entry_wire_id(
+/// Derive a non-zero 63-bit wire transfer ID for a folder entry scoped by a per-send `run_nonce`
+/// so fresh sends never collide with stale `PublishReceipt`s from earlier transfers to another dir,
+/// while genuine resumes reuse the same `run_nonce`.
+#[expect(clippy::too_many_arguments)]
+pub fn derive_folder_entry_wire_id_with_nonce(
     network_id: [u8; 16],
     sender: PeerId,
     receiver: PeerId,
@@ -82,6 +84,7 @@ pub fn derive_folder_entry_wire_id(
     rel_path: &str,
     size: u64,
     sha256: [u8; 32],
+    run_nonce: [u8; 8],
 ) -> u64 {
     let mut h = Sha256::new();
     h.update(b"ara-folder-entry-wire-id-v1:");
@@ -94,9 +97,28 @@ pub fn derive_folder_entry_wire_id(
     h.update(rel_path.as_bytes());
     h.update(size.to_be_bytes());
     h.update(sha256);
+    if run_nonce != [0u8; 8] {
+        h.update(b":nonce:");
+        h.update(run_nonce);
+    }
     let digest = h.finalize();
     let raw = u64::from_be_bytes(digest[..8].try_into().expect("8-byte prefix"));
     (raw & 0x7fff_ffff_ffff_ffff).max(1)
+}
+
+/// Derive a deterministic non-zero 63-bit wire transfer ID for a folder entry (legacy zero nonce).
+pub fn derive_folder_entry_wire_id(
+    network_id: [u8; 16],
+    sender: PeerId,
+    receiver: PeerId,
+    root_name: &str,
+    rel_path: &str,
+    size: u64,
+    sha256: [u8; 32],
+) -> u64 {
+    derive_folder_entry_wire_id_with_nonce(
+        network_id, sender, receiver, root_name, rel_path, size, sha256, [0u8; 8],
+    )
 }
 
 /// Validate a `/`-separated relative folder entry path against length, depth, traversal,

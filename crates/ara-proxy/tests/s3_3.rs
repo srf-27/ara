@@ -7,8 +7,24 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use ara_core::session_v2::authorize_v2_path;
 use ara_identity::{BindContext, DeviceKey, SnapshotVerifier};
+use ara_transport::{BoundQuinnSession, PeerQuinnEndpoint, QuinnSession};
+
+async fn authorize_v2_path(
+    session: QuinnSession,
+    key: &DeviceKey,
+    context: BindContext,
+    trust: &SnapshotVerifier,
+    expected_alpn: &[u8],
+    timeout: Duration,
+) -> Result<BoundQuinnSession, ErrorCode> {
+    let bound = session.authorize(key, context, trust, timeout).await?;
+    if let Err(err) = bound.require_alpn(expected_alpn) {
+        bound.close(err);
+        return Err(err);
+    }
+    Ok(bound)
+}
 use ara_proto::{
     ErrorCode, FlowId, IpPacket, PathId, PeerId, SessionId, TrafficClass,
     control::{Member, NetworkSnapshot},
@@ -22,7 +38,6 @@ use ara_proxy::{
         is_valid_remote_target,
     },
 };
-use ara_transport::PeerQuinnEndpoint;
 use bytes::Bytes;
 use etherparse::PacketBuilder;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};

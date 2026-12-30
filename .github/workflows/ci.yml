@@ -48,8 +48,6 @@ jobs:
       rust_transfer: ${{ steps.detect.outputs.rust_transfer }}
       client_control_tests: ${{ steps.detect.outputs.client_control_tests }}
       client_relay_tests: ${{ steps.detect.outputs.client_relay_tests }}
-      control_transfer_tests: ${{ steps.detect.outputs.control_transfer_tests }}
-      linux_snapshot: ${{ steps.detect.outputs.linux_snapshot }}
       s8_stress: ${{ steps.detect.outputs.s8_stress }}
       py_mixed: ${{ steps.detect.outputs.py_mixed }}
       py_control: ${{ steps.detect.outputs.py_control }}
@@ -215,10 +213,6 @@ jobs:
         run: |
           cargo +1.95.0 test -p ara-client --test control_daemon_e2e --test fallback_paths_e2e --target x86_64-unknown-linux-gnu --locked
 
-      - name: Test ara-control transfer continuity (scoped)
-        if: needs.changes.outputs.full_workspace != 'true' && needs.changes.outputs.control_transfer_tests == 'true' && needs.changes.outputs.rust_control != 'true'
-        run: cargo +1.95.0 test -p ara-control --test continuity --target x86_64-unknown-linux-gnu --locked
-
       - name: Lint, build, and test ara-relay and ara-relayd (scoped)
         if: needs.changes.outputs.full_workspace != 'true' && needs.changes.outputs.rust_relay == 'true'
         run: |
@@ -254,23 +248,6 @@ jobs:
           cargo +1.95.0 test -p ara-desktop --features test-harness --target x86_64-unknown-linux-gnu --target-dir target-harness --locked
           target-harness/x86_64-unknown-linux-gnu/debug/ara-desktop --offscreen-smoke
           python3 -B deploy/desktop/verify_install_rollback.py --desktop-bin target-harness/x86_64-unknown-linux-gnu/debug/ara-desktop --client-bin target/x86_64-unknown-linux-gnu/debug/ara-client
-
-      - name: Exercise Linux C7 CLI and service in private namespaces
-        if: needs.changes.outputs.linux_snapshot == 'true'
-        run: |
-          cargo +1.95.0 test --locked --target x86_64-unknown-linux-gnu -p ara-client \
-            --test linux_snapshot --test linux_snapshot_service --no-run \
-            --message-format=json-render-diagnostics > "$RUNNER_TEMP/snapshot-build.json"
-          sudo unshare --mount --net --pid --fork --kill-child --mount-proc --propagation private bash -euc '
-            mount -t tmpfs -o mode=755,nosuid,nodev,noexec,size=16m ara-snapshot-test /run
-            mount -t tmpfs -o mode=755,nosuid,nodev,size=2g ara-test-install /opt
-            install -d -m 0755 /run/ara
-            install -d -m 0700 -o "$1" -g "$2" "/run/ara/$1"
-            install -d -m 0755 -o "$1" -g "$2" /opt/ara
-            exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs -- \
-              env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME=/opt/ara \
-              bash bench/harness/linux_snapshot.sh "$3"
-          ' _ "$(id -u)" "$(id -g)" "$RUNNER_TEMP/snapshot-build.json"
 
   linux-rust-1-100-compat:
     name: Linux x86_64 Rust 1.100.0 Forward Compatibility

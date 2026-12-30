@@ -2,7 +2,6 @@
 
 pub mod congestion;
 mod quinn_session;
-pub mod tls_fallback;
 
 pub use congestion::{AraBbr, AraBbrConfig};
 
@@ -10,10 +9,6 @@ pub use quinn_session::{
     BoundQuinnSession, DATAGRAM_SEND_BUFFER_BYTES, LoopbackQuinnEndpoint, PeerAllowlist,
     PeerQuinnEndpoint, PendingQuinnIncoming, QuinnSession, quinn_client_config, quinn_mesh_configs,
     quinn_server_config,
-};
-pub use tls_fallback::{
-    BoundTbSession, BoundTrSession, TB_APP_INBOUND_LIMIT, TB_PROTOCOL_MAX_STREAMS, TbStream,
-    authorize_tls_stream,
 };
 
 use ara_proto::{ErrorCode, PacketBuffer};

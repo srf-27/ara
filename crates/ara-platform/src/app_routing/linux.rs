@@ -134,9 +134,12 @@ fn current_cgroup(pid: u32) -> io::Result<PathBuf> {
 }
 
 fn own_process(pid: u32) -> bool {
-    pid != 0
-        && pid != std::process::id()
-        && fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| m.uid() == unsafe { libc::geteuid() })
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let euid = unsafe { libc::geteuid() };
+    // Root / CAP_NET_ADMIN daemon may attach desktop user processes; unprivileged stays self-only.
+    fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| euid == 0 || m.uid() == euid)
 }
 
 struct ProcessGroup {
@@ -350,6 +353,16 @@ impl LinuxAppRouter {
             nft_installed: false,
             ip_installed: 0,
         };
+
+        // Best-effort cleanup of stale table/rules left behind by a prior crash so restarts are idempotent.
+        for cmd in &router.plan.teardown_ip_commands {
+            let _ = run_command_checked(router.ip_path, &cmd.args, None);
+        }
+        let _ = run_command_checked(
+            router.nft_path,
+            &router.plan.teardown_nft_command.args,
+            None,
+        );
 
         // Apply atomic nftables policy + policy-routing table & rule.
         // If any step fails, dropping `router` rolls back all partial changes automatically.

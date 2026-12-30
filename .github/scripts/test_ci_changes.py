@@ -45,7 +45,6 @@ class CiChangesTests(unittest.TestCase):
                 self.assertTrue(flags["run_linux_rust"])
                 self.assertTrue(flags["run_windows"])
                 self.assertTrue(flags["run_python"])
-                self.assertTrue(flags["linux_snapshot"])
                 self.assertTrue(flags["s8_stress"])
                 self.assertFalse(flags["run_rust_compat"])
 
@@ -75,14 +74,13 @@ class CiChangesTests(unittest.TestCase):
             "rust_control",
             "rust_relay",
             "rust_client",
-            "linux_snapshot",
             "s8_stress",
             "run_rust_compat",
         ):
             self.assertFalse(flags[off], f"{off} should be False")
 
-    def test_control_and_migrations_only(self) -> None:
-        for path in ("apps/ara-control/src/api.rs", "migrations/0001_control_schema.sql"):
+    def test_control_only(self) -> None:
+        for path in ("apps/ara-control/src/api.rs",):
             with self.subTest(path=path):
                 flags = ci_changes.classify_paths([path])
                 self.assertTrue(flags["rust_control"])
@@ -115,27 +113,23 @@ class CiChangesTests(unittest.TestCase):
         cli_flags = ci_changes.classify_paths(["apps/ara-client/src/daemon.rs"])
         self.assertTrue(cli_flags["rust_client"])
         self.assertTrue(cli_flags["rust_desktop"])
-        self.assertTrue(cli_flags["linux_snapshot"])
         self.assertTrue(cli_flags["run_linux_rust"])
         self.assertTrue(cli_flags["run_windows"])
         self.assertTrue(cli_flags["py_harness"])
         self.assertTrue(cli_flags["py_desktop"])
         self.assertFalse(cli_flags["full_workspace"])
-        self.assertFalse(cli_flags["control_transfer_tests"])
 
         proxy_flags = ci_changes.classify_paths(["crates/ara-proxy/src/lib.rs"])
         self.assertTrue(proxy_flags["rust_proxy"])
         self.assertTrue(proxy_flags["rust_client"])
         self.assertTrue(proxy_flags["rust_desktop"])
         self.assertTrue(proxy_flags["run_windows"])
-        self.assertFalse(proxy_flags["linux_snapshot"])
         self.assertFalse(proxy_flags["full_workspace"])
 
         xfer_flags = ci_changes.classify_paths(["crates/ara-transfer/src/lib.rs"])
         self.assertTrue(xfer_flags["rust_transfer"])
         self.assertTrue(xfer_flags["rust_client"])
         self.assertTrue(xfer_flags["rust_desktop"])
-        self.assertTrue(xfer_flags["control_transfer_tests"])
         self.assertTrue(xfer_flags["run_windows"])
         self.assertFalse(xfer_flags["full_workspace"])
 

@@ -1,34 +1,14 @@
-# Single-node self-hosted Ara control + relay + paired TCP bridge stack (`IMP-07`).
-# Admin/metrics/DB ports stay strictly on loopback; run `./init-single-node.sh init` first.
+# Single-node self-hosted Ara control (embedded SQLite) + relay + paired TCP bridge stack.
+# Run `./init-single-node.sh init` first.
 services:
-  postgres:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_DB: ara
-      POSTGRES_USER: ara
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run init-single-node.sh init}
-    ports:
-      - "127.0.0.1:5432:5432"
-    volumes:
-      - ara-pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ara -d ara"]
-      interval: 5s
-      timeout: 3s
-      retries: 12
-
   ara-control:
     build:
       context: ../..
       dockerfile: deploy/control/Dockerfile
     user: "${ARA_UID:-65532}:${ARA_GID:-65532}"
     restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
     environment:
-      DATABASE_URL: postgres://ara:${POSTGRES_PASSWORD}@postgres:5432/ara
+      ARA_CONTROL_DB_PATH: /var/lib/ara/control.db
       ARA_CONTROL_AUTHORITY_SEED_HEX: ${ARA_CONTROL_AUTHORITY_SEED_HEX:?missing}
       ARA_CONTROL_HMAC_SECRET_HEX: ${ARA_CONTROL_HMAC_SECRET_HEX:?missing}
       ARA_CONTROL_ADMIN_TOKEN: ${ARA_CONTROL_ADMIN_TOKEN:?missing}
@@ -61,6 +41,7 @@ services:
       - "${ARA_RELAY_PUBLISH_BIND:-127.0.0.1}:${ARA_TCP_BRIDGE_PORT:-443}:8444/tcp"
     volumes:
       - ./secrets:/secrets:ro
+      - ara-data:/var/lib/ara
     healthcheck:
       test: ["CMD-SHELL", "curl -ksf https://127.0.0.1:8443/healthz >/dev/null || exit 1"]
       interval: 10s
@@ -114,4 +95,4 @@ services:
       - ./secrets:/secrets:ro
 
 volumes:
-  ara-pgdata:
+  ara-data:

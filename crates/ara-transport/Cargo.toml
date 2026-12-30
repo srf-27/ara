@@ -18,8 +18,8 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
-yamux = { workspace = true }
 
 [dev-dependencies]
 governor = { workspace = true }
 smoltcp = { workspace = true }
+yamux = { workspace = true }

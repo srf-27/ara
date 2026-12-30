@@ -459,7 +459,7 @@ fn canonical_denied_pairs(
 }
 
 impl PublishedSnapshot {
-    /// Compare under the room lock: a global device revocation need not bump its version.
+    /// Compare under the room lock: refresh when `refresh_after_unix_secs` passed or room state changed.
     pub(crate) fn refresh_if_stale(
         &self,
         authority_key: &DeviceKey,
@@ -472,7 +472,9 @@ impl PublishedSnapshot {
         if now == 0 {
             return Err(ControlError::expired("system clock unavailable"));
         }
-        if self.expires_at_unix_secs > now {
+        // Only reuse the cached snapshot before `refresh_after_unix_secs` so active rooms slide
+        // forward automatically and never expire into HTTP 410.
+        if self.refresh_after_unix_secs > now && self.expires_at_unix_secs > now {
             let corrupt = |_| ControlError::internal("invalid stored snapshot");
             let mut verifier = SnapshotVerifier::new(
                 authority_key.peer_id(),

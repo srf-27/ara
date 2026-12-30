@@ -54,10 +54,17 @@ pub(super) enum PendingKind {
     CreateRoomV3,
     SetPeerFileGrantV3,
     SetLanDiscovery,
+    SetLanDiscoveryV3,
+    IssueFolderGrantForSend { peer_id: [u8; 32] },
+    IssueFolderGrantForAccept { folder_id: u64 },
+    FolderOp,
+    ListFolders,
+    SetPeerNetworkAcl,
+    SetAppRoutePolicyV3(bool),
+    SetExitServiceV3(bool),
     RedeemDiagnostics,
     Subscribe(u64),
     OwnerAction,
-    AppRoutes(bool),
     Ack(u64),
     Range(u64),
     IssueGrantForSend { peer_id: [u8; 32] },
@@ -460,18 +467,6 @@ async fn dispatch_command<S: AsyncWrite + Unpin>(
                 .pending
                 .insert(id, PendingKind::IssueGrantForAccept { transfer_id });
         }
-        LiveCommand::SetAppRoutes(app_paths) => {
-            let enabled = !app_paths.is_empty();
-            let request =
-                CommandV2::SetAppRoutes(ara_proto::ipc::v2::SetAppRoutes { enabled, app_paths });
-            let Ok(frame) = encode_c7_v2_request(id, request) else {
-                enqueue_reply(&state.reply_tx, id, Some("应用列表过大或路径无效".into()));
-                state.slot.wake_saved();
-                return Ok(());
-            };
-            send_frame(stream, &frame).await?;
-            state.pending.insert(id, PendingKind::AppRoutes(enabled));
-        }
         LiveCommand::RotateRoomCode | LiveCommand::DeleteRoom | LiveCommand::KickMember(_) => {
             let request = match cmd {
                 LiveCommand::RotateRoomCode => CommandV2::RotateRoomCode(()),
@@ -561,6 +556,126 @@ async fn dispatch_command<S: AsyncWrite + Unpin>(
                 .map_err(|e| format!("encode SetLanDiscovery failed: {e}"))?;
             send_frame(stream, &f).await?;
             state.pending.insert(id, PendingKind::SetLanDiscovery);
+        }
+        LiveCommand::SetLanDiscoveryV3 {
+            enabled,
+            extra_udp_ports,
+            allow_mdns,
+        } => {
+            use ara_proto::ipc::v3::SetLanDiscoveryV3;
+            let f = encode_c7_v3_request(
+                id,
+                CommandV3::SetLanDiscoveryV3(SetLanDiscoveryV3 {
+                    enabled,
+                    extra_udp_ports: extra_udp_ports.into_iter().map(u32::from).collect(),
+                    allow_mdns,
+                }),
+            )
+            .map_err(|e| format!("encode SetLanDiscoveryV3 failed: {e}"))?;
+            send_frame(stream, &f).await?;
+            state.pending.insert(id, PendingKind::SetLanDiscoveryV3);
+        }
+        LiveCommand::SendFolder {
+            peer_id,
+            source_dir,
+        } => {
+            use ara_proto::ipc::v3::{FolderGrantPurpose, IssueFolderGrant};
+            let f = encode_c7_v3_request(
+                id,
+                CommandV3::IssueFolderGrant(IssueFolderGrant {
+                    purpose: FolderGrantPurpose::SendFolderRoot as i32,
+                    path: source_dir,
+                }),
+            )
+            .map_err(|e| format!("encode IssueFolderGrant failed: {e}"))?;
+            send_frame(stream, &f).await?;
+            state
+                .pending
+                .insert(id, PendingKind::IssueFolderGrantForSend { peer_id });
+        }
+        LiveCommand::AcceptFolder {
+            folder_id,
+            dest_dir,
+        } => {
+            use ara_proto::ipc::v3::{FolderGrantPurpose, IssueFolderGrant};
+            let f = encode_c7_v3_request(
+                id,
+                CommandV3::IssueFolderGrant(IssueFolderGrant {
+                    purpose: FolderGrantPurpose::ReceiveFolderRoot as i32,
+                    path: dest_dir,
+                }),
+            )
+            .map_err(|e| format!("encode IssueFolderGrant failed: {e}"))?;
+            send_frame(stream, &f).await?;
+            state
+                .pending
+                .insert(id, PendingKind::IssueFolderGrantForAccept { folder_id });
+        }
+        LiveCommand::DeclineFolder(fid) => {
+            let f = encode_c7_v3_request(id, CommandV3::DeclineFolder(fid))
+                .map_err(|e| format!("encode DeclineFolder failed: {e}"))?;
+            send_frame(stream, &f).await?;
+            state.pending.insert(id, PendingKind::FolderOp);
+        }
+        LiveCommand::CancelFolder(fid) => {
+            let f = encode_c7_v3_request(id, CommandV3::CancelFolder(fid))
+                .map_err(|e| format!("encode CancelFolder failed: {e}"))?;
+            send_frame(stream, &f).await?;
+            state.pending.insert(id, PendingKind::FolderOp);
+        }
+        LiveCommand::SetPeerNetworkAcl {
+            peer_id,
+            allow_network,
+        } => {
+            use ara_proto::ipc::v3::SetPeerNetworkAclV3;
+            let f = encode_c7_v3_request(
+                id,
+                CommandV3::SetPeerNetworkAclV3(SetPeerNetworkAclV3 {
+                    peer_id: Bytes::copy_from_slice(&peer_id),
+                    allow_network,
+                }),
+            )
+            .map_err(|e| format!("encode SetPeerNetworkAclV3 failed: {e}"))?;
+            send_frame(stream, &f).await?;
+            state.pending.insert(id, PendingKind::SetPeerNetworkAcl);
+        }
+        LiveCommand::SetAppRoutePolicyV3 {
+            mode,
+            app_paths,
+            exit_peer_id,
+            dns_via_exit,
+        } => {
+            use ara_proto::ipc::v3::SetAppRoutePolicyV3;
+            let want_active = mode != 0;
+            let f = encode_c7_v3_request(
+                id,
+                CommandV3::SetAppRoutePolicyV3(SetAppRoutePolicyV3 {
+                    mode: mode as i32,
+                    app_paths,
+                    exit_peer_id: exit_peer_id.map(|p| Bytes::copy_from_slice(&p)),
+                    dns_via_exit,
+                }),
+            )
+            .map_err(|e| format!("encode SetAppRoutePolicyV3 failed: {e}"))?;
+            send_frame(stream, &f).await?;
+            state
+                .pending
+                .insert(id, PendingKind::SetAppRoutePolicyV3(want_active));
+        }
+        LiveCommand::SetExitServiceV3 { allow_exit } => {
+            use ara_proto::ipc::v3::SetExitServiceV3;
+            let f = encode_c7_v3_request(
+                id,
+                CommandV3::SetExitServiceV3(SetExitServiceV3 {
+                    allow_exit,
+                    allow_local_ports: Vec::new(),
+                }),
+            )
+            .map_err(|e| format!("encode SetExitServiceV3 failed: {e}"))?;
+            send_frame(stream, &f).await?;
+            state
+                .pending
+                .insert(id, PendingKind::SetExitServiceV3(allow_exit));
         }
         LiveCommand::PingPeer(peer_id) => {
             let f = encode_c7_v2_request(id, CommandV2::PingPeer(Bytes::copy_from_slice(&peer_id)))

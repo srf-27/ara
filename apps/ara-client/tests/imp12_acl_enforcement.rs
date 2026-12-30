@@ -16,7 +16,7 @@ use ara_client::{
     ipc::C7Backend,
 };
 use ara_control::{
-    ControlConfig, ControlState, MemStore, RateLimitConfig, Store, build_router,
+    ControlConfig, ControlState, RateLimitConfig, Store, build_router,
     relay_broker::TcpBridgeBroker,
 };
 use ara_identity::{DeviceKey, SnapshotVerifier};
@@ -164,7 +164,7 @@ async fn live_three_peer_acl_teardown_reconnect_block_isolation_and_reallow() {
         join_burst: NonZeroU32::new(1_000).unwrap(),
     };
     cfg.clock = Arc::new(unix_now);
-    let state = ControlState::new(Store::Memory(MemStore::new()), cfg);
+    let state = ControlState::new(Store::open_in_memory().await.unwrap(), cfg);
     let router = build_router(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ctrl_addr = listener.local_addr().unwrap();

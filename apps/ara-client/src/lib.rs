@@ -1,8 +1,5 @@
 //! Ara client dataplane pump connecting TUN (C4), TCP split ingress (C5), and peer sessions (C3).
 
-#[cfg(target_os = "linux")]
-pub mod native_tun;
-
 #[cfg(any(target_os = "linux", windows))]
 pub mod ipc;
 
@@ -16,6 +13,9 @@ pub mod daemon;
 pub mod daemon_transfer;
 
 #[cfg(any(target_os = "linux", windows))]
+pub mod exit_nat;
+
+#[cfg(any(target_os = "linux", windows))]
 pub mod lan_discovery;
 
 #[cfg(any(target_os = "linux", windows))]
@@ -26,6 +26,9 @@ pub mod peer_tun;
 
 #[cfg(any(target_os = "linux", windows))]
 pub mod relay_socket;
+
+#[cfg(any(target_os = "linux", windows))]
+pub mod windows_bypass;
 
 use ara_core::PeerSessionHandle;
 use ara_platform::TunDevice;

@@ -85,7 +85,7 @@ impl AppBackend {
         });
         let cfg = ara_update::UpdateConfig::for_production(
             Component::Desktop,
-            current_version,
+            current_version.clone(),
             pubkey,
             peer_protocols,
         );
@@ -178,7 +178,7 @@ impl AppBackend {
         });
         let cfg = ara_update::UpdateConfig::for_production(
             Component::Desktop,
-            current_version,
+            current_version.clone(),
             pubkey,
             peer_protocols,
         );
@@ -202,6 +202,26 @@ impl AppBackend {
                             &staged,
                             Some(expected_sha),
                         )?;
+                        // Keep a sibling `ara-client` binary aligned with desktop releases when present.
+                        let sibling_name = if cfg!(windows) {
+                            "ara-client.exe"
+                        } else {
+                            "ara-client"
+                        };
+                        let sibling_client = exe_path.with_file_name(sibling_name);
+                        if sibling_client.is_file() {
+                            let client_cfg = ara_update::UpdateConfig::for_production(
+                                Component::Client,
+                                current_version,
+                                pubkey,
+                                peer_protocols,
+                            );
+                            if let Err(err) =
+                                ara_update::check_and_apply(&client_cfg, &sibling_client).await
+                            {
+                                eprintln!("sibling ara-client update skipped: {err}");
+                            }
+                        }
                         Ok::<(), ara_update::UpdateError>(())
                     });
                     let _ = std::fs::remove_dir_all(&staging);

@@ -40,6 +40,7 @@ ara-core = { workspace = true }
 ara-transfer = { workspace = true }
 ara-transport = { workspace = true }
 quinn = { workspace = true }
+tempfile = { workspace = true }
 tower = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

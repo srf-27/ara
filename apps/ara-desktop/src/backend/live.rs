@@ -46,7 +46,7 @@ impl AppBackend {
     #[cfg(any(target_os = "linux", windows))]
     pub fn attach_live_daemon(&mut self, pid: u64, endpoint: LiveEndpoint) {
         self.external_daemon = true;
-        self.stop_shared_on_exit = matches!(endpoint, LiveEndpoint::DefaultUser);
+        self.stop_shared_on_exit = false;
         self.connect_live_driver(pid, endpoint, 0.0);
     }
 
@@ -200,7 +200,7 @@ impl AppBackend {
                 && let Some((pid, ep)) = probe_running_shared_daemon()
             {
                 self.external_daemon = true;
-                self.stop_shared_on_exit = matches!(ep, LiveEndpoint::DefaultUser);
+                self.stop_shared_on_exit = false;
                 self.connect_live_driver(pid, ep, now);
                 return;
             }
@@ -233,6 +233,10 @@ impl AppBackend {
         self.local_peer_hex.clear();
         self.local_virtual_ip = None;
         self.local_allow_files = false;
+        self.lan_discovery_enabled = false;
+        self.allow_exit = false;
+        self.folders.clear();
+        self.app_route_detail = None;
         self.room_subnet_cidr = None;
         self.peer_virtual_ips.clear();
         self.peer_network_blocked.clear();
@@ -411,6 +415,28 @@ impl AppBackend {
                 }
                 self.local_allow_files = meta.local_allow_files;
                 self.lan_discovery_enabled = meta.lan_discovery_enabled;
+                self.allow_exit = meta.allow_exit;
+                self.folders = meta.folders;
+                if meta.app_route_policy_detail.is_some() {
+                    self.app_route_detail = meta.app_route_policy_detail;
+                }
+                if !self.app_route_dirty {
+                    self.app_route_mode = meta.app_route_mode;
+                    self.exit_peer_id = meta.exit_peer_id;
+                    self.dns_via_exit = meta.dns_via_exit;
+                    if !meta.app_route_paths.is_empty() || meta.app_route_mode == 0 {
+                        self.app_route_paths = meta.app_route_paths;
+                    }
+                }
+                if !self.lan_cfg_dirty {
+                    self.allow_mdns = meta.allow_mdns;
+                    self.extra_lan_ports_input = meta
+                        .extra_lan_ports
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                }
                 if meta.subnet_cidr.is_some() || self.room_name.is_none() {
                     self.room_subnet_cidr = meta.subnet_cidr;
                 }
@@ -596,6 +622,7 @@ impl AppBackend {
             self.local_virtual_ip = None;
             self.local_allow_files = false;
             self.lan_discovery_enabled = false;
+            self.folders.clear();
             self.outbound_send_queue.clear();
             self.last_send_pump_seq = None;
             self.room_subnet_cidr = None;

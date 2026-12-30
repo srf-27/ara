@@ -107,6 +107,17 @@ pub struct AppBackend {
     local_virtual_ip: Option<String>,
     pub local_allow_files: bool,
     pub lan_discovery_enabled: bool,
+    pub allow_exit: bool,
+    pub app_route_mode: u32,
+    pub exit_peer_id: Option<[u8; 32]>,
+    pub dns_via_exit: bool,
+    pub app_route_paths: Vec<String>,
+    pub app_route_detail: Option<String>,
+    pub app_route_dirty: bool,
+    pub extra_lan_ports_input: String,
+    pub allow_mdns: bool,
+    pub lan_cfg_dirty: bool,
+    pub folders: Vec<ara_proto::ipc::v3::FolderStatus>,
     pub room_subnet_cidr: Option<String>,
     pub peer_virtual_ips: HashMap<[u8; 32], String>,
     pub peer_network_blocked: HashMap<[u8; 32], bool>,
@@ -258,6 +269,17 @@ impl AppBackend {
             local_virtual_ip: None,
             local_allow_files: false,
             lan_discovery_enabled: false,
+            allow_exit: false,
+            app_route_mode: 0,
+            exit_peer_id: None,
+            dns_via_exit: false,
+            app_route_paths: Vec::new(),
+            app_route_detail: None,
+            app_route_dirty: false,
+            extra_lan_ports_input: String::new(),
+            allow_mdns: false,
+            lan_cfg_dirty: false,
+            folders: Vec::new(),
             room_subnet_cidr: None,
             peer_virtual_ips: HashMap::new(),
             peer_network_blocked: HashMap::new(),
@@ -965,8 +987,8 @@ mod tests {
             backend
                 .logs
                 .iter()
-                .any(|l| l.message.contains("已跳过 1 个文件夹")),
-            "directory entry must be skipped with log"
+                .any(|l| l.message.contains("已发送文件夹（演示）")),
+            "directory entry must be dispatched as folder send"
         );
         assert!(
             backend

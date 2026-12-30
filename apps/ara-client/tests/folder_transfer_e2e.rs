@@ -24,7 +24,7 @@ use ara_client::ipc::{
     RequestRangeAllocator, ServiceCapabilities, WriteDedupeTable, encode_c7_v3_request,
     read_c7_v3_response, write_c7_frame,
 };
-use ara_control::{ControlConfig, ControlState, MemStore, Store, build_router};
+use ara_control::{ControlConfig, ControlState, Store, build_router};
 use ara_identity::DeviceKey;
 use ara_proto::{
     ErrorCode, PeerId,
@@ -68,7 +68,10 @@ fn temp_dir(tag: &str) -> PathBuf {
 async fn spawn_control() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let mut cfg = ControlConfig::new("r1", DeviceKey::from_seed(&[0xD1; 32]), [0xD2; 32]);
     cfg.isolated_development = true;
-    let app = build_router(ControlState::new(Store::Memory(MemStore::new()), cfg));
+    let app = build_router(ControlState::new(
+        Store::open_in_memory().await.unwrap(),
+        cfg,
+    ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
@@ -763,6 +766,74 @@ async fn folder_transfer_dual_daemon_public_cli_structure_backpressure_cancel_an
     assert!(
         max_attempt >= 2,
         "expected resumed folder task store highest_attempt >= 2, got {max_attempt}"
+    );
+
+    // P0-5: re-sending the exact same folder to a fresh empty directory must transfer all files
+    // instead of short-circuiting on the previous published receipt from `dst_res`.
+    let dst_res_again = dst_res.parent().unwrap().join("dst-resume-again");
+    fs::create_dir_all(&dst_res_again).unwrap();
+    let bin_c = bin.to_owned();
+    let ep_b_c = ep_b.clone();
+    let dst_again_c = dst_res_again.clone();
+    let acc_again = tokio::task::spawn_blocking(move || {
+        let fid = wait_for_offered_folder(&bin_c, &ep_b_c);
+        let out = cli(
+            &bin_c,
+            &ep_b_c,
+            &[
+                "accept",
+                &fid.to_string(),
+                dst_again_c.to_str().unwrap(),
+                "--wait",
+                "--timeout-secs",
+                "45",
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "resend-to-new-dir accept failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    });
+    let bin_c = bin.to_owned();
+    let ep_a_c = ep_a.clone();
+    let peer_c = peer_b_hex.clone();
+    let src_res_c = src_res.clone();
+    let snd_again = tokio::task::spawn_blocking(move || {
+        let out = cli(
+            &bin_c,
+            &ep_a_c,
+            &[
+                "send",
+                &peer_c,
+                src_res_c.to_str().unwrap(),
+                "--wait",
+                "--timeout-secs",
+                "45",
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "resend-to-new-dir send failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    });
+    let (r_sa, r_aa) = tokio::join!(snd_again, acc_again);
+    r_sa.unwrap();
+    r_aa.unwrap();
+    assert_eq!(
+        collect_relative_files(&dst_res_again),
+        vec!["a-small.txt", "sub/big.bin"]
+    );
+    assert_eq!(
+        fs::read(dst_res_again.join("a-small.txt")).unwrap(),
+        b"already-persisted"
+    );
+    assert_eq!(
+        fs::read(dst_res_again.join("sub/big.bin")).unwrap(),
+        big_res
     );
 
     ctrl_task.abort();

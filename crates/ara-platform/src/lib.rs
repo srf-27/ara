@@ -40,15 +40,6 @@ use tokio::sync::broadcast;
 use tun_rs::{DeviceBuilder, InterruptEvent, Layer, SyncDevice};
 
 pub mod app_routing;
-
-/// Experimental, not a new frozen device contract.
-pub mod batch_bench;
-pub mod coordinator;
-#[cfg(target_os = "linux")]
-pub mod linux_route;
-pub mod recovery;
-#[cfg(windows)]
-pub mod windows_observation;
 pub mod wintun_verify;
 
 pub const MIN_IPV4_MTU: u16 = 576;
@@ -135,8 +126,231 @@ pub struct OsTunDevice {
     offload_active: bool,
     #[cfg(target_os = "linux")]
     rx_overflow: Mutex<VecDeque<PacketBuffer>>,
+    installed_routes: Mutex<Vec<InstalledRoute>>,
+}
+
+struct InstalledRoute {
+    prefix: IpNet,
     #[cfg(target_os = "linux")]
-    isolated_route_netns: Option<std::path::PathBuf>,
+    if_name: String,
+    #[cfg(windows)]
+    row: ::windows::Win32::NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2,
+}
+
+#[cfg(windows)]
+unsafe impl Send for InstalledRoute {}
+#[cfg(windows)]
+unsafe impl Sync for InstalledRoute {}
+
+impl Drop for OsTunDevice {
+    fn drop(&mut self) {
+        let routes = self
+            .installed_routes
+            .get_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        for route in routes {
+            remove_installed_route(route);
+        }
+    }
+}
+
+fn install_device_routes(device: &SyncDevice, routes: &[IpNet]) -> Vec<InstalledRoute> {
+    let mut installed = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(if_name) = device.name() else {
+            return installed;
+        };
+        for &prefix in routes {
+            let fam = if matches!(prefix, IpNet::V6(_)) {
+                "-6"
+            } else {
+                "-4"
+            };
+            let status = std::process::Command::new("ip")
+                .args([
+                    fam,
+                    "route",
+                    "replace",
+                    &prefix.to_string(),
+                    "dev",
+                    &if_name,
+                ])
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                installed.push(InstalledRoute {
+                    prefix,
+                    if_name: if_name.clone(),
+                });
+            } else {
+                tracing::warn!(%prefix, %if_name, "failed to install TUN route");
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use ::windows::Win32::NetworkManagement::{
+            IpHelper::{
+                ConvertInterfaceIndexToLuid, CreateIpForwardEntry2, InitializeIpForwardEntry,
+                MIB_IPFORWARD_ROW2,
+            },
+            Ndis::NET_LUID_LH,
+        };
+        use ::windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+        let Ok(if_index) = device.if_index() else {
+            return installed;
+        };
+        let mut luid = NET_LUID_LH::default();
+        if unsafe { ConvertInterfaceIndexToLuid(if_index, &mut luid) }.is_err() {
+            return installed;
+        }
+        for &prefix in routes {
+            let mut row = MIB_IPFORWARD_ROW2::default();
+            // SAFETY: InitializeIpForwardEntry initializes defaults before field assignment.
+            unsafe { InitializeIpForwardEntry(&mut row) };
+            row.InterfaceLuid = luid;
+            row.InterfaceIndex = if_index;
+            row.Metric = 15;
+            row.DestinationPrefix.PrefixLength = prefix.prefix_len();
+            match prefix {
+                IpNet::V4(v4) => {
+                    row.DestinationPrefix.Prefix.Ipv4.sin_family = AF_INET;
+                    row.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr =
+                        u32::from_ne_bytes(v4.network().octets());
+                    row.NextHop.Ipv4.sin_family = AF_INET;
+                }
+                IpNet::V6(v6) => {
+                    row.DestinationPrefix.Prefix.Ipv6.sin6_family = AF_INET6;
+                    row.DestinationPrefix.Prefix.Ipv6.sin6_addr.u.Byte = v6.network().octets();
+                    row.NextHop.Ipv6.sin6_family = AF_INET6;
+                }
+            }
+            let st = unsafe { CreateIpForwardEntry2(&row) };
+            if st.is_ok() {
+                installed.push(InstalledRoute { prefix, row });
+            } else {
+                tracing::warn!(%prefix, error = ?st, "failed to install Wintun route");
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = (device, routes);
+    installed
+}
+
+fn remove_installed_route(route: InstalledRoute) {
+    #[cfg(target_os = "linux")]
+    {
+        let fam = if matches!(route.prefix, IpNet::V6(_)) {
+            "-6"
+        } else {
+            "-4"
+        };
+        let _ = std::process::Command::new("ip")
+            .args([
+                fam,
+                "route",
+                "del",
+                &route.prefix.to_string(),
+                "dev",
+                &route.if_name,
+            ])
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = unsafe {
+            ::windows::Win32::NetworkManagement::IpHelper::DeleteIpForwardEntry2(&route.row)
+        };
+        let _ = route.prefix;
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = route;
+}
+
+/// Enumerate active non-loopback IPv4/IPv6 prefixes from OS adapters (excluding `exclude_iface`).
+#[cfg(windows)]
+pub fn host_interface_prefixes(exclude_iface: &str) -> Vec<IpNet> {
+    use ::windows::Win32::{
+        Foundation::ERROR_BUFFER_OVERFLOW,
+        NetworkManagement::IpHelper::{
+            GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+            GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+        },
+        NetworkManagement::Ndis::IfOperStatusUp,
+        Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6},
+    };
+    let mut out = Vec::new();
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut buf_len = 16 * 1024u32;
+    let mut buf = vec![0u8; buf_len as usize];
+    for _ in 0..3 {
+        let ret = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC.0 as u32,
+                flags,
+                None,
+                Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                &mut buf_len,
+            )
+        };
+        if ret == 0 {
+            break;
+        }
+        if ret == ERROR_BUFFER_OVERFLOW.0 && buf_len <= 1024 * 1024 {
+            buf.resize(buf_len as usize, 0);
+            continue;
+        }
+        return out;
+    }
+    let mut cur = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !cur.is_null() {
+        // SAFETY: buffer was populated by GetAdaptersAddresses with valid linked list pointers.
+        let adapter = unsafe { &*cur };
+        if adapter.OperStatus == IfOperStatusUp && adapter.IfType != 24 {
+            let friendly = if adapter.FriendlyName.is_null() {
+                String::new()
+            } else {
+                unsafe { adapter.FriendlyName.to_string().unwrap_or_default() }
+            };
+            if !friendly.eq_ignore_ascii_case(exclude_iface) {
+                let mut uni = adapter.FirstUnicastAddress;
+                while !uni.is_null() {
+                    let u = unsafe { &*uni };
+                    let sa = u.Address.lpSockaddr;
+                    if !sa.is_null() {
+                        let family = unsafe { (*sa).sa_family };
+                        let pfx_len = u.OnLinkPrefixLength;
+                        if family == AF_INET && pfx_len > 0 && pfx_len <= 32 {
+                            let s4 = unsafe { &*(sa.cast::<SOCKADDR_IN>()) };
+                            let ip = Ipv4Addr::from(u32::from_ne_bytes(unsafe {
+                                s4.sin_addr.S_un.S_addr.to_ne_bytes()
+                            }));
+                            if !ip.is_loopback()
+                                && !ip.is_link_local()
+                                && let Ok(n) = ipnet::Ipv4Net::new(ip, pfx_len)
+                            {
+                                out.push(IpNet::V4(n.trunc()));
+                            }
+                        } else if family == AF_INET6 && pfx_len > 0 && pfx_len <= 128 {
+                            let s6 = unsafe { &*(sa.cast::<SOCKADDR_IN6>()) };
+                            let ip = std::net::Ipv6Addr::from(unsafe { s6.sin6_addr.u.Byte });
+                            if !ip.is_loopback()
+                                && !ip.is_unicast_link_local()
+                                && let Ok(n) = ipnet::Ipv6Net::new(ip, pfx_len)
+                            {
+                                out.push(IpNet::V6(n.trunc()));
+                            }
+                        }
+                    }
+                    uni = u.Next;
+                }
+            }
+        }
+        cur = adapter.Next;
+    }
+    out
 }
 
 impl OsTunDevice {
@@ -212,6 +426,7 @@ impl OsTunDevice {
         for v4 in extra_v4 {
             device.add_address_v4(v4.addr(), v4.prefix_len())?;
         }
+        let installed_routes = install_device_routes(&device, &normalized.routes);
 
         let interrupt = InterruptEvent::new()?;
         let actual_mtu = device.mtu().unwrap_or(normalized.mtu);
@@ -226,8 +441,7 @@ impl OsTunDevice {
             offload_active,
             #[cfg(target_os = "linux")]
             rx_overflow: Mutex::new(VecDeque::new()),
-            #[cfg(target_os = "linux")]
-            isolated_route_netns: None,
+            installed_routes: Mutex::new(installed_routes),
         })
     }
 
@@ -242,30 +456,13 @@ impl OsTunDevice {
         }
     }
 
-    /// Open a fresh unnamed device only in the pre-provisioned private Linux TUN lab.
-    #[cfg(target_os = "linux")]
-    pub fn open_isolated_linux(
-        desired: &DesiredNetwork,
-        generation: DeviceGeneration,
-    ) -> io::Result<Self> {
-        if !desired.routes.is_empty()
-            || desired
-                .addresses
-                .iter()
-                .any(|address| address.prefix_len() == 0)
-        {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        batch_bench::require_linux_lab()?;
-        let mut device = Self::open(None, desired, generation)?;
-        if desired.addresses.as_slice() == [IpNet::V4(linux_route::LAB_ADDRESS)] {
-            device.isolated_route_netns = Some(std::fs::read_link("/proc/thread-self/ns/net")?);
-        }
-        Ok(device)
-    }
-
     pub fn generation(&self) -> DeviceGeneration {
         self.generation
+    }
+
+    #[cfg(windows)]
+    pub fn if_index(&self) -> io::Result<u32> {
+        self.inner.if_index()
     }
 
     fn finish_read(&self, result: io::Result<usize>) -> io::Result<usize> {
@@ -451,7 +648,7 @@ impl OsTunDevice {
             packets[0] = PacketBuffer::copy_from_slice(&scratch[..first_len]);
             let mut count = 1;
 
-            while count < packets.len() && batch_bench::may_drain(count, start.elapsed()) {
+            while count < packets.len() && start.elapsed() < Duration::from_micros(250) {
                 if self.interrupt.is_trigger() {
                     break;
                 }

@@ -1,5 +1,3 @@
-mod prearranged;
-
 use std::{
     collections::HashMap,
     env,
@@ -15,14 +13,14 @@ use std::{
 use zeroize::Zeroize;
 
 use ara_control::{
-    ControlConfig, ControlState, MemStore, PgStore, Store, build_router,
+    ControlConfig, ControlState, SqliteStore, build_router,
     model::{
         BootstrapDirectoryConfig, CreatePasskeyRequest, parse_hex_fixed, parse_peer_id,
         random_bytes,
     },
     relay_broker::{RelayBroker, RelayNodeConfig, TcpBridgeBroker},
 };
-use ara_identity::{DeviceKey, SnapshotVerifier, load_pem_cert_and_key, peer_id_from_certificate};
+use ara_identity::{DeviceKey, load_pem_cert_and_key, peer_id_from_certificate};
 use ara_proto::{
     ErrorCode, PeerId,
     version::{Component, SemVer},
@@ -45,7 +43,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "ara-control",
     version,
-    about = "Ara S4-1 multi-region active-active control plane",
+    about = "Ara embedded-SQLite control plane",
     args_conflicts_with_subcommands = true
 )]
 struct Cli {
@@ -55,14 +53,9 @@ struct Cli {
     #[arg(long)]
     region: Option<String>,
 
-    #[arg(long, default_value_t = 16)]
-    max_db_conns: u32,
-
+    /// Path to embedded SQLite database file (env: ARA_CONTROL_DB_PATH). Omit for in-memory mode.
     #[arg(long)]
-    migrations_dir: Option<PathBuf>,
-
-    #[arg(long, default_value_t = false)]
-    migrate_only: bool,
+    db_path: Option<PathBuf>,
 
     /// Retire rooms this many seconds after the final signed offline lease expires. Zero disables cleanup.
     #[arg(long, default_value_t = 3600)]
@@ -75,20 +68,16 @@ struct Cli {
     #[arg(long)]
     bootstrap_json: Option<PathBuf>,
 
-    /// Serve externally prearranged TLS peers using a bounded public profile on stdin.
-    #[arg(long, conflicts_with_all = ["migrate_only", "bootstrap_json"])]
-    prearranged_profile: bool,
-
     /// Terminate HTTPS TLS 1.3 using a self-signed cert derived from the authority key.
-    #[arg(long, conflicts_with_all = ["prearranged_profile", "tls_cert", "tls_key"])]
+    #[arg(long, conflicts_with_all = ["tls_cert", "tls_key"])]
     tls_self_signed: bool,
 
     /// PEM certificate chain path for HTTPS TLS 1.3 termination.
-    #[arg(long, requires = "tls_key", conflicts_with = "prearranged_profile")]
+    #[arg(long, requires = "tls_key")]
     tls_cert: Option<PathBuf>,
 
     /// PEM private key path for HTTPS TLS 1.3 termination.
-    #[arg(long, requires = "tls_cert", conflicts_with = "prearranged_profile")]
+    #[arg(long, requires = "tls_cert")]
     tls_key: Option<PathBuf>,
 
     /// Additional DNS/IP SAN entries when using `--tls-self-signed`.
@@ -203,19 +192,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Operator {
-    /// Probe one authenticated IPv4-loopback control session.
-    #[cfg(target_os = "linux")]
-    ProbeSessionReady {
-        /// Local control listener port. Use the private inherited stdin pipe for the profile.
-        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-        port: u16,
-    },
-    /// Allocate a new C1 control domain; never restore a lost authorization floor.
-    ProvisionFreshFloor {
-        /// Pinned 32-byte Ed25519 authority public key in hex (never a seed).
-        #[arg(long)]
-        authority_public_key: String,
-    },
     /// Check or apply signed GitHub Releases self-updates for `ara-control`.
     Update {
         #[command(subcommand)]
@@ -326,9 +302,8 @@ impl rustls::client::danger::ServerCertVerifier for OperatorTlsVerifier {
         {
             return Ok(rustls::client::danger::ServerCertVerified::assertion());
         }
-        Err(rustls::Error::InvalidCertificate(
-            rustls::CertificateError::UnknownIssuer,
-        ))
+        self.webpki
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
     }
 
     fn verify_tls12_signature(
@@ -346,7 +321,10 @@ impl rustls::client::danger::ServerCertVerifier for OperatorTlsVerifier {
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        if self.pinned_authority.is_some() && dss.scheme == rustls::SignatureScheme::ED25519 {
+        if let Some(expected) = self.pinned_authority
+            && dss.scheme == rustls::SignatureScheme::ED25519
+            && peer_id_from_certificate(cert).ok() == Some(expected)
+        {
             return rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms);
         }
         self.webpki.verify_tls13_signature(message, cert, dss)
@@ -391,8 +369,8 @@ fn parse_loopback_operator_url(
     };
     let is_loopback = host.eq_ignore_ascii_case("localhost")
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    if !is_loopback {
-        return Err("operator CLI only permits loopback http:// or https:// addresses".into());
+    if !is_loopback && !is_tls {
+        return Err("remote operator CLI requires https://".into());
     }
     let full_path = if path.is_empty() {
         api_path.to_owned()
@@ -773,39 +751,6 @@ async fn run_update_cli(action: UpdateAction) -> Result<(), Box<dyn std::error::
             }
         }
     }
-    Ok(())
-}
-
-async fn provision_fresh_floor(
-    authority_public_key: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let authority = parse_peer_id(authority_public_key)
-        .map_err(|_| "authority public key must be 32-byte hex")?;
-    SnapshotVerifier::new(authority, [0; 16], 0)
-        .map_err(|_| "authority public key is not a valid Ed25519 authority")?;
-
-    let url = opt_or_env(None, "ARA_CONTROL_PROVISION_DATABASE_URL")
-        .ok_or("ARA_CONTROL_PROVISION_DATABASE_URL is required")?;
-    let pg = PgStore::connect(&url, 2)
-        .await
-        .map_err(|_| "could not connect to the operator database")?;
-    let network_id = pg
-        .provision_fresh_control_floor(authority)
-        .await
-        .map_err(|code| {
-            if code == ErrorCode::Rollback {
-                "new control domain collided with an existing row; existing row unchanged"
-            } else {
-                "no provisioning success reported; verify the database before trying again"
-            }
-        })?;
-
-    writeln!(
-        io::stdout().lock(),
-        "authority_peer_id={} network_id={}",
-        hex::encode(authority.0),
-        hex::encode(network_id),
-    )?;
     Ok(())
 }
 
@@ -1326,45 +1271,10 @@ fn isolated_development(mode: Option<&str>, bind: SocketAddr) -> Result<bool, &'
     }
 }
 
-async fn connect_ready(url: &str, max: u32) -> Result<PgStore, ara_control::ControlError> {
-    // HA ingress can start before a writable primary is elected.
-    for attempt in 0..5 {
-        if let Ok(pg) = PgStore::connect(url, max).await
-            && pg.health_check().await.is_ok()
-        {
-            return Ok(pg);
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1 << attempt)).await;
-    }
-    let pg = PgStore::connect(url, max).await?;
-    pg.health_check().await?;
-    Ok(pg)
-}
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = match Cli::try_parse() {
-        Ok(cli) => cli,
-        // Do not echo stray arguments on this operator path, even on misuse.
-        Err(err) if err.use_stderr() && env::args_os().any(|arg| arg == "probe-session-ready") => {
-            eprintln!("ara-control: invalid session probe arguments; see --help");
-            std::process::exit(2);
-        }
-        Err(err) => err.exit(),
-    };
+    let cli = Cli::parse();
     match cli.operator {
-        Some(Operator::ProvisionFreshFloor {
-            authority_public_key,
-        }) => {
-            return provision_fresh_floor(&authority_public_key).await;
-        }
-        #[cfg(target_os = "linux")]
-        Some(Operator::ProbeSessionReady { port }) => {
-            let port = std::num::NonZeroU16::new(port).ok_or("invalid session probe port")?;
-            return ara_control::session_probe::run(port)
-                .await
-                .map_err(|error| error.to_string().into());
-        }
         Some(Operator::Update { action }) => {
             return run_update_cli(action).await;
         }
@@ -1392,10 +1302,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let region =
         opt_or_env(cli.region, "ARA_CONTROL_REGION").unwrap_or_else(|| "region-a".to_owned());
-    let database_url = opt_or_env(None, "DATABASE_URL");
+    let db_path = cli
+        .db_path
+        .or_else(|| opt_or_env(None, "ARA_CONTROL_DB_PATH").map(PathBuf::from));
     let tls_enabled = cli.tls_self_signed || cli.tls_cert.is_some();
-    let isolated = !cli.migrate_only
-        && !tls_enabled
+    let isolated = !tls_enabled
         && isolated_development(opt_or_env(None, "ARA_CONTROL_MODE").as_deref(), bind)?;
     if tls_enabled
         && opt_or_env(None, "ARA_CONTROL_MODE").as_deref() == Some("isolated-development")
@@ -1407,52 +1318,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "isolated-development: test-only plaintext API; do not expose or use production credentials"
         );
     }
-    let explicit_migrations_dir = cli
-        .migrations_dir
-        .or_else(|| opt_or_env(None, "ARA_CONTROL_MIGRATIONS_DIR").map(PathBuf::from));
-    if cli.prearranged_profile
-        && (bind.ip() != std::net::Ipv4Addr::LOCALHOST
-            || isolated
-            || database_url.is_none()
-            || opt_or_env(None, "ARA_CONTROL_BOOTSTRAP_JSON").is_some())
-    {
-        return Err("prearranged profile requires IPv4 localhost, PostgreSQL, and no development or bootstrap mode".into());
-    }
     let authority_seed_hex = opt_or_env(None, "ARA_CONTROL_AUTHORITY_SEED_HEX");
     let hmac_secret_hex = opt_or_env(None, "ARA_CONTROL_HMAC_SECRET_HEX");
     let bootstrap_json = cli
         .bootstrap_json
         .or_else(|| opt_or_env(None, "ARA_CONTROL_BOOTSTRAP_JSON").map(PathBuf::from));
 
-    if database_url.is_some()
-        && !cli.migrate_only
-        && (authority_seed_hex.is_none() || hmac_secret_hex.is_none())
-    {
+    if db_path.is_some() && (authority_seed_hex.is_none() || hmac_secret_hex.is_none()) {
         return Err(
-            "ARA_CONTROL_AUTHORITY_SEED_HEX and ARA_CONTROL_HMAC_SECRET_HEX are required when DATABASE_URL is set"
+            "ARA_CONTROL_AUTHORITY_SEED_HEX and ARA_CONTROL_HMAC_SECRET_HEX are required when --db-path / ARA_CONTROL_DB_PATH is set"
                 .into(),
         );
     }
 
     let ephemeral_identity = authority_seed_hex.is_none();
-    let persistent_store = database_url.is_some();
+    let persistent_store = db_path.is_some();
     if cli.auto_update && !persistent_store {
         return Err(
-            "--auto-update requires DATABASE_URL to preserve control state across restarts".into(),
+            "--auto-update requires --db-path / ARA_CONTROL_DB_PATH to preserve control state across restarts".into(),
         );
     }
-    if !cli.migrate_only {
-        if authority_seed_hex.is_none() {
-            tracing::warn!(
-                "ARA_CONTROL_AUTHORITY_SEED_HEX unset; using ephemeral authority identity"
-            );
-        }
-        if hmac_secret_hex.is_none() {
-            tracing::warn!("ARA_CONTROL_HMAC_SECRET_HEX unset; using ephemeral HMAC secret");
-        }
-        if database_url.is_none() {
-            tracing::warn!("DATABASE_URL unset; using ephemeral in-memory store");
-        }
+    if authority_seed_hex.is_none() {
+        tracing::warn!("ARA_CONTROL_AUTHORITY_SEED_HEX unset; using ephemeral authority identity");
+    }
+    if hmac_secret_hex.is_none() {
+        tracing::warn!("ARA_CONTROL_HMAC_SECRET_HEX unset; using ephemeral HMAC secret");
+    }
+    if db_path.is_none() {
+        tracing::warn!("ARA_CONTROL_DB_PATH unset; using ephemeral in-memory SQLite store");
     }
 
     let authority_key = match &authority_seed_hex {
@@ -1480,51 +1373,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => random_bytes::<32>()?,
     };
 
-    let profile = if cli.prearranged_profile {
-        let seed = opt_or_env(None, "ARA_CONTROL_DEVICE_SEED_HEX").ok_or(
-            "a separate ARA_CONTROL_DEVICE_SEED_HEX is required for the prearranged profile",
-        )?;
-        Some(prearranged::Profile::read(
-            io::stdin().lock(),
-            &seed,
-            authority_key.peer_id(),
-        )?)
-    } else {
-        None
+    let store = match &db_path {
+        Some(path) => SqliteStore::open_file(path).await?,
+        None => SqliteStore::open_in_memory().await?,
     };
-
-    let store = match &database_url {
-        Some(url) => {
-            let pg = connect_ready(url, cli.max_db_conns).await?;
-            if profile.is_none() {
-                pg.migrate_or_embedded(explicit_migrations_dir.as_deref())
-                    .await?;
-                if !cli.migrate_only
-                    && let Ok((untracked_uses, untracked_active_devices)) =
-                        pg.legacy_untracked_redemption_counts().await
-                    && untracked_uses > 0
-                {
-                    tracing::warn!(
-                        untracked_uses,
-                        untracked_active_devices,
-                        "detected pre-0008 passkey redemptions without provenance rows; revoking those legacy passkeys will not cascade automatically—inspect via `ara-control device list --legacy-untracked` and revoke affected devices via `ara-control device revoke`"
-                    );
-                }
-            }
-            Store::Postgres(pg)
-        }
-        None => {
-            if cli.migrate_only {
-                return Err("DATABASE_URL is required with --migrate-only".into());
-            }
-            Store::Memory(MemStore::new())
-        }
-    };
-
-    if cli.migrate_only {
-        info!("database migrations completed");
-        return Ok(());
-    }
 
     let prom_handle = PrometheusBuilder::new().install_recorder().ok();
     let tls_acceptor = if tls_enabled {
@@ -1657,9 +1509,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     cfg.tcp_bridge_broker = tcp_bridge_broker;
     let state = ControlState::new(store, cfg);
 
-    if let Some(profile) = profile {
-        return profile.serve(listener, state).await;
-    }
     if let Some(path) = &bootstrap_json {
         let raw = tokio::fs::read_to_string(path).await?;
         let bootstrap: BootstrapDirectoryConfig = serde_json::from_str(&raw)?;
@@ -1706,7 +1555,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    if cli.room_idle_ttl_secs != 0 && profile.is_none() {
+    if cli.room_idle_ttl_secs != 0 {
         let gc = state.clone();
         let ttl = cli.room_idle_ttl_secs;
         tokio::spawn(async move {
@@ -1856,59 +1705,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn provisioning_is_a_separate_command_without_a_network_id_arg() {
-    assert!(matches!(
-        Cli::try_parse_from([
-            "ara-control",
-            "provision-fresh-floor",
-            "--authority-public-key",
-            "public",
-        ])
-        .unwrap()
-        .operator,
-        Some(Operator::ProvisionFreshFloor { .. })
-    ));
-    assert!(Cli::try_parse_from(["ara-control", "provision-fresh-floor"]).is_err());
-    for extra in ["--network-id", "--database-url"] {
-        assert!(
-            Cli::try_parse_from([
-                "ara-control",
-                "provision-fresh-floor",
-                "--authority-public-key",
-                "public",
-                extra,
-                "placeholder",
-            ])
-            .is_err()
-        );
-    }
-    assert!(
-        Cli::try_parse_from([
-            "ara-control",
-            "--migrate-only",
-            "provision-fresh-floor",
-            "--authority-public-key",
-            "public",
-        ])
-        .is_err()
-    );
-    assert!(
-        Cli::try_parse_from(["ara-control"])
-            .unwrap()
-            .operator
-            .is_none()
-    );
-    assert_eq!(
-        Cli::try_parse_from(["ara-control"])
-            .unwrap()
-            .room_idle_ttl_secs,
-        3600
-    );
+fn cli_defaults_for_sqlite_and_room_idle_ttl() {
+    let parsed = Cli::try_parse_from(["ara-control"]).unwrap();
+    assert!(parsed.operator.is_none());
+    assert!(parsed.db_path.is_none());
+    assert_eq!(parsed.room_idle_ttl_secs, 3600);
     assert_eq!(
         Cli::try_parse_from(["ara-control", "--room-idle-ttl-secs", "0"])
             .unwrap()
             .room_idle_ttl_secs,
         0
+    );
+    assert_eq!(
+        Cli::try_parse_from(["ara-control", "--db-path", "control.db"])
+            .unwrap()
+            .db_path,
+        Some(PathBuf::from("control.db"))
     );
 }
 

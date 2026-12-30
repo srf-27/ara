@@ -585,6 +585,34 @@ impl<A: SplitAccessPolicy> ProductionTcpSplitIngress<A> {
         self.peer_policies.retain(|peer, _| keep.contains(peer));
     }
 
+    pub fn reset_all_policies(&mut self) {
+        self.policy.reset_generation();
+        self.peer_policies.clear();
+    }
+
+    /// Return the earliest deadline across all smoltcp shards and pending TCP packets (capped to 50 ms idle).
+    pub fn next_deadline(&self, now: Instant) -> Option<Duration> {
+        if !self.pending_tx.is_empty() {
+            return Some(Duration::ZERO);
+        }
+        let tick = self.tick(now);
+        let mut best: Option<Duration> = None;
+        for shard in &self.shards {
+            if !shard.device.rx.is_empty() {
+                return Some(Duration::ZERO);
+            }
+            if let Some(poll_at) = shard.cached_poll_at {
+                let wait = if poll_at <= tick {
+                    Duration::ZERO
+                } else {
+                    Duration::from_micros((poll_at - tick).total_micros())
+                };
+                best = Some(best.map_or(wait, |b| b.min(wait)));
+            }
+        }
+        best
+    }
+
     pub fn peer_split_active(&self, peer_id: PeerId) -> bool {
         self.peer_policies
             .get(&peer_id)

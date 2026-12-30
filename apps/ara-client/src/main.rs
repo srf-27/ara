@@ -1,15 +1,5 @@
 use clap::{Args, Parser, Subcommand};
-use ipnet::Ipv4Net;
-use std::{io, net::SocketAddr, num::NonZeroU32, path::PathBuf, process::ExitCode};
-
-#[cfg(any(target_os = "linux", windows))]
-mod bench_cli;
-#[cfg(any(target_os = "linux", windows))]
-mod file_cli;
-#[cfg(target_os = "linux")]
-mod snapshot_service;
-#[cfg(windows)]
-mod snapshot_service_windows;
+use std::{io, net::SocketAddr, path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
 #[command(version, about = "Ara client tools")]
@@ -36,23 +26,6 @@ enum Command {
         #[arg(long)]
         pipe_name: Option<String>,
     },
-    /// Serve only the real idle state to the trusted native parent over Linux C7.
-    #[cfg(target_os = "linux")]
-    SnapshotServe {
-        #[arg(long, value_parser = clap::value_parser!(i32).range(3..))]
-        supervisor_fd: i32,
-    },
-    /// Serve only the real idle state to the trusted native parent over Windows C7.
-    #[cfg(windows)]
-    SnapshotServe {
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-        parent_pid: u32,
-    },
-    /// Inspect a private Linux TUN without changing the host network.
-    Tun {
-        #[command(subcommand)]
-        command: TunCommand,
-    },
     /// Run the per-user production C7 daemon (v1 + v2) with persisted stores.
     #[cfg(any(target_os = "linux", windows))]
     Daemon(DaemonArgs),
@@ -62,13 +35,28 @@ enum Command {
     /// Show live daemon status, room, virtual IPs, peers, and network path info.
     #[cfg(any(target_os = "linux", windows))]
     Status(StatusArgs),
-    /// Limit selected executables to the active virtual network. Omit paths to disable.
+    /// Limit selected executables/folders to the active virtual network or exit node.
     #[cfg(any(target_os = "linux", windows))]
     AppRoutes {
         #[command(flatten)]
         attach: DaemonAttachArgs,
+        /// Mode: off, lan-only, prefer-exit, strict-exit.
+        #[arg(long)]
+        mode: Option<String>,
+        /// Exit peer hex ID prefix or virtual IP (for prefer-exit / strict-exit).
+        #[arg(long)]
+        exit_peer: Option<String>,
+        /// Route UDP/TCP port 53 through the chosen exit peer.
+        #[arg(long)]
+        dns_via_exit: bool,
         paths: Vec<String>,
     },
+    /// Allow or block network traffic from a room peer (owner only, C7 IPC v3).
+    #[cfg(any(target_os = "linux", windows))]
+    Acl(AclArgs),
+    /// Toggle opt-in room Exit Node forwarding on this daemon (C7 IPC v3).
+    #[cfg(any(target_os = "linux", windows))]
+    Exit(ExitArgs),
     /// List queued, active, and completed file transfers from the running daemon.
     #[cfg(any(target_os = "linux", windows))]
     Transfers(TransfersArgs),
@@ -96,21 +84,12 @@ enum Command {
     /// Toggle controlled per-room IPv4 UDP LAN discovery (requires daemon C7 IPC v3).
     #[cfg(any(target_os = "linux", windows))]
     LanDiscovery(LanDiscoveryArgs),
-    /// Headless C6 v2 multi-stream persistent file transfer over authenticated QUIC.
-    #[cfg(any(target_os = "linux", windows))]
-    File {
-        #[command(subcommand)]
-        command: Box<file_cli::FileCommand>,
-    },
     /// Check or apply signed GitHub Releases self-updates for `ara-client`.
     #[cfg(any(target_os = "linux", windows))]
     Update {
         #[command(subcommand)]
         command: UpdateCommand,
     },
-    /// Run headless live performance benchmarks over `PeerMesh` (`mem-stream`, `bidir`, `s6-loaded`, `rtt`, `failover`).
-    #[cfg(any(target_os = "linux", windows))]
-    Bench(bench_cli::BenchArgs),
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -193,6 +172,12 @@ struct UpArgs {
     /// Force fallback over the paired TCP 443 bridge instead of Direct/UDP relay.
     #[arg(long)]
     force_tcp_relay: bool,
+    /// Opt in to acting as a room Exit Node (default off; private/metadata IPs always blocked).
+    #[arg(long)]
+    allow_exit: bool,
+    /// Allowlisted loopback port(s) reachable through the opt-in exit service.
+    #[arg(long = "exit-allow-local-port")]
+    exit_allow_local_port: Vec<u16>,
     #[cfg(target_os = "linux")]
     #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
     daemon_pid: Option<i32>,
@@ -338,6 +323,44 @@ struct LanDiscoveryArgs {
     /// Disable controlled IPv4 UDP LAN discovery for the active room.
     #[arg(long, conflicts_with = "enable")]
     disable: bool,
+    /// Extra game UDP broadcast port(s) to relay (OS noise ports remain hard-blocked).
+    #[arg(long = "extra-port")]
+    extra_port: Vec<u16>,
+    /// Allow opt-in mDNS multicast (224.0.0.251:5353).
+    #[arg(long)]
+    allow_mdns: bool,
+    #[command(flatten)]
+    attach: DaemonAttachArgs,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[derive(Args)]
+struct AclArgs {
+    /// Target peer hex ID prefix or assigned virtual IP.
+    peer: String,
+    /// Allow network traffic from this peer.
+    #[arg(long, conflicts_with = "deny")]
+    allow: bool,
+    /// Block network traffic from this peer.
+    #[arg(long, conflicts_with = "allow")]
+    deny: bool,
+    #[command(flatten)]
+    attach: DaemonAttachArgs,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct ExitArgs {
+    /// Enable opt-in room Exit Node forwarding on the running daemon.
+    #[arg(long, conflicts_with = "disable")]
+    enable: bool,
+    /// Disable room Exit Node forwarding on the running daemon.
+    #[arg(long, conflicts_with = "enable")]
+    disable: bool,
+    /// Allowlisted loopback port(s) reachable through the exit service.
+    #[arg(long = "allow-local-port")]
+    allow_local_port: Vec<u16>,
     #[command(flatten)]
     attach: DaemonAttachArgs,
 }
@@ -400,75 +423,16 @@ struct DaemonArgs {
     /// Force fallback over the paired TCP 443 bridge instead of Direct/UDP relay.
     #[arg(long)]
     force_tcp_relay: bool,
+    /// Opt in to acting as a room Exit Node (default off; private/metadata IPs always blocked).
+    #[arg(long)]
+    allow_exit: bool,
+    /// Allowlisted loopback port(s) reachable through the exit service.
+    #[arg(long = "exit-allow-local-port")]
+    exit_allow_local_port: Vec<u16>,
     #[arg(long)]
     auto_update: bool,
     #[arg(long, default_value_t = 3600)]
     update_check_interval_secs: u64,
-}
-
-#[derive(Subcommand)]
-enum TunCommand {
-    Observe(Observe),
-}
-
-#[derive(Args)]
-struct Observe {
-    #[arg(long)]
-    address: Ipv4Net,
-    #[arg(long, default_value = "1")]
-    packets: NonZeroU32,
-    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=3600))]
-    timeout_secs: u64,
-    #[arg(long)]
-    repair_lab_route: bool,
-}
-
-fn observe(args: Observe) -> io::Result<()> {
-    if args.address.prefix_len() == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "a /0 TUN address is not allowed",
-        ));
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use ara_client::native_tun::Event;
-        use ara_platform::linux_route::LAB_ROUTE;
-        use std::{io::Write, time::Duration};
-        let mut out = io::stdout().lock();
-        let result = ara_client::native_tun::observe(
-            args.address,
-            args.packets.get(),
-            Duration::from_secs(args.timeout_secs),
-            args.repair_lab_route,
-            |event| {
-                match event {
-                    Event::Ready(generation) => {
-                        writeln!(out, "tun_ready generation={}", generation.0)?
-                    }
-                    Event::LabRouteRestored(generation) => writeln!(
-                        out,
-                        "tun_route_restored generation={} route={LAB_ROUTE}",
-                        generation.0
-                    )?,
-                }
-                out.flush()
-            },
-        )?;
-        writeln!(
-            out,
-            "packets={} bytes={} generation={}",
-            result.packets, result.bytes, result.generation.0
-        )?;
-        out.flush()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "tun observe requires an isolated Linux network namespace",
-        ))
-    }
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -1037,6 +1001,8 @@ fn run_up(args: UpArgs) -> io::Result<()> {
         initial_create_room: args.create_room,
         initial_subnet_cidr: args.subnet,
         initial_join_room_code: args.room_code,
+        allow_exit: args.allow_exit,
+        exit_allow_local_ports: args.exit_allow_local_port,
         auto_update: false,
         update_check_interval_secs: 0,
     })
@@ -2209,13 +2175,18 @@ fn run_lan_discovery(args: LanDiscoveryArgs) -> io::Result<()> {
         let next_id = base
             .checked_add(1)
             .ok_or_else(|| io::Error::other("request id overflow"))?;
-        match c7_v3_call(
-            &mut stream,
-            next_id,
-            ara_proto::ipc::v3::CommandV3::SetLanDiscovery(args.enable),
-        )
-        .await?
-        {
+        let req_cmd = if !args.extra_port.is_empty() || args.allow_mdns {
+            ara_proto::ipc::v3::CommandV3::SetLanDiscoveryV3(
+                ara_proto::ipc::v3::SetLanDiscoveryV3 {
+                    enabled: args.enable,
+                    extra_udp_ports: args.extra_port.into_iter().map(u32::from).collect(),
+                    allow_mdns: args.allow_mdns,
+                },
+            )
+        } else {
+            ara_proto::ipc::v3::CommandV3::SetLanDiscovery(args.enable)
+        };
+        match c7_v3_call(&mut stream, next_id, req_cmd).await? {
             ara_proto::ipc::v3::BodyV3::LanDiscovery(actual) => {
                 println!(
                     "{}",
@@ -2359,13 +2330,6 @@ fn main() -> ExitCode {
             daemon_pid,
             pipe_name,
         } => snapshot(daemon_pid, pipe_name),
-        #[cfg(target_os = "linux")]
-        Command::SnapshotServe { supervisor_fd } => snapshot_service::run(supervisor_fd),
-        #[cfg(windows)]
-        Command::SnapshotServe { parent_pid } => snapshot_service_windows::run(parent_pid),
-        Command::Tun {
-            command: TunCommand::Observe(args),
-        } => observe(args),
         #[cfg(any(target_os = "linux", windows))]
         Command::Daemon(args) => read_auth_key_input(args.auth_key, args.auth_key_stdin)
             .and_then(|raw| {
@@ -2407,6 +2371,8 @@ fn main() -> ExitCode {
                             initial_create_room: None,
                             initial_subnet_cidr: None,
                             initial_join_room_code: None,
+                            allow_exit: args.allow_exit,
+                            exit_allow_local_ports: args.exit_allow_local_port,
                             auto_update: args.auto_update,
                             update_check_interval_secs: args.update_check_interval_secs,
                         })
@@ -2418,33 +2384,219 @@ fn main() -> ExitCode {
         #[cfg(any(target_os = "linux", windows))]
         Command::Status(args) => run_status(args),
         #[cfg(any(target_os = "linux", windows))]
-        Command::AppRoutes { attach, paths } => tokio::runtime::Builder::new_current_thread()
+        Command::AppRoutes {
+            attach,
+            mode,
+            exit_peer,
+            dns_via_exit,
+            paths,
+        } => tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .and_then(|runtime| {
                 runtime.block_on(async move {
-                    use ara_proto::ipc::v2::{BodyV2, CommandV2, SetAppRoutes};
-                    let enabled = !paths.is_empty();
+                    use ara_proto::ipc::v3::{AppRouteModeV3, BodyV3, CommandV3, SetAppRoutePolicyV3};
+                    let parsed_mode = match mode.as_deref() {
+                        Some("off") => AppRouteModeV3::Off,
+                        Some("lan-only") => AppRouteModeV3::LanOnly,
+                        Some("prefer-exit") => AppRouteModeV3::PreferExit,
+                        Some("strict-exit") => AppRouteModeV3::StrictExit,
+                        Some(other) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("invalid --mode {other:?} (use off|lan-only|prefer-exit|strict-exit)"),
+                            ));
+                        }
+                        None => {
+                            if paths.is_empty() {
+                                AppRouteModeV3::Off
+                            } else {
+                                AppRouteModeV3::LanOnly
+                            }
+                        }
+                    };
                     let mut stream = connect_attach(&attach).await?;
-                    match c7_v2_call(
+                    let base = fresh_cli_req_id()?;
+                    let exit_peer_id = if let Some(sel) = exit_peer.as_deref() {
+                        let snap = match c7_v1_call(
+                            &mut stream,
+                            base,
+                            ara_proto::ipc::Command::GetSnapshot(()),
+                        )
+                        .await?
+                        {
+                            ara_proto::ipc::Body::Snapshot(s) => s,
+                            other => return Err(io::Error::other(format!("unexpected snapshot: {other:?}"))),
+                        };
+                        let ident = match c7_v2_call(
+                            &mut stream,
+                            base + 1,
+                            ara_proto::ipc::v2::CommandV2::GetIdentityInfo(()),
+                        )
+                        .await?
+                        {
+                            ara_proto::ipc::v2::BodyV2::IdentityInfo(i) => i,
+                            other => return Err(io::Error::other(format!("unexpected identity: {other:?}"))),
+                        };
+                        Some(bytes::Bytes::copy_from_slice(&resolve_peer_id(sel, &snap, &ident)?))
+                    } else {
+                        None
+                    };
+                    let ipc_max = match c7_v2_call(
                         &mut stream,
-                        fresh_cli_req_id()?,
-                        CommandV2::SetAppRoutes(SetAppRoutes {
-                            enabled,
-                            app_paths: paths,
-                        }),
+                        base + 2,
+                        ara_proto::ipc::v2::CommandV2::GetVersionInfo(()),
+                    )
+                    .await
+                    {
+                        Ok(ara_proto::ipc::v2::BodyV2::VersionInfo(info)) => info.ipc_max,
+                        _ => 0,
+                    };
+                    if ipc_max >= 3 {
+                        match c7_v3_call(
+                            &mut stream,
+                            base + 3,
+                            CommandV3::SetAppRoutePolicyV3(SetAppRoutePolicyV3 {
+                                mode: parsed_mode as i32,
+                                app_paths: paths,
+                                exit_peer_id,
+                                dns_via_exit,
+                            }),
+                        )
+                        .await?
+                        {
+                            BodyV3::AppRoutePolicyStatusV3(s)
+                                if s.active == (parsed_mode != AppRouteModeV3::Off) =>
+                            {
+                                println!("{}", s.detail);
+                                Ok(())
+                            }
+                            BodyV3::AppRoutePolicyStatusV3(s) => Err(io::Error::other(s.detail)),
+                            BodyV3::Error(e) => {
+                                Err(io::Error::other(format!("app routing failed: {e}")))
+                            }
+                            _ => Err(io::Error::other("unexpected app routing reply")),
+                        }
+                    } else {
+                        use ara_proto::ipc::v2::{BodyV2, CommandV2, SetAppRoutes};
+                        let enabled = parsed_mode != AppRouteModeV3::Off && !paths.is_empty();
+                        match c7_v2_call(
+                            &mut stream,
+                            base + 3,
+                            CommandV2::SetAppRoutes(SetAppRoutes {
+                                enabled,
+                                app_paths: paths,
+                            }),
+                        )
+                        .await?
+                        {
+                            BodyV2::AppRouteStatus(s) if s.active == enabled => {
+                                println!("{}", s.detail);
+                                Ok(())
+                            }
+                            BodyV2::AppRouteStatus(s) => Err(io::Error::other(s.detail)),
+                            BodyV2::Error(e) => {
+                                Err(io::Error::other(format!("app routing failed: {e}")))
+                            }
+                            _ => Err(io::Error::other("unexpected app routing reply")),
+                        }
+                    }
+                })
+            }),
+        #[cfg(any(target_os = "linux", windows))]
+        Command::Acl(args) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .and_then(|runtime| {
+                if !args.allow && !args.deny {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "specify --allow or --deny",
+                    ));
+                }
+                runtime.block_on(async move {
+                    let mut stream = connect_attach(&args.attach).await?;
+                    let base = fresh_cli_req_id()?;
+                    let snap = match c7_v1_call(
+                        &mut stream,
+                        base,
+                        ara_proto::ipc::Command::GetSnapshot(()),
                     )
                     .await?
                     {
-                        BodyV2::AppRouteStatus(s) if s.active == enabled => {
-                            println!("{}", s.detail);
+                        ara_proto::ipc::Body::Snapshot(s) => s,
+                        other => return Err(io::Error::other(format!("unexpected snapshot: {other:?}"))),
+                    };
+                    let ident = match c7_v2_call(
+                        &mut stream,
+                        base + 1,
+                        ara_proto::ipc::v2::CommandV2::GetIdentityInfo(()),
+                    )
+                    .await?
+                    {
+                        ara_proto::ipc::v2::BodyV2::IdentityInfo(i) => i,
+                        other => return Err(io::Error::other(format!("unexpected identity: {other:?}"))),
+                    };
+                    let peer_id = resolve_peer_id(&args.peer, &snap, &ident)?;
+                    let allow_network = args.allow;
+                    match c7_v3_call(
+                        &mut stream,
+                        base + 2,
+                        ara_proto::ipc::v3::CommandV3::SetPeerNetworkAclV3(
+                            ara_proto::ipc::v3::SetPeerNetworkAclV3 {
+                                peer_id: bytes::Bytes::copy_from_slice(&peer_id),
+                                allow_network,
+                            },
+                        ),
+                    )
+                    .await?
+                    {
+                        ara_proto::ipc::v3::BodyV3::Success(()) => {
+                            println!(
+                                "peer={} allow_network={allow_network}",
+                                hex::encode(peer_id)
+                            );
                             Ok(())
                         }
-                        BodyV2::AppRouteStatus(s) => Err(io::Error::other(s.detail)),
-                        BodyV2::Error(e) => {
-                            Err(io::Error::other(format!("app routing failed: {e}")))
+                        ara_proto::ipc::v3::BodyV3::Error(code) => {
+                            Err(io::Error::other(format!("acl failed: code={code}")))
                         }
-                        _ => Err(io::Error::other("unexpected app routing reply")),
+                        other => Err(io::Error::other(format!("unexpected acl reply: {other:?}"))),
+                    }
+                })
+            }),
+        #[cfg(any(target_os = "linux", windows))]
+        Command::Exit(args) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .and_then(|runtime| {
+                runtime.block_on(async move {
+                    let mut stream = connect_attach(&args.attach).await?;
+                    let base = fresh_cli_req_id()?;
+                    match c7_v3_call(
+                        &mut stream,
+                        base,
+                        ara_proto::ipc::v3::CommandV3::SetExitServiceV3(
+                            ara_proto::ipc::v3::SetExitServiceV3 {
+                                allow_exit: args.enable,
+                                allow_local_ports: args
+                                    .allow_local_port
+                                    .into_iter()
+                                    .map(u32::from)
+                                    .collect(),
+                            },
+                        ),
+                    )
+                    .await?
+                    {
+                        ara_proto::ipc::v3::BodyV3::Success(()) => {
+                            println!("allow_exit={}", args.enable);
+                            Ok(())
+                        }
+                        ara_proto::ipc::v3::BodyV3::Error(code) => {
+                            Err(io::Error::other(format!("exit failed: code={code}")))
+                        }
+                        other => Err(io::Error::other(format!("unexpected exit reply: {other:?}"))),
                     }
                 })
             }),
@@ -2467,11 +2619,7 @@ fn main() -> ExitCode {
         #[cfg(any(target_os = "linux", windows))]
         Command::LanDiscovery(args) => run_lan_discovery(args),
         #[cfg(any(target_os = "linux", windows))]
-        Command::File { command } => file_cli::run(*command),
-        #[cfg(any(target_os = "linux", windows))]
         Command::Update { command } => run_update(command),
-        #[cfg(any(target_os = "linux", windows))]
-        Command::Bench(args) => bench_cli::run(args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -2611,7 +2759,7 @@ mod tests {
                 "s",
                 "--auth-key-stdin"
             ])
-            .is_ok()
+            .is_err()
         );
     }
 }

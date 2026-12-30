@@ -20,7 +20,7 @@ pub struct EnvelopeV3 {
     pub version: u32,
     #[prost(uint64, tag = "2")]
     pub request_id: u64,
-    #[prost(oneof = "BodyV3", tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13")]
+    #[prost(oneof = "BodyV3", tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14")]
     pub body: Option<BodyV3>,
 }
 
@@ -48,13 +48,15 @@ pub enum BodyV3 {
     FolderList(FolderList),
     #[prost(message, tag = "13")]
     Success(()),
+    #[prost(message, tag = "14")]
+    AppRoutePolicyStatusV3(AppRoutePolicyStatusV3),
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct RequestV3 {
     #[prost(
         oneof = "CommandV3",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24"
     )]
     pub command: Option<CommandV3>,
 }
@@ -145,6 +147,87 @@ pub struct IdentityInfoV3 {
     pub peer_meta: Vec<PeerMetaV3>,
     #[prost(bool, tag = "8")]
     pub lan_discovery_enabled: bool,
+    #[prost(bool, tag = "9")]
+    pub allow_exit: bool,
+    #[prost(uint32, tag = "10")]
+    pub app_route_mode: u32,
+    #[prost(bytes = "bytes", optional, tag = "11")]
+    pub exit_peer_id: Option<Bytes>,
+    #[prost(bool, tag = "12")]
+    pub dns_via_exit: bool,
+    #[prost(uint32, repeated, tag = "13")]
+    pub extra_lan_ports: Vec<u32>,
+    #[prost(bool, tag = "14")]
+    pub allow_mdns: bool,
+    #[prost(string, repeated, tag = "15")]
+    pub app_route_paths: Vec<String>,
+}
+
+pub const MAX_V3_APP_PATHS: usize = 64;
+pub const MAX_V3_PORT_LIST: usize = 64;
+pub const MAX_V3_DETAIL_LEN: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+#[repr(i32)]
+pub enum AppRouteModeV3 {
+    Off = 0,
+    LanOnly = 1,
+    PreferExit = 2,
+    StrictExit = 3,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SetAppRoutePolicyV3 {
+    #[prost(enumeration = "AppRouteModeV3", tag = "1")]
+    pub mode: i32,
+    #[prost(string, repeated, tag = "2")]
+    pub app_paths: Vec<String>,
+    #[prost(bytes = "bytes", optional, tag = "3")]
+    pub exit_peer_id: Option<Bytes>,
+    #[prost(bool, tag = "4")]
+    pub dns_via_exit: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AppRoutePolicyStatusV3 {
+    #[prost(bool, tag = "1")]
+    pub active: bool,
+    #[prost(enumeration = "AppRouteModeV3", tag = "2")]
+    pub mode: i32,
+    #[prost(string, tag = "3")]
+    pub detail: String,
+    #[prost(string, repeated, tag = "4")]
+    pub app_paths: Vec<String>,
+    #[prost(bytes = "bytes", optional, tag = "5")]
+    pub exit_peer_id: Option<Bytes>,
+    #[prost(bool, tag = "6")]
+    pub dns_via_exit: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SetExitServiceV3 {
+    #[prost(bool, tag = "1")]
+    pub allow_exit: bool,
+    #[prost(uint32, repeated, tag = "2")]
+    pub allow_local_ports: Vec<u32>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SetLanDiscoveryV3 {
+    #[prost(bool, tag = "1")]
+    pub enabled: bool,
+    #[prost(uint32, repeated, tag = "2")]
+    pub extra_udp_ports: Vec<u32>,
+    #[prost(bool, tag = "3")]
+    pub allow_mdns: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SetPeerNetworkAclV3 {
+    #[prost(bytes = "bytes", tag = "1")]
+    pub peer_id: Bytes,
+    #[prost(bool, tag = "2")]
+    pub allow_network: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
@@ -235,6 +318,14 @@ pub enum CommandV3 {
     CancelFolder(u64),
     #[prost(message, tag = "20")]
     ListFolders(()),
+    #[prost(message, tag = "21")]
+    SetAppRoutePolicyV3(SetAppRoutePolicyV3),
+    #[prost(message, tag = "22")]
+    SetExitServiceV3(SetExitServiceV3),
+    #[prost(message, tag = "23")]
+    SetLanDiscoveryV3(SetLanDiscoveryV3),
+    #[prost(message, tag = "24")]
+    SetPeerNetworkAclV3(SetPeerNetworkAclV3),
 }
 
 #[derive(Clone, PartialEq, Eq, Message)]
@@ -480,8 +571,44 @@ impl CommandV3 {
             Self::SendFolder(req) => req.peer_id.len() == 32 && req.source_root_grant.len() == 16,
             Self::AcceptFolder(req) => req.folder_id != 0 && req.dest_root_grant.len() == 16,
             Self::DeclineFolder(id) | Self::CancelFolder(id) => *id != 0,
+            Self::SetAppRoutePolicyV3(req) => {
+                AppRouteModeV3::try_from(req.mode).is_ok()
+                    && req.app_paths.len() <= MAX_V3_APP_PATHS
+                    && req.app_paths.iter().all(|p| {
+                        !p.is_empty() && p.len() <= MAX_GRANT_PATH_LEN && !p.contains('\0')
+                    })
+                    && req.exit_peer_id.as_ref().is_none_or(|b| b.len() == 32)
+            }
+            Self::SetExitServiceV3(req) => {
+                req.allow_local_ports.len() <= MAX_V3_PORT_LIST
+                    && req
+                        .allow_local_ports
+                        .iter()
+                        .all(|&p| (1..=65535).contains(&p))
+            }
+            Self::SetLanDiscoveryV3(req) => {
+                req.extra_udp_ports.len() <= MAX_V3_PORT_LIST
+                    && req
+                        .extra_udp_ports
+                        .iter()
+                        .all(|&p| (1..=65535).contains(&p))
+            }
+            Self::SetPeerNetworkAclV3(req) => {
+                req.peer_id.len() == 32 && req.peer_id.iter().any(|&b| b != 0)
+            }
         }
     }
+}
+
+fn valid_app_route_status_v3(st: &AppRoutePolicyStatusV3) -> bool {
+    AppRouteModeV3::try_from(st.mode).is_ok()
+        && st.detail.len() <= MAX_V3_DETAIL_LEN
+        && st.app_paths.len() <= MAX_V3_APP_PATHS
+        && st
+            .app_paths
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= MAX_GRANT_PATH_LEN && !p.contains('\0'))
+        && st.exit_peer_id.as_ref().is_none_or(|b| b.len() == 32)
 }
 
 fn valid_identity_v3(info: &IdentityInfoV3) -> bool {
@@ -503,6 +630,14 @@ fn valid_identity_v3(info: &IdentityInfoV3) -> bool {
                     .as_deref()
                     .is_none_or(|s| !s.is_empty() && s.len() <= 64)
         })
+        && AppRouteModeV3::try_from(info.app_route_mode as i32).is_ok()
+        && info.exit_peer_id.as_ref().is_none_or(|b| b.len() == 32)
+        && info.extra_lan_ports.len() <= MAX_V3_PORT_LIST
+        && info
+            .extra_lan_ports
+            .iter()
+            .all(|&p| (1..=65535).contains(&p))
+        && info.app_route_paths.len() <= MAX_V3_APP_PATHS
 }
 
 fn valid_batch_result(res: &FileGrantBatchResult) -> bool {
@@ -564,10 +699,73 @@ impl EnvelopeV3 {
             BodyV3::FolderGrant(tok) => tok.len() == 16,
             BodyV3::FolderId(id) => *id != 0,
             BodyV3::FolderList(list) => list.folders.iter().all(valid_folder_status),
+            BodyV3::AppRoutePolicyStatusV3(st) => valid_app_route_status_v3(st),
         };
         if !valid {
             return Err(ErrorCode::InvalidFrame);
         }
         Ok((envelope.request_id, body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v3_phase4_commands_roundtrip_and_reject_invalid_fields() {
+        let req = EnvelopeV3 {
+            version: VERSION_V3,
+            request_id: 1,
+            body: Some(BodyV3::Request(RequestV3 {
+                command: Some(CommandV3::SetAppRoutePolicyV3(SetAppRoutePolicyV3 {
+                    mode: AppRouteModeV3::PreferExit as i32,
+                    app_paths: vec![r"C:\Games\MC".to_owned()],
+                    exit_peer_id: Some(Bytes::from(vec![7u8; 32])),
+                    dns_via_exit: true,
+                })),
+            })),
+        };
+        let enc = req.encode_to_vec();
+        assert_eq!(EnvelopeV3::decode_request(&enc).unwrap().0, 1);
+
+        let bad_acl = EnvelopeV3 {
+            version: VERSION_V3,
+            request_id: 2,
+            body: Some(BodyV3::Request(RequestV3 {
+                command: Some(CommandV3::SetPeerNetworkAclV3(SetPeerNetworkAclV3 {
+                    peer_id: Bytes::from(vec![0u8; 32]),
+                    allow_network: false,
+                })),
+            })),
+        };
+        assert!(EnvelopeV3::decode_request(&bad_acl.encode_to_vec()).is_err());
+
+        let bad_port = EnvelopeV3 {
+            version: VERSION_V3,
+            request_id: 3,
+            body: Some(BodyV3::Request(RequestV3 {
+                command: Some(CommandV3::SetLanDiscoveryV3(SetLanDiscoveryV3 {
+                    enabled: true,
+                    extra_udp_ports: vec![70_000],
+                    allow_mdns: false,
+                })),
+            })),
+        };
+        assert!(EnvelopeV3::decode_request(&bad_port.encode_to_vec()).is_err());
+
+        let ok_status = EnvelopeV3 {
+            version: VERSION_V3,
+            request_id: 4,
+            body: Some(BodyV3::AppRoutePolicyStatusV3(AppRoutePolicyStatusV3 {
+                active: true,
+                mode: AppRouteModeV3::LanOnly as i32,
+                detail: "ok".to_owned(),
+                app_paths: vec![r"C:\Games\MC".to_owned()],
+                exit_peer_id: None,
+                dns_via_exit: false,
+            })),
+        };
+        assert!(EnvelopeV3::decode_response(&ok_status.encode_to_vec()).is_ok());
     }
 }

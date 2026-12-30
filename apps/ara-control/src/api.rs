@@ -46,7 +46,6 @@ use crate::{
     },
     relay_broker::{AllocationProof, RelayBroker},
     store::{Clock, Store, system_clock},
-    transport::Connection,
 };
 
 pub const HEADER_PEER_ID: &str = "x-ara-peer-id";
@@ -65,7 +64,6 @@ const MAX_RATE_LIMIT_KEYS: usize = 65_536;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const EARLY_REJECT_DRAIN_BYTES: usize = 4096;
 const EARLY_REJECT_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
-const SESSION_READY_PATH: &str = "/v1/session/ready";
 
 #[derive(Debug, Clone)]
 pub struct RateLimitConfig {
@@ -220,10 +218,6 @@ impl ControlState {
         }
     }
 
-    fn trust_direct_http(&self) -> bool {
-        self.inner.isolated_development || self.inner.public_https
-    }
-
     fn control_url(&self) -> String {
         self.inner
             .public_url
@@ -245,10 +239,6 @@ impl ControlState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-    }
-
-    pub(crate) fn isolated_development(&self) -> bool {
-        self.inner.isolated_development
     }
 
     pub fn now(&self) -> u64 {
@@ -341,7 +331,6 @@ pub fn build_router(state: ControlState) -> Router {
             "/v1/rooms/{network_id}/room-code/rotate",
             post(rotate_room_code),
         )
-        .route(SESSION_READY_PATH, get(session_ready))
         .route("/v1/rooms/{network_id}/snapshots", post(publish_snapshot))
         .route(
             "/v1/rooms/{network_id}/snapshots/latest",
@@ -405,16 +394,15 @@ pub fn build_router(state: ControlState) -> Router {
         .layer(middleware::from_fn(version_compat_middleware))
         .layer(middleware::from_fn(timeout_middleware))
         .layer(middleware::from_fn(metrics_middleware))
-        .layer(middleware::from_fn(session_no_store))
         .with_state(state)
 }
 
-#[test]
-fn saturated_join_limit_preserves_existing_buckets_and_bounds_overflow() {
+#[tokio::test]
+async fn saturated_join_limit_preserves_existing_buckets_and_bounds_overflow() {
     let mut config = ControlConfig::new("test", DeviceKey::from_seed(&[1; 32]), [2; 32]);
     config.rate_limit.join_per_minute = NonZeroU32::MIN;
     config.rate_limit.join_burst = NonZeroU32::MIN;
-    let state = ControlState::new(Store::Memory(crate::MemStore::new()), config);
+    let state = ControlState::new(Store::open_in_memory().await.unwrap(), config);
     for i in 0..MAX_RATE_LIMIT_KEYS {
         state.check_rate_limit(&format!("conn:{i}"), true).unwrap();
     }
@@ -446,7 +434,7 @@ async fn join_rate_limit_returns_429_without_tcp_reset_on_split_writes() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut config = ControlConfig::new("test", DeviceKey::from_seed(&[3; 32]), [4; 32]);
     config.isolated_development = true;
-    let state = ControlState::new(Store::Memory(crate::MemStore::new()), config);
+    let state = ControlState::new(Store::open_in_memory().await.unwrap(), config);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -561,9 +549,6 @@ fn resolved_client_ip(req: &Request) -> Option<std::net::IpAddr> {
 }
 
 fn rate_limit_socket_key(req: &Request) -> String {
-    if let Some(ConnectInfo(connection)) = req.extensions().get::<ConnectInfo<Connection>>() {
-        return format!("conn:{}", hex::encode(connection.peer_id().0));
-    }
     resolved_client_ip(req)
         .map(|ip| format!("ip:{ip}"))
         .unwrap_or_else(|| "ip:local".to_owned())
@@ -625,14 +610,6 @@ async fn api_rate_limit_middleware(
     if let Err(resp) = state.check_rate_limit(&key, false) {
         drain_small_body(req).await;
         return resp;
-    }
-    if !state.trust_direct_http()
-        && (req.extensions().get::<ConnectInfo<Connection>>().is_none()
-            || req.headers().contains_key(HEADER_PEER_ID))
-    {
-        drain_small_body(req).await;
-        return ControlError::unauthenticated("verified device connection required")
-            .into_response();
     }
     next.run(req).await
 }
@@ -700,7 +677,6 @@ fn extract_optional_bearer(headers: &HeaderMap) -> Result<Option<[u8; 16]>, Cont
 
 struct Credentials {
     headers: HeaderMap,
-    connection: Option<Connection>,
 }
 
 impl FromRequestParts<ControlState> for Credentials {
@@ -708,22 +684,10 @@ impl FromRequestParts<ControlState> for Credentials {
 
     async fn from_request_parts(
         parts: &mut Parts,
-        state: &ControlState,
+        _state: &ControlState,
     ) -> Result<Self, ControlError> {
-        let connection = if state.trust_direct_http() {
-            None
-        } else {
-            let ConnectInfo(connection) = parts
-                .extensions
-                .get::<ConnectInfo<Connection>>()
-                .ok_or_else(|| {
-                    ControlError::unauthenticated("verified device connection required")
-                })?;
-            Some(connection.clone())
-        };
         Ok(Self {
             headers: parts.headers.clone(),
-            connection,
         })
     }
 }
@@ -732,21 +696,13 @@ async fn authenticate_caller(
     state: &ControlState,
     credentials: &Credentials,
 ) -> Result<PeerId, ControlError> {
-    // Recheck after body extraction: a slow request may outlive its membership.
-    let peer_id = if let Some(connection) = &credentials.connection {
-        connection
-            .current()
-            .await
-            .map_err(ControlError::from_proto)?
-    } else {
-        let raw_peer = credentials
-            .headers
-            .get(HEADER_PEER_ID)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| ControlError::unauthenticated("missing x-ara-peer-id header"))?;
-        parse_peer_id(raw_peer)
-            .map_err(|_| ControlError::unauthenticated("invalid x-ara-peer-id header"))?
-    };
+    let raw_peer = credentials
+        .headers
+        .get(HEADER_PEER_ID)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ControlError::unauthenticated("missing x-ara-peer-id header"))?;
+    let peer_id = parse_peer_id(raw_peer)
+        .map_err(|_| ControlError::unauthenticated("invalid x-ara-peer-id header"))?;
     let token = extract_optional_bearer(&credentials.headers)?
         .ok_or_else(|| ControlError::unauthenticated("missing bearer token"))?;
     state
@@ -882,10 +838,10 @@ async fn healthz(State(state): State<ControlState>) -> impl IntoResponse {
 }
 
 async fn readyz(State(state): State<ControlState>) -> Result<impl IntoResponse, ControlError> {
-    if !state.trust_direct_http() {
+    if !state.inner.isolated_development && !state.inner.public_https {
         return Err(ControlError::busy(
             StatusCode::SERVICE_UNAVAILABLE,
-            "verified transport required",
+            "control transport not ready",
         ));
     }
     state.inner.store.health_check().await.map_err(|err| {
@@ -896,44 +852,6 @@ async fn readyz(State(state): State<ControlState>) -> Result<impl IntoResponse, 
         status: "ready",
         region: state.inner.region.clone(),
     }))
-}
-
-/// This is a peer-scoped diagnostic, not the public /readyz or a write probe.
-async fn session_ready(
-    State(state): State<ControlState>,
-    credentials: Credentials,
-) -> Result<impl IntoResponse, ControlError> {
-    let unavailable = || {
-        ControlError::busy(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "session readiness unavailable",
-        )
-    };
-    let (Some(connection), Store::Postgres(pg)) = (&credentials.connection, state.store()) else {
-        return Err(unavailable());
-    };
-    if !connection.has_durable_floor_in(pg) {
-        return Err(unavailable());
-    }
-    authenticate_caller(&state, &credentials).await?;
-    pg.health_check().await.map_err(|_| unavailable())?;
-    // Recheck expiry, membership and the durable floor after waiting for the DB.
-    connection
-        .current()
-        .await
-        .map_err(ControlError::from_proto)?;
-    Ok(Json(serde_json::json!({"status":"session-ready"})))
-}
-
-pub(crate) async fn session_no_store(request: Request, next: Next) -> Response {
-    let session_probe = request.uri().path() == SESSION_READY_PATH;
-    let mut response = next.run(request).await;
-    if session_probe {
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    }
-    response
 }
 
 async fn scrape_metrics(State(state): State<ControlState>) -> Response {
@@ -1016,6 +934,11 @@ async fn register_device(
     credentials: Credentials,
     body_bytes: Bytes,
 ) -> Result<Response, ControlError> {
+    if !state.inner.isolated_development && !state.inner.public_https {
+        return Err(ControlError::unauthenticated(
+            "direct unverified enrollment disabled",
+        ));
+    }
     let req: RegisterDeviceRequest = serde_json::from_slice(&body_bytes).map_err(|_| {
         ControlError::bad_request(ErrorCode::InvalidFrame, "invalid register device request")
     })?;
@@ -1031,12 +954,6 @@ async fn register_device(
         &body_bytes,
         now,
     )?;
-    if let Some(connection) = &credentials.connection {
-        connection
-            .registration(peer_id)
-            .await
-            .map_err(ControlError::from_proto)?;
-    }
     let presented = extract_optional_bearer(&credentials.headers)?;
     let enrollment_secret = req
         .passkey_secret_hex
@@ -1126,10 +1043,7 @@ async fn join_room(
     })?;
     let idem_key = extract_idempotency_key(&credentials.headers)?;
     let caller = authenticate_caller(&state, &credentials).await?;
-    // Bound connections already paid the peer quota in join_rate_limit_middleware.
-    if credentials.connection.is_none()
-        && let Err(resp) = state.check_rate_limit(&format!("peer:{}", hex::encode(caller.0)), true)
-    {
+    if let Err(resp) = state.check_rate_limit(&format!("peer:{}", hex::encode(caller.0)), true) {
         warn!("authenticated peer room join rate limit triggered");
         return Ok(resp);
     }
@@ -1243,10 +1157,17 @@ async fn get_latest_snapshot(
     )))
 }
 
+#[derive(Deserialize)]
+struct SnapshotQuery {
+    #[serde(default)]
+    since_version: Option<u64>,
+}
+
 async fn get_latest_snapshot_pb(
     State(state): State<ControlState>,
     credentials: Credentials,
     Path(network_id_hex): Path<String>,
+    Query(query): Query<SnapshotQuery>,
 ) -> Result<Response, ControlError> {
     let caller = authenticate_caller(&state, &credentials).await?;
     let network_id = parse_network_id(&network_id_hex)?;
@@ -1257,6 +1178,9 @@ async fn get_latest_snapshot_pb(
         .store
         .get_latest_snapshot(caller, network_id, &state.inner.authority_key, now)
         .await?;
+    if query.since_version == Some(published.version) {
+        return Ok(StatusCode::NOT_MODIFIED.into_response());
+    }
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/octet-stream")],
@@ -1788,12 +1712,6 @@ async fn redeem_passkey(
         &body_bytes,
         now,
     )?;
-    if let Some(connection) = &credentials.connection {
-        connection
-            .registration(peer_id)
-            .await
-            .map_err(ControlError::from_proto)?;
-    }
     let secret = parse_passkey_secret_hex(&req.passkey_secret_hex)?;
     let presented = extract_optional_bearer(&credentials.headers)?;
     let restrict_new = state.inner.require_passkey;

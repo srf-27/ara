@@ -13,6 +13,32 @@ const MAX_TRACKED_SRCS: usize = 1024;
 
 pub const MINECRAFT_JAVA_MCAST: Ipv4Addr = Ipv4Addr::new(224, 0, 2, 60);
 pub const MINECRAFT_JAVA_PORT: u16 = 4445;
+pub const MDNS_MCAST_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
+pub const MDNS_PORT: u16 = 5353;
+pub const LAN_DISCOVERY_MAX_EXTRA_PORTS: usize = 64;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LanDiscoveryConfig {
+    pub extra_udp_ports: Vec<u16>,
+    pub allow_mdns: bool,
+}
+
+pub fn is_blocked_os_noise_port(port: u16) -> bool {
+    matches!(port, 0 | 53 | 67 | 68 | 137..=139 | 1900 | 5355)
+}
+
+pub fn sanitize_extra_ports(ports: &[u16]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(ports.len().min(LAN_DISCOVERY_MAX_EXTRA_PORTS));
+    for &p in ports {
+        if !is_blocked_os_noise_port(p) && !out.contains(&p) {
+            out.push(p);
+            if out.len() >= LAN_DISCOVERY_MAX_EXTRA_PORTS {
+                break;
+            }
+        }
+    }
+    out
+}
 
 pub fn directed_broadcast_v4(subnet_cidr: Option<&str>) -> Option<Ipv4Addr> {
     let net: ipnet::IpNet = subnet_cidr?.parse().ok()?;
@@ -35,6 +61,21 @@ pub fn validate_lan_discovery_ipv4(
     raw: &[u8],
     expected_src: Ipv4Addr,
     directed_broadcast: Option<Ipv4Addr>,
+) -> Option<(Ipv4Addr, Ipv4Addr, u16)> {
+    validate_lan_discovery_ipv4_with_config(
+        raw,
+        expected_src,
+        directed_broadcast,
+        &LanDiscoveryConfig::default(),
+    )
+}
+
+/// Validates a raw IPv4 UDP LAN discovery packet using default game ports plus opt-in extras/mDNS.
+pub fn validate_lan_discovery_ipv4_with_config(
+    raw: &[u8],
+    expected_src: Ipv4Addr,
+    directed_broadcast: Option<Ipv4Addr>,
+    cfg: &LanDiscoveryConfig,
 ) -> Option<(Ipv4Addr, Ipv4Addr, u16)> {
     if raw.len() < 28 || raw.len() > LAN_DISCOVERY_MAX_IP_BYTES {
         return None;
@@ -68,9 +109,14 @@ pub fn validate_lan_discovery_ipv4(
         return None;
     }
     let dst_port = u16::from_be_bytes([raw[ihl + 2], raw[ihl + 3]]);
+    if is_blocked_os_noise_port(dst_port) {
+        return None;
+    }
+    let is_extra_port = cfg.extra_udp_ports.contains(&dst_port);
     let allowed = (dst == MINECRAFT_JAVA_MCAST && dst_port == MINECRAFT_JAVA_PORT)
+        || (cfg.allow_mdns && dst == MDNS_MCAST_V4 && dst_port == MDNS_PORT)
         || ((dst == Ipv4Addr::BROADCAST || directed_broadcast == Some(dst))
-            && is_allowed_game_udp_port(dst_port));
+            && (is_allowed_game_udp_port(dst_port) || is_extra_port));
     if !allowed {
         return None;
     }
@@ -227,5 +273,41 @@ mod tests {
         // Window resets after 1s.
         let t1 = t0 + Duration::from_secs(1);
         assert!(lim.allow(src_a, 1000, t1));
+    }
+
+    #[test]
+    fn custom_lan_ports_mdns_and_os_noise_blocking() {
+        let src = Ipv4Addr::new(10, 200, 0, 2);
+        let bcast = directed_broadcast_v4(Some("10.200.0.0/24"));
+        let mut raw_ports = vec![0u16, 53, 67, 68, 137, 138, 139, 1900, 5355, 8211, 8211];
+        for p in 20000..20100 {
+            raw_ports.push(p);
+        }
+        let sanitized = sanitize_extra_ports(&raw_ports);
+        assert_eq!(sanitized.len(), LAN_DISCOVERY_MAX_EXTRA_PORTS);
+        assert_eq!(sanitized[0], 8211);
+        for blocked in [0u16, 53, 67, 68, 137, 138, 139, 1900, 5355] {
+            assert!(!sanitized.contains(&blocked));
+        }
+
+        let cfg = LanDiscoveryConfig {
+            extra_udp_ports: vec![8211, 1900, 53],
+            allow_mdns: false,
+        };
+        let palworld = make_ipv4_udp(src, Ipv4Addr::BROADCAST, 50000, 8211, 0, 17, 24);
+        assert!(validate_lan_discovery_ipv4(&palworld, src, bcast).is_none());
+        assert!(validate_lan_discovery_ipv4_with_config(&palworld, src, bcast, &cfg).is_some());
+        let ssdp = make_ipv4_udp(src, Ipv4Addr::BROADCAST, 50000, 1900, 0, 17, 20);
+        assert!(validate_lan_discovery_ipv4_with_config(&ssdp, src, bcast, &cfg).is_none());
+        let dns = make_ipv4_udp(src, Ipv4Addr::BROADCAST, 50000, 53, 0, 17, 20);
+        assert!(validate_lan_discovery_ipv4_with_config(&dns, src, bcast, &cfg).is_none());
+
+        let mdns = make_ipv4_udp(src, MDNS_MCAST_V4, MDNS_PORT, MDNS_PORT, 0, 17, 20);
+        assert!(validate_lan_discovery_ipv4_with_config(&mdns, src, bcast, &cfg).is_none());
+        let cfg_mdns = LanDiscoveryConfig {
+            extra_udp_ports: Vec::new(),
+            allow_mdns: true,
+        };
+        assert!(validate_lan_discovery_ipv4_with_config(&mdns, src, bcast, &cfg_mdns).is_some());
     }
 }

@@ -37,6 +37,7 @@ pub struct HopControl {
     notify_exit: Arc<tokio::sync::Notify>,
 }
 
+#[allow(dead_code)]
 impl HopControl {
     /// Silently drop all subsequent packets in both directions without closing sockets.
     pub fn cut_silent(&self) {

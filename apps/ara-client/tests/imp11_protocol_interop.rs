@@ -18,7 +18,7 @@ use ara_client::{
         read_c7_v2_response, read_c7_v3_response, write_c7_frame,
     },
 };
-use ara_control::{ControlConfig, ControlState, MemStore, RateLimitConfig, Store, build_router};
+use ara_control::{ControlConfig, ControlState, RateLimitConfig, Store, build_router};
 use ara_identity::DeviceKey;
 use ara_proto::{
     ErrorCode, SessionId,
@@ -65,7 +65,7 @@ async fn spawn_control() -> (SocketAddr, DeviceKey, tokio::task::JoinHandle<()>)
         join_burst: std::num::NonZeroU32::new(1_000).unwrap(),
     };
     cfg.clock = std::sync::Arc::new(unix_now);
-    let state = ControlState::new(Store::Memory(MemStore::new()), cfg);
+    let state = ControlState::new(Store::open_in_memory().await.unwrap(), cfg);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {

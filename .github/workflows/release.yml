@@ -157,7 +157,7 @@ jobs:
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config postgresql musl-tools
+          sudo apt-get install -y --no-install-recommends pkg-config musl-tools
 
       - name: Setup Rust 1.95.0
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -184,8 +184,7 @@ jobs:
           python3 -B bench/harness/check_workspace.py "$REL" --max-glibc 2.35
 
           mkdir -p dist dist-raw stage-client "stage-client/ara-v${VER}-linux-x86_64" \
-            stage-server "stage-server/ara-v${VER}-server-linux-x86_64" \
-            "stage-server/ara-v${VER}-server-linux-x86_64/migrations"
+            stage-server "stage-server/ara-v${VER}-server-linux-x86_64"
 
           cp "$REL/ara-desktop" "$REL/ara-client" LICENSE-MIT LICENSE-APACHE "stage-client/ara-v${VER}-linux-x86_64/"
           install -m 0644 deploy/systemd/ara-client.service "stage-client/ara-v$VER-linux-x86_64/"
@@ -193,30 +192,7 @@ jobs:
 
           cp "$REL/ara-control" "$REL/ara-relayd" "$REL/ara-tcp-bridge" LICENSE-MIT LICENSE-APACHE "stage-server/ara-v${VER}-server-linux-x86_64/"
           install -m 0644 deploy/systemd/{ara-control,ara-relayd,ara-tcp-bridge}.service "stage-server/ara-v$VER-server-linux-x86_64/"
-          cp migrations/*.sql "stage-server/ara-v${VER}-server-linux-x86_64/migrations/"
           tar -czf "dist/ara-v${VER}-server-linux-x86_64.tar.gz" -C stage-server "ara-v${VER}-server-linux-x86_64"
-
-          SERVER_TAR_LIST="$(tar -tzf "dist/ara-v${VER}-server-linux-x86_64.tar.gz")"
-          for mig in migrations/*.sql; do
-            echo "$SERVER_TAR_LIST" | grep -Fx "ara-v${VER}-server-linux-x86_64/${mig}" >/dev/null || {
-              echo "::error::Server release archive missing ${mig}"
-              exit 1
-            }
-          done
-          for required_mig in \
-            migrations/0001_control_schema.sql \
-            migrations/0002_role_and_code_claims.sql \
-            migrations/0003_control_snapshot_floors.sql \
-            migrations/0004_control_committed_snapshot_proof.sql \
-            migrations/0005_control_write_idempotency.sql \
-            migrations/0006_control_ops_and_idempotency_idx.sql \
-            migrations/0007_passkeys.sql \
-            migrations/0008_passkey_redemptions.sql; do
-            echo "$SERVER_TAR_LIST" | grep -Fx "ara-v${VER}-server-linux-x86_64/${required_mig}" >/dev/null || {
-              echo "::error::Server release archive missing required ${required_mig}"
-              exit 1
-            }
-          done
 
           cp "$REL/ara-desktop" "$REL/ara-client" "$REL/ara-control" dist-raw/
 
@@ -234,33 +210,11 @@ jobs:
           done
           python3 -B bench/harness/check_workspace.py "$REL_MUSL" --max-glibc 0.0 --binaries ara-control,ara-relayd,ara-tcp-bridge
           PKG="ara-v${VER}-server-linux-x86_64-musl"
-          mkdir -p "stage-server-musl/${PKG}/migrations"
+          mkdir -p "stage-server-musl/${PKG}"
           cp "$REL_MUSL/ara-control" "$REL_MUSL/ara-relayd" "$REL_MUSL/ara-tcp-bridge" LICENSE-MIT LICENSE-APACHE "stage-server-musl/${PKG}/"
           install -m 0644 deploy/systemd/{ara-control,ara-relayd,ara-tcp-bridge}.service "stage-server-musl/${PKG}/"
-          cp migrations/*.sql "stage-server-musl/${PKG}/migrations/"
           tar -czf "dist/${PKG}.tar.gz" -C stage-server-musl "${PKG}"
           cp "$REL_MUSL/ara-control" dist-raw/ara-control-musl
-
-      - name: Run packaged migrations twice on a disposable PostgreSQL cluster
-        run: |
-          export PATH="$(pg_config --bindir):$PATH"
-          for tar_glob in "dist/ara-v*-server-linux-x86_64.tar.gz" "dist/ara-v*-server-linux-x86_64-musl.tar.gz"; do
-            check="$(mktemp -d)"
-            tar -xzf $tar_glob -C "$check" --strip-components=1
-            (
-              cd "$check"
-              initdb -U ara_release -D pgdata --auth-local=trust --auth-host=reject
-              pg_ctl -D pgdata -l pg.log -o "-c listen_addresses='' -k $check" -w start
-              trap 'pg_ctl -D pgdata -m fast -w stop' EXIT
-              export DATABASE_URL="postgres://ara_release@localhost/postgres?host=$check"
-              export ARA_CONTROL_AUTHORITY_SEED_HEX="$(openssl rand -hex 32)"
-              export ARA_CONTROL_HMAC_SECRET_HEX="$(openssl rand -hex 32)"
-              ./ara-control --migrate-only --migrations-dir ./migrations
-              mkdir empty
-              (cd empty && ../ara-control --migrate-only)
-            )
-            rm -rf "$check"
-          done
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -294,7 +248,7 @@ jobs:
       - name: Install ARM64 build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config postgresql musl-tools
+          sudo apt-get install -y --no-install-recommends pkg-config musl-tools
 
       - name: Setup Rust 1.95.0
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -319,31 +273,11 @@ jobs:
           done
           python3 -B bench/harness/check_workspace.py "$REL" --max-glibc 0.0 --binaries ara-control,ara-relayd,ara-tcp-bridge
           PKG="ara-v${VER}-server-linux-aarch64-musl"
-          mkdir -p dist dist-raw "stage-server/${PKG}/migrations"
+          mkdir -p dist dist-raw "stage-server/${PKG}"
           cp "$REL/ara-control" "$REL/ara-relayd" "$REL/ara-tcp-bridge" LICENSE-MIT LICENSE-APACHE "stage-server/${PKG}/"
           install -m 0644 deploy/systemd/{ara-control,ara-relayd,ara-tcp-bridge}.service "stage-server/${PKG}/"
-          cp migrations/*.sql "stage-server/${PKG}/migrations/"
           tar -czf "dist/${PKG}.tar.gz" -C stage-server "${PKG}"
           cp "$REL/ara-control" dist-raw/ara-control-arm64-musl
-
-      - name: Run packaged ARM64 musl migrations twice on PostgreSQL
-        run: |
-          export PATH="$(pg_config --bindir):$PATH"
-          check="$(mktemp -d)"
-          tar -xzf dist/ara-v*-server-linux-aarch64-musl.tar.gz -C "$check" --strip-components=1
-          (
-            cd "$check"
-            initdb -U ara_release -D pgdata --auth-local=trust --auth-host=reject
-            pg_ctl -D pgdata -l pg.log -o "-c listen_addresses='' -k $check" -w start
-            trap 'pg_ctl -D pgdata -m fast -w stop' EXIT
-            export DATABASE_URL="postgres://ara_release@localhost/postgres?host=$check"
-            export ARA_CONTROL_AUTHORITY_SEED_HEX="$(openssl rand -hex 32)"
-            export ARA_CONTROL_HMAC_SECRET_HEX="$(openssl rand -hex 32)"
-            ./ara-control --migrate-only --migrations-dir ./migrations
-            mkdir empty
-            (cd empty && ../ara-control --migrate-only)
-          )
-          rm -rf "$check"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

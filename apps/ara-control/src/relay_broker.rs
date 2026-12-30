@@ -49,8 +49,8 @@ const ROUTE_REFRESH_MARGIN_SECS: u64 = ROUTE_LEASE_SECS / 2;
 const ROUTE_BYTES_PER_SEC: u32 = 500_000_000;
 const MAX_BROKER_ALLOCATIONS: usize = 1_024;
 const MAX_ALLOCATIONS_PER_NETWORK: usize = 256;
-const MAX_BROKER_ROUTES: usize = 2_048;
-const MAX_ROUTES_PER_NETWORK: usize = 512;
+const MAX_BROKER_ROUTES: usize = 8_192;
+const MAX_ROUTES_PER_NETWORK: usize = 2_048;
 
 #[derive(Clone, Copy)]
 pub struct AllocationProof {

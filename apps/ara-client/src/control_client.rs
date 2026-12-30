@@ -31,7 +31,7 @@ use ara_proto::{
 };
 use bytes::Bytes;
 use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
     client::{
         WebPkiServerVerifier,
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -497,24 +497,14 @@ impl ServerCertVerifier for ControlServerVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if self.pinned_authority.is_none() {
-            return self.webpki.verify_server_cert(
-                end_entity,
-                intermediates,
-                server_name,
-                ocsp_response,
-                now,
-            );
-        }
         if let Some(expected) = self.pinned_authority
             && intermediates.is_empty()
             && peer_id_from_certificate(end_entity).ok() == Some(expected)
         {
             return Ok(ServerCertVerified::assertion());
         }
-        Err(rustls::Error::InvalidCertificate(
-            CertificateError::UnknownIssuer,
-        ))
+        self.webpki
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
     }
 
     fn verify_tls12_signature(
@@ -780,8 +770,8 @@ async fn read_http_response_from_stream(
     }
 
     let mut body_buf = raw.split_off(header_end + 4);
-    // A 204 ends at the header boundary even when the server keeps the socket open.
-    if status == 204 {
+    // A 204 or 304 ends at the header boundary even when the server keeps the socket open.
+    if matches!(status, 204 | 304) {
         if chunked || content_length.is_some_and(|len| len != 0) || !body_buf.is_empty() {
             return Err(ErrorCode::InvalidFrame);
         }
@@ -1686,6 +1676,13 @@ impl ControlBridge {
                     })
                     .collect(),
                 lan_discovery_enabled: false,
+                allow_exit: false,
+                app_route_mode: 0,
+                exit_peer_id: None,
+                dns_via_exit: false,
+                extra_lan_ports: Vec::new(),
+                allow_mdns: false,
+                app_route_paths: Vec::new(),
             },
             None => ara_proto::ipc::v3::IdentityInfoV3 {
                 local_peer_id: Bytes::copy_from_slice(&self.self_peer_id.0),
@@ -1696,6 +1693,13 @@ impl ControlBridge {
                 is_room_owner: false,
                 peer_meta: Vec::new(),
                 lan_discovery_enabled: false,
+                allow_exit: false,
+                app_route_mode: 0,
+                exit_peer_id: None,
+                dns_via_exit: false,
+                extra_lan_ports: Vec::new(),
+                allow_mdns: false,
+                app_route_paths: Vec::new(),
             },
         }
     }
@@ -2568,20 +2572,74 @@ impl ControlBridge {
             .collect())
     }
 
+    /// Update peer-to-peer network ACL rule in the active room (`PUT /v1/rooms/{net_id}/acl`).
+    pub async fn set_network_acl(
+        &self,
+        src_peer: PeerId,
+        dst_peer: PeerId,
+        allow_network: bool,
+    ) -> Result<(), ErrorCode> {
+        let net_hex = {
+            let guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
+            let room = guard.as_ref().ok_or(ErrorCode::NotFound)?;
+            hex::encode(room.network_id)
+        };
+        let path = format!("/v1/rooms/{net_hex}/acl");
+        let body = serde_json::to_vec(&serde_json::json!({
+            "src_peer_id": hex::encode(src_peer.0),
+            "dst_peer_id": hex::encode(dst_peer.0),
+            "allow_network": allow_network,
+        }))
+        .map_err(|_| ErrorCode::InvalidFrame)?;
+        let resp = self
+            .send_pooled(
+                "PUT",
+                &path,
+                Some((&self.self_peer_hex, &self.auth_token_hex)),
+                &[],
+                Some(&body),
+            )
+            .await?;
+        if !matches!(resp.status, 200 | 204) {
+            return Err(map_http_error(&resp));
+        }
+        Ok(())
+    }
+
     /// Poll `/v1/rooms/{network_id}/snapshots/latest.pb` without holding any lock across `.await`.
     pub async fn poll_latest_snapshot(&self) -> Result<PollOutcome, ErrorCode> {
-        let target = {
+        let (target, current_ver) = {
             let guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().map(|r| PollTarget {
-                epoch: r.epoch,
-                network_id_hex: hex::encode(r.network_id),
-                last_signed_bytes: r.last_signed_bytes.clone(),
-            })
+            match guard.as_ref() {
+                Some(r) => {
+                    let ver = r
+                        .verifier
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .highest_version();
+                    (
+                        Some(PollTarget {
+                            epoch: r.epoch,
+                            network_id_hex: hex::encode(r.network_id),
+                            last_signed_bytes: r.last_signed_bytes.clone(),
+                        }),
+                        ver,
+                    )
+                }
+                None => (None, 0),
+            }
         };
         let Some(target) = target else {
             return Ok(PollOutcome::NoActiveRoom);
         };
-        let path = format!("/v1/rooms/{}/snapshots/latest.pb", target.network_id_hex);
+        let path = if current_ver > 0 {
+            format!(
+                "/v1/rooms/{}/snapshots/latest.pb?since_version={current_ver}",
+                target.network_id_hex
+            )
+        } else {
+            format!("/v1/rooms/{}/snapshots/latest.pb", target.network_id_hex)
+        };
         let resp = self
             .send_pooled(
                 "GET",
@@ -2591,6 +2649,32 @@ impl ControlBridge {
                 None,
             )
             .await?;
+        if resp.status == 304 {
+            let now = unix_now_secs()?;
+            let mut guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(room) = guard.as_mut() else {
+                return Ok(PollOutcome::NoActiveRoom);
+            };
+            if room.epoch != target.epoch {
+                return Ok(PollOutcome::StaleEpoch);
+            }
+            let current_res = {
+                let vguard = room.verifier.read().unwrap_or_else(|e| e.into_inner());
+                vguard.current(now).map(|_| ())
+            };
+            return match current_res {
+                Ok(()) => Ok(PollOutcome::Unchanged),
+                Err(ErrorCode::Expired) => {
+                    *guard = None;
+                    drop(guard);
+                    self.room_notify.notify_waiters();
+                    Ok(PollOutcome::Expired {
+                        epoch: target.epoch,
+                    })
+                }
+                Err(e) => Err(e),
+            };
+        }
         if resp.status == 403 || resp.status == 404 || resp.status == 410 {
             let mut guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
             if guard.as_ref().is_some_and(|r| r.epoch == target.epoch) {
@@ -2860,6 +2944,7 @@ mod tests {
         let (mut server, _) = listener.accept().await.unwrap();
         for (wire, expected) in [
             ("HTTP/1.1 204 No Content\r\n\r\n", 204),
+            ("HTTP/1.1 304 Not Modified\r\n\r\n", 304),
             ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", 200),
         ] {
             server.write_all(wire.as_bytes()).await.unwrap();
@@ -2871,8 +2956,45 @@ mod tests {
             .unwrap()
             .unwrap();
             assert_eq!(resp.status, expected);
-            assert_eq!(resp.body.is_empty(), expected == 204);
+            assert_eq!(resp.body.is_empty(), matches!(expected, 204 | 304));
             assert!(reusable);
         }
+    }
+
+    #[test]
+    fn control_server_verifier_accepts_pin_rejects_wrong_self_signed_and_falls_back_to_webpki() {
+        let authority = DeviceKey::from_seed(&[0x41; 32]);
+        let wrong = DeviceKey::from_seed(&[0x42; 32]);
+        let (good_cert, _) = authority
+            .tls_identity_for_sans(&["ctrl.example.com".to_owned()])
+            .unwrap();
+        let (bad_cert, _) = wrong
+            .tls_identity_for_sans(&["ctrl.example.com".to_owned()])
+            .unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        #[expect(deprecated, reason = "workspace pins rustls to ring")]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+            .build()
+            .unwrap();
+        let verifier = ControlServerVerifier {
+            webpki,
+            pinned_authority: Some(authority.peer_id()),
+            algorithms: provider.signature_verification_algorithms,
+        };
+        let server_name = ServerName::try_from("ctrl.example.com").unwrap();
+        let now = UnixTime::now();
+        assert!(
+            verifier
+                .verify_server_cert(&good_cert, &[], &server_name, &[], now)
+                .is_ok()
+        );
+        // Non-matching self-signed cert falls through to WebPKI and fails with UnknownIssuer.
+        assert!(
+            verifier
+                .verify_server_cert(&bad_cert, &[], &server_name, &[], now)
+                .is_err()
+        );
     }
 }

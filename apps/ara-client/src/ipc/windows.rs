@@ -490,6 +490,16 @@ fn request_id() -> io::Result<u64> {
     Ok(u64::from_ne_bytes(bytes).max(1))
 }
 
+/// When the daemon runs elevated (High/System integrity) so it can manage Wintun, lower the
+/// pipe's mandatory label to Medium so normal-integrity CLI/GUI processes of the **same user SID**
+/// can connect while keeping the strict protected user-only DACL intact.
+fn pipe_integrity_sid_for_current_process(current_sid: &str) -> &str {
+    match current_sid {
+        "S-1-16-12288" | "S-1-16-16384" => "S-1-16-8192",
+        other => other,
+    }
+}
+
 fn create_user_only_pipe_instance(
     pipe_name: &str,
     user_sid: &str,
@@ -498,14 +508,15 @@ fn create_user_only_pipe_instance(
     first: bool,
 ) -> io::Result<NamedPipeServer> {
     validate_pipe_name(pipe_name)?;
+    let effective_ml = pipe_integrity_sid_for_current_process(integrity_sid);
     // Protected DACL: inherit nothing, grant GENERIC_ALL exclusively to the current user SID
     // (plus the server's own AppContainer package SID when running inside an AppContainer).
-    // Mandatory Label matches the server's own integrity level (NO_WRITE_UP).
+    // Mandatory Label stays Medium for elevated same-user daemons so normal CLI/GUI can connect.
     let sddl = match appcontainer_sid {
         Some(pkg_sid) => {
-            format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;{pkg_sid})S:(ML;;NW;;;{integrity_sid})")
+            format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;{pkg_sid})S:(ML;;NW;;;{effective_ml})")
         }
-        None => format!("D:P(A;;GA;;;{user_sid})S:(ML;;NW;;;{integrity_sid})"),
+        None => format!("D:P(A;;GA;;;{user_sid})S:(ML;;NW;;;{effective_ml})"),
     };
     let mut sddl_wide: Vec<u16> = sddl.encode_utf16().collect();
     sddl_wide.push(0);
@@ -1278,5 +1289,25 @@ mod tests {
         .unwrap();
         assert_eq!(discovered_pid, pid);
         accept.await.unwrap();
+    }
+
+    #[test]
+    fn elevated_pipe_uses_medium_ml_while_preserving_lower_levels() {
+        assert_eq!(
+            pipe_integrity_sid_for_current_process("S-1-16-12288"),
+            "S-1-16-8192"
+        );
+        assert_eq!(
+            pipe_integrity_sid_for_current_process("S-1-16-16384"),
+            "S-1-16-8192"
+        );
+        assert_eq!(
+            pipe_integrity_sid_for_current_process("S-1-16-8192"),
+            "S-1-16-8192"
+        );
+        assert_eq!(
+            pipe_integrity_sid_for_current_process("S-1-16-4096"),
+            "S-1-16-4096"
+        );
     }
 }
