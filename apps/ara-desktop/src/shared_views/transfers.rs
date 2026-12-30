@@ -11,7 +11,7 @@ pub fn transfers_list_ui(ui: &mut Ui, backend: &mut AppBackend) {
     let now = ui.input(|i| i.time);
     let frozen = backend.scene.is_frozen();
 
-    if backend.transfers.is_empty() && backend.folders.is_empty() {
+    if backend.transfers.is_empty() {
         ui.weak(lang.tr("暂无传输任务", "No file transfers"));
         return;
     }
@@ -20,9 +20,6 @@ pub fn transfers_list_ui(ui: &mut Ui, backend: &mut AppBackend) {
     let mut save_as_req: Option<(u64, String)> = None;
     let mut confirm_cancel_req: Option<u64> = None;
     let mut open_dir_req: Option<PathBuf> = None;
-    let mut folder_accept_req: Option<(u64, bool)> = None;
-    let mut folder_decline_req: Option<u64> = None;
-    let mut folder_cancel_req: Option<u64> = None;
     let mut has_pending_offer = false;
 
     backend.offer_first_seen.retain(|id, _| {
@@ -35,63 +32,6 @@ pub fn transfers_list_ui(ui: &mut Ui, backend: &mut AppBackend) {
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for f in backend.folders.iter().rev() {
-                let dir = if f.incoming { "↓ 📁" } else { "↑ 📁" };
-                let st = ara_proto::ipc::TransferState::try_from(f.state)
-                    .unwrap_or(ara_proto::ipc::TransferState::Failed);
-                let frac = if f.total_bytes == 0 {
-                    if f.total_files == 0 {
-                        0.0
-                    } else {
-                        f.completed_files as f32 / f.total_files as f32
-                    }
-                } else {
-                    (f.persisted_bytes as f32 / f.total_bytes as f32).clamp(0.0, 1.0)
-                };
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong(format!("{dir} {}", f.root_name));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(format!("[{st:?}]"));
-                        });
-                    });
-                    let text = format!(
-                        "{} / {} · {}/{} {}",
-                        format_iec_bytes(f.persisted_bytes),
-                        format_iec_bytes(f.total_bytes),
-                        f.completed_files,
-                        f.total_files,
-                        lang.tr("文件", "files")
-                    );
-                    ui.add(egui::ProgressBar::new(frac).text(text));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_enabled_ui(!frozen, |ui| match st {
-                            ara_proto::ipc::TransferState::Offered if f.incoming => {
-                                if ui.small_button(lang.tr("接受", "Accept")).clicked() {
-                                    folder_accept_req = Some((f.folder_id, false));
-                                }
-                                if ui.small_button(lang.tr("选择目录…", "Save to…")).clicked()
-                                {
-                                    folder_accept_req = Some((f.folder_id, true));
-                                }
-                                if ui.small_button(lang.tr("拒绝", "Decline")).clicked() {
-                                    folder_decline_req = Some(f.folder_id);
-                                }
-                            }
-                            ara_proto::ipc::TransferState::Active
-                            | ara_proto::ipc::TransferState::Paused
-                            | ara_proto::ipc::TransferState::Queued
-                            | ara_proto::ipc::TransferState::Offered
-                                if ui.small_button(lang.tr("取消", "Cancel")).clicked() =>
-                            {
-                                folder_cancel_req = Some(f.folder_id);
-                            }
-                            _ => {}
-                        });
-                    });
-                });
-                ui.add_space(4.0);
-            }
             let mut history = 0;
             for t in backend.transfers.iter().rev() {
                 if matches!(
@@ -265,24 +205,6 @@ pub fn transfers_list_ui(ui: &mut Ui, backend: &mut AppBackend) {
     }
     if let Some(id) = confirm_cancel_req {
         backend.pending_cancel_transfer = Some(id);
-    }
-    if let Some((fid, pick)) = folder_accept_req {
-        let dest = if pick {
-            rfd::FileDialog::new()
-                .set_title(lang.tr("选择文件夹保存目录", "Choose folder destination"))
-                .pick_folder()
-        } else {
-            Some(PathBuf::from(&backend.prefs.default_save_dir))
-        };
-        if let Some(dir) = dest {
-            backend.accept_folder(fid, dir, now);
-        }
-    }
-    if let Some(fid) = folder_decline_req {
-        backend.decline_folder(fid, now);
-    }
-    if let Some(fid) = folder_cancel_req {
-        backend.cancel_folder(fid, now);
     }
     if let Some(path) = open_dir_req {
         open_folder_in_explorer(&path);

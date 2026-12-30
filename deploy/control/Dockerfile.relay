@@ -3,7 +3,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY apps/ apps/
-RUN cargo +1.95.0 build --release --locked -p ara-relayd --bins
+RUN cargo build --release --locked -p ara-relayd --bins
 
 FROM docker.io/library/debian:bookworm-slim AS ara-relayd
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*

@@ -399,3 +399,33 @@ pub enum ReceiveOutcome {
     Completed(ResumeStats),
     AlreadyPublished,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_existing_progress_validator_requires_cumulative_across_pages() {
+        let two_gib = 2u64 * 1024 * 1024 * 1024;
+        let mut v = ProgressFeedbackValidator::new(two_gib + 4 * 1024 * 1024);
+        // Page 0 reports up to 2 GiB.
+        assert_eq!(
+            v.validate(CoordV2Action::VerifyExistingProgress, two_gib, false),
+            Ok(())
+        );
+        // Non-cumulative page-local offset on page 1 must fail.
+        assert_eq!(
+            v.validate(CoordV2Action::VerifyExistingProgress, 1024 * 1024, false),
+            Err(ErrorCode::InvalidFrame)
+        );
+        // Cumulative offset (`reused_total + page_bytes`) succeeds.
+        assert_eq!(
+            v.validate(
+                CoordV2Action::VerifyExistingProgress,
+                two_gib + 1024 * 1024,
+                false
+            ),
+            Ok(())
+        );
+    }
+}

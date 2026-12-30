@@ -318,6 +318,7 @@ impl MultistreamReceiver {
             let mut store_local = store_take;
             let progress_interval = self.config.progress_interval;
             let page_hashes = page.hashes.clone();
+            let progress_base = reused_total;
             let (prog_tx, mut prog_rx) = mpsc::channel::<u64>(4);
             let verify_task = tokio::task::spawn_blocking(move || {
                 let mut last_sent = Instant::now();
@@ -329,7 +330,7 @@ impl MultistreamReceiver {
                         if bytes > reported_bytes && last_sent.elapsed() >= progress_interval {
                             reported_bytes = bytes;
                             last_sent = Instant::now();
-                            let _ = prog_tx.try_send(bytes);
+                            let _ = prog_tx.try_send(progress_base.saturating_add(bytes));
                         }
                     },
                 );

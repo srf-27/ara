@@ -64,17 +64,6 @@ async fn maybe_request_metrics<S: AsyncRead + AsyncWrite + Unpin>(
         send_frame(stream, &req).await?;
         state.pending.insert(mid, PendingKind::GetMetricsSnapshot);
     }
-    if !state
-        .pending
-        .values()
-        .any(|k| matches!(k, PendingKind::ListFolders))
-        && let Some(fid) = state.ids.take()
-    {
-        let req = encode_c7_v3_request(fid, CommandV3::ListFolders(()))
-            .map_err(|e| format!("encode ListFolders failed: {e}"))?;
-        send_frame(stream, &req).await?;
-        state.pending.insert(fid, PendingKind::ListFolders);
-    }
     Ok(())
 }
 
@@ -151,6 +140,7 @@ async fn handle_v3_response<S: AsyncRead + AsyncWrite + Unpin>(
                 let mut vips = std::collections::HashMap::new();
                 let mut acls = std::collections::HashMap::new();
                 let mut blocked = std::collections::HashMap::new();
+                let mut exit_caps = std::collections::HashSet::new();
                 for pm in info.peer_meta {
                     if let Ok(arr) = <[u8; 32]>::try_from(pm.peer_id.as_ref()) {
                         if let Some(ip) = pm.virtual_ip {
@@ -158,11 +148,15 @@ async fn handle_v3_response<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                         acls.insert(arr, pm.allow_files);
                         blocked.insert(arr, pm.network_blocked);
+                        if pm.exit_capable {
+                            exit_caps.insert(arr);
+                        }
                     }
                 }
                 m.peer_virtual_ips = vips;
                 m.peer_allow_files = acls;
                 m.peer_network_blocked = blocked;
+                m.peer_exit_capable = exit_caps;
             }
             state.slot.wake_saved();
         }
@@ -217,71 +211,6 @@ async fn handle_v3_response<S: AsyncRead + AsyncWrite + Unpin>(
         (PendingKind::SetLanDiscovery | PendingKind::SetLanDiscoveryV3, BodyV3::Error(code)) => {
             enqueue_reply(&state.reply_tx, id, Some(error_label(code)));
             request_identity_info(stream, &mut state.ids, &mut state.pending, &state.meta).await?;
-            state.slot.wake_saved();
-        }
-        (PendingKind::ListFolders, BodyV3::FolderList(list)) => {
-            if let Ok(mut m) = state.meta.lock() {
-                m.folders = list.folders;
-            }
-            state.slot.wake_saved();
-        }
-        (PendingKind::ListFolders, BodyV3::Error(_)) => {}
-        (PendingKind::IssueFolderGrantForSend { peer_id }, BodyV3::FolderGrant(token)) => {
-            use ara_proto::ipc::v3::SendFolder;
-            let Some(sid) = state.ids.take() else {
-                enqueue_reply(&state.reply_tx, id, Some("请求编号耗尽，请重试".to_owned()));
-                state.slot.wake_saved();
-                return Ok(());
-            };
-            let f = encode_c7_v3_request(
-                sid,
-                CommandV3::SendFolder(SendFolder {
-                    peer_id: Bytes::copy_from_slice(&peer_id),
-                    source_root_grant: token,
-                }),
-            )
-            .map_err(|e| format!("encode SendFolder failed: {e}"))?;
-            send_frame(stream, &f).await?;
-            state.pending.insert(sid, PendingKind::FolderOp);
-        }
-        (PendingKind::IssueFolderGrantForAccept { folder_id }, BodyV3::FolderGrant(token)) => {
-            use ara_proto::ipc::v3::AcceptFolder;
-            let Some(aid) = state.ids.take() else {
-                enqueue_reply(&state.reply_tx, id, Some("请求编号耗尽，请重试".to_owned()));
-                state.slot.wake_saved();
-                return Ok(());
-            };
-            let f = encode_c7_v3_request(
-                aid,
-                CommandV3::AcceptFolder(AcceptFolder {
-                    folder_id,
-                    dest_root_grant: token,
-                }),
-            )
-            .map_err(|e| format!("encode AcceptFolder failed: {e}"))?;
-            send_frame(stream, &f).await?;
-            state.pending.insert(aid, PendingKind::FolderOp);
-        }
-        (
-            PendingKind::IssueFolderGrantForSend { .. }
-            | PendingKind::IssueFolderGrantForAccept { .. },
-            BodyV3::Error(code),
-        ) => {
-            enqueue_reply(&state.reply_tx, id, Some(error_label(code)));
-            state.slot.wake_saved();
-        }
-        (PendingKind::FolderOp, BodyV3::FolderId(_) | BodyV3::Success(())) => {
-            enqueue_reply(&state.reply_tx, id, None);
-            if let Some(lid) = state.ids.take() {
-                let req = encode_c7_v3_request(lid, CommandV3::ListFolders(()))
-                    .map_err(|e| format!("encode ListFolders failed: {e}"))?;
-                send_frame(stream, &req).await?;
-                state.pending.insert(lid, PendingKind::ListFolders);
-            }
-            state.slot.wake_saved();
-        }
-        (PendingKind::FolderOp, BodyV3::Error(code)) => {
-            enqueue_reply(&state.reply_tx, id, Some(error_label(code)));
             state.slot.wake_saved();
         }
         (PendingKind::SetPeerNetworkAcl, BodyV3::Success(())) => {

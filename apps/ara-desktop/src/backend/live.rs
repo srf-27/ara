@@ -235,11 +235,14 @@ impl AppBackend {
         self.local_allow_files = false;
         self.lan_discovery_enabled = false;
         self.allow_exit = false;
-        self.folders.clear();
         self.app_route_detail = None;
         self.room_subnet_cidr = None;
         self.peer_virtual_ips.clear();
         self.peer_network_blocked.clear();
+        self.peer_exit_capable.clear();
+        self.exit_pref_reapplied_gen = 0;
+        self.lan_prefs_reapplied_key = None;
+        self.app_prefs_reapplied_key = None;
         self.peer_acl.clear();
         self.room_name = None;
         self.room_code.clear();
@@ -416,11 +419,14 @@ impl AppBackend {
                 self.local_allow_files = meta.local_allow_files;
                 self.lan_discovery_enabled = meta.lan_discovery_enabled;
                 self.allow_exit = meta.allow_exit;
-                self.folders = meta.folders;
                 if meta.app_route_policy_detail.is_some() {
                     self.app_route_detail = meta.app_route_policy_detail;
                 }
-                if !self.app_route_dirty {
+                let app_reapplied = self
+                    .app_prefs_reapplied_key
+                    .as_ref()
+                    .is_some_and(|(g, c)| *g == self.connection_generation && c == &self.room_code);
+                if !self.app_route_dirty && (self.prefs.app_route_mode == 0 || app_reapplied) {
                     self.app_route_mode = meta.app_route_mode;
                     self.exit_peer_id = meta.exit_peer_id;
                     self.dns_via_exit = meta.dns_via_exit;
@@ -428,7 +434,14 @@ impl AppBackend {
                         self.app_route_paths = meta.app_route_paths;
                     }
                 }
-                if !self.lan_cfg_dirty {
+                let lan_reapplied = self
+                    .lan_prefs_reapplied_key
+                    .as_ref()
+                    .is_some_and(|(g, c)| *g == self.connection_generation && c == &self.room_code);
+                if !self.lan_cfg_dirty
+                    && (lan_reapplied
+                        || (self.prefs.extra_lan_ports.trim().is_empty() && !self.prefs.allow_mdns))
+                {
                     self.allow_mdns = meta.allow_mdns;
                     self.extra_lan_ports_input = meta
                         .extra_lan_ports
@@ -437,6 +450,9 @@ impl AppBackend {
                         .collect::<Vec<_>>()
                         .join(", ");
                 }
+                self.peer_exit_capable = meta.peer_exit_capable;
+                let meta_connected = meta.connected;
+                let meta_allow_exit = meta.allow_exit;
                 if meta.subnet_cidr.is_some() || self.room_name.is_none() {
                     self.room_subnet_cidr = meta.subnet_cidr;
                 }
@@ -517,6 +533,12 @@ impl AppBackend {
                         now,
                     );
                 }
+                if meta_connected && self.exit_pref_reapplied_gen != self.connection_generation {
+                    self.exit_pref_reapplied_gen = self.connection_generation;
+                    if self.prefs.allow_exit && !meta_allow_exit {
+                        self.set_exit_service(true, now);
+                    }
+                }
             }
 
             if let Some((_gen, snap)) = snap_update {
@@ -550,6 +572,44 @@ impl AppBackend {
                         now,
                     );
                     self.join_room_code(&code, now);
+                }
+            }
+
+            if self.scene == AppScene::InRoom && !self.room_code.is_empty() {
+                let lan_done = self
+                    .lan_prefs_reapplied_key
+                    .as_ref()
+                    .is_some_and(|(g, c)| *g == self.connection_generation && c == &self.room_code);
+                if !lan_done {
+                    self.lan_prefs_reapplied_key =
+                        Some((self.connection_generation, self.room_code.clone()));
+                    if self.prefs.lan_discovery_enabled
+                        || !self.prefs.extra_lan_ports.trim().is_empty()
+                        || self.prefs.allow_mdns
+                    {
+                        self.lan_discovery_enabled = self.prefs.lan_discovery_enabled;
+                        self.extra_lan_ports_input = self.prefs.extra_lan_ports.clone();
+                        self.allow_mdns = self.prefs.allow_mdns;
+                        self.apply_lan_discovery_config(now);
+                    }
+                }
+                let app_done = self
+                    .app_prefs_reapplied_key
+                    .as_ref()
+                    .is_some_and(|(g, c)| *g == self.connection_generation && c == &self.room_code);
+                let tun_active = self.net_status.as_ref().is_some_and(|n| n.tun_active);
+                if !app_done && self.prefs.app_route_mode != 0 && tun_active {
+                    self.app_prefs_reapplied_key =
+                        Some((self.connection_generation, self.room_code.clone()));
+                    self.app_route_mode = self.prefs.app_route_mode;
+                    self.app_route_paths = self.prefs.app_route_paths.clone();
+                    self.exit_peer_id = self
+                        .prefs
+                        .exit_peer_hex
+                        .as_deref()
+                        .and_then(super::parse_peer_hex_32);
+                    self.dns_via_exit = self.prefs.dns_via_exit;
+                    self.apply_app_route_policy(now);
                 }
             }
         }
@@ -622,11 +682,11 @@ impl AppBackend {
             self.local_virtual_ip = None;
             self.local_allow_files = false;
             self.lan_discovery_enabled = false;
-            self.folders.clear();
             self.outbound_send_queue.clear();
             self.last_send_pump_seq = None;
             self.room_subnet_cidr = None;
             self.peer_network_blocked.clear();
+            self.peer_exit_capable.clear();
             self.metrics = None;
         }
         self.room_name = snap.room_name;

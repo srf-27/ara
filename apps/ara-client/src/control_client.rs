@@ -620,6 +620,7 @@ impl ControlStream {
 async fn connect_endpoint(
     endpoint: &ControlEndpoint,
     pinned_authority: Option<PeerId>,
+    bind_if_index: u32,
 ) -> Result<ControlStream, ErrorCode> {
     let target_addr = if let Some(addr) = endpoint.addr {
         addr
@@ -632,10 +633,28 @@ async fn connect_endpoint(
             .next()
             .ok_or(ErrorCode::NotFound)?
     };
-    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(target_addr))
-        .await
-        .map_err(|_| ErrorCode::Busy)?
-        .map_err(|_| ErrorCode::NotFound)?;
+    let tcp = timeout(CONNECT_TIMEOUT, async {
+        #[cfg(windows)]
+        if bind_if_index > 0 && !target_addr.ip().is_loopback() {
+            use std::os::windows::io::AsRawSocket;
+            let sock = if target_addr.is_ipv6() {
+                tokio::net::TcpSocket::new_v6()?
+            } else {
+                tokio::net::TcpSocket::new_v4()?
+            };
+            ara_platform::app_routing::windows_routes::bind_socket_to_interface(
+                sock.as_raw_socket(),
+                target_addr.is_ipv6(),
+                bind_if_index,
+            )?;
+            return sock.connect(target_addr).await;
+        }
+        let _ = bind_if_index;
+        TcpStream::connect(target_addr).await
+    })
+    .await
+    .map_err(|_| ErrorCode::Busy)?
+    .map_err(|_| ErrorCode::NotFound)?;
     if !endpoint.is_tls {
         return Ok(ControlStream::Plain(tcp));
     }
@@ -910,7 +929,7 @@ async fn http_request_with_headers(
         false,
     )?;
     let run = async {
-        let mut stream = connect_endpoint(endpoint, pinned_authority).await?;
+        let mut stream = connect_endpoint(endpoint, pinned_authority, 0).await?;
         stream
             .write_all(req.as_bytes())
             .await
@@ -1248,7 +1267,8 @@ pub struct ControlBridge {
     active_room: Mutex<Option<ActiveRoom>>,
     candidates: Mutex<Vec<CandidateLeaseResp>>,
     snapshot_floors: Mutex<SnapshotFloorStore>,
-    keepalive: tokio::sync::Mutex<Option<ControlStream>>,
+    keepalive: tokio::sync::Mutex<Option<(u32, ControlStream)>>,
+    bind_if_index: Arc<std::sync::atomic::AtomicU32>,
     control_api_range: Option<ProtocolRange>,
     control_version: Option<String>,
 }
@@ -1260,6 +1280,10 @@ impl Drop for ControlBridge {
 }
 
 impl ControlBridge {
+    pub fn bind_if_index_handle(&self) -> Arc<std::sync::atomic::AtomicU32> {
+        self.bind_if_index.clone()
+    }
+
     /// Send an HTTP/1.1 request reusing a single keep-alive TLS/TCP socket when possible.
     async fn send_pooled(
         &self,
@@ -1278,12 +1302,20 @@ impl ControlBridge {
             json_body,
             true,
         )?;
-        let mut cached = self.keepalive.lock().await.take();
+        let cur_if = self.bind_if_index.load(Ordering::Acquire);
+        let mut cached = self
+            .keepalive
+            .lock()
+            .await
+            .take()
+            .and_then(|(bound_if, s)| (bound_if == cur_if).then_some(s));
         for attempt in 0..2 {
             let had_cached = cached.is_some();
             let mut stream = match cached.take() {
                 Some(s) => s,
-                None => connect_endpoint(&self.endpoint, Some(self.authority_peer_id)).await?,
+                None => {
+                    connect_endpoint(&self.endpoint, Some(self.authority_peer_id), cur_if).await?
+                }
             };
             let exchange = timeout(IO_TIMEOUT, async {
                 stream
@@ -1302,8 +1334,8 @@ impl ControlBridge {
             .await;
             match exchange {
                 Ok(Ok((resp, reusable))) => {
-                    if reusable {
-                        *self.keepalive.lock().await = Some(stream);
+                    if reusable && self.bind_if_index.load(Ordering::Acquire) == cur_if {
+                        *self.keepalive.lock().await = Some((cur_if, stream));
                     }
                     return Ok(resp);
                 }
@@ -1513,6 +1545,7 @@ impl ControlBridge {
             candidates: Mutex::new(Vec::new()),
             snapshot_floors: Mutex::new(snapshot_floors),
             keepalive: tokio::sync::Mutex::new(None),
+            bind_if_index: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             control_api_range,
             control_version,
         };
@@ -1672,6 +1705,7 @@ impl ControlBridge {
                             allow_files: pm.allow_files,
                             file_grant_expires_at_unix_secs: None,
                             network_blocked: blocked,
+                            exit_capable: false,
                         }
                     })
                     .collect(),

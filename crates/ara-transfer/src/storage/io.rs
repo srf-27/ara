@@ -299,6 +299,23 @@ pub(super) fn hash_file_with_progress(
     Ok(hasher.finalize().into())
 }
 
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Returns `true` if `meta` refers to a symlink or Windows reparse point.
+pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || is_reparse_point(meta)
+}
+
 pub(super) fn is_cross_device_error(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::CrossesDevices
 }

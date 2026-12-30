@@ -234,6 +234,13 @@ impl AppBackend {
 
     pub fn apply_app_route_policy(&mut self, now: f64) {
         self.app_route_dirty = false;
+        self.prefs.app_route_mode = self.app_route_mode;
+        self.prefs.app_route_paths = self.app_route_paths.clone();
+        self.prefs.exit_peer_hex = self
+            .exit_peer_id
+            .map(|id| ara_proto::passkey::encode_hex(&id));
+        self.prefs.dns_via_exit = self.dns_via_exit;
+        self.prefs.save();
         #[cfg(feature = "test-harness")]
         if self.demo_mode {
             self.app_route_detail = Some("已应用按应用路由策略（演示）".to_owned());
@@ -258,6 +265,8 @@ impl AppBackend {
     }
 
     pub fn set_exit_service(&mut self, allow_exit: bool, now: f64) {
+        self.prefs.allow_exit = allow_exit;
+        self.prefs.save();
         #[cfg(feature = "test-harness")]
         if self.demo_mode {
             self.allow_exit = allow_exit;
@@ -309,6 +318,10 @@ impl AppBackend {
             }
         }
         self.lan_cfg_dirty = false;
+        self.prefs.lan_discovery_enabled = self.lan_discovery_enabled;
+        self.prefs.extra_lan_ports = self.extra_lan_ports_input.clone();
+        self.prefs.allow_mdns = self.allow_mdns;
+        self.prefs.save();
         #[cfg(feature = "test-harness")]
         if self.demo_mode {
             self.notify("已更新局域网发现端口（演示）", now);
@@ -327,67 +340,6 @@ impl AppBackend {
             }
         } else {
             self.notify("请先加入房间", now);
-        }
-    }
-
-    pub fn send_folder_path(&mut self, peer_id: [u8; 32], dir: PathBuf, now: f64) {
-        let Some(source_dir) = dir.into_os_string().into_string().ok() else {
-            self.notify("文件夹路径必须是有效的 Unicode", now);
-            return;
-        };
-        #[cfg(feature = "test-harness")]
-        if self.demo_mode {
-            let msg = format!("已发送文件夹（演示）：{source_dir}");
-            self.push_log(LogLevel::Info, "ara::xfer", msg.clone(), now);
-            self.notify(msg, now);
-            return;
-        }
-        #[cfg(any(target_os = "linux", windows))]
-        if let Some(driver) = &self.live_driver {
-            match driver.send(LiveCommand::SendFolder {
-                peer_id,
-                source_dir,
-            }) {
-                Ok(()) => self.notify("已提交文件夹发送请求", now),
-                Err(e) => self.notify(e, now),
-            }
-        } else {
-            self.notify("请先连接守护进程", now);
-        }
-    }
-
-    pub fn accept_folder(&mut self, folder_id: u64, dest_dir: PathBuf, now: f64) {
-        let Some(dest_str) = dest_dir.into_os_string().into_string().ok() else {
-            self.notify("目标目录路径必须是有效的 Unicode", now);
-            return;
-        };
-        #[cfg(any(target_os = "linux", windows))]
-        if let Some(driver) = &self.live_driver {
-            match driver.send(LiveCommand::AcceptFolder {
-                folder_id,
-                dest_dir: dest_str,
-            }) {
-                Ok(()) => self.notify("已接受文件夹接收", now),
-                Err(e) => self.notify(e, now),
-            }
-        }
-    }
-
-    pub fn decline_folder(&mut self, folder_id: u64, now: f64) {
-        #[cfg(any(target_os = "linux", windows))]
-        if let Some(driver) = &self.live_driver
-            && let Err(e) = driver.send(LiveCommand::DeclineFolder(folder_id))
-        {
-            self.notify(e, now);
-        }
-    }
-
-    pub fn cancel_folder(&mut self, folder_id: u64, now: f64) {
-        #[cfg(any(target_os = "linux", windows))]
-        if let Some(driver) = &self.live_driver
-            && let Err(e) = driver.send(LiveCommand::CancelFolder(folder_id))
-        {
-            self.notify(e, now);
         }
     }
 
@@ -525,9 +477,10 @@ impl AppBackend {
 
     pub fn enqueue_send_files(&mut self, peer_id: [u8; 32], paths: Vec<PathBuf>, now: f64) {
         let mut dropped_overflow = 0usize;
+        let mut skipped_dirs = 0usize;
         for path in paths {
             if path.is_dir() {
-                self.send_folder_path(peer_id, path, now);
+                skipped_dirs += 1;
                 continue;
             }
             if self.outbound_send_queue.len() >= super::MAX_DESKTOP_SEND_QUEUE {
@@ -535,6 +488,13 @@ impl AppBackend {
                 continue;
             }
             self.outbound_send_queue.push_back((peer_id, path));
+        }
+        if skipped_dirs > 0 {
+            let msg = format!(
+                "不支持发送文件夹，已跳过 {skipped_dirs} 个文件夹；请选择具体文件（支持多选）"
+            );
+            self.push_log(LogLevel::Warn, "ara::xfer", msg.clone(), now);
+            self.notify(msg, now);
         }
         if dropped_overflow > 0 {
             let msg = format!(
@@ -588,6 +548,8 @@ impl AppBackend {
             self.notify("请先加入房间再开启局域网发现", now);
             return;
         }
+        self.prefs.lan_discovery_enabled = enabled;
+        self.prefs.save();
         #[cfg(feature = "test-harness")]
         if self.demo_mode {
             self.lan_discovery_enabled = enabled;

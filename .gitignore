@@ -14,5 +14,6 @@
 /bench/*/README.md
 deploy/control/.env
 deploy/control/secrets/
+deploy/control/data/
 deploy/control/*.sql
 deploy/control/*.bak

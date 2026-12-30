@@ -291,46 +291,58 @@ impl AraWorkbenchApp {
                                     "无需付费证书：LAN Only 仅降低 ara0 跃点；Exit 模式按进程树分流。",
                                     "Zero-cert: LanOnly tunes ara0 metric; Exit modes split by PID tree.",
                                 ));
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui.small_button(lang.tr("添加程序…", "Add .exe…")).clicked()
-                                        && let Some(paths) = rfd::FileDialog::new().pick_files()
-                                    {
-                                        for p in paths {
-                                            let s = p.to_string_lossy().into_owned();
+                                if self.backend.app_route_mode == 1 {
+                                    ui.weak(lang.tr(
+                                        "仅局域网优先模式无需选择程序；切换至 Exit 模式后可添加 .exe 或游戏目录。",
+                                        "LAN Only needs no program list; switch to Exit mode to pick .exe or game folders.",
+                                    ));
+                                } else if self.backend.app_route_mode >= 2 {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.small_button(lang.tr("添加程序…", "Add .exe…")).clicked()
+                                            && let Some(paths) = rfd::FileDialog::new().pick_files()
+                                        {
+                                            for p in paths {
+                                                let s = p.to_string_lossy().into_owned();
+                                                if !self.backend.app_route_paths.contains(&s) {
+                                                    self.backend.app_route_paths.push(s);
+                                                    self.backend.app_route_dirty = true;
+                                                }
+                                            }
+                                        }
+                                        if ui.small_button(lang.tr("添加游戏目录…", "Add folder…")).clicked()
+                                            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                                        {
+                                            let s = dir.to_string_lossy().into_owned();
                                             if !self.backend.app_route_paths.contains(&s) {
                                                 self.backend.app_route_paths.push(s);
                                                 self.backend.app_route_dirty = true;
                                             }
                                         }
-                                    }
-                                    if ui.small_button(lang.tr("添加游戏目录…", "Add folder…")).clicked()
-                                        && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                                    {
-                                        let s = dir.to_string_lossy().into_owned();
-                                        if !self.backend.app_route_paths.contains(&s) {
-                                            self.backend.app_route_paths.push(s);
+                                        if ui.small_button(lang.tr("清空", "Clear")).clicked() {
+                                            self.backend.app_route_paths.clear();
                                             self.backend.app_route_dirty = true;
                                         }
+                                    });
+                                    let mut remove_idx = None;
+                                    for (idx, p) in self.backend.app_route_paths.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button("✕").clicked() {
+                                                remove_idx = Some(idx);
+                                            }
+                                            ui.add(egui::Label::new(p).truncate()).on_hover_text(p);
+                                        });
                                     }
-                                    if ui.small_button(lang.tr("清空", "Clear")).clicked() {
-                                        self.backend.app_route_paths.clear();
+                                    if let Some(idx) = remove_idx {
+                                        self.backend.app_route_paths.remove(idx);
                                         self.backend.app_route_dirty = true;
                                     }
-                                });
-                                let mut remove_idx = None;
-                                for (idx, p) in self.backend.app_route_paths.iter().enumerate() {
-                                    ui.horizontal(|ui| {
-                                        if ui.small_button("✕").clicked() {
-                                            remove_idx = Some(idx);
+                                    let peer_tag = |id: &[u8; 32]| {
+                                        if self.backend.peer_exit_capable.contains(id) {
+                                            lang.tr("[出口]", "[Exit]")
+                                        } else {
+                                            lang.tr("[未开出口]", "[No exit]")
                                         }
-                                        ui.add(egui::Label::new(p).truncate()).on_hover_text(p);
-                                    });
-                                }
-                                if let Some(idx) = remove_idx {
-                                    self.backend.app_route_paths.remove(idx);
-                                    self.backend.app_route_dirty = true;
-                                }
-                                if self.backend.app_route_mode >= 2 {
+                                    };
                                     let selected_exit_label = self
                                         .backend
                                         .exit_peer_id
@@ -339,14 +351,14 @@ impl AraWorkbenchApp {
                                                 .peers
                                                 .iter()
                                                 .find(|p| p.peer_id == id)
-                                                .map(|p| p.label.clone())
+                                                .map(|p| format!("{} {}", p.label, peer_tag(&p.peer_id)))
                                         })
                                         .unwrap_or_else(|| {
                                             lang.tr("未选择出口节点", "Select exit peer").to_owned()
                                         });
                                     egui::ComboBox::from_id_salt("ara_exit_peer_combo")
                                         .selected_text(selected_exit_label)
-                                        .width(210.0)
+                                        .width(230.0)
                                         .show_ui(ui, |ui| {
                                             if ui
                                                 .selectable_value(
@@ -359,11 +371,16 @@ impl AraWorkbenchApp {
                                                 self.backend.app_route_dirty = true;
                                             }
                                             for p in &self.backend.peers {
+                                                let item_label = format!(
+                                                    "{} {}",
+                                                    p.label,
+                                                    peer_tag(&p.peer_id)
+                                                );
                                                 if ui
                                                     .selectable_value(
                                                         &mut self.backend.exit_peer_id,
                                                         Some(p.peer_id),
-                                                        &p.label,
+                                                        item_label,
                                                     )
                                                     .changed()
                                                 {

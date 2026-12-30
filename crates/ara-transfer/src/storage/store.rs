@@ -297,12 +297,23 @@ impl ReceiverTaskStore {
             // Re-receiving into a new destination directory or after the old output was deleted
             // must write the file instead of short-circuiting on a stale receipt.
             let matches_dest = match fs::symlink_metadata(dest_path) {
-                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => OpenOptions::new()
-                    .read(true)
-                    .open(dest_path)
-                    .ok()
-                    .and_then(|f| file_identity(&f).ok())
-                    .is_some_and(|id| id == receipt.published_file_id),
+                Ok(meta)
+                    if !meta.file_type().is_symlink()
+                        && meta.is_file()
+                        && meta.len() == receipt.size =>
+                {
+                    OpenOptions::new()
+                        .read(true)
+                        .open(dest_path)
+                        .ok()
+                        .is_some_and(|mut f| {
+                            file_identity(&f)
+                                .ok()
+                                .is_some_and(|id| id == receipt.published_file_id)
+                                && hash_file_with_progress(&mut f, receipt.size, |_| {}).ok()
+                                    == Some(receipt.sha256)
+                        })
+                }
                 _ => false,
             };
             if matches_dest {
@@ -823,6 +834,22 @@ mod tests {
             .publish_verified(&dst2, 2, || Ok(()), |_| {})
             .unwrap();
         assert_eq!(fs::read(&dst2).unwrap(), payload);
+
+        // In-place overwrite keeping FileID and size but changing bytes must invalidate receipt.
+        let tampered = b"HELLO ara resend";
+        assert_eq!(tampered.len(), payload.len());
+        let before_id = file_identity(&fs::File::open(&dst2).unwrap()).unwrap();
+        {
+            let mut f = OpenOptions::new().write(true).open(&dst2).unwrap();
+            f.write_all(tampered).unwrap();
+            f.sync_all().unwrap();
+        }
+        let after_id = file_identity(&fs::File::open(&dst2).unwrap()).unwrap();
+        assert_eq!(before_id, after_id);
+        assert!(matches!(
+            store_same.reconcile_on_open(&dst2).unwrap(),
+            StoreRecoveryState::Unpublished
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 }

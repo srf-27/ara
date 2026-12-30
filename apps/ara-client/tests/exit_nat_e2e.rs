@@ -222,6 +222,36 @@ async fn exit_nat_split_tcp_and_udp_0x58_enforce_opt_in_and_ssrf_boundaries() {
         tokio::time::sleep(Duration::from_millis(80)).await;
     };
 
+    // 0. 0x5A exit_capable discovery must report Node B as exit-capable.
+    let cap_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !node_a.mesh.peer_exit_capable().contains(&peer_b) {
+        assert!(
+            tokio::time::Instant::now() < cap_deadline,
+            "expected Node A to learn Node B exit_capable=true via 0x5A"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 0b. Disabled FolderCoord stream must fail closed with Rejected(Forbidden).
+    {
+        let mut fs = sess_a.open_stream().await.unwrap();
+        fs.write_all(&[ara_proto::mux::StreamHeader::FolderCoord as u8])
+            .await
+            .unwrap();
+        let mut len_buf = [0u8; 4];
+        fs.read_exact(&mut len_buf).await.unwrap();
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len];
+        fs.read_exact(&mut body).await.unwrap();
+        let frame = ara_proto::folder::FolderFrame::decode_body(bytes::Bytes::from(body)).unwrap();
+        assert_eq!(
+            frame.body,
+            Some(ara_proto::folder::FolderBody::Rejected(
+                ErrorCode::Forbidden as i32
+            ))
+        );
+    }
+
     // 1. Allowed Split TCP Exit roundtrip.
     let (mut s_ok, r_ok) = open_split_to(&sess_a, allowed_tcp, 1).await;
     assert_eq!(r_ok, SplitOpenReply::Ok);
@@ -340,6 +370,47 @@ async fn exit_nat_split_tcp_and_udp_0x58_enforce_opt_in_and_ssrf_boundaries() {
     assert_eq!(decoded.addr, allowed_udp);
     assert_eq!(decoded.payload, b"ping-exit-udp");
 
+    // 3b. Large (1400 B) UDP echo reply round-trips cleanly (via 0x59 fragmentation when needed).
+    let large_payload = vec![0x5cu8; 1400];
+    let large_frame = encode_exit_udp_datagram(79, allowed_udp, &large_payload);
+    let d_max = sess_d.max_datagram_size().unwrap_or(1200);
+    exit_nat.forward_from_peer(key_c.peer_id(), sess_d.clone(), &large_frame, &exit_cfg);
+    let mut reasm = ara_core::fragment::ReassemblyTable::default();
+    let mut saw_frag = false;
+    let assembled = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let dg = sess_c.read_datagram().await.unwrap();
+            if dg.first() == Some(&ara_client::exit_nat::TUN_FRAME_EXIT_UDP_FRAG) {
+                saw_frag = true;
+                if let Some((_, full)) = reasm
+                    .receive(
+                        [0u8; 16],
+                        key_d.peer_id(),
+                        1,
+                        dg.slice(1..),
+                        std::time::Instant::now(),
+                    )
+                    .unwrap()
+                {
+                    break full;
+                }
+            } else if dg.first() == Some(&ara_client::exit_nat::TUN_FRAME_EXIT_UDP) {
+                break dg;
+            }
+        }
+    })
+    .await
+    .expect("expected large 0x58/0x59 UDP reply");
+    if d_max < large_frame.len() {
+        assert!(
+            saw_frag,
+            "expected 0x59 fragments when frame > max_dgram ({d_max})"
+        );
+    }
+    let decoded_large = decode_exit_udp_datagram(&assembled).unwrap();
+    assert_eq!(decoded_large.flow_id, 79);
+    assert_eq!(decoded_large.payload, large_payload.as_slice());
+
     // 4. Disallowed UDP port must receive zero bytes.
     let bad_udp_frame = encode_exit_udp_datagram(78, blocked_udp, b"should-block");
     exit_nat.forward_from_peer(key_c.peer_id(), sess_d, &bad_udp_frame, &exit_cfg);
@@ -354,8 +425,16 @@ async fn exit_nat_split_tcp_and_udp_0x58_enforce_opt_in_and_ssrf_boundaries() {
         "disallowed UDP port must receive nothing"
     );
 
-    // 5. Flipping allow_exit = false immediately rejects Split TCP to previously allowed port.
+    // 5. Flipping allow_exit = false pushes 0x5A(0) and immediately rejects Split TCP.
     node_b.mesh.set_exit_config(ExitConfig::default());
+    let revoke_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while node_a.mesh.peer_exit_capable().contains(&peer_b) {
+        assert!(
+            tokio::time::Instant::now() < revoke_deadline,
+            "expected Node A to clear Node B exit_capable via 0x5A(0)"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let (_, r_off) = open_split_to(&sess_a, allowed_tcp, 4).await;
     assert_eq!(r_off, SplitOpenReply::Err(ErrorCode::Forbidden));
 

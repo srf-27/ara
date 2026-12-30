@@ -78,6 +78,8 @@ printf '%s\n' "$ARA_PASSKEY" | ara-client up --auth-key-stdin
 ara-client status
 ara-client ping "$PEER_ID_OR_VIP"
 ara-client send "$PEER_ID_OR_VIP" ./file.bin --wait
+# Multiple concrete files are supported (folders are rejected):
+ara-client send "$PEER_ID_OR_VIP" ./a.bin ./b.bin --wait
 ```
 
 ---
@@ -86,9 +88,9 @@ ara-client send "$PEER_ID_OR_VIP" ./file.bin --wait
 
 | Binary | Role | Highlights |
 | --- | --- | --- |
-| `ara-desktop` | Native desktop UI | Zero-WebView `eframe + egui`, live ZH/EN switch, light/dark themes, click-to-copy, per-app routing, UI-bound shared daemon lifecycle (stops on exit; keeps running in tray/mini-bar), 1,024+ peer virtualized table |
-| `ara-client` | Shared daemon & CLI | Auto-discovered local IPC kernel for desktop + CLI, `status`, `ping`, `netcheck`, `transfers`, `app-routes`, resumable multi-stream SHA-256 transfers |
-| `ara-control` | Control plane | Device enrollment, 6-digit room codes, Ed25519-signed snapshots, file ACLs, single-line `arakey1_...` / `arakey-auth-...` passkey issuance, `device list/revoke` with cascading revocation |
+| `ara-desktop` | Native desktop UI | Zero-WebView `eframe + egui`, live ZH/EN switch, light/dark themes, click-to-copy, zero-cert Windows per-app routing & opt-in Exit NAT, UI-bound shared daemon lifecycle, 1,024+ peer virtualized table |
+| `ara-client` | Shared daemon & CLI | Auto-discovered local IPC kernel for desktop + CLI, `status`, `ping`, `netcheck`, `transfers`, `app-routes`, headless `--allow-exit` VPS exit node, resumable concrete single/multi-file SHA-256 transfers (folders rejected) |
+| `ara-control` | Control plane | Embedded SQLite WAL persistence (no external database), device enrollment, 6-digit room codes, Ed25519-signed snapshots, file ACLs, single-line `arakey1_...` / `arakey-auth-...` passkey issuance, `device list/revoke` |
 | `ara-relayd` | UDP relay | Dynamic encrypted UDP forwarding with optional cross-region dual-hop (`R1 -> R2`) |
 | `ara-tcp-bridge` | TCP 443 bridge | Paired transparent byte bridge for networks that block UDP/QUIC (does not terminate business TLS) |
 
@@ -99,12 +101,11 @@ ara-client send "$PEER_ID_OR_VIP" ./file.bin --wait
 Start an HTTPS control plane and mint a single-line bootstrap passkey into an owner-only file:
 
 ```bash
-export DATABASE_URL="postgres://ara:<password>@127.0.0.1:5432/ara"
+export ARA_CONTROL_DB_PATH="/var/lib/ara/control.db"
 export ARA_CONTROL_AUTHORITY_SEED_HEX="<64-hex>"
 export ARA_CONTROL_HMAC_SECRET_HEX="<different-64-hex>"
 export ARA_CONTROL_ADMIN_TOKEN="<random-admin-token>"
 export ARA_CONTROL_METRICS_TOKEN="<different-random-token>"
-./ara-control --migrate-only
 ./ara-control \
   --tls-self-signed \
   --bind 0.0.0.0:8443 \
@@ -133,7 +134,7 @@ Replace the placeholders and persist the seeds, HMAC secret and two independent 
   --admin-key-file /etc/ara/relay-admin.key
 ```
 
-For PostgreSQL persistence, cross-region dual-hop relays, TCP 443 bridging, packaging, and building from source (`Rust 1.95.0`), see **[docs/guide.md](docs/guide.md)**.
+For single-node Linux Docker deployment, embedded SQLite backup/restore, headless VPS exit nodes (`ara-client daemon --allow-exit`), cross-region dual-hop relays, TCP 443 bridging, zero-cert Windows per-app routing, and building from source (`Rust 1.95.0`), see **[docs/guide.md](docs/guide.md)**.
 
 ---
 

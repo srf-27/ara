@@ -8,7 +8,7 @@ param(
     [string]$ReleaseDir,
     [Parameter(Mandatory = $true)]
     [string]$OutZip,
-    [string]$Version = "0.2.8",
+    [string]$Version = "0.2.9",
     [switch]$VerifyHarness,
     [switch]$ClientOnly
 )

@@ -55,10 +55,6 @@ pub(super) enum PendingKind {
     SetPeerFileGrantV3,
     SetLanDiscovery,
     SetLanDiscoveryV3,
-    IssueFolderGrantForSend { peer_id: [u8; 32] },
-    IssueFolderGrantForAccept { folder_id: u64 },
-    FolderOp,
-    ListFolders,
     SetPeerNetworkAcl,
     SetAppRoutePolicyV3(bool),
     SetExitServiceV3(bool),
@@ -574,54 +570,6 @@ async fn dispatch_command<S: AsyncWrite + Unpin>(
             .map_err(|e| format!("encode SetLanDiscoveryV3 failed: {e}"))?;
             send_frame(stream, &f).await?;
             state.pending.insert(id, PendingKind::SetLanDiscoveryV3);
-        }
-        LiveCommand::SendFolder {
-            peer_id,
-            source_dir,
-        } => {
-            use ara_proto::ipc::v3::{FolderGrantPurpose, IssueFolderGrant};
-            let f = encode_c7_v3_request(
-                id,
-                CommandV3::IssueFolderGrant(IssueFolderGrant {
-                    purpose: FolderGrantPurpose::SendFolderRoot as i32,
-                    path: source_dir,
-                }),
-            )
-            .map_err(|e| format!("encode IssueFolderGrant failed: {e}"))?;
-            send_frame(stream, &f).await?;
-            state
-                .pending
-                .insert(id, PendingKind::IssueFolderGrantForSend { peer_id });
-        }
-        LiveCommand::AcceptFolder {
-            folder_id,
-            dest_dir,
-        } => {
-            use ara_proto::ipc::v3::{FolderGrantPurpose, IssueFolderGrant};
-            let f = encode_c7_v3_request(
-                id,
-                CommandV3::IssueFolderGrant(IssueFolderGrant {
-                    purpose: FolderGrantPurpose::ReceiveFolderRoot as i32,
-                    path: dest_dir,
-                }),
-            )
-            .map_err(|e| format!("encode IssueFolderGrant failed: {e}"))?;
-            send_frame(stream, &f).await?;
-            state
-                .pending
-                .insert(id, PendingKind::IssueFolderGrantForAccept { folder_id });
-        }
-        LiveCommand::DeclineFolder(fid) => {
-            let f = encode_c7_v3_request(id, CommandV3::DeclineFolder(fid))
-                .map_err(|e| format!("encode DeclineFolder failed: {e}"))?;
-            send_frame(stream, &f).await?;
-            state.pending.insert(id, PendingKind::FolderOp);
-        }
-        LiveCommand::CancelFolder(fid) => {
-            let f = encode_c7_v3_request(id, CommandV3::CancelFolder(fid))
-                .map_err(|e| format!("encode CancelFolder failed: {e}"))?;
-            send_frame(stream, &f).await?;
-            state.pending.insert(id, PendingKind::FolderOp);
         }
         LiveCommand::SetPeerNetworkAcl {
             peer_id,

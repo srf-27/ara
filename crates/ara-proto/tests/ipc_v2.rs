@@ -846,6 +846,7 @@ fn imp11_golden_v1_v2_compatibility_unknown_fields_and_v3_roundtrip() {
                     allow_files: false,
                     file_grant_expires_at_unix_secs: Some(999),
                     network_blocked: true,
+                    exit_capable: false,
                 }],
                 lan_discovery_enabled: true,
                 allow_exit: false,

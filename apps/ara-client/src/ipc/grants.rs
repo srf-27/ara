@@ -22,8 +22,6 @@ pub enum FileGrantPurpose {
     SendSource,
     ReceiveDestination,
     DiagnosticsExport,
-    SendFolderRoot,
-    ReceiveFolderRoot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,50 +247,33 @@ impl FileGrantStore {
         {
             return Err(ErrorCode::InvalidFrame);
         }
-        let is_folder_purpose = matches!(
-            purpose,
-            FileGrantPurpose::SendFolderRoot | FileGrantPurpose::ReceiveFolderRoot
-        );
-        let (dir_identity_hash, captured_id) = if is_folder_purpose {
-            let sym = fs::symlink_metadata(&path).map_err(|_| ErrorCode::NotFound)?;
-            if ara_transfer::folder::is_symlink_or_reparse(&sym) || !sym.is_dir() {
-                return Err(ErrorCode::Forbidden);
+        let parent = path.parent().ok_or(ErrorCode::InvalidFrame)?;
+        let sym_parent = fs::symlink_metadata(parent).map_err(|_| ErrorCode::NotFound)?;
+        if sym_parent.file_type().is_symlink() || !sym_parent.file_type().is_dir() {
+            return Err(ErrorCode::Forbidden);
+        }
+        let dir_identity_hash = hash_dir_identity(parent).map_err(|_| ErrorCode::NotFound)?;
+        let captured_id = match purpose {
+            FileGrantPurpose::SendSource => {
+                let sym = fs::symlink_metadata(&path).map_err(|_| ErrorCode::NotFound)?;
+                if ara_transfer::is_symlink_or_reparse(&sym) || !sym.file_type().is_file() {
+                    return Err(ErrorCode::Forbidden);
+                }
+                let file = fs::File::open(&path).map_err(|_| ErrorCode::NotFound)?;
+                let meta = file.metadata().map_err(|_| ErrorCode::Unspecified)?;
+                if !meta.is_file() {
+                    return Err(ErrorCode::Forbidden);
+                }
+                Some(file_identity(&file).map_err(|_| ErrorCode::Unspecified)?)
             }
-            let dir_hash = hash_dir_identity(&path).map_err(|_| ErrorCode::NotFound)?;
-            (dir_hash, None)
-        } else {
-            let parent = path.parent().ok_or(ErrorCode::InvalidFrame)?;
-            let sym_parent = fs::symlink_metadata(parent).map_err(|_| ErrorCode::NotFound)?;
-            if sym_parent.file_type().is_symlink() || !sym_parent.file_type().is_dir() {
-                return Err(ErrorCode::Forbidden);
+            FileGrantPurpose::ReceiveDestination | FileGrantPurpose::DiagnosticsExport => {
+                match fs::symlink_metadata(&path) {
+                    Ok(_) => return Err(ErrorCode::Forbidden),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(ErrorCode::Unspecified),
+                }
+                None
             }
-            let dir_hash = hash_dir_identity(parent).map_err(|_| ErrorCode::NotFound)?;
-            let file_id = match purpose {
-                FileGrantPurpose::SendSource => {
-                    let sym = fs::symlink_metadata(&path).map_err(|_| ErrorCode::NotFound)?;
-                    if sym.file_type().is_symlink() || !sym.file_type().is_file() {
-                        return Err(ErrorCode::Forbidden);
-                    }
-                    let file = fs::File::open(&path).map_err(|_| ErrorCode::NotFound)?;
-                    let meta = file.metadata().map_err(|_| ErrorCode::Unspecified)?;
-                    if !meta.is_file() {
-                        return Err(ErrorCode::Forbidden);
-                    }
-                    Some(file_identity(&file).map_err(|_| ErrorCode::Unspecified)?)
-                }
-                FileGrantPurpose::ReceiveDestination | FileGrantPurpose::DiagnosticsExport => {
-                    match fs::symlink_metadata(&path) {
-                        Ok(_) => return Err(ErrorCode::Forbidden),
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                        Err(_) => return Err(ErrorCode::Unspecified),
-                    }
-                    None
-                }
-                FileGrantPurpose::SendFolderRoot | FileGrantPurpose::ReceiveFolderRoot => {
-                    unreachable!()
-                }
-            };
-            (dir_hash, file_id)
         };
 
         let mut token = [0u8; GRANT_TOKEN_LEN];
@@ -342,33 +323,18 @@ impl FileGrantStore {
         {
             return Err(ErrorCode::Forbidden);
         }
-        if matches!(
-            entry.purpose,
-            FileGrantPurpose::SendFolderRoot | FileGrantPurpose::ReceiveFolderRoot
-        ) {
-            let sym = fs::symlink_metadata(&entry.path).map_err(|_| ErrorCode::Forbidden)?;
-            if ara_transfer::folder::is_symlink_or_reparse(&sym) || !sym.is_dir() {
-                return Err(ErrorCode::Forbidden);
-            }
-            let current_dir_hash =
-                hash_dir_identity(&entry.path).map_err(|_| ErrorCode::Forbidden)?;
-            if current_dir_hash != entry.dir_identity_hash {
-                return Err(ErrorCode::Forbidden);
-            }
-        } else {
-            let parent = entry.path.parent().ok_or(ErrorCode::Forbidden)?;
-            let sym_parent = fs::symlink_metadata(parent).map_err(|_| ErrorCode::Forbidden)?;
-            if sym_parent.file_type().is_symlink() || !sym_parent.file_type().is_dir() {
-                return Err(ErrorCode::Forbidden);
-            }
-            let current_dir_hash = hash_dir_identity(parent).map_err(|_| ErrorCode::Forbidden)?;
-            if current_dir_hash != entry.dir_identity_hash {
-                return Err(ErrorCode::Forbidden);
-            }
+        let parent = entry.path.parent().ok_or(ErrorCode::Forbidden)?;
+        let sym_parent = fs::symlink_metadata(parent).map_err(|_| ErrorCode::Forbidden)?;
+        if sym_parent.file_type().is_symlink() || !sym_parent.file_type().is_dir() {
+            return Err(ErrorCode::Forbidden);
+        }
+        let current_dir_hash = hash_dir_identity(parent).map_err(|_| ErrorCode::Forbidden)?;
+        if current_dir_hash != entry.dir_identity_hash {
+            return Err(ErrorCode::Forbidden);
         }
         if let Some(expected_id) = entry.file_identity {
             let sym_meta = fs::symlink_metadata(&entry.path).map_err(|_| ErrorCode::NotFound)?;
-            if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            if ara_transfer::is_symlink_or_reparse(&sym_meta) || !sym_meta.is_file() {
                 return Err(ErrorCode::Forbidden);
             }
             let file = fs::File::open(&entry.path).map_err(|_| ErrorCode::NotFound)?;

@@ -127,6 +127,8 @@ pub struct PeerMetaV3 {
     pub file_grant_expires_at_unix_secs: Option<u64>,
     #[prost(bool, tag = "5")]
     pub network_blocked: bool,
+    #[prost(bool, tag = "6")]
+    pub exit_capable: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]

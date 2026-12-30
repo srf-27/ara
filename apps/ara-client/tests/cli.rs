@@ -37,3 +37,24 @@ fn cli_help_and_version_exclude_removed_legacy_commands() {
         );
     }
 }
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn cli_send_rejects_directory_path_before_connecting() {
+    let dir = std::env::temp_dir().join(format!("ara-cli-dir-reject-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir_s = dir.to_string_lossy().into_owned();
+    let out = run(&["send", "100.64.0.2", &dir_s]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!out.status.success(), "sending a directory must fail");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        combined.contains("folder transfer is disabled"),
+        "expected folder rejection message, got: {combined}"
+    );
+}

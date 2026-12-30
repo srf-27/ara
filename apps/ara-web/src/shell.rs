@@ -2166,7 +2166,7 @@ Type `help` for built-in commands."
 ARA_CONTROL_HMAC_SECRET_HEX=<64-hex>\n\
 ARA_CONTROL_ADMIN_TOKEN=<random-token>\n\
 ARA_CONTROL_METRICS_TOKEN=<random-token>\n\
-DATABASE_URL=postgres://ara:<password>@127.0.0.1:5432/ara"
+ARA_CONTROL_DB_PATH=/var/lib/ara/control.db"
                 .to_owned(),
         ),
     );

@@ -1,7 +1,7 @@
 //! Opt-in Exit/NAT data plane (`0x58` Exit UDP datagram relay + strict SSRF filtering).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex as StdMutex,
@@ -10,18 +10,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ara_proto::{PacketBuffer, PeerId};
+use ara_core::fragment::encode_overlay;
+use ara_proto::{FlowId, IpPacket, PacketBuffer, PeerId, TrafficClass};
 use ara_transport::BoundQuinnSession;
 use bytes::{BufMut, Bytes, BytesMut};
 use etherparse::{IpNumber, Ipv4Slice, Ipv6ExtensionSlice, Ipv6Slice, PacketBuilder, UdpSlice};
 use tokio::net::UdpSocket;
 
 pub const TUN_FRAME_EXIT_UDP: u8 = 0x58;
+pub const TUN_FRAME_EXIT_UDP_FRAG: u8 = 0x59;
 pub const MAX_EXIT_UDP_PAYLOAD: usize = 1472;
 pub const MAX_EXIT_UDP_FLOWS_PER_PEER: usize = 256;
 pub const MAX_EXIT_UDP_FLOWS_GLOBAL: usize = 2048;
 pub const EXIT_UDP_IDLE_TTL: Duration = Duration::from_secs(60);
 pub const MAX_EXIT_LOCAL_PORTS: usize = 64;
+const MAX_SEEN_DSTS_PER_FLOW: usize = 64;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExitConfig {
@@ -126,6 +129,41 @@ pub fn encode_exit_udp_datagram(flow_id: u32, addr: SocketAddr, payload: &[u8]) 
     buf.put_u16(addr.port());
     buf.extend_from_slice(payload);
     buf.freeze()
+}
+
+/// Returns a single `0x58` frame when it fits `max_dgram`, otherwise fragments that
+/// `0x58` frame via `encode_overlay` prefixed with `0x59`.
+pub fn encode_exit_udp_datagrams(
+    flow_id: u32,
+    addr: SocketAddr,
+    payload: &[u8],
+    max_dgram: usize,
+    frag_seq: &mut u64,
+) -> Vec<Bytes> {
+    let frame = encode_exit_udp_datagram(flow_id, addr, payload);
+    if frame.len() <= max_dgram {
+        return vec![frame];
+    }
+    let Some(cap) = max_dgram.checked_sub(1) else {
+        return Vec::new();
+    };
+    *frag_seq = frag_seq.wrapping_add(1).max(1);
+    let ip = IpPacket {
+        flow_id: FlowId(flow_id),
+        class: TrafficClass::Interactive,
+        payload: frame,
+    };
+    let Ok(frags) = encode_overlay(&ip, *frag_seq, cap) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(frags.len());
+    for frag in frags {
+        let mut buf = BytesMut::with_capacity(1 + frag.len());
+        buf.put_u8(TUN_FRAME_EXIT_UDP_FRAG);
+        buf.extend_from_slice(&frag);
+        out.push(buf.freeze());
+    }
+    out
 }
 
 pub fn decode_exit_udp_datagram(frame: &[u8]) -> Option<ExitUdpFrame<'_>> {
@@ -365,6 +403,7 @@ impl ExitUdpNat {
             }
             let _ = sock.send_to(&payload, dst).await;
             let mut buf = vec![0u8; MAX_EXIT_UDP_PAYLOAD + 64];
+            let mut frag_seq = 0u64;
             loop {
                 if session.is_closed() {
                     break;
@@ -382,8 +421,16 @@ impl ExitUdpNat {
                         if session.is_closed() {
                             break;
                         }
-                        let reply = encode_exit_udp_datagram(flow_id, from, &buf[..n]);
-                        let _ = session.try_send_datagram(reply);
+                        let max_dgram = session.max_datagram_size().unwrap_or(1200);
+                        for dgram in encode_exit_udp_datagrams(
+                            flow_id,
+                            from,
+                            &buf[..n],
+                            max_dgram,
+                            &mut frag_seq,
+                        ) {
+                            let _ = session.try_send_datagram(dgram);
+                        }
                     }
                     Ok(Ok(_)) => continue,
                     Ok(Err(_)) | Err(_) => break,
@@ -400,11 +447,12 @@ impl ExitUdpNat {
 struct ClientFlowEntry {
     exit_peer: PeerId,
     src_port: u16,
-    dst: SocketAddr,
+    is_ipv6: bool,
+    seen_dsts: HashSet<SocketAddr>,
     last_active: Instant,
 }
 
-/// Client-side bounded mapping between `(src_port, dst)` and `0x58` `flow_id`.
+/// Client-side Full-Cone NAT mapping between `(src_port, is_ipv6)` and `0x58` `flow_id`.
 pub struct ClientExitUdpTable {
     next_id: AtomicU32,
     inner: StdMutex<ClientExitInner>,
@@ -412,7 +460,7 @@ pub struct ClientExitUdpTable {
 
 #[derive(Default)]
 struct ClientExitInner {
-    by_tuple: HashMap<(u16, SocketAddr), u32>,
+    by_tuple: HashMap<(u16, bool), u32>,
     by_flow: HashMap<u32, ClientFlowEntry>,
 }
 
@@ -443,24 +491,28 @@ impl ClientExitUdpTable {
         dst: SocketAddr,
         now: Instant,
     ) -> Option<u32> {
+        let key = (src_port, dst.is_ipv6());
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let ClientExitInner { by_tuple, by_flow } = &mut *g;
         by_flow.retain(|_, e| {
             let keep = now.saturating_duration_since(e.last_active) < EXIT_UDP_IDLE_TTL;
             if !keep {
-                by_tuple.remove(&(e.src_port, e.dst));
+                by_tuple.remove(&(e.src_port, e.is_ipv6));
             }
             keep
         });
-        if let Some(&fid) = g.by_tuple.get(&(src_port, dst)) {
+        if let Some(&fid) = g.by_tuple.get(&key) {
             if let Some(entry) = g.by_flow.get_mut(&fid)
                 && entry.exit_peer == exit_peer
             {
                 entry.last_active = now;
+                if entry.seen_dsts.len() < MAX_SEEN_DSTS_PER_FLOW {
+                    entry.seen_dsts.insert(dst);
+                }
                 return Some(fid);
             }
             g.by_flow.remove(&fid);
-            g.by_tuple.remove(&(src_port, dst));
+            g.by_tuple.remove(&key);
         }
         if g.by_flow.len() >= MAX_EXIT_UDP_FLOWS_PER_PEER {
             return None;
@@ -469,21 +521,25 @@ impl ClientExitUdpTable {
         if fid == 0 {
             fid = self.next_id.fetch_add(1, Ordering::Relaxed);
         }
-        g.by_tuple.insert((src_port, dst), fid);
+        let mut seen_dsts = HashSet::new();
+        seen_dsts.insert(dst);
+        g.by_tuple.insert(key, fid);
         g.by_flow.insert(
             fid,
             ClientFlowEntry {
                 exit_peer,
                 src_port,
-                dst,
+                is_ipv6: dst.is_ipv6(),
+                seen_dsts,
                 last_active: now,
             },
         );
         Some(fid)
     }
 
-    /// Match an incoming `0x58` datagram against an active client flow from `peer_id`.
-    /// Requires exact `reply.addr == entry.dst` to block spoofed UDP injection.
+    /// Match an incoming `0x58` datagram against an active Full-Cone flow from `peer_id`.
+    /// Accepts public 3rd-party replies for P2P/STUN as well as explicitly contacted
+    /// loopback destinations, while rejecting spoofed private/metadata replies.
     pub fn match_reply<'a>(
         &self,
         peer_id: PeerId,
@@ -494,12 +550,15 @@ impl ClientExitUdpTable {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let entry = g.by_flow.get_mut(&parsed.flow_id)?;
         if now.saturating_duration_since(entry.last_active) >= EXIT_UDP_IDLE_TTL {
-            let key = (entry.src_port, entry.dst);
+            let key = (entry.src_port, entry.is_ipv6);
             g.by_flow.remove(&parsed.flow_id);
             g.by_tuple.remove(&key);
             return None;
         }
-        if entry.exit_peer != peer_id || entry.dst != parsed.addr {
+        if entry.exit_peer != peer_id
+            || entry.is_ipv6 != parsed.addr.is_ipv6()
+            || !(is_allowed_exit_dst(parsed.addr, &[]) || entry.seen_dsts.contains(&parsed.addr))
+        {
             return None;
         }
         entry.last_active = now;
@@ -607,5 +666,58 @@ mod tests {
         let pkt6 = build_udp_ip_packet(src6, dst6, b"quic-echo").unwrap();
         let (p6_src, p6_dst, p6_body) = parse_udp_ip_packet(&pkt6).unwrap();
         assert_eq!((p6_src, p6_dst, p6_body), (src6, dst6, &b"quic-echo"[..]));
+    }
+
+    #[test]
+    fn client_exit_udp_full_cone_reuses_flow_and_rejects_private_replies() {
+        let table = ClientExitUdpTable::new();
+        let peer = PeerId([0x44; 32]);
+        let now = Instant::now();
+        let dst1: SocketAddr = "1.1.1.1:3478".parse().unwrap();
+        let dst2: SocketAddr = "8.8.8.8:3478".parse().unwrap();
+        let fid1 = table.get_or_alloc(peer, 50001, dst1, now).unwrap();
+        let fid2 = table.get_or_alloc(peer, 50001, dst2, now).unwrap();
+        assert_eq!(fid1, fid2, "Full-Cone NAT must reuse flow_id per src_port");
+
+        let third_pub: SocketAddr = "9.9.9.9:40000".parse().unwrap();
+        let ok_reply = encode_exit_udp_datagram(fid1, third_pub, b"p2p-punch");
+        let matched = table.match_reply(peer, &ok_reply, now).unwrap();
+        assert_eq!(matched, (50001, third_pub, &b"p2p-punch"[..]));
+
+        let spoof_rfc1918: SocketAddr = "192.168.1.50:40000".parse().unwrap();
+        let bad_reply = encode_exit_udp_datagram(fid1, spoof_rfc1918, b"spoof");
+        assert!(table.match_reply(peer, &bad_reply, now).is_none());
+
+        let spoof_lo: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let bad_lo = encode_exit_udp_datagram(fid1, spoof_lo, b"spoof-lo");
+        assert!(table.match_reply(peer, &bad_lo, now).is_none());
+    }
+
+    #[test]
+    fn exit_udp_frag_0x59_roundtrips_large_payload() {
+        let mut seq = 0u64;
+        let dst: SocketAddr = "1.1.1.1:51820".parse().unwrap();
+        let payload = vec![0xab; 1450];
+        let frags = encode_exit_udp_datagrams(7, dst, &payload, 1150, &mut seq);
+        assert!(frags.len() >= 2);
+        assert!(frags.iter().all(|f| f[0] == TUN_FRAME_EXIT_UDP_FRAG));
+
+        let mut reasm = ara_core::fragment::ReassemblyTable::default();
+        let peer = PeerId([0x55; 32]);
+        let now = Instant::now();
+        let mut assembled = None;
+        for f in frags {
+            if let Some((_, full)) = reasm
+                .receive([0u8; 16], peer, 1, f.slice(1..), now)
+                .unwrap()
+            {
+                assembled = Some(full);
+            }
+        }
+        let full = assembled.expect("0x59 fragments must reassemble");
+        let dec = decode_exit_udp_datagram(&full).unwrap();
+        assert_eq!(dec.flow_id, 7);
+        assert_eq!(dec.addr, dst);
+        assert_eq!(dec.payload, payload.as_slice());
     }
 }

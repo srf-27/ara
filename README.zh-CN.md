@@ -78,6 +78,8 @@ printf '%s\n' "$ARA_PASSKEY" | ara-client up --auth-key-stdin
 ara-client status
 ara-client ping "$PEER_ID_OR_VIP"
 ara-client send "$PEER_ID_OR_VIP" ./file.bin --wait
+# 支持一次发送多个具体文件（不支持发送文件夹）：
+ara-client send "$PEER_ID_OR_VIP" ./a.bin ./b.bin --wait
 ```
 
 ---
@@ -86,9 +88,9 @@ ara-client send "$PEER_ID_OR_VIP" ./file.bin --wait
 
 | 二进制 | 角色 | 核心能力 |
 | --- | --- | --- |
-| `ara-desktop` | 原生桌面客户端 | 零 WebView `eframe + egui`，中/英热切换，深浅主题，点击即复制，按程序分流，退出 UI 即停共享内核（托盘/迷你条保持运行），1,024+ 成员虚拟化列表 |
-| `ara-client` | 共享守护进程与 CLI | 桌面与命令行共享同一本机 IPC 内核，支持 `status`、`ping`、`netcheck`、`transfers`、`app-routes` 及断点续传 SHA-256 多流传输 |
-| `ara-control` | 控制面服务 | 设备注册、6 位房间码、Ed25519 签名快照、文件 ACL、单行 `arakey1_...` / `arakey-auth-...` 通行密钥签发，`device list/revoke` 联动撤销 |
+| `ara-desktop` | 原生桌面客户端 | 零 WebView `eframe + egui`，中/英热切换，深浅主题，点击即复制，免证书 Windows 按应用分流与可选出口节点，退出 UI 即停共享内核，1,024+ 成员虚拟化列表 |
+| `ara-client` | 共享守护进程与 CLI | 桌面与命令行共享同一本机 IPC 内核，支持 `status`、`ping`、`netcheck`、`transfers`、`app-routes`、无头 `--allow-exit` VPS 出口节点及断点续传 SHA-256 单/多文件传输（拒绝文件夹传输） |
+| `ara-control` | 控制面服务 | 内置 SQLite WAL 持久化（免外部数据库），设备注册、6 位房间码、Ed25519 签名快照、文件 ACL、单行 `arakey1_...` / `arakey-auth-...` 通行密钥签发，`device list/revoke` 联动撤销 |
 | `ara-relayd` | UDP 加密中继 | 动态分配转发，支持跨区双跳（`R1 -> R2`） |
 | `ara-tcp-bridge` | TCP 443 透明桥 | 面向封锁 UDP/QUIC 网络的配对字节桥（不终止业务 TLS） |
 
@@ -99,12 +101,11 @@ ara-client send "$PEER_ID_OR_VIP" ./file.bin --wait
 启动 HTTPS 控制面并将一次性引导通行密钥写入属主只读文件：
 
 ```bash
-export DATABASE_URL="postgres://ara:<password>@127.0.0.1:5432/ara"
+export ARA_CONTROL_DB_PATH="/var/lib/ara/control.db"
 export ARA_CONTROL_AUTHORITY_SEED_HEX="<64-hex>"
 export ARA_CONTROL_HMAC_SECRET_HEX="<different-64-hex>"
 export ARA_CONTROL_ADMIN_TOKEN="<random-admin-token>"
 export ARA_CONTROL_METRICS_TOKEN="<different-random-token>"
-./ara-control --migrate-only
 ./ara-control \
   --tls-self-signed \
   --bind 0.0.0.0:8443 \
@@ -133,7 +134,7 @@ export ARA_CONTROL_METRICS_TOKEN="<different-random-token>"
   --admin-key-file /etc/ara/relay-admin.key
 ```
 
-PostgreSQL 持久化、跨区双跳中继、TCP 443 桥接、打包以及源码构建（`Rust 1.95.0`）的完整步骤请参阅 **[docs/guide.md](docs/guide.md)**。
+单节点 Linux Docker 部署、内置 SQLite WAL 热备份、无头 VPS 出口节点（`ara-client daemon --allow-exit`）、跨区双跳中继、TCP 443 桥接、免证书 Windows 按应用分流以及源码构建（`Rust 1.95.0`）请参阅 **[docs/guide.md](docs/guide.md)**。
 
 ---
 

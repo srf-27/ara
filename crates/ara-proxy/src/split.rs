@@ -494,6 +494,7 @@ pub struct ProductionTcpSplitIngress<A> {
     peer_policies: HashMap<PeerId, SplitPolicyEngine>,
     budget: ParentMemoryBudget,
     ring_bytes_per_dir: usize,
+    max_flows_per_peer: usize,
     next_flow_id: u32,
     flows: HashMap<FlowId, FlowRecord>,
     index: HashMap<FlowTupleKey, FlowId>,
@@ -530,6 +531,7 @@ impl<A: SplitAccessPolicy> ProductionTcpSplitIngress<A> {
             peer_policies: HashMap::new(),
             budget: ParentMemoryBudget::new(),
             ring_bytes_per_dir,
+            max_flows_per_peer: SPLIT_MAX_FLOWS_PER_PEER,
             next_flow_id: 1,
             flows: HashMap::new(),
             index: HashMap::new(),
@@ -542,6 +544,11 @@ impl<A: SplitAccessPolicy> ProductionTcpSplitIngress<A> {
             pending_opens: VecDeque::new(),
             pending_tx: VecDeque::new(),
         }
+    }
+
+    pub fn with_max_flows_per_peer(mut self, max_flows: usize) -> Self {
+        self.max_flows_per_peer = max_flows.clamp(1, SPLIT_MAX_GLOBAL_FLOWS);
+        self
     }
 
     pub fn set_active_scope(&mut self, scope: FlowScope) {
@@ -1111,7 +1118,7 @@ impl<A: SplitAccessPolicy> TcpSplitIngress for ProductionTcpSplitIngress<A> {
         // Atomic pre-reservation for Split: global flows, per-peer flows, pending opens, parent budget.
         let peer_live = self.live_by_peer.get(&scope.peer_id).copied().unwrap_or(0);
         if self.live_split_flows() >= SPLIT_MAX_GLOBAL_FLOWS
-            || peer_live >= SPLIT_MAX_FLOWS_PER_PEER
+            || peer_live >= self.max_flows_per_peer
             || self.pending_opens.len() >= MAX_PENDING_OPENS
         {
             let _ =

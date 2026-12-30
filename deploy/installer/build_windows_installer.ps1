@@ -4,7 +4,7 @@ param(
     [string]$ReleaseDir,
     [Parameter(Mandatory = $true)]
     [string]$OutDir,
-    [string]$Version = "0.2.8",
+    [string]$Version = "0.2.9",
     [switch]$FetchWintun,
     [string]$SignPfxPath = "",
     [string]$SignPasswordEnv = "ARA_WIN_SIGN_PFX_PASSWORD",
@@ -99,7 +99,8 @@ if (-not (Test-Path -LiteralPath $iconPath -PathType Leaf)) {
 $isccCandidates = @(
     (Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
     "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-    "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+    "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+    "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe"
 ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) }
 
 $iscc = $isccCandidates | Select-Object -First 1

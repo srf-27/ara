@@ -3,7 +3,6 @@
 pub mod budget;
 mod chunk_dispatch;
 pub use chunk_dispatch::{ChunkDispatch, DEFAULT_CHUNK_LANES, MAX_CHUNK_LANES};
-pub mod folder;
 pub mod multistream;
 pub use multistream::{
     AttemptPauseState, ControlSignal, DEFAULT_IDLE_TIMEOUT, LanePreference, MissingChunkMap,
@@ -19,7 +18,7 @@ pub use resumable::{
     receive_resumable, send_resumable,
 };
 pub mod storage;
-pub use storage::CommitPolicy;
+pub use storage::{CommitPolicy, is_symlink_or_reparse};
 
 use ara_core::{PeerSessionHandle, StreamPurpose};
 use ara_proto::{

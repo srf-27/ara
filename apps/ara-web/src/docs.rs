@@ -495,13 +495,12 @@ sudo ufw allow 8443/tcp && sudo ufw allow 51820/udp && sudo ufw allow 443/tcp"
             code_block_copy(
                 ui,
                 "doc_srv_run",
-                "export DATABASE_URL=\"postgres://ara:<PASSWORD>@127.0.0.1:5432/ara\"\n\
+                "export ARA_CONTROL_DB_PATH=\"/var/lib/ara/control.db\"\n\
 export ARA_CONTROL_AUTHORITY_SEED_HEX=\"<64-hex>\"\n\
 export ARA_CONTROL_HMAC_SECRET_HEX=\"<64-hex>\"\n\
 \n\
 export ARA_CONTROL_ADMIN_TOKEN=\"<random-admin-token>\"\n\
 export ARA_CONTROL_METRICS_TOKEN=\"<different-random-token>\"\n\
-ara-control --migrate-only\n\
 ara-control \\\n\
   --tls-self-signed \\\n\
   --bind 0.0.0.0:8443 \\\n\
@@ -517,8 +516,8 @@ ara-control \\\n\
             doc_p(
                 ui,
                 lang.tr(
-                    "先替换占位值并设置 PUBLIC_IP，持久保存数据库和密钥配置。管理终端使用相同的 ARA_CONTROL_ADMIN_TOKEN，ARA_AUTHORITY_PEER_ID 取自可信启动日志。迁移已内嵌。引导密钥默认 24 小时有效、单次使用，仅向属主只读文件写入纯单行 arakey1_... 字符串，且不写入日志。",
-                    "Replace placeholders, set PUBLIC_IP, and persist the database and secrets. Use the same ARA_CONTROL_ADMIN_TOKEN in the operator shell and set ARA_AUTHORITY_PEER_ID from trusted startup logs. Migrations are embedded. Bootstrap keys default to 24h single-use, write a pure single-line arakey1_... token to an owner-only file, and are never logged.",
+                    "先替换占位值并设置 PUBLIC_IP，持久保存 SQLite 数据库和密钥配置。管理终端使用相同的 ARA_CONTROL_ADMIN_TOKEN，ARA_AUTHORITY_PEER_ID 取自可信启动日志。内置 SQLite WAL 无需外部数据库或独立迁移命令。引导密钥默认 24 小时有效、单次使用，仅向属主只读文件写入纯单行 arakey1_... 字符串，且不写入日志。",
+                    "Replace placeholders, set PUBLIC_IP, and persist the SQLite database and secrets. Use the same ARA_CONTROL_ADMIN_TOKEN in the operator shell and set ARA_AUTHORITY_PEER_ID from trusted startup logs. Embedded SQLite WAL needs no external database or separate migrate command. Bootstrap keys default to 24h single-use, write a pure single-line arakey1_... token to an owner-only file, and are never logged.",
                 ),
             );
             doc_h2(

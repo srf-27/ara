@@ -1,26 +1,23 @@
-//! OS-level per-process forced routing (`F08`: Windows WFP dynamic session + Linux cgroup v2 / `fwmark`).
+//! OS-level per-process routing (`AppRouteMode`, path validation, Linux cgroup v2 / `fwmark`,
+//! and zero-cert Windows PID-tree + split-default route helpers).
 //!
 //! Safety invariants enforced across every platform backend:
-//! 1. **Zero host DNS interference**: never alters `/etc/resolv.conf`, `systemd-resolved`, or
-//!    Windows adapter DNS settings; explicitly bypasses UDP/TCP port 53, loopback, and Ara's own process.
-//! 2. **Crash-safe RAII rollback**: Windows uses `FWPM_SESSION_FLAG_DYNAMIC` (BFE auto-purges all
-//!    sublayers/filters on exit or crash); Linux uses a dedicated routing table (`42742`), dedicated
-//!    `nft` table (`inet ara_app_route`), and per-session cgroup directory removed on `Drop`.
-//! 3. **Strict trust-boundary validation**: canonicalizes existing files, rejects NUL/relative/traversal
-//!    inputs, deduplicates, enforces `MAX_ROUTED_APPS`, and never invokes shell interpolation.
+//! 1. **Crash-safe RAII rollback**: Windows binds routes directly to `ara0` (auto-purged when Wintun
+//!    closes) and restores `ara0` metric/DNS on `Drop`; Linux uses a dedicated routing table
+//!    (`42742`), dedicated `nft` table (`inet ara_app_route`), and per-session cgroup directory.
+//! 2. **Strict trust-boundary validation**: canonicalizes existing files/folders, rejects
+//!    NUL/relative/traversal inputs, deduplicates, enforces `MAX_ROUTED_APPS`, and avoids shells.
 
 use crate::OsTunDevice;
 use std::{
     collections::HashSet,
     io::{self, ErrorKind},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::IpAddr,
     path::{Component, Path, PathBuf},
 };
 
 #[cfg(target_os = "linux")]
 pub mod linux;
-#[cfg(windows)]
-pub mod windows;
 pub mod windows_pid;
 #[cfg(windows)]
 pub mod windows_routes;
@@ -59,13 +56,6 @@ pub const LINUX_BYPASS_MARK: u32 = 0x0a4b;
 pub const LINUX_ROUTE_TABLE: u32 = 42742;
 pub const LINUX_RULE_PREF: u32 = 5182;
 pub const LINUX_NFT_TABLE: &str = "ara_app_route";
-
-/// Windows WFP filter weights inside Ara's private dynamic sublayer (`FWP_UINT8`: 0..=15).
-pub const WFP_WEIGHT_BYPASS_SELF: u8 = 15;
-pub const WFP_WEIGHT_BYPASS_LOOPBACK: u8 = 14;
-pub const WFP_WEIGHT_BYPASS_DNS: u8 = 13;
-pub const WFP_WEIGHT_ALLOW_SELECTED_ON_TUN: u8 = 10;
-pub const WFP_WEIGHT_BLOCK_SELECTED_OFF_TUN: u8 = 5;
 
 const MAX_RAW_INPUT_PATHS: usize = MAX_ROUTED_APPS * 4;
 
@@ -248,7 +238,7 @@ fn canonicalize_existing_entry(path: &Path, allow_dirs: bool) -> io::Result<Path
 }
 
 /// Convert `\\?\C:\...` verbatim paths returned by Windows `canonicalize()` back to `C:\...`
-/// so WFP's `FwpmGetAppIdFromFileName0` and UI displays receive clean Win32 paths.
+/// so Windows path matchers and UI displays receive clean Win32 paths.
 pub(crate) fn strip_verbatim_drive_prefix(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
@@ -280,6 +270,7 @@ pub(crate) fn path_dedup_key(path: &Path) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn same_executable(a: &Path, b: &Path) -> bool {
     path_dedup_key(a) == path_dedup_key(b)
 }
@@ -336,176 +327,6 @@ pub fn validate_cgroup_rel_path(rel_path: &str) -> io::Result<usize> {
         depth += 1;
     }
     Ok(depth)
-}
-
-// ---------------------------------------------------------------------------
-// Pure cross-platform Windows WFP filter plan (testable on every OS)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowsFilterLayer {
-    AleAuthConnectV4,
-    AleAuthConnectV6,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowsFilterAction {
-    Permit,
-    Block,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WindowsConditionSpec {
-    AppIdEquals(PathBuf),
-    LocalInterfaceEquals(u64),
-    LocalInterfaceNotEquals(u64),
-    LoopbackFlagSet,
-    RemoteV4Prefix { addr: Ipv4Addr, mask: u32 },
-    RemoteV6Prefix { addr: Ipv6Addr, prefix_len: u8 },
-    RemotePortEquals(u16),
-    IpProtocolEquals(u8),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WindowsFilterRule {
-    pub name: String,
-    pub layer: WindowsFilterLayer,
-    pub weight: u8,
-    pub action: WindowsFilterAction,
-    pub conditions: Vec<WindowsConditionSpec>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WindowsFilterPlan {
-    pub dynamic_session: bool,
-    pub tun_luid: u64,
-    pub rules: Vec<WindowsFilterRule>,
-}
-
-/// Build the deterministic WFP filter plan inside Ara's private dynamic sublayer.
-///
-/// Precedence (highest weight wins inside Ara's sublayer):
-/// 1. Weight 15: PERMIT Ara's own process (`self_exe`), preventing underlay loops.
-/// 2. Weight 14: PERMIT loopback (`IS_LOOPBACK`, `127.0.0.0/8`, `::1/128`).
-/// 3. Weight 13: PERMIT host DNS (UDP/53 and TCP/53) on both IPv4 and IPv6.
-/// 4. Weight 10: PERMIT each selected app when egressing through `tun_luid`.
-/// 5. Weight 5:  BLOCK each selected app when egressing through any non-TUN interface
-///    (unselected apps never match any rule in Ara's sublayer).
-pub fn build_windows_filter_plan(spec: &AppRoutingSpec) -> io::Result<WindowsFilterPlan> {
-    let tun_luid = spec
-        .target
-        .interface_luid
-        .filter(|&l| l != 0)
-        .ok_or_else(|| {
-            io::Error::new(
-                ErrorKind::InvalidInput,
-                "Windows WFP routing requires a non-zero TUN interface LUID",
-            )
-        })?;
-
-    let mut rules = Vec::new();
-    let layers = [
-        WindowsFilterLayer::AleAuthConnectV4,
-        WindowsFilterLayer::AleAuthConnectV6,
-    ];
-
-    if let Some(self_exe) = &spec.self_exe {
-        for layer in layers {
-            rules.push(WindowsFilterRule {
-                name: format!("ara-bypass-self-{layer:?}"),
-                layer,
-                weight: WFP_WEIGHT_BYPASS_SELF,
-                action: WindowsFilterAction::Permit,
-                conditions: vec![WindowsConditionSpec::AppIdEquals(self_exe.clone())],
-            });
-        }
-    }
-
-    // Loopback bypass: flag + explicit loopback prefixes.
-    for layer in layers {
-        rules.push(WindowsFilterRule {
-            name: format!("ara-bypass-loopback-flag-{layer:?}"),
-            layer,
-            weight: WFP_WEIGHT_BYPASS_LOOPBACK,
-            action: WindowsFilterAction::Permit,
-            conditions: vec![WindowsConditionSpec::LoopbackFlagSet],
-        });
-    }
-    rules.push(WindowsFilterRule {
-        name: "ara-bypass-loopback-v4".to_owned(),
-        layer: WindowsFilterLayer::AleAuthConnectV4,
-        weight: WFP_WEIGHT_BYPASS_LOOPBACK,
-        action: WindowsFilterAction::Permit,
-        conditions: vec![WindowsConditionSpec::RemoteV4Prefix {
-            addr: Ipv4Addr::new(127, 0, 0, 0),
-            mask: 0xff00_0000,
-        }],
-    });
-    rules.push(WindowsFilterRule {
-        name: "ara-bypass-loopback-v6".to_owned(),
-        layer: WindowsFilterLayer::AleAuthConnectV6,
-        weight: WFP_WEIGHT_BYPASS_LOOPBACK,
-        action: WindowsFilterAction::Permit,
-        conditions: vec![WindowsConditionSpec::RemoteV6Prefix {
-            addr: Ipv6Addr::LOCALHOST,
-            prefix_len: 128,
-        }],
-    });
-
-    // Host DNS bypass: UDP/53 and TCP/53 on IPv4 & IPv6.
-    for layer in layers {
-        for (proto_name, proto) in [("udp", IPPROTO_UDP), ("tcp", IPPROTO_TCP)] {
-            rules.push(WindowsFilterRule {
-                name: format!("ara-bypass-dns-{proto_name}-{layer:?}"),
-                layer,
-                weight: WFP_WEIGHT_BYPASS_DNS,
-                action: WindowsFilterAction::Permit,
-                conditions: vec![
-                    WindowsConditionSpec::IpProtocolEquals(proto),
-                    WindowsConditionSpec::RemotePortEquals(DNS_PORT),
-                ],
-            });
-        }
-    }
-
-    // Per-app rules: permit on TUN, fail-closed block off-TUN.
-    for (idx, app_path) in spec.app_paths.iter().enumerate() {
-        if spec
-            .self_exe
-            .as_deref()
-            .is_some_and(|self_exe| same_executable(app_path, self_exe))
-        {
-            continue;
-        }
-        for layer in layers {
-            rules.push(WindowsFilterRule {
-                name: format!("ara-allow-app-{idx}-tun-{layer:?}"),
-                layer,
-                weight: WFP_WEIGHT_ALLOW_SELECTED_ON_TUN,
-                action: WindowsFilterAction::Permit,
-                conditions: vec![
-                    WindowsConditionSpec::AppIdEquals(app_path.clone()),
-                    WindowsConditionSpec::LocalInterfaceEquals(tun_luid),
-                ],
-            });
-            rules.push(WindowsFilterRule {
-                name: format!("ara-block-app-{idx}-non-tun-{layer:?}"),
-                layer,
-                weight: WFP_WEIGHT_BLOCK_SELECTED_OFF_TUN,
-                action: WindowsFilterAction::Block,
-                conditions: vec![
-                    WindowsConditionSpec::AppIdEquals(app_path.clone()),
-                    WindowsConditionSpec::LocalInterfaceNotEquals(tun_luid),
-                ],
-            });
-        }
-    }
-
-    Ok(WindowsFilterPlan {
-        dynamic_session: true,
-        tun_luid,
-        rules,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -661,11 +482,10 @@ pub fn build_linux_routing_plan(
 // ---------------------------------------------------------------------------
 
 enum BackendSession {
-    #[cfg(windows)]
-    Windows(windows::WindowsWfpSession),
     #[cfg(target_os = "linux")]
     Linux(linux::LinuxAppRouter),
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(target_os = "linux"))]
+    #[expect(dead_code)]
     Unsupported(std::convert::Infallible),
 }
 
@@ -678,6 +498,7 @@ pub const fn is_os_supported(os: &str) -> bool {
 /// Automatically tears down all installed OS filters/rules when dropped.
 pub struct AppRoutingSession {
     app_paths: Vec<PathBuf>,
+    #[cfg(target_os = "linux")]
     if_name: String,
     backend: BackendSession,
 }
@@ -685,17 +506,8 @@ pub struct AppRoutingSession {
 impl AppRoutingSession {
     pub fn install(spec: AppRoutingSpec) -> io::Result<Self> {
         let app_paths = spec.app_paths.clone();
+        #[cfg(target_os = "linux")]
         let if_name = spec.target.if_name.clone();
-
-        #[cfg(windows)]
-        {
-            let session = windows::WindowsWfpSession::install(&spec)?;
-            Ok(Self {
-                app_paths,
-                if_name,
-                backend: BackendSession::Windows(session),
-            })
-        }
 
         #[cfg(target_os = "linux")]
         {
@@ -707,12 +519,12 @@ impl AppRoutingSession {
             })
         }
 
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(target_os = "linux"))]
         {
-            let _ = (app_paths, if_name, spec);
+            let _ = (app_paths, spec);
             Err(io::Error::new(
                 ErrorKind::Unsupported,
-                "OS per-process forced routing is only supported on Windows and Linux",
+                "AppRoutingSession is only used on Linux; Windows uses windows_routes + windows_pid",
             ))
         }
     }
@@ -739,25 +551,15 @@ impl AppRoutingSession {
 
     pub fn backend_name(&self) -> &'static str {
         match &self.backend {
-            #[cfg(windows)]
-            BackendSession::Windows(_) => "Windows WFP (dynamic)",
             #[cfg(target_os = "linux")]
             BackendSession::Linux(_) => "Linux cgroup v2 + fwmark",
-            #[cfg(not(any(windows, target_os = "linux")))]
+            #[cfg(not(target_os = "linux"))]
             BackendSession::Unsupported(never) => match *never {},
         }
     }
 
     pub fn summary_detail(&self) -> String {
         match &self.backend {
-            #[cfg(windows)]
-            BackendSession::Windows(w) => format!(
-                "已启用按程序强制路由（{}，接口 {}，{} 个程序，{} 条动态规则，主机 DNS/回环已放行）",
-                self.backend_name(),
-                self.if_name,
-                self.app_paths.len(),
-                w.filter_count(),
-            ),
             #[cfg(target_os = "linux")]
             BackendSession::Linux(l) => format!(
                 "已启用按程序强制路由（{}，接口 {}，{} 个程序，cgroup {}，已附着 {} 个进程，{}，主机 DNS/回环已放行）",
@@ -772,7 +574,7 @@ impl AppRoutingSession {
                     "仅定期跟踪，启动初期需重连"
                 },
             ),
-            #[cfg(not(any(windows, target_os = "linux")))]
+            #[cfg(not(target_os = "linux"))]
             BackendSession::Unsupported(never) => match *never {},
         }
     }
@@ -795,7 +597,7 @@ impl AppRoutingSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::File;
+    use std::{fs::File, net::Ipv4Addr};
 
     fn temp_test_dir(tag: &str) -> PathBuf {
         let dir =
@@ -884,103 +686,6 @@ mod tests {
         }
         assert_eq!(
             normalize_app_paths(&many).unwrap_err().kind(),
-            ErrorKind::InvalidInput
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn windows_filter_plan_excludes_dns_loopback_self_and_unselected_apps() {
-        let dir = temp_test_dir("winplan");
-        let game = dir.join("game.exe");
-        let self_exe = dir.join("ara-client.exe");
-        File::create(&game).unwrap();
-        File::create(&self_exe).unwrap();
-
-        let spec = AppRoutingSpec::from_raw(
-            AppRoutingTarget {
-                if_name: "ara0".to_owned(),
-                local_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)),
-                interface_luid: Some(0x0000_0001_0000_0007),
-            },
-            &[
-                game.to_string_lossy().into_owned(),
-                self_exe.to_string_lossy().into_owned(),
-            ],
-            Some(self_exe.clone()),
-        )
-        .unwrap();
-
-        let plan = build_windows_filter_plan(&spec).unwrap();
-        assert!(plan.dynamic_session);
-        assert_eq!(plan.tun_luid, 0x0000_0001_0000_0007);
-
-        // DNS UDP/53 and TCP/53 are permitted at higher weight than any block rule.
-        for layer in [
-            WindowsFilterLayer::AleAuthConnectV4,
-            WindowsFilterLayer::AleAuthConnectV6,
-        ] {
-            for proto in [IPPROTO_UDP, IPPROTO_TCP] {
-                let dns_rule = plan
-                    .rules
-                    .iter()
-                    .find(|r| {
-                        r.layer == layer
-                            && r.action == WindowsFilterAction::Permit
-                            && r.conditions
-                                .contains(&WindowsConditionSpec::IpProtocolEquals(proto))
-                            && r.conditions
-                                .contains(&WindowsConditionSpec::RemotePortEquals(DNS_PORT))
-                    })
-                    .expect("DNS bypass permit rule present");
-                assert!(dns_rule.weight > WFP_WEIGHT_BLOCK_SELECTED_OFF_TUN);
-            }
-        }
-
-        // Loopback is permitted at higher weight than block rules.
-        assert!(plan.rules.iter().any(|r| {
-            r.action == WindowsFilterAction::Permit
-                && r.weight > WFP_WEIGHT_BLOCK_SELECTED_OFF_TUN
-                && r.conditions
-                    .contains(&WindowsConditionSpec::LoopbackFlagSet)
-        }));
-
-        // Every BLOCK rule is strictly scoped to a selected non-self AppId and non-TUN LUID,
-        // so unselected apps and Ara's own daemon can never be blocked.
-        let block_rules: Vec<&WindowsFilterRule> = plan
-            .rules
-            .iter()
-            .filter(|r| r.action == WindowsFilterAction::Block)
-            .collect();
-        assert_eq!(
-            block_rules.len(),
-            2,
-            "V4 and V6 block rules for game.exe only"
-        );
-        let canonical_self = canonicalize_existing_file(&self_exe).unwrap();
-        for rule in block_rules {
-            assert!(
-                rule.conditions
-                    .contains(&WindowsConditionSpec::LocalInterfaceNotEquals(
-                        plan.tun_luid
-                    ))
-            );
-            let app_cond = rule.conditions.iter().find_map(|c| match c {
-                WindowsConditionSpec::AppIdEquals(p) => Some(p),
-                _ => None,
-            });
-            let app_path = app_cond.expect("block rule MUST scope to a specific AppId");
-            assert!(!same_executable(app_path, &canonical_self));
-        }
-
-        // Reject missing or zero LUID.
-        let mut zero_luid_spec = spec.clone();
-        zero_luid_spec.target.interface_luid = Some(0);
-        assert_eq!(
-            build_windows_filter_plan(&zero_luid_spec)
-                .unwrap_err()
-                .kind(),
             ErrorKind::InvalidInput
         );
 

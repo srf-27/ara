@@ -49,6 +49,22 @@ pub struct UiPrefs {
     #[serde(default)]
     pub enable_tun: bool,
     #[serde(default)]
+    pub app_route_mode: u32,
+    #[serde(default)]
+    pub app_route_paths: Vec<String>,
+    #[serde(default)]
+    pub exit_peer_hex: Option<String>,
+    #[serde(default)]
+    pub dns_via_exit: bool,
+    #[serde(default)]
+    pub allow_exit: bool,
+    #[serde(default)]
+    pub lan_discovery_enabled: bool,
+    #[serde(default)]
+    pub extra_lan_ports: String,
+    #[serde(default)]
+    pub allow_mdns: bool,
+    #[serde(default)]
     pub language: Option<Language>,
 }
 
@@ -79,6 +95,14 @@ impl Default for UiPrefs {
             file_conflict_policy: FileConflictPolicy::AutoRename,
             log_max_entries: MAX_LOG_ENTRIES,
             enable_tun: false,
+            app_route_mode: 0,
+            app_route_paths: Vec::new(),
+            exit_peer_hex: None,
+            dns_via_exit: false,
+            allow_exit: false,
+            lan_discovery_enabled: false,
+            extra_lan_ports: String::new(),
+            allow_mdns: false,
             language: None,
         }
     }
@@ -262,4 +286,43 @@ pub fn resolve_receive_path(
         }
     }
     candidate
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UiPrefs;
+
+    #[test]
+    fn routing_and_lan_prefs_roundtrip_and_default_from_legacy_json() {
+        let legacy: UiPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.app_route_mode, 0);
+        assert!(legacy.app_route_paths.is_empty());
+        assert_eq!(legacy.exit_peer_hex, None);
+        assert!(!legacy.dns_via_exit);
+        assert!(!legacy.allow_exit);
+        assert!(!legacy.lan_discovery_enabled);
+        assert!(legacy.extra_lan_ports.is_empty());
+        assert!(!legacy.allow_mdns);
+
+        let mut prefs = legacy;
+        prefs.app_route_mode = 2;
+        prefs.app_route_paths = vec![r"C:\Games\Game.exe".to_owned()];
+        prefs.exit_peer_hex = Some("ab".repeat(32));
+        prefs.dns_via_exit = true;
+        prefs.allow_exit = true;
+        prefs.lan_discovery_enabled = true;
+        prefs.extra_lan_ports = "25565, 8211".to_owned();
+        prefs.allow_mdns = true;
+
+        let json = serde_json::to_string(&prefs).unwrap();
+        let decoded: UiPrefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.app_route_mode, 2);
+        assert_eq!(decoded.app_route_paths, prefs.app_route_paths);
+        assert_eq!(decoded.exit_peer_hex, prefs.exit_peer_hex);
+        assert!(decoded.dns_via_exit);
+        assert!(decoded.allow_exit);
+        assert!(decoded.lan_discovery_enabled);
+        assert_eq!(decoded.extra_lan_ports, "25565, 8211");
+        assert!(decoded.allow_mdns);
+    }
 }

@@ -4277,3 +4277,93 @@ async fn imp07_room_code_expiry_rotate_idle_gc_and_member_recovery() {
     assert_eq!(harness.state.collect_idle_rooms(0).await.unwrap(), 0);
     assert_eq!(harness.state.collect_idle_rooms(3600).await.unwrap(), 1);
 }
+
+#[tokio::test]
+async fn sqlite_snapshot_pruning_keeps_latest_eight_and_preserves_rollback_guard() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("prune.db");
+    let authority = DeviceKey::from_seed(&[0x77; 32]);
+    let store = SqliteStore::open_file(&db_path)
+        .await
+        .expect("open sqlite file");
+    let owner = DeviceKey::from_seed(&[0x78; 32]).peer_id();
+    store
+        .register_device(
+            owner,
+            "owner",
+            None,
+            authority.peer_id(),
+            &[0x12; 32],
+            1_700_000_000,
+        )
+        .await
+        .unwrap();
+    let room = store
+        .create_room(
+            owner,
+            CreateRoomRequest {
+                room_name: "prune-room".to_owned(),
+                subnet_cidr: Some("100.64.251.0/28".to_owned()),
+                snapshot_ttl_secs: Some(120),
+                offline_grace_secs: Some(300),
+                room_code_ttl_secs: None,
+            },
+            &authority,
+            &[0x12; 32],
+            1_700_000_000,
+        )
+        .await
+        .unwrap();
+    let net_id = parse_network_id(&room.network_id).unwrap();
+
+    for step in 1..=12u64 {
+        store
+            .publish_snapshot(
+                owner,
+                net_id,
+                PublishSnapshotRequest {
+                    version: None,
+                    snapshot_ttl_secs: None,
+                    offline_grace_secs: None,
+                },
+                &authority,
+                1_700_000_000 + step,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Anti-rollback must still reject older versions (even already-pruned version 1).
+    let rollback = store
+        .publish_snapshot(
+            owner,
+            net_id,
+            PublishSnapshotRequest {
+                version: Some(1),
+                snapshot_ttl_secs: None,
+                offline_grace_secs: None,
+            },
+            &authority,
+            1_700_000_020,
+        )
+        .await;
+    assert!(rollback.is_err());
+
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(&db_path),
+    )
+    .await
+    .unwrap();
+    let (count, min_ver, max_ver): (i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), MIN(version), MAX(version) FROM room_snapshots WHERE network_id = ?",
+    )
+    .bind(&net_id[..])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    store.close().await;
+    assert_eq!(count, 8, "room_snapshots must retain at most 8 latest rows");
+    assert_eq!(max_ver, 13);
+    assert_eq!(min_ver, 6);
+}

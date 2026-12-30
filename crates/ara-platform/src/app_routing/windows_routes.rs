@@ -3,15 +3,18 @@
 
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr},
-    os::windows::io::RawSocket,
+    net::Ipv4Addr,
+    os::windows::{io::RawSocket, process::CommandExt},
 };
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 use windows::Win32::{
     NetworkManagement::{
         IpHelper::{
             ConvertInterfaceIndexToLuid, CreateIpForwardEntry2, DeleteIpForwardEntry2,
-            FreeMibTable, GetBestRoute2, GetIpForwardTable2, GetIpInterfaceEntry,
+            FreeMibTable, GetBestRoute2, GetIpForwardTable2, GetIpInterfaceEntry, ICMP_ECHO_REPLY,
+            IP_OPTION_INFORMATION, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho2Ex,
             InitializeIpForwardEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
             MIB_IPINTERFACE_ROW, SetIpInterfaceEntry,
         },
@@ -32,6 +35,8 @@ pub struct PhysicalUplink {
     pub if_index: u32,
     pub if_luid: u64,
     pub next_hop_v4: Ipv4Addr,
+    pub local_v4: Ipv4Addr,
+    pub metric: u32,
 }
 
 /// On Windows, `IP_UNICAST_IF` takes network (big-endian) byte order, while `IPV6_UNICAST_IF`
@@ -74,10 +79,14 @@ pub fn discover_physical_uplink(exclude_luid: u64) -> io::Result<PhysicalUplink>
     let st = unsafe { GetBestRoute2(None, 0, None, &dst, 0, &mut best_route, &mut best_src) };
     if st.is_ok() && unsafe { best_route.InterfaceLuid.Value } != exclude_luid {
         let next_hop_octets = unsafe { best_route.NextHop.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes();
+        let local_octets = unsafe { best_src.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes();
+        let metric = get_ipv4_metric(best_route.InterfaceLuid).unwrap_or(best_route.Metric);
         return Ok(PhysicalUplink {
             if_index: best_route.InterfaceIndex,
             if_luid: unsafe { best_route.InterfaceLuid.Value },
             next_hop_v4: Ipv4Addr::from(next_hop_octets),
+            local_v4: Ipv4Addr::from(local_octets),
+            metric,
         });
     }
 
@@ -94,10 +103,13 @@ pub fn discover_physical_uplink(exclude_luid: u64) -> io::Result<PhysicalUplink>
                 && row.InterfaceIndex != 0
             {
                 let nh = Ipv4Addr::from(row.NextHop.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes());
+                let metric = get_ipv4_metric(row.InterfaceLuid).unwrap_or(row.Metric);
                 let cand = PhysicalUplink {
                     if_index: row.InterfaceIndex,
                     if_luid: luid,
                     next_hop_v4: nh,
+                    local_v4: Ipv4Addr::UNSPECIFIED,
+                    metric,
                 };
                 if best.is_none_or(|(m, _)| row.Metric < m) {
                     best = Some((row.Metric, cand));
@@ -128,73 +140,54 @@ struct OwnedRoute(MIB_IPFORWARD_ROW2);
 unsafe impl Send for OwnedRoute {}
 unsafe impl Sync for OwnedRoute {}
 
-/// RAII handle owning temporary Windows routes and `ara0` IPv4 metric override.
+/// RAII handle owning temporary Windows routes, `ara0` IPv4 metric override, and optional DNS.
 pub struct WindowsRouteSession {
     routes: Vec<OwnedRoute>,
     saved_metric: Option<SavedMetric>,
+    dns_if_index: Option<u32>,
 }
 
 impl WindowsRouteSession {
-    /// `LanOnly` mode: lower `ara0` IPv4 metric to 15 without hijacking default routes or WFP.
+    /// `LanOnly` mode: lower `ara0` IPv4 metric below the physical uplink without hijacking default routes.
     pub fn install_lan_only(tun: &OsTunDevice) -> io::Result<Self> {
         let (_if_index, luid) = tun_index_and_luid(tun)?;
-        let saved_metric = set_ipv4_metric(luid, ARA_TUN_METRIC_LOW)?;
+        let target_metric = discover_physical_uplink(unsafe { luid.Value })
+            .ok()
+            .map_or(ARA_TUN_METRIC_LOW, |u| {
+                u.metric.saturating_sub(1).clamp(1, ARA_TUN_METRIC_LOW)
+            });
+        let saved_metric = set_ipv4_metric(luid, target_metric)?;
         Ok(Self {
             routes: Vec::new(),
             saved_metric: Some(saved_metric),
+            dns_if_index: None,
         })
     }
 
-    /// Split-default mode: keep OS `0.0.0.0/0` intact, add `/32` underlay bypass routes via the
-    /// physical uplink, lower `ara0` metric, and install `0.0.0.0/1` + `128.0.0.0/1` on `ara0`.
+    /// Split-default mode: keep OS `0.0.0.0/0` intact and install `0.0.0.0/1` + `128.0.0.0/1`
+    /// on `ara0`. Ara's own sockets bind to the physical uplink via `IP_UNICAST_IF`, so no `/32`
+    /// bypass routes are ever left on the physical adapter.
     pub fn install_split_default(
         tun: &OsTunDevice,
-        bypass_ips: &[IpAddr],
+        dns_via_exit: bool,
     ) -> io::Result<(Self, PhysicalUplink)> {
         let (tun_if_index, tun_luid) = tun_index_and_luid(tun)?;
         let uplink = discover_physical_uplink(unsafe { tun_luid.Value })?;
+        let target_metric = uplink.metric.saturating_sub(1).clamp(1, ARA_TUN_METRIC_LOW);
         let mut session = Self {
             routes: Vec::new(),
             saved_metric: None,
+            dns_if_index: None,
         };
 
-        let mut seen = Vec::new();
-        for &ip in bypass_ips {
-            let IpAddr::V4(v4) = ip else {
-                continue;
-            };
-            if v4.is_loopback() || v4.is_unspecified() || v4.is_multicast() || seen.contains(&v4) {
-                continue;
-            }
-            seen.push(v4);
-            let mut row = MIB_IPFORWARD_ROW2::default();
-            unsafe { InitializeIpForwardEntry(&mut row) };
-            row.InterfaceLuid = NET_LUID_LH {
-                Value: uplink.if_luid,
-            };
-            row.InterfaceIndex = uplink.if_index;
-            row.Metric = 5;
-            row.DestinationPrefix.PrefixLength = 32;
-            unsafe {
-                row.DestinationPrefix.Prefix.Ipv4.sin_family = AF_INET;
-                row.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr =
-                    u32::from_ne_bytes(v4.octets());
-                row.NextHop.Ipv4.sin_family = AF_INET;
-                row.NextHop.Ipv4.sin_addr.S_un.S_addr =
-                    u32::from_ne_bytes(uplink.next_hop_v4.octets());
-                CreateIpForwardEntry2(&row).ok()?;
-            }
-            session.routes.push(OwnedRoute(row));
-        }
-
-        session.saved_metric = Some(set_ipv4_metric(tun_luid, ARA_TUN_METRIC_LOW)?);
+        session.saved_metric = Some(set_ipv4_metric(tun_luid, target_metric)?);
 
         for prefix_first_octet in [0u8, 128u8] {
             let mut row = MIB_IPFORWARD_ROW2::default();
             unsafe { InitializeIpForwardEntry(&mut row) };
             row.InterfaceLuid = tun_luid;
             row.InterfaceIndex = tun_if_index;
-            row.Metric = ARA_TUN_METRIC_LOW;
+            row.Metric = target_metric;
             row.DestinationPrefix.PrefixLength = 1;
             unsafe {
                 row.DestinationPrefix.Prefix.Ipv4.sin_family = AF_INET;
@@ -206,12 +199,54 @@ impl WindowsRouteSession {
             session.routes.push(OwnedRoute(row));
         }
 
+        if dns_via_exit {
+            let name_arg = format!("name={tun_if_index}");
+            let ok = std::process::Command::new("netsh")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "interface",
+                    "ipv4",
+                    "set",
+                    "dnsservers",
+                    &name_arg,
+                    "static",
+                    "1.1.1.1",
+                    "primary",
+                    "validate=no",
+                ])
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                let _ = std::process::Command::new("netsh")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args([
+                        "interface",
+                        "ipv4",
+                        "add",
+                        "dnsservers",
+                        &name_arg,
+                        "8.8.8.8",
+                        "index=2",
+                        "validate=no",
+                    ])
+                    .status();
+                session.dns_if_index = Some(tun_if_index);
+            }
+        }
+
         Ok((session, uplink))
     }
 }
 
 impl Drop for WindowsRouteSession {
     fn drop(&mut self) {
+        if let Some(if_index) = self.dns_if_index.take() {
+            let name_arg = format!("name={if_index}");
+            let _ = std::process::Command::new("netsh")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["interface", "ipv4", "set", "dnsservers", &name_arg, "dhcp"])
+                .status();
+        }
         for OwnedRoute(row) in self.routes.drain(..).rev() {
             let _ = unsafe { DeleteIpForwardEntry2(&row) };
         }
@@ -230,6 +265,95 @@ impl Drop for WindowsRouteSession {
             }
         }
     }
+}
+
+fn get_ipv4_metric(luid: NET_LUID_LH) -> Option<u32> {
+    let mut iface = MIB_IPINTERFACE_ROW {
+        Family: AF_INET,
+        InterfaceLuid: luid,
+        ..Default::default()
+    };
+    unsafe { GetIpInterfaceEntry(&mut iface) }
+        .is_ok()
+        .then_some(iface.Metric)
+}
+
+/// Send one IPv4 ICMP Echo Request directly from `src_ip` via Windows `IcmpSendEcho2Ex`
+/// (bypassing Wintun split-default routes). Returns `(responder_ip, ttl, reply_payload)`.
+pub fn send_icmp_echo_v4(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    ttl: u8,
+    payload: &[u8],
+    timeout_ms: u32,
+) -> io::Result<(Ipv4Addr, u8, Vec<u8>)> {
+    let req_len = u16::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "ICMP payload too large"))?;
+    let handle = unsafe { IcmpCreateFile() }
+        .map_err(|e| io::Error::other(format!("IcmpCreateFile failed: {e}")))?;
+    struct IcmpHandleGuard(windows::Win32::Foundation::HANDLE);
+    impl Drop for IcmpHandleGuard {
+        fn drop(&mut self) {
+            let _ = unsafe { IcmpCloseHandle(self.0) };
+        }
+    }
+    let _guard = IcmpHandleGuard(handle);
+
+    let reply_size = std::mem::size_of::<ICMP_ECHO_REPLY>()
+        .saturating_add(payload.len())
+        .saturating_add(64);
+    // Align backing buffer to 8 bytes so casting to `*const ICMP_ECHO_REPLY` is well-aligned.
+    let mut reply_words = vec![0u64; reply_size.div_ceil(8)];
+    let reply_byte_len = reply_words.len() * 8;
+    let opts = IP_OPTION_INFORMATION {
+        Ttl: if ttl == 0 { 64 } else { ttl },
+        ..Default::default()
+    };
+    let src_net = u32::from_ne_bytes(src_ip.octets());
+    let dst_net = u32::from_ne_bytes(dst_ip.octets());
+    let count = unsafe {
+        IcmpSendEcho2Ex(
+            handle,
+            None,
+            None,
+            None,
+            src_net,
+            dst_net,
+            payload.as_ptr().cast(),
+            req_len,
+            Some(&opts),
+            reply_words.as_mut_ptr().cast(),
+            reply_byte_len as u32,
+            timeout_ms.clamp(200, 5_000),
+        )
+    };
+    if count == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let reply_bytes =
+        unsafe { std::slice::from_raw_parts(reply_words.as_ptr().cast::<u8>(), reply_byte_len) };
+    let reply = unsafe { &*(reply_bytes.as_ptr() as *const ICMP_ECHO_REPLY) };
+    if reply.Status != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("ICMP echo status {}", reply.Status),
+        ));
+    }
+    let responder = Ipv4Addr::from(reply.Address.to_ne_bytes());
+    let data_len = usize::from(reply.DataSize);
+    let data = if data_len > 0 && !reply.Data.is_null() {
+        let base = reply_bytes.as_ptr() as usize;
+        let ptr = reply.Data as usize;
+        if ptr >= base && ptr.saturating_add(data_len) <= base.saturating_add(reply_bytes.len()) {
+            let off = ptr - base;
+            reply_bytes[off..off + data_len].to_vec()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    Ok((responder, reply.Options.Ttl, data))
 }
 
 fn tun_index_and_luid(tun: &OsTunDevice) -> io::Result<(u32, NET_LUID_LH)> {
@@ -270,5 +394,25 @@ mod tests {
             unicast_if_bytes_v6(0x0102_0304),
             0x0102_0304u32.to_ne_bytes()
         );
+    }
+
+    #[test]
+    fn windows_live_icmp_echo_loopback_and_uplink_discovery() {
+        let (responder, ttl, payload) = send_icmp_echo_v4(
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            64,
+            b"ara-icmp-selftest",
+            1_500,
+        )
+        .expect("loopback IcmpSendEcho2Ex must succeed");
+        assert_eq!(responder, Ipv4Addr::LOCALHOST);
+        assert!(ttl > 0);
+        assert_eq!(payload, b"ara-icmp-selftest");
+
+        if let Ok(u) = discover_physical_uplink(0) {
+            assert!(u.if_index > 0);
+            assert_ne!(u.if_luid, 0);
+        }
     }
 }

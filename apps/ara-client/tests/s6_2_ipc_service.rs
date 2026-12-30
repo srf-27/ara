@@ -848,6 +848,8 @@ fn separate_read_ack_write_tables_and_idempotent_writes_and_policy_cas() {
         }
     );
     assert_eq!(table.query(principal, 1), OperationQueryResult::NotFound);
+    drop(table);
+    std::fs::remove_dir_all(evict_dir).unwrap();
 
     // Duplicate (user, req_id) record inside journal must be rejected.
     let dup_dir = temp_dir("dup-journal");

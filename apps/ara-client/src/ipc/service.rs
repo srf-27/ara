@@ -25,8 +25,8 @@ use ara_proto::{
             VersionInfo, peek_version,
         },
         v3::{
-            BodyV3, CommandV3, EnvelopeV3, FolderGrantPurpose, FolderList, FolderStatus,
-            IdentityInfoV3, MetricsSnapshot, RequestV3, VERSION_V3,
+            BodyV3, CommandV3, EnvelopeV3, FolderList, IdentityInfoV3, MetricsSnapshot, RequestV3,
+            VERSION_V3,
         },
     },
     version::{CLIENT_IPC_RANGE, CONTROL_API_RANGE, Component},
@@ -1614,27 +1614,6 @@ pub trait C7Backend: Send {
         false
     }
     fn apply_runtime_v3_status(&self, _info: &mut IdentityInfoV3) {}
-    fn list_folders(&self) -> Vec<FolderStatus> {
-        Vec::new()
-    }
-    fn can_send_folder(&self, _peer_id: [u8; 32]) -> Result<(), ErrorCode> {
-        Err(ErrorCode::UnsupportedVersion)
-    }
-    fn send_folder(&mut self, _peer_id: [u8; 32], _grant: RedeemedGrant) -> Result<u64, ErrorCode> {
-        Err(ErrorCode::UnsupportedVersion)
-    }
-    fn can_accept_folder(&self, _folder_id: u64) -> Result<(), ErrorCode> {
-        Err(ErrorCode::UnsupportedVersion)
-    }
-    fn accept_folder(&mut self, _folder_id: u64, _grant: RedeemedGrant) -> Result<(), ErrorCode> {
-        Err(ErrorCode::UnsupportedVersion)
-    }
-    fn decline_folder(&mut self, _folder_id: u64) -> Result<(), ErrorCode> {
-        Err(ErrorCode::UnsupportedVersion)
-    }
-    fn cancel_folder(&mut self, _folder_id: u64) -> Result<(), ErrorCode> {
-        Err(ErrorCode::UnsupportedVersion)
-    }
 }
 
 pub struct C7Service<B: C7Backend> {
@@ -2210,10 +2189,10 @@ impl<B: C7Backend> C7Service<B> {
         &mut self,
         conn: &mut ConnectionState,
         principal: [u8; 32],
-        session: SessionId,
+        _session: SessionId,
         request_id: u64,
         command: CommandV3,
-        now: Instant,
+        _now: Instant,
     ) -> BodyV3 {
         if request_id == 0 {
             return BodyV3::Error(ErrorCode::InvalidFrame as i32);
@@ -2266,102 +2245,13 @@ impl<B: C7Backend> C7Service<B> {
                 BodyV3::IdentityInfoV3(info)
             }
             CommandV3::ListFolders(()) => BodyV3::FolderList(FolderList {
-                folders: self.backend.list_folders(),
+                folders: Vec::new(),
             }),
-            CommandV3::IssueFolderGrant(req) => {
-                let path = PathBuf::from(&req.path);
-                let purpose = match FolderGrantPurpose::try_from(req.purpose) {
-                    Ok(FolderGrantPurpose::SendFolderRoot) => Ok(FileGrantPurpose::SendFolderRoot),
-                    Ok(FolderGrantPurpose::ReceiveFolderRoot) => {
-                        Ok(FileGrantPurpose::ReceiveFolderRoot)
-                    }
-                    Ok(FolderGrantPurpose::Unspecified) | Err(_) => Err(ErrorCode::InvalidFrame),
-                };
-                if !path.is_absolute()
-                    || path
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    let err = BodyV3::Error(ErrorCode::InvalidFrame as i32);
-                    conn.record_v3_ctrl(request_id, digest, err.clone());
-                    return err;
-                }
-                match purpose.and_then(|p| {
-                    self.grants
-                        .issue(principal, session, p, path, Duration::from_secs(60), now)
-                }) {
-                    Ok(issued) => {
-                        // Never cache single-use grant tokens in replay tables.
-                        conn.record_v3_ctrl(
-                            request_id,
-                            digest,
-                            BodyV3::Error(ErrorCode::Replay as i32),
-                        );
-                        return BodyV3::FolderGrant(Bytes::copy_from_slice(&issued.token));
-                    }
-                    Err(code) => BodyV3::Error(code as i32),
-                }
-            }
-            CommandV3::SendFolder(req) => {
-                let Ok(peer_id): Result<[u8; 32], _> = req.peer_id.as_ref().try_into() else {
-                    return BodyV3::Error(ErrorCode::InvalidFrame as i32);
-                };
-                let Ok(token): Result<[u8; GRANT_TOKEN_LEN], _> =
-                    req.source_root_grant.as_ref().try_into()
-                else {
-                    return BodyV3::Error(ErrorCode::InvalidFrame as i32);
-                };
-                if let Err(err) = self.backend.can_send_folder(peer_id) {
-                    BodyV3::Error(err as i32)
-                } else {
-                    match self.grants.consume(
-                        &token,
-                        principal,
-                        session,
-                        FileGrantPurpose::SendFolderRoot,
-                        now,
-                    ) {
-                        Ok(grant) => match self.backend.send_folder(peer_id, grant) {
-                            Ok(id) if id != 0 => BodyV3::FolderId(id),
-                            Ok(_) => BodyV3::Error(ErrorCode::Unspecified as i32),
-                            Err(err) => BodyV3::Error(err as i32),
-                        },
-                        Err(err) => BodyV3::Error(err as i32),
-                    }
-                }
-            }
-            CommandV3::AcceptFolder(req) => {
-                let Ok(token): Result<[u8; GRANT_TOKEN_LEN], _> =
-                    req.dest_root_grant.as_ref().try_into()
-                else {
-                    return BodyV3::Error(ErrorCode::InvalidFrame as i32);
-                };
-                if let Err(err) = self.backend.can_accept_folder(req.folder_id) {
-                    BodyV3::Error(err as i32)
-                } else {
-                    match self.grants.consume(
-                        &token,
-                        principal,
-                        session,
-                        FileGrantPurpose::ReceiveFolderRoot,
-                        now,
-                    ) {
-                        Ok(grant) => match self.backend.accept_folder(req.folder_id, grant) {
-                            Ok(()) => BodyV3::Success(()),
-                            Err(err) => BodyV3::Error(err as i32),
-                        },
-                        Err(err) => BodyV3::Error(err as i32),
-                    }
-                }
-            }
-            CommandV3::DeclineFolder(id) => match self.backend.decline_folder(id) {
-                Ok(()) => BodyV3::Success(()),
-                Err(err) => BodyV3::Error(err as i32),
-            },
-            CommandV3::CancelFolder(id) => match self.backend.cancel_folder(id) {
-                Ok(()) => BodyV3::Success(()),
-                Err(err) => BodyV3::Error(err as i32),
-            },
+            CommandV3::IssueFolderGrant(_)
+            | CommandV3::SendFolder(_)
+            | CommandV3::AcceptFolder(_)
+            | CommandV3::DeclineFolder(_)
+            | CommandV3::CancelFolder(_) => BodyV3::Error(ErrorCode::Forbidden as i32),
             CommandV3::CreateRoomV3(_)
             | CommandV3::SetPeerFileGrantV3(_)
             | CommandV3::SetLanDiscovery(_)

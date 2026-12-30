@@ -44,6 +44,34 @@ enum WindowMode {
     MiniBar,
 }
 
+fn resolve_drop_target(
+    selected: Option<[u8; 32]>,
+    peers: &[crate::model::PeerStatus],
+) -> Result<[u8; 32], &'static str> {
+    if let Some(id) = selected {
+        return if peers
+            .iter()
+            .any(|p| p.peer_id == id && p.path != crate::model::PathKind::Offline)
+        {
+            Ok(id)
+        } else {
+            Err("当前选中的成员已离线，已取消拖放发送")
+        };
+    }
+    let mut online = peers
+        .iter()
+        .filter(|p| p.path != crate::model::PathKind::Offline)
+        .map(|p| p.peer_id);
+    let Some(first) = online.next() else {
+        return Err("请先选择一个在线成员再拖放发送");
+    };
+    if online.next().is_none() {
+        Ok(first)
+    } else {
+        Err("请先选择一个在线成员再拖放发送")
+    }
+}
+
 pub struct AraWorkbenchApp {
     pub backend: AppBackend,
     #[cfg(windows)]
@@ -149,32 +177,9 @@ impl AraWorkbenchApp {
                 .map(|f| f.path().to_path_buf())
                 .collect();
             if !paths.is_empty() {
-                let target =
-                    self.backend
-                        .selected_peer_id
-                        .filter(|id| {
-                            self.backend.peers.iter().any(|p| {
-                                p.peer_id == *id && p.path != crate::model::PathKind::Offline
-                            })
-                        })
-                        .or_else(|| {
-                            let mut online = self
-                                .backend
-                                .peers
-                                .iter()
-                                .filter(|p| p.path != crate::model::PathKind::Offline)
-                                .map(|p| p.peer_id);
-                            let first = online.next()?;
-                            if online.next().is_none() {
-                                Some(first)
-                            } else {
-                                None
-                            }
-                        });
-                if let Some(peer_id) = target {
-                    self.backend.enqueue_send_files(peer_id, paths, now);
-                } else {
-                    self.backend.notify("请先选择一个在线成员再拖放发送", now);
+                match resolve_drop_target(self.backend.selected_peer_id, &self.backend.peers) {
+                    Ok(peer_id) => self.backend.enqueue_send_files(peer_id, paths, now),
+                    Err(msg) => self.backend.notify(msg, now),
                 }
             }
         }
@@ -718,5 +723,31 @@ mod tests {
                 .flatten()
                 .any(|cmd| matches!(cmd, ViewportCommand::Close))
         );
+    }
+
+    #[test]
+    fn drop_target_never_redirects_offline_selected_peer_to_another_online_peer() {
+        let a = [1u8; 32];
+        let b = [2u8; 32];
+        let mk = |id: [u8; 32], path| crate::model::PeerStatus {
+            peer_id: id,
+            peer_hex: ara_proto::passkey::encode_hex(&id),
+            label: "p".to_owned(),
+            path_id: 1,
+            path,
+            rtt_ms: 10,
+            jitter_ms: 1,
+            loss_ppm: 0,
+        };
+        let peers = vec![
+            mk(a, crate::model::PathKind::Offline),
+            mk(b, crate::model::PathKind::Direct),
+        ];
+        // Selected peer A went offline while B is the sole online peer: must refuse!
+        assert!(resolve_drop_target(Some(a), &peers).is_err());
+        // No peer selected and exactly one online peer: allowed.
+        assert_eq!(resolve_drop_target(None, &peers), Ok(b));
+        // Selected peer B is online: allowed.
+        assert_eq!(resolve_drop_target(Some(b), &peers), Ok(b));
     }
 }

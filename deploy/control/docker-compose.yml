@@ -41,7 +41,7 @@ services:
       - "${ARA_RELAY_PUBLISH_BIND:-127.0.0.1}:${ARA_TCP_BRIDGE_PORT:-443}:8444/tcp"
     volumes:
       - ./secrets:/secrets:ro
-      - ara-data:/var/lib/ara
+      - ./data:/var/lib/ara
     healthcheck:
       test: ["CMD-SHELL", "curl -ksf https://127.0.0.1:8443/healthz >/dev/null || exit 1"]
       interval: 10s
@@ -93,6 +93,3 @@ services:
       - "3"
     volumes:
       - ./secrets:/secrets:ro
-
-volumes:
-  ara-data:

@@ -117,10 +117,13 @@ pub struct AppBackend {
     pub extra_lan_ports_input: String,
     pub allow_mdns: bool,
     pub lan_cfg_dirty: bool,
-    pub folders: Vec<ara_proto::ipc::v3::FolderStatus>,
     pub room_subnet_cidr: Option<String>,
     pub peer_virtual_ips: HashMap<[u8; 32], String>,
     pub peer_network_blocked: HashMap<[u8; 32], bool>,
+    pub peer_exit_capable: HashSet<[u8; 32]>,
+    exit_pref_reapplied_gen: u64,
+    lan_prefs_reapplied_key: Option<(u64, String)>,
+    app_prefs_reapplied_key: Option<(u64, String)>,
     pub daemon_pid: Option<u64>,
     pub daemon_version: Option<String>,
     pub daemon_ipc_range: Option<ProtocolRange>,
@@ -224,6 +227,19 @@ pub struct AppBackend {
     rng_state: u64,
 }
 
+#[inline]
+pub(crate) fn parse_peer_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let s = hex.trim();
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
 impl AppBackend {
     #[inline]
     pub(crate) const fn is_demo_mode(&self) -> bool {
@@ -244,6 +260,13 @@ impl AppBackend {
         let control_url = prefs.control_url.clone();
         let auth_input = prefs.authority_peer_id.trim().to_owned();
         let authority_peer_id = (!auth_input.is_empty()).then_some(auth_input.clone());
+        let saved_app_route_mode = prefs.app_route_mode;
+        let saved_app_route_paths = prefs.app_route_paths.clone();
+        let saved_exit_peer_id = prefs.exit_peer_hex.as_deref().and_then(parse_peer_hex_32);
+        let saved_dns_via_exit = prefs.dns_via_exit;
+        let saved_allow_exit = prefs.allow_exit;
+        let saved_extra_lan_ports = prefs.extra_lan_ports.clone();
+        let saved_allow_mdns = prefs.allow_mdns;
         let preferred = Policy::default();
         let effective = preferred;
 
@@ -269,20 +292,23 @@ impl AppBackend {
             local_virtual_ip: None,
             local_allow_files: false,
             lan_discovery_enabled: false,
-            allow_exit: false,
-            app_route_mode: 0,
-            exit_peer_id: None,
-            dns_via_exit: false,
-            app_route_paths: Vec::new(),
+            allow_exit: saved_allow_exit,
+            app_route_mode: saved_app_route_mode,
+            exit_peer_id: saved_exit_peer_id,
+            dns_via_exit: saved_dns_via_exit,
+            app_route_paths: saved_app_route_paths,
             app_route_detail: None,
             app_route_dirty: false,
-            extra_lan_ports_input: String::new(),
-            allow_mdns: false,
+            extra_lan_ports_input: saved_extra_lan_ports,
+            allow_mdns: saved_allow_mdns,
             lan_cfg_dirty: false,
-            folders: Vec::new(),
             room_subnet_cidr: None,
             peer_virtual_ips: HashMap::new(),
             peer_network_blocked: HashMap::new(),
+            peer_exit_capable: HashSet::new(),
+            exit_pref_reapplied_gen: 0,
+            lan_prefs_reapplied_key: None,
+            app_prefs_reapplied_key: None,
             daemon_pid: None,
             daemon_version: None,
             daemon_ipc_range: None,
@@ -987,8 +1013,8 @@ mod tests {
             backend
                 .logs
                 .iter()
-                .any(|l| l.message.contains("已发送文件夹（演示）")),
-            "directory entry must be dispatched as folder send"
+                .any(|l| l.message.contains("不支持发送文件夹")),
+            "directory entry must be rejected instead of sent as folder"
         );
         assert!(
             backend

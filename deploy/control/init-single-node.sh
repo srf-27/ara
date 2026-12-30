@@ -29,13 +29,13 @@ cmd_init() {
         target_gid="$(id -g)"
     fi
 
-    mkdir -p "${SECRETS_DIR}"
-    chmod 700 "${SECRETS_DIR}"
+    mkdir -p "${SECRETS_DIR}" "${DIR}/data"
+    chmod 700 "${SECRETS_DIR}" "${DIR}/data"
     write_secret_if_missing "${SECRETS_DIR}/relay-admin.key" 32
     write_secret_if_missing "${SECRETS_DIR}/ticket.key" 32
 
     if [[ "$(id -u)" -eq 0 ]]; then
-        chown "${target_uid}:${target_gid}" "${SECRETS_DIR}" "${SECRETS_DIR}/relay-admin.key" "${SECRETS_DIR}/ticket.key"
+        chown "${target_uid}:${target_gid}" "${SECRETS_DIR}" "${DIR}/data" "${SECRETS_DIR}/relay-admin.key" "${SECRETS_DIR}/ticket.key"
     fi
 
     if [[ ! -f "${ENV_FILE}" ]]; then
@@ -56,13 +56,13 @@ ARA_TCP_BRIDGE_PORT=443
 ARA_ROOM_IDLE_TTL_SECS=3600
 EOF
         chmod 600 "${ENV_FILE}"
-        echo "Initialized ${ENV_FILE} (update ARA_PUBLIC_IP / ARA_TLS_SAN / ARA_PUBLIC_URL before exposing)."
+        echo "Initialized ${ENV_FILE} (update ARA_PUBLIC_IP / ARA_TLS_SAN / ARA_PUBLIC_URL / ARA_CONTROL_PUBLISH_BIND=0.0.0.0 / ARA_RELAY_PUBLISH_BIND=0.0.0.0 before exposing publicly)."
     else
         echo "Keeping existing ${ENV_FILE} and secrets unchanged."
     fi
 }
 
-cmd_backup() {
+cmd_backup() (
     local out="${1:?usage: $0 backup <file.db>}"
     local out_dir out_base out_abs
     out_dir="$(dirname "${out}")"
@@ -74,10 +74,18 @@ cmd_backup() {
         exit 1
     fi
     umask 077
-    "${COMPOSE[@]}" exec -T ara-control sh -c 'cat /var/lib/ara/control.db' > "${out_abs}"
-    chmod 600 "${out_abs}"
+    tmp="$(mktemp "${out_abs}.XXXXXXXX")"
+    trap 'rm -f -- "$tmp"' EXIT
+    "${COMPOSE[@]}" exec -T ara-control sh -ec '
+        db=$(mktemp /tmp/ara-backup.XXXXXXXX)
+        trap "rm -f $db" EXIT
+        sqlite3 -readonly /var/lib/ara/control.db ".timeout 5000" ".backup $db"
+        cat "$db"
+    ' > "$tmp"
+    test -s "$tmp"
+    mv -fT -- "$tmp" "${out_abs}"
     echo "SQLite backup written to ${out_abs}."
-}
+)
 
 case "${1:-}" in
     init) cmd_init ;;

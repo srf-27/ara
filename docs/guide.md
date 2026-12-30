@@ -31,7 +31,10 @@
 - Windows：当前用户 SID 保护的默认命名管道（`\\.\pipe\ara-control-<SID>`）
 - Linux：优先 `/run/ara/<uid>/control.sock`（若存在且为 `0700`），否则 `$XDG_STATE_HOME/ara/control.sock`（或 `~/.local/state/ara/control.sock`）
 
-将 ARA_AUTHORITY_PEER_ID 设为可信控制面启动日志中的 authority_peer_id，PEER_ID_OR_VIP 设为目标设备编号或虚拟地址。按程序路由用 `ara-client app-routes /absolute/path/to/app`，无路径时关闭。也可在桌面端配置页选择应用。先启用 TUN 并进入房间，使用房间成员的虚拟 IP。Windows WFP 阻止所选程序的非隧道连接，未分配给房间成员的目的地址无法经 Ara 访问。两端保留常规 DNS 和回环访问，不提供公网出口。
+将 ARA_AUTHORITY_PEER_ID 设为可信控制面启动日志中的 authority_peer_id，PEER_ID_OR_VIP 设为目标设备编号或虚拟地址。按应用分流支持 **免付费签名证书的 Windows 方案**：
+- `LanOnly`（推荐）：仅降低 `ara0` IPv4 接口跃点，不劫持默认路由，不修改 DNS，游戏直接填虚拟 IP 即可联机。
+- `PreferExit` / `StrictExit`：安装 `0.0.0.0/1` + `128.0.0.0/1` split-default 路由，按进程树（支持 `.exe` 与游戏目录）将选中程序 TCP/UDP 转发至已开启 `--allow-exit`（默认关闭）且经 `0x5A` 能力帧确认的出口节点，其余流量通过绑定物理网卡（`IP_UNICAST_IF` / `IPV6_UNICAST_IF`）的用户态代理直出，不向物理网卡残留 `/32` 旁路路由；支持 `0x59` Exit UDP 分片与 Full-Cone NAT，IPv4 ICMP Echo 直出放行；启用 `dns_via_exit` 时按目的端口 `53`（与 PID 无关）经出口转发 DNS，并在退出或 TUN 读取中断时自动撤销路由与 DNS 设置。
+- 文件传输仅接受具体文件（支持多选，拒绝文件夹传输与符号链接/重解析点）；按应用分流仍可选择 `.exe` 或游戏目录。
 
 Linux 需要 cgroup v2、ip、nft（兼容 `nftables <= 1.0.8` 及 `CONFIG_NFT_SOCKET=m`）和相应权限。仅跟踪同用户所选程序。内核允许 fanotify 执行权限事件时在程序启动前附着，否则每 500 毫秒扫描运行中的程序，附着前已建立的连接不受约束。请查看应用结果，在附着后重建连接。关闭规则或退出房间时撤销本次设置。
 
@@ -47,8 +50,9 @@ ara-client ping "$PEER_ID_OR_VIP" --count 3
 # 检测本机网卡、控制面 HTTPS 与中继反射地址（分享前可加 --redacted）
 ara-client netcheck --control-url https://ctrl.example.com:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID"
 
-# 通过当前运行中的内核发送文件（可加 --wait 等待完成并检查退出码）
+# 通过当前运行中的内核发送具体文件（支持多文件，拒绝文件夹；可加 --wait 等待完成并检查退出码）
 ara-client send "$PEER_ID_OR_VIP" ./archive.zip --wait --timeout-secs 300
+ara-client send "$PEER_ID_OR_VIP" ./part1.bin ./part2.bin --wait
 ara-client transfers
 ara-client accept "$TRANSFER_ID" /path/to/save --wait
 ara-client decline "$TRANSFER_ID"
@@ -77,21 +81,20 @@ ara-client app-routes /absolute/path/to/app
 
 ### 3.1 启动公网 HTTPS `ara-control`
 
-在解压出的版本目录运行。先替换示例值，设置 PUBLIC_IP，准备可写的私有引导文件目录和中继管理密钥。SQL 随服务端包放在 migrations/，也已编入控制端。从 `0.2.6` 升级到 `0.2.7` 须同步升级控制端与客户端，并在升级前备份数据库。0008 迁移后登记的兑换可以联动撤销；旧记录缺少来源，须通过 `device list --legacy-untracked` 或响应头 `X-Ara-Untracked-Redemptions` 核对并单独撤销历史设备。控制端 /metrics 包括回环均须带 Authorization: Bearer $ARA_CONTROL_METRICS_TOKEN。--room-idle-ttl-secs 默认 3600（设 0 可禁用），从最近签名快照的离线授权到期后计时。
+在解压出的版本目录运行。先替换示例值，设置 PUBLIC_IP，准备可写的私有引导文件目录和中继管理密钥。`ara-control` 已内置 SQLite WAL 持久化（无需外部数据库或独立迁移文件），每个房间仅保留最近 8 份签名快照并由触发器防止版本回滚。从旧版本升级前请先备份数据库。控制端 /metrics 包括回环均须带 Authorization: Bearer $ARA_CONTROL_METRICS_TOKEN。--room-idle-ttl-secs 默认 3600（设 0 可禁用），从最近签名快照的离线授权到期后计时。
 
 使用预配置双向 TLS 并固定整张 DER 证书的部署，须在切换版本时同步更新证书。相同密钥、相同 SAN 在同一 90 天签发周期内生成相同证书。跨周期重新生成时须同步更新对端的 DER 固定值。常规接入密钥中的公钥标识不随证书轮换改变。
 
 安装服务时将二进制放到 /usr/local/bin，服务端单元放到 /etc/systemd/system，环境文件 /etc/ara/服务名.env 设为 0600。为 ara-control、ara-relayd、ara-tcp-bridge 分别创建同名的无登录系统用户。服务需要读取的密钥文件分别由对应用户持有并设为 0600。中继管理密钥在两端使用相同内容。默认仅桥接单元允许绑定 443 等低端口。客户端单元放到 ~/.config/systemd/user，环境文件 ~/.config/ara/ara-client.env。使用 ARA_ARGS 传入非敏感参数，例如 `ARA_ARGS="--state-dir /home/ara/.local/state/ara --control-url https://ctrl.example.com:8443 --authority-peer-id 实际公钥"`（`ara-client daemon` 仅通过 `--auth-key-stdin` 接收接入密钥，不提供 `--auth-key-file`）。完成首次注册后再启用常驻服务，不保留引导参数或一次性密钥。用 `systemctl --user daemon-reload` 及 `systemctl --user enable --now ara-client` 启动。服务端用系统级 systemctl。--auto-update 要求可替换安装文件，控制端还需持久数据库。
 
 ```bash
-# 生产环境请设置持久化环境变量（未设置时使用临时内存态并打印警告）
-export DATABASE_URL="postgres://..."
+# 内置 SQLite WAL 持久化（未设置时使用内存态并打印警告）
+export ARA_CONTROL_DB_PATH="/var/lib/ara/control.db"
 export ARA_CONTROL_AUTHORITY_SEED_HEX="<64-hex>"
 export ARA_CONTROL_HMAC_SECRET_HEX="<64-hex>"
 
 export ARA_CONTROL_ADMIN_TOKEN="<random-admin-token>"
 export ARA_CONTROL_METRICS_TOKEN="<different-random-token>"
-./ara-control --migrate-only
 ./ara-control \
   --tls-self-signed \
   --bind 0.0.0.0:8443 \
@@ -102,6 +105,8 @@ export ARA_CONTROL_METRICS_TOKEN="<different-random-token>"
   --relay-control-addr 127.0.0.1:19001 \
   --relay-admin-key-file /etc/ara/relay-admin.key
 ```
+
+若要在 Linux VPS 上兼作房间出口节点，可额外以无头模式运行 `ara-client daemon --allow-exit`（默认关闭，仅放行公网地址，始终拦截 RFC1918/环回/云元数据）。
 
 - 启动引导密钥默认 **24 小时有效、单次使用**（可用 `--bootstrap-passkey-ttl-secs` / `--bootstrap-passkey-permanent`、`--bootstrap-passkey-max-uses` / `--bootstrap-passkey-unlimited` 覆盖）。
 - `--bootstrap-passkey-file` 仅向属主只读文件写入纯单行 `arakey1_...` 字符串，且**永远不会将密钥写入日志**。
@@ -176,14 +181,14 @@ printf '%s\n' "$ARA_PASSKEY" | ara-client up --auth-key-stdin
 
 ### 3.4 单机容器部署与防火墙端口
 
-单机自建可使用 `deploy/control/init-single-node.sh init` 与 `deploy/control/docker-compose.yml`（重复执行不覆盖已有密钥与数据库；支持 `backup <file.sql>` / `restore <file.sql>`）。`--room-idle-ttl-secs 0` 对整个 `ara-control` 服务禁用空闲房间回收（仍按完整快照租期 `issued_at + ttl + grace` 计算，不受临时文件授权缩短影响）。
+单机自建可使用 `deploy/control/init-single-node.sh init` 与 `deploy/control/docker-compose.yml`（使用 `./data:/var/lib/ara` 绑定挂载内置 SQLite WAL，重复执行不覆盖已有密钥与数据库；公网暴露前将 `.env` 中的 `ARA_CONTROL_PUBLISH_BIND` 与 `ARA_RELAY_PUBLISH_BIND` 设为 `0.0.0.0`；支持 `backup <file.db>` 通过 `sqlite3 .backup` 做 WAL 安全在线备份）。`--room-idle-ttl-secs 0` 对整个 `ara-control` 服务禁用空闲房间回收（仍按完整快照租期 `issued_at + ttl + grace` 计算，不受临时文件授权缩短影响）。
 
 | 端口 | 协议 | 暴露范围 | 用途 |
 | --- | --- | --- | --- |
 | `8443` | TCP | 公网或反代 | `ara-control` HTTPS API |
 | `51820` | UDP | 公网 | `ara-relayd` 动态中继与直连打洞 |
 | `443` | TCP | 公网 | `ara-tcp-bridge` 配对透明字节桥 |
-| `19001` / `19002` / `5432` | TCP | 仅本机回环 | 中继/TCP 桥控制口与 PostgreSQL |
+| `19001` / `19002` | TCP | 仅本机回环 | 中继/TCP 桥控制口 |
 
 ---
 
@@ -206,7 +211,7 @@ Windows 初次安装使用 setup.exe，升级或卸载时 Inno Setup 会先停�
 ```powershell
 # 生成 Windows 安装器（需安装 Inno Setup 6）
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy/installer/build_windows_installer.ps1 `
-  -ReleaseDir target\release -OutDir dist -Version 0.2.8 -FetchWintun
+  -ReleaseDir target\release -OutDir dist -Version 0.2.9 -FetchWintun
 
 ```
 
@@ -253,7 +258,6 @@ ara/
 │   ├── ara-relayd/         # UDP 加密中继与 TCP 443 透明桥
 │   └── ara-web/            # eframe+egui WASM GitHub Pages 官网介绍页
 ├── crates/                 # ara-proto / identity / transport / core / platform / proxy / transfer / relay / update
-├── deploy/                 # 安装器 (Inno Setup)、打包脚本、Release 检测与验证脚本
-├── migrations/             # PostgreSQL 迁移脚本
+├── deploy/                 # 安装器 (Inno Setup)、单机 SQLite Docker 部署、打包与验证脚本
 └── docs/                   # 使用与部署指南
 ```

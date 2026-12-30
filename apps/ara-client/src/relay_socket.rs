@@ -157,6 +157,7 @@ pub struct RelayMuxUdpSocket {
     udp: Arc<TokioUdpSocket>,
     local_addr: SocketAddr,
     dual_stack: bool,
+    bind_if_index: Arc<AtomicU32>,
     routes: Arc<RwLock<Routes>>,
     pending: Mutex<PendingCtrl>,
     known_ctrl_relay: Mutex<Option<SocketAddr>>,
@@ -651,6 +652,7 @@ impl RelayMuxUdpSocket {
             udp,
             local_addr,
             dual_stack,
+            bind_if_index: Arc::new(AtomicU32::new(0)),
             routes: Arc::new(RwLock::new(Routes::default())),
             pending: Mutex::new(PendingCtrl::default()),
             known_ctrl_relay: Mutex::new(None),
@@ -667,6 +669,32 @@ impl RelayMuxUdpSocket {
             tcp_bridge_tx_bytes: AtomicU64::new(0),
             tcp_bridge_rx_bytes: AtomicU64::new(0),
         }))
+    }
+
+    /// Bind Ara's underlay UDP and future TCP-bridge sockets to the physical NIC on Windows
+    /// so newly discovered peers and relays never loop back into Wintun split-default routes.
+    pub fn set_physical_uplink(&self, if_index: Option<u32>) {
+        let idx = if_index.unwrap_or(0);
+        self.bind_if_index.store(idx, Ordering::Release);
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            let raw = self.udp.as_raw_socket();
+            if self.local_addr.is_ipv6() {
+                let _ = ara_platform::app_routing::windows_routes::bind_socket_to_interface(
+                    raw, true, idx,
+                );
+                if self.dual_stack {
+                    let _ = ara_platform::app_routing::windows_routes::bind_socket_to_interface(
+                        raw, false, idx,
+                    );
+                }
+            } else {
+                let _ = ara_platform::app_routing::windows_routes::bind_socket_to_interface(
+                    raw, false, idx,
+                );
+            }
+        }
     }
 
     pub fn traffic_counters_snapshot(&self) -> crate::metrics_collector::WireCountersSnapshot {
@@ -867,10 +895,29 @@ impl RelayMuxUdpSocket {
                 return Ok(synth);
             }
         }
-        let mut tcp = timeout(Duration::from_secs(5), TcpStream::connect(bridge_addr))
-            .await
-            .map_err(|_| ErrorCode::Expired)?
-            .map_err(|_| ErrorCode::NotFound)?;
+        let bind_if = self.bind_if_index.load(Ordering::Acquire);
+        let mut tcp = timeout(Duration::from_secs(5), async {
+            #[cfg(windows)]
+            if bind_if > 0 && !bridge_addr.ip().is_loopback() {
+                use std::os::windows::io::AsRawSocket;
+                let sock = if bridge_addr.is_ipv6() {
+                    tokio::net::TcpSocket::new_v6()?
+                } else {
+                    tokio::net::TcpSocket::new_v4()?
+                };
+                ara_platform::app_routing::windows_routes::bind_socket_to_interface(
+                    sock.as_raw_socket(),
+                    bridge_addr.is_ipv6(),
+                    bind_if,
+                )?;
+                return sock.connect(bridge_addr).await;
+            }
+            let _ = bind_if;
+            TcpStream::connect(bridge_addr).await
+        })
+        .await
+        .map_err(|_| ErrorCode::Expired)?
+        .map_err(|_| ErrorCode::NotFound)?;
         let _ = tcp.set_nodelay(true);
         timeout(Duration::from_secs(5), tcp.write_all(ticket))
             .await

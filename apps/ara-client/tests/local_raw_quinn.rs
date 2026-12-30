@@ -265,8 +265,7 @@ async fn native_linux_tun_to_bound_quinn_udp() {
     use ara_platform::{DesiredNetwork, OsTunDevice};
     use std::net::UdpSocket;
 
-    // open_isolated_linux itself verifies independently that neither namespace
-    // is PID 1's, and requires the read-only, private /dev/net/tun mount.
+    // Require an isolated network namespace with only `lo` present before opening TUN.
     let links = std::process::Command::new("ip")
         .args(["-o", "link", "show"])
         .output()
@@ -286,7 +285,8 @@ async fn native_linux_tun_to_bound_quinn_udp() {
         let (server, mut inbound_s) =
             PeerSessionHandle::from_local_udp_quinn(s, st, RIGHT, LEFT, cap).unwrap();
         let a = Arc::new(
-            OsTunDevice::open_isolated_linux(
+            OsTunDevice::open(
+                None,
                 &DesiredNetwork {
                     addresses: vec![format!("{LEFT}/24").parse().unwrap()],
                     routes: vec![],

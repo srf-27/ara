@@ -32,9 +32,10 @@ mod win {
         time::{Duration, Instant},
     };
 
-    use ara_platform::app_routing::windows_routes::bind_socket_to_interface;
+    use ara_platform::app_routing::windows_routes::{bind_socket_to_interface, send_icmp_echo_v4};
     use ara_proto::{ErrorCode, FlowId, mux::SplitOpenReply};
     use bytes::Bytes;
+    use etherparse::{Icmpv4Type, IpNumber, Ipv4Slice, PacketBuilder};
     use socket2::{Domain, Protocol, Socket, Type};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -48,7 +49,8 @@ mod win {
         peer_tun::OptionalTunBridge,
     };
 
-    const MAX_DIRECT_UDP_FLOWS: usize = 512;
+    const MAX_DIRECT_UDP_FLOWS: usize = 4096;
+    const MAX_DIRECT_ICMP_INFLIGHT: usize = 32;
     const BYPASS_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
     struct DirectUdpEntry {
@@ -56,18 +58,23 @@ mod win {
         last_active: Instant,
     }
 
-    /// Binds bypassed TCP/UDP flows directly to the physical NIC using big-endian `IP_UNICAST_IF`
+    /// Binds bypassed TCP/UDP/ICMP flows directly to the physical NIC using `IP_UNICAST_IF`
     /// so unmatched apps (and `PreferExit` fallback traffic) never re-enter Wintun.
+    /// UDP uses Full-Cone NAT keyed by `(src_port, is_ipv6)`.
     pub struct DirectBypassProxy {
         physical_if_index: u32,
-        udp_flows: Arc<StdMutex<HashMap<(u16, SocketAddr), DirectUdpEntry>>>,
+        physical_local_v4: Ipv4Addr,
+        udp_flows: Arc<StdMutex<HashMap<(u16, bool), DirectUdpEntry>>>,
+        icmp_sem: Arc<Semaphore>,
     }
 
     impl DirectBypassProxy {
-        pub fn new(physical_if_index: u32) -> Self {
+        pub fn new(physical_if_index: u32, physical_local_v4: Ipv4Addr) -> Self {
             Self {
                 physical_if_index,
+                physical_local_v4,
                 udp_flows: Arc::new(StdMutex::new(HashMap::new())),
+                icmp_sem: Arc::new(Semaphore::new(MAX_DIRECT_ICMP_INFLIGHT)),
             }
         }
 
@@ -145,7 +152,7 @@ mod win {
                 let down_tx = evt_tx.clone();
                 let credits = Arc::new(Semaphore::new(32));
                 let down_fut = async {
-                    let mut buf = vec![0u8; 8 * 1024];
+                    let mut buf = vec![0u8; 32 * 1024];
                     loop {
                         let credit = credits
                             .clone()
@@ -200,7 +207,7 @@ mod win {
                 return;
             }
             let payload_vec = payload.to_vec();
-            let key = (src_port, dst);
+            let key = (src_port, dst.is_ipv6());
             let now = Instant::now();
             let existing = {
                 let mut g = self.udp_flows.lock().unwrap_or_else(|e| e.into_inner());
@@ -263,6 +270,14 @@ mod win {
                     }
                 };
                 if !inserted {
+                    let existing = flows
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&key)
+                        .map(|e| e.socket.clone());
+                    if let Some(existing) = existing {
+                        let _ = existing.send_to(&payload_vec, dst).await;
+                    }
                     return;
                 }
                 let _ = udp.send_to(&payload_vec, dst).await;
@@ -272,7 +287,7 @@ mod win {
                         break;
                     };
                     match tokio::time::timeout(EXIT_UDP_IDLE_TTL, udp.recv_from(&mut buf)).await {
-                        Ok(Ok((n, from))) if from == dst && n > 0 && n <= MAX_EXIT_UDP_PAYLOAD => {
+                        Ok(Ok((n, from))) if n > 0 && n <= MAX_EXIT_UDP_PAYLOAD => {
                             if let Some(entry) = flows
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -287,6 +302,58 @@ mod win {
                     }
                 }
                 flows.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            });
+        }
+
+        pub fn send_icmp_echo(
+            &self,
+            local_v4: Ipv4Addr,
+            raw_ip_pkt: &[u8],
+            bridge: Weak<OptionalTunBridge>,
+        ) {
+            let Ok(ip) = Ipv4Slice::from_slice(raw_ip_pkt) else {
+                return;
+            };
+            let hdr = ip.header();
+            if hdr.is_fragmenting_payload() || ip.payload().ip_number != IpNumber::ICMP {
+                return;
+            }
+            let icmp = ip.payload().payload;
+            if icmp.len() < 8 || icmp[0] != 8 || icmp[1] != 0 {
+                return;
+            }
+            let Ok(permit) = self.icmp_sem.clone().try_acquire_owned() else {
+                return;
+            };
+            let echo_id = u16::from_be_bytes([icmp[4], icmp[5]]);
+            let echo_seq = u16::from_be_bytes([icmp[6], icmp[7]]);
+            let payload = icmp[8..].to_vec();
+            let dst_v4 = hdr.destination_addr();
+            let ttl = hdr.ttl();
+            let src_v4 = self.physical_local_v4;
+            if src_v4.is_unspecified() {
+                return;
+            }
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let Ok((responder, reply_ttl, reply_payload)) =
+                    send_icmp_echo_v4(src_v4, dst_v4, ttl, &payload, 2_000)
+                else {
+                    return;
+                };
+                let Some(b) = bridge.upgrade() else {
+                    return;
+                };
+                let icmp_type = Icmpv4Type::EchoReply(etherparse::IcmpEchoHeader {
+                    id: echo_id,
+                    seq: echo_seq,
+                });
+                let mut pkt = Vec::with_capacity(28 + reply_payload.len());
+                let builder = PacketBuilder::ipv4(responder.octets(), local_v4.octets(), reply_ttl)
+                    .icmpv4(icmp_type);
+                if builder.write(&mut pkt, &reply_payload).is_ok() {
+                    let _ = b.write_local_proxy_batch(&[Bytes::from(pkt)]);
+                }
             });
         }
     }

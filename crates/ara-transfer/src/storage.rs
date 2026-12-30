@@ -7,8 +7,8 @@ mod store;
 
 pub use io::{
     CommitPolicy, FileIdentity, StagingWriter, block_len, chunk_len, file_identity,
-    page_chunk_count, sha256_bytes, sha256_file_and_len, sha256_opened_file_and_len, total_chunks,
-    total_pages, write_chunk_positional,
+    is_symlink_or_reparse, page_chunk_count, sha256_bytes, sha256_file_and_len,
+    sha256_opened_file_and_len, total_chunks, total_pages, write_chunk_positional,
 };
 pub use records::{
     BITMAP_BYTES_PER_PAGE, LocalPrincipalBinding, METADATA_OVERHEAD_BYTES, PageBitmap,

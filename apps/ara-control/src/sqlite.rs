@@ -664,6 +664,14 @@ impl SqliteStore {
             .execute(&mut **tx)
             .await
             .map_err(db_err)?;
+        // Keep only the latest 8 signed snapshots per room so sliding refreshes do not grow unbounded.
+        let cutoff = snap.version.saturating_sub(7);
+        sqlx::query("DELETE FROM room_snapshots WHERE network_id = ? AND version < ?")
+            .bind(&snap.network_id[..])
+            .bind(i64_from_u64(cutoff)?)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
         Ok(())
     }
 

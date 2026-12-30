@@ -346,7 +346,7 @@ impl OptionalTunBridge {
         };
         let (tx, rx) = mpsc::channel(4);
         let reader = dev.clone();
-        thread::Builder::new()
+        if let Err(err) = thread::Builder::new()
             .name("ara-tun-rx".to_owned())
             .spawn(move || {
                 let batch_cap = if cfg!(target_os = "linux") { 64 } else { 32 };
@@ -381,7 +381,16 @@ impl OptionalTunBridge {
                     }
                 }
             })
-            .ok();
+        {
+            return (
+                None,
+                TunStatus {
+                    active: false,
+                    address: Some(local_vip),
+                    detail: format!("用户态模式（TUN 读取线程启动失败：{err}）"),
+                },
+            );
+        }
         let status = TunStatus {
             active: true,
             address: Some(local_vip),
@@ -450,12 +459,13 @@ impl OptionalTunBridge {
     }
 
     /// Apply zero-cert Wintun route policy (Windows) or cgroup v2 + fwmark routing (Linux).
-    /// Returns `(summary, physical_if_index)` where `physical_if_index` is set for Windows split-default modes.
+    /// Returns `(summary, physical_uplink)` where `physical_uplink` holds `(if_index, local_v4)`
+    /// for Windows split-default modes.
     pub fn apply_app_route_policy(
         &self,
         policy: &crate::windows_bypass::AppRoutePolicyConfig,
         bypass_ips: &[IpAddr],
-    ) -> (AppRouteSummary, Option<u32>) {
+    ) -> (AppRouteSummary, Option<(u32, Ipv4Addr)>) {
         let mut state = self.app_routing.lock().unwrap_or_else(|e| e.into_inner());
 
         if policy.mode == AppRouteMode::Off {
@@ -510,7 +520,7 @@ impl OptionalTunBridge {
                             let summary = AppRouteSummary {
                                 active: true,
                                 app_paths: normalized_strings,
-                                detail: "已启用仅局域网优先（降低 ara0 路由跃点至 15，不影响公网与 DNS，无需付费证书）".to_owned(),
+                                detail: "已启用仅局域网优先（动态降低 ara0 跃点，不影响公网与 DNS，无需付费证书）".to_owned(),
                             };
                             state.win_routes = Some(routes);
                             state.summary = summary.clone();
@@ -529,9 +539,10 @@ impl OptionalTunBridge {
                     }
                 }
                 AppRouteMode::PreferExit | AppRouteMode::StrictExit => {
+                    let _ = bypass_ips;
                     match ara_platform::app_routing::windows_routes::WindowsRouteSession::install_split_default(
                         &self.tun,
-                        bypass_ips,
+                        policy.dns_via_exit,
                     ) {
                         Ok((routes, uplink)) => {
                             let mode_label = if policy.mode == AppRouteMode::StrictExit {
@@ -550,7 +561,7 @@ impl OptionalTunBridge {
                             };
                             state.win_routes = Some(routes);
                             state.summary = summary.clone();
-                            (summary, Some(uplink.if_index))
+                            (summary, Some((uplink.if_index, uplink.local_v4)))
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "failed to install split-default Wintun routes");

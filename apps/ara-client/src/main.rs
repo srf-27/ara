@@ -78,7 +78,7 @@ enum Command {
     /// Decline an incoming offered file transfer.
     #[cfg(any(target_os = "linux", windows))]
     Decline(DeclineArgs),
-    /// Cancel an active or offered file/folder transfer.
+    /// Cancel an active or offered file transfer.
     #[cfg(any(target_os = "linux", windows))]
     Cancel(CancelArgs),
     /// Toggle controlled per-room IPv4 UDP LAN discovery (requires daemon C7 IPC v3).
@@ -234,9 +234,10 @@ struct NetcheckArgs {
 struct SendArgs {
     /// Target peer hex ID prefix or assigned virtual IP.
     peer: String,
-    /// Local file path to send.
-    file: PathBuf,
-    /// Wait until the transfer reaches a terminal state (exit 0 only on Complete).
+    /// Local concrete file path(s) to send (folders are rejected).
+    #[arg(required = true, num_args = 1..)]
+    files: Vec<PathBuf>,
+    /// Wait until all transfers reach a terminal state (exit 0 only on Complete).
     #[arg(long)]
     wait: bool,
     /// Maximum seconds to wait when `--wait` is set.
@@ -307,7 +308,7 @@ struct DeclineArgs {
 #[cfg(any(target_os = "linux", windows))]
 #[derive(Args)]
 struct CancelArgs {
-    /// Transfer or folder ID reported by `ara-client transfers`.
+    /// Transfer ID reported by `ara-client transfers`.
     transfer_id: u64,
     #[command(flatten)]
     attach: DaemonAttachArgs,
@@ -1198,7 +1199,7 @@ fn run_transfers(args: TransfersArgs) -> io::Result<()> {
         .build()?;
     runtime.block_on(async move {
         let mut stream = connect_attach(&args.attach).await?;
-        let mut req_id = fresh_cli_req_id()?;
+        let req_id = fresh_cli_req_id()?;
         let snap = match c7_v1_call(
             &mut stream,
             req_id,
@@ -1209,55 +1210,12 @@ fn run_transfers(args: TransfersArgs) -> io::Result<()> {
             ara_proto::ipc::Body::Snapshot(s) => s,
             other => return Err(io::Error::other(format!("unexpected snapshot: {other:?}"))),
         };
-        req_id += 1;
-        let mut list: Vec<serde_json::Value> = snap
+        let list: Vec<serde_json::Value> = snap
             .transfers
             .iter()
             .filter(|t| args.id.is_none_or(|id| t.transfer_id == id))
             .map(|t| format_transfer_json(t, false))
             .collect();
-        let ipc_max = match c7_v2_call(
-            &mut stream,
-            req_id,
-            ara_proto::ipc::v2::CommandV2::GetVersionInfo(()),
-        )
-        .await
-        {
-            Ok(ara_proto::ipc::v2::BodyV2::VersionInfo(info)) => info.ipc_max,
-            _ => 0,
-        };
-        req_id += 1;
-        if ipc_max >= 3
-            && let Ok(ara_proto::ipc::v3::BodyV3::FolderList(fl)) = c7_v3_call(
-                &mut stream,
-                req_id,
-                ara_proto::ipc::v3::CommandV3::ListFolders(()),
-            )
-            .await
-        {
-            for f in fl.folders {
-                if args.id.is_some_and(|id| f.folder_id != id) {
-                    continue;
-                }
-                let state = ara_proto::ipc::TransferState::try_from(f.state)
-                    .unwrap_or(ara_proto::ipc::TransferState::Offered);
-                list.push(serde_json::json!({
-                    "transfer_id": f.folder_id,
-                    "folder_id": f.folder_id,
-                    "kind": "folder",
-                    "peer_id": hex::encode(&f.peer_id),
-                    "display_name": f.root_name,
-                    "file_count": f.total_files,
-                    "completed_files": f.completed_files,
-                    "failed_files": f.failed_files,
-                    "size": f.total_bytes,
-                    "persisted": f.persisted_bytes,
-                    "incoming": f.incoming,
-                    "state": format!("{state:?}"),
-                    "error_code": f.error_code,
-                }));
-            }
-        }
         if let Some(id) = args.id
             && list.is_empty()
         {
@@ -1439,33 +1397,29 @@ fn run_netcheck(args: NetcheckArgs) -> io::Result<()> {
 
 #[cfg(any(target_os = "linux", windows))]
 fn run_send(args: SendArgs) -> io::Result<()> {
-    let meta = std::fs::symlink_metadata(&args.file)?;
-    if ara_transfer::folder::is_symlink_or_reparse(&meta) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "send target must not be a symlink or reparse point",
-        ));
-    }
-    let folder_plan = if meta.is_dir() {
-        let plan = ara_transfer::folder::collect_folder_entries(
-            &args.file,
-            &ara_transfer::folder::FolderLimits::default(),
-        )?;
-        if plan.entries.is_empty() {
+    let mut abs_files = Vec::with_capacity(args.files.len());
+    for file in &args.files {
+        let meta = std::fs::symlink_metadata(file)?;
+        if ara_transfer::is_symlink_or_reparse(&meta) {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "folder contains no regular files",
+                io::ErrorKind::PermissionDenied,
+                "send target must not be a symlink or reparse point",
             ));
         }
-        Some(plan)
-    } else {
-        None
-    };
-    let single_abs = if folder_plan.is_none() {
-        Some(std::fs::canonicalize(&args.file)?)
-    } else {
-        None
-    };
+        if meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "folder transfer is disabled; pass concrete file paths instead",
+            ));
+        }
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "send target must be a regular file",
+            ));
+        }
+        abs_files.push(std::fs::canonicalize(file)?);
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -1496,179 +1450,52 @@ fn run_send(args: SendArgs) -> io::Result<()> {
         };
         req_id += 1;
         let target = resolve_peer_id(&args.peer, &snap, &ident)?;
-        if let Some(plan) = folder_plan {
-            let ipc_max = match c7_v2_call(
+        let mut tids = Vec::with_capacity(abs_files.len());
+        for abs in abs_files {
+            let token = match c7_v2_call(
                 &mut stream,
                 req_id,
-                ara_proto::ipc::v2::CommandV2::GetVersionInfo(()),
-            )
-            .await
-            {
-                Ok(ara_proto::ipc::v2::BodyV2::VersionInfo(info)) => info.ipc_max,
-                _ => 0,
-            };
-            req_id += 1;
-            if ipc_max < 3 {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "folder transfer requires daemon C7 IPC v3",
-                ));
-            }
-            let abs_root = std::fs::canonicalize(&args.file)?;
-            let token = match c7_v3_call(
-                &mut stream,
-                req_id,
-                ara_proto::ipc::v3::CommandV3::IssueFolderGrant(
-                    ara_proto::ipc::v3::IssueFolderGrant {
-                        purpose: ara_proto::ipc::v3::FolderGrantPurpose::SendFolderRoot as i32,
-                        path: abs_root.to_string_lossy().into_owned(),
-                    },
-                ),
-            )
-            .await?
-            {
-                ara_proto::ipc::v3::BodyV3::FolderGrant(t) => t,
-                other => {
-                    return Err(io::Error::other(format!(
-                        "IssueFolderGrant failed: {other:?}"
-                    )));
-                }
-            };
-            req_id += 1;
-            let fid = match c7_v3_call(
-                &mut stream,
-                req_id,
-                ara_proto::ipc::v3::CommandV3::SendFolder(ara_proto::ipc::v3::SendFolder {
-                    peer_id: bytes::Bytes::copy_from_slice(&target),
-                    source_root_grant: token,
+                ara_proto::ipc::v2::CommandV2::IssueFileGrant(ara_proto::ipc::v2::IssueFileGrant {
+                    purpose: ara_proto::ipc::v2::GrantPurpose::SendSource as i32,
+                    path: abs.to_string_lossy().into_owned(),
                 }),
             )
             .await?
             {
-                ara_proto::ipc::v3::BodyV3::FolderId(id) => id,
-                other => return Err(io::Error::other(format!("SendFolder failed: {other:?}"))),
+                ara_proto::ipc::v2::BodyV2::FileGrant(t) => t,
+                other => {
+                    return Err(io::Error::other(format!(
+                        "IssueFileGrant failed: {other:?}"
+                    )));
+                }
             };
             req_id += 1;
-            let file_count = plan.entries.len();
+            let tid = match c7_v1_call(
+                &mut stream,
+                req_id,
+                ara_proto::ipc::Command::SendFile(ara_proto::ipc::SendFile {
+                    peer_id: bytes::Bytes::copy_from_slice(&target),
+                    source_grant: token,
+                }),
+            )
+            .await?
+            {
+                ara_proto::ipc::Body::TransferId(tid) => tid,
+                other => return Err(io::Error::other(format!("SendFile failed: {other:?}"))),
+            };
+            req_id += 1;
             if !args.wait {
-                println!("folder_id={fid} transfer_id={fid} files={file_count} state=Queued");
-                return Ok(());
+                println!("transfer_id={tid} state=Queued");
             }
-            println!("folder_id={fid} transfer_id={fid} files={file_count} state=Waiting");
-            return wait_for_folder(&mut stream, &mut req_id, fid, args.timeout_secs).await;
+            tids.push(tid);
         }
-        let abs = std::fs::canonicalize(single_abs.expect("single file path"))?;
-        let token = match c7_v2_call(
-            &mut stream,
-            req_id,
-            ara_proto::ipc::v2::CommandV2::IssueFileGrant(ara_proto::ipc::v2::IssueFileGrant {
-                purpose: ara_proto::ipc::v2::GrantPurpose::SendSource as i32,
-                path: abs.to_string_lossy().into_owned(),
-            }),
-        )
-        .await?
-        {
-            ara_proto::ipc::v2::BodyV2::FileGrant(t) => t,
-            other => {
-                return Err(io::Error::other(format!(
-                    "IssueFileGrant failed: {other:?}"
-                )));
+        if args.wait {
+            for tid in tids {
+                wait_for_transfer(&mut stream, &mut req_id, tid, args.timeout_secs).await?;
             }
-        };
-        req_id += 1;
-        let tid = match c7_v1_call(
-            &mut stream,
-            req_id,
-            ara_proto::ipc::Command::SendFile(ara_proto::ipc::SendFile {
-                peer_id: bytes::Bytes::copy_from_slice(&target),
-                source_grant: token,
-            }),
-        )
-        .await?
-        {
-            ara_proto::ipc::Body::TransferId(tid) => tid,
-            other => return Err(io::Error::other(format!("SendFile failed: {other:?}"))),
-        };
-        req_id += 1;
-        if !args.wait {
-            println!("transfer_id={tid} state=Queued");
-        } else {
-            wait_for_transfer(&mut stream, &mut req_id, tid, args.timeout_secs).await?;
         }
         Ok(())
     })
-}
-
-#[cfg(any(target_os = "linux", windows))]
-async fn wait_for_folder<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
-    stream: &mut S,
-    req_id: &mut u64,
-    fid: u64,
-    timeout_secs: u64,
-) -> io::Result<()> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    loop {
-        let list = match c7_v3_call(
-            stream,
-            *req_id,
-            ara_proto::ipc::v3::CommandV3::ListFolders(()),
-        )
-        .await?
-        {
-            ara_proto::ipc::v3::BodyV3::FolderList(fl) => fl.folders,
-            other => {
-                return Err(io::Error::other(format!(
-                    "unexpected folder list: {other:?}"
-                )));
-            }
-        };
-        *req_id += 1;
-        let Some(f) = list.into_iter().find(|f| f.folder_id == fid) else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("folder {fid} disappeared before completion"),
-            ));
-        };
-        match ara_proto::ipc::TransferState::try_from(f.state) {
-            Ok(ara_proto::ipc::TransferState::Complete) => {
-                println!(
-                    "folder_id={fid} transfer_id={fid} state=Complete files={}/{} persisted={}",
-                    f.completed_files, f.total_files, f.persisted_bytes
-                );
-                return Ok(());
-            }
-            Ok(
-                state @ (ara_proto::ipc::TransferState::Expired
-                | ara_proto::ipc::TransferState::Declined
-                | ara_proto::ipc::TransferState::Cancelled),
-            ) => {
-                return Err(io::Error::other(format!(
-                    "folder_id={fid} state={state:?} error_code={:?}",
-                    f.error_code
-                )));
-            }
-            Ok(ara_proto::ipc::TransferState::Failed) => {
-                if f.error_code == Some(ara_proto::ErrorCode::UnsupportedVersion as i32) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "remote peer does not support folder transfer",
-                    ));
-                }
-                return Err(io::Error::other(format!(
-                    "folder_id={fid} state=Failed files={}/{} error_code={:?}",
-                    f.completed_files, f.total_files, f.error_code
-                )));
-            }
-            _ => {}
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("timed out waiting for folder {fid}"),
-            ));
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    }
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -1893,40 +1720,6 @@ fn run_file_grant(args: FileGrantArgs) -> io::Result<()> {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-async fn is_folder_id<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
-    stream: &mut S,
-    req_id: &mut u64,
-    id: u64,
-) -> bool {
-    let ipc_max = match c7_v2_call(
-        stream,
-        *req_id,
-        ara_proto::ipc::v2::CommandV2::GetVersionInfo(()),
-    )
-    .await
-    {
-        Ok(ara_proto::ipc::v2::BodyV2::VersionInfo(info)) => info.ipc_max,
-        _ => 0,
-    };
-    *req_id += 1;
-    if ipc_max < 3 {
-        return false;
-    }
-    let Ok(ara_proto::ipc::v3::BodyV3::FolderList(fl)) = c7_v3_call(
-        stream,
-        *req_id,
-        ara_proto::ipc::v3::CommandV3::ListFolders(()),
-    )
-    .await
-    else {
-        *req_id += 1;
-        return false;
-    };
-    *req_id += 1;
-    fl.folders.iter().any(|f| f.folder_id == id)
-}
-
-#[cfg(any(target_os = "linux", windows))]
 fn run_accept(args: AcceptArgs) -> io::Result<()> {
     let abs = if args.dest_path.is_absolute() {
         args.dest_path.clone()
@@ -1940,64 +1733,6 @@ fn run_accept(args: AcceptArgs) -> io::Result<()> {
     runtime.block_on(async move {
         let mut stream = connect_attach(&args.attach).await?;
         let mut req_id = fresh_cli_req_id()?;
-        if is_folder_id(&mut stream, &mut req_id, args.transfer_id).await {
-            let meta = std::fs::symlink_metadata(&abs)?;
-            if ara_transfer::folder::is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "folder destination must be an existing non-symlink directory",
-                ));
-            }
-            let dest_root = std::fs::canonicalize(&abs)?;
-            let token = match c7_v3_call(
-                &mut stream,
-                req_id,
-                ara_proto::ipc::v3::CommandV3::IssueFolderGrant(
-                    ara_proto::ipc::v3::IssueFolderGrant {
-                        purpose: ara_proto::ipc::v3::FolderGrantPurpose::ReceiveFolderRoot as i32,
-                        path: dest_root.to_string_lossy().into_owned(),
-                    },
-                ),
-            )
-            .await?
-            {
-                ara_proto::ipc::v3::BodyV3::FolderGrant(t) => t,
-                other => {
-                    return Err(io::Error::other(format!(
-                        "IssueFolderGrant failed: {other:?}"
-                    )));
-                }
-            };
-            req_id += 1;
-            match c7_v3_call(
-                &mut stream,
-                req_id,
-                ara_proto::ipc::v3::CommandV3::AcceptFolder(ara_proto::ipc::v3::AcceptFolder {
-                    folder_id: args.transfer_id,
-                    dest_root_grant: token,
-                }),
-            )
-            .await?
-            {
-                ara_proto::ipc::v3::BodyV3::Success(()) => {}
-                other => return Err(io::Error::other(format!("AcceptFolder failed: {other:?}"))),
-            }
-            req_id += 1;
-            if !args.wait {
-                println!(
-                    "folder_id={} transfer_id={} state=Accepted",
-                    args.transfer_id, args.transfer_id
-                );
-                return Ok(());
-            }
-            return wait_for_folder(
-                &mut stream,
-                &mut req_id,
-                args.transfer_id,
-                args.timeout_secs,
-            )
-            .await;
-        }
         let parent = abs.parent().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2065,38 +1800,19 @@ fn run_decline(args: DeclineArgs) -> io::Result<()> {
         .build()?;
     runtime.block_on(async move {
         let mut stream = connect_attach(&args.attach).await?;
-        let mut req_id = fresh_cli_req_id()?;
-        if is_folder_id(&mut stream, &mut req_id, args.transfer_id).await {
-            match c7_v3_call(
-                &mut stream,
-                req_id,
-                ara_proto::ipc::v3::CommandV3::DeclineFolder(args.transfer_id),
-            )
-            .await?
-            {
-                ara_proto::ipc::v3::BodyV3::Success(()) => {
-                    println!(
-                        "folder_id={} transfer_id={} state=Declined",
-                        args.transfer_id, args.transfer_id
-                    );
-                    Ok(())
-                }
-                other => Err(io::Error::other(format!("DeclineFolder failed: {other:?}"))),
+        let req_id = fresh_cli_req_id()?;
+        match c7_v1_call(
+            &mut stream,
+            req_id,
+            ara_proto::ipc::Command::DeclineFile(args.transfer_id),
+        )
+        .await?
+        {
+            ara_proto::ipc::Body::Success(()) => {
+                println!("transfer_id={} state=Declined", args.transfer_id);
+                Ok(())
             }
-        } else {
-            match c7_v1_call(
-                &mut stream,
-                req_id,
-                ara_proto::ipc::Command::DeclineFile(args.transfer_id),
-            )
-            .await?
-            {
-                ara_proto::ipc::Body::Success(()) => {
-                    println!("transfer_id={} state=Declined", args.transfer_id);
-                    Ok(())
-                }
-                other => Err(io::Error::other(format!("DeclineFile failed: {other:?}"))),
-            }
+            other => Err(io::Error::other(format!("DeclineFile failed: {other:?}"))),
         }
     })
 }
@@ -2109,40 +1825,21 @@ fn run_cancel(args: CancelArgs) -> io::Result<()> {
         .build()?;
     runtime.block_on(async move {
         let mut stream = connect_attach(&args.attach).await?;
-        let mut req_id = fresh_cli_req_id()?;
-        if is_folder_id(&mut stream, &mut req_id, args.transfer_id).await {
-            match c7_v3_call(
-                &mut stream,
-                req_id,
-                ara_proto::ipc::v3::CommandV3::CancelFolder(args.transfer_id),
-            )
-            .await?
-            {
-                ara_proto::ipc::v3::BodyV3::Success(()) => {
-                    println!(
-                        "folder_id={} transfer_id={} state=Cancelled",
-                        args.transfer_id, args.transfer_id
-                    );
-                    Ok(())
-                }
-                other => Err(io::Error::other(format!("CancelFolder failed: {other:?}"))),
+        let req_id = fresh_cli_req_id()?;
+        match c7_v1_call(
+            &mut stream,
+            req_id,
+            ara_proto::ipc::Command::CancelTransfer(args.transfer_id),
+        )
+        .await?
+        {
+            ara_proto::ipc::Body::Success(()) => {
+                println!("transfer_id={} state=Cancelled", args.transfer_id);
+                Ok(())
             }
-        } else {
-            match c7_v1_call(
-                &mut stream,
-                req_id,
-                ara_proto::ipc::Command::CancelTransfer(args.transfer_id),
-            )
-            .await?
-            {
-                ara_proto::ipc::Body::Success(()) => {
-                    println!("transfer_id={} state=Cancelled", args.transfer_id);
-                    Ok(())
-                }
-                other => Err(io::Error::other(format!(
-                    "CancelTransfer failed: {other:?}"
-                ))),
-            }
+            other => Err(io::Error::other(format!(
+                "CancelTransfer failed: {other:?}"
+            ))),
         }
     })
 }
