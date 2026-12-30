@@ -304,12 +304,12 @@ jobs:
           fetch-depth: 0
 
       - name: Setup Rust 1.95.0
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
 
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -414,6 +414,10 @@ jobs:
           ## Ara ${TAG}
 
           统一发行版（\`${TAG}\`），包含原生桌面客户端、共享内核 CLI 与服务端组件。
+
+          **自建服务升级提醒**　控制端使用 SQLite，不会自动导入 PostgreSQL 数据。仍需沿用旧数据的管理员请保留原服务、数据库和密钥，先在独立目录验证迁移。
+
+          文件传输支持多选具体文件，不支持发送整个文件夹。
 
           - 在线交互演示页：https://srf-27.github.io/ara/
           - 使用与部署指南：https://github.com/srf-27/ara/blob/${TAG}/docs/guide.md

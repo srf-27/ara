@@ -181,7 +181,11 @@ printf '%s\n' "$ARA_PASSKEY" | ara-client up --auth-key-stdin
 
 ### 3.4 单机容器部署与防火墙端口
 
+**从 v0.2.8 升级时请注意**，新控制端不会自动导入 PostgreSQL 数据。在原部署上用旧版脚本备份数据库，保留原数据卷、`.env` 和 `secrets/`。请在独立目录验证新部署，确认旧数据的处理方式后再切换。旧版 SQL 备份不能直接用作 SQLite 数据库。
+
 单机自建可使用 `deploy/control/init-single-node.sh init` 与 `deploy/control/docker-compose.yml`（使用 `./data:/var/lib/ara` 绑定挂载内置 SQLite WAL，重复执行不覆盖已有密钥与数据库；公网暴露前将 `.env` 中的 `ARA_CONTROL_PUBLISH_BIND` 与 `ARA_RELAY_PUBLISH_BIND` 设为 `0.0.0.0`；支持 `backup <file.db>` 通过 `sqlite3 .backup` 做 WAL 安全在线备份）。`--room-idle-ttl-secs 0` 对整个 `ara-control` 服务禁用空闲房间回收（仍按完整快照租期 `issued_at + ttl + grace` 计算，不受临时文件授权缩短影响）。
+
+将备份保存在仓库外。恢复时先停止服务，保留整个原 `data/` 目录以便回退。在空的 `data/` 中将快照恢复为 `control.db`，沿用原来的目录和文件属主、权限及配套密钥。启动后核对已有数据和写入功能，避免混入旧库的 `-wal` 或 `-shm` 文件。
 
 | 端口 | 协议 | 暴露范围 | 用途 |
 | --- | --- | --- | --- |
