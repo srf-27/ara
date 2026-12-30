@@ -3357,6 +3357,8 @@ pub struct PeerMesh {
     app_route_runtime_tx: watch::Sender<Arc<ActiveAppRouteRuntime>>,
     tun_status: Arc<StdMutex<TunStatus>>,
     tun_bridge: TunBridgeSlot,
+    #[cfg(windows)]
+    interrupted_tun_epoch: Arc<AtomicU64>,
     peer_vips: Arc<StdMutex<HashMap<PeerId, IpAddr>>>,
     vip_to_peer: Arc<StdMutex<HashMap<IpAddr, PeerId>>>,
     denied_peers_tx: watch::Sender<HashSet<PeerId>>,
@@ -3486,6 +3488,8 @@ impl PeerMesh {
             app_route_runtime_tx,
             tun_status: Arc::new(StdMutex::new(TunStatus::disabled(None))),
             tun_bridge: Arc::new(StdMutex::new(None)),
+            #[cfg(windows)]
+            interrupted_tun_epoch: Arc::new(AtomicU64::new(0)),
             peer_vips: Arc::new(StdMutex::new(HashMap::new())),
             vip_to_peer: Arc::new(StdMutex::new(HashMap::new())),
             denied_peers_tx,
@@ -3938,20 +3942,18 @@ impl PeerMesh {
             disable_offload: preferred_offload,
         };
         let tun_key = cfg.key();
-        let same_key = self
-            .tun_bridge
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|(cur, _)| cur == &tun_key);
-        if same_key {
-            return;
-        }
-        let prev = self
-            .tun_bridge
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let prev = {
+            let mut slot = self.tun_bridge.lock().unwrap_or_else(|e| e.into_inner());
+            // A disabled Wintun adapter must stay down until repair or a new room session.
+            #[cfg(windows)]
+            if self.interrupted_tun_epoch.load(Ordering::Acquire) == ctx.epoch {
+                return;
+            }
+            if slot.as_ref().is_some_and(|(cur, _)| cur == &tun_key) {
+                return;
+            }
+            slot.take()
+        };
         let prev_offload = prev.as_ref().map(|(k, _)| k.disable_offload);
         drop(prev);
         let (mut opened, mut status) = OptionalTunBridge::try_open_with_config(&cfg);
@@ -3994,6 +3996,8 @@ impl PeerMesh {
             let client_exit_udp = self.client_exit_udp.clone();
             let peer_exit_capable = self.peer_exit_capable.clone();
             let tun_bridge_exit = self.tun_bridge.clone();
+            #[cfg(windows)]
+            let (interrupted_epoch, room_epoch) = (self.interrupted_tun_epoch.clone(), ctx.epoch);
             let udp_socket_exit = self.udp_socket.clone();
             let control_bind_if_exit = self.control_bind_if.clone();
             let tun_status_exit = self.tun_status.clone();
@@ -5598,6 +5602,8 @@ impl PeerMesh {
                     if g.as_ref()
                         .is_some_and(|(_, b)| std::ptr::eq(Arc::as_ptr(b), bridge_weak.as_ptr()))
                     {
+                        #[cfg(windows)]
+                        interrupted_epoch.store(room_epoch, Ordering::Release);
                         g.take()
                     } else {
                         None
@@ -5812,6 +5818,8 @@ impl PeerMesh {
 
     pub fn clear_all(&self, reason: ErrorCode) {
         self.close_sessions(reason);
+        #[cfg(windows)]
+        self.interrupted_tun_epoch.store(0, Ordering::Release);
         self.udp_socket.clear_routes();
     }
 
@@ -10202,8 +10210,12 @@ mod tests {
             let mut p = default_policy();
             p.mode = modes[(i as usize) % modes.len()] as i32;
             let _ = mesh.apply_policy(&p);
+            #[cfg(windows)]
+            mesh.interrupted_tun_epoch.store(i + 1, Ordering::Release);
             mesh.clear_all(ErrorCode::NotFound);
 
+            #[cfg(windows)]
+            assert_eq!(mesh.interrupted_tun_epoch.load(Ordering::Acquire), 0);
             assert!(mesh.sessions.lock().unwrap().is_empty());
             assert!(mesh.standby_sessions.lock().unwrap().is_empty());
             assert!(mesh.dedup_windows.lock().unwrap().is_empty());

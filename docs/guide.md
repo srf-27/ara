@@ -33,7 +33,7 @@
 
 将 ARA_AUTHORITY_PEER_ID 设为可信控制面启动日志中的 authority_peer_id，PEER_ID_OR_VIP 设为目标设备编号或虚拟地址。按应用分流支持 **免付费签名证书的 Windows 方案**：
 - `LanOnly`（推荐）：仅降低 `ara0` IPv4 接口跃点，不劫持默认路由，不修改 DNS，游戏直接填虚拟 IP 即可联机。
-- `PreferExit` / `StrictExit`：安装 `0.0.0.0/1` + `128.0.0.0/1` split-default 路由，按进程树（支持 `.exe` 与游戏目录）将选中程序 TCP/UDP 转发至已开启 `--allow-exit`（默认关闭）且经 `0x5A` 能力帧确认的出口节点，其余流量通过绑定物理网卡（`IP_UNICAST_IF` / `IPV6_UNICAST_IF`）的用户态代理直出，不向物理网卡残留 `/32` 旁路路由；支持 `0x59` Exit UDP 分片与 Full-Cone NAT，IPv4 ICMP Echo 直出放行；启用 `dns_via_exit` 时按目的端口 `53`（与 PID 无关）经出口转发 DNS，并在退出或 TUN 读取中断时自动撤销路由与 DNS 设置。
+- `PreferExit` / `StrictExit`：安装 `0.0.0.0/1` + `128.0.0.0/1` split-default 路由，按进程树（支持 `.exe` 与游戏目录）将选中程序 TCP/UDP 转发至已开启 `--allow-exit`（默认关闭）且经 `0x5A` 能力帧确认的出口节点，其余流量通过绑定物理网卡（`IP_UNICAST_IF` / `IPV6_UNICAST_IF`）的用户态代理直出，不向物理网卡残留 `/32` 旁路路由；支持 `0x59` Exit UDP 分片与 Full-Cone NAT，IPv4 ICMP Echo 直出放行；启用 `dns_via_exit` 时按目的端口 `53`（与 PID 无关）经出口转发 DNS，并在退出或 TUN 读取中断时自动撤销路由与 DNS 设置。手动禁用 Windows 虚拟网卡后，本次连接保持用户态模式。要恢复分流，请在桌面端重试 TUN、修复网络或重新入房。
 - 文件传输仅接受具体文件（支持多选，拒绝文件夹传输与符号链接/重解析点）；按应用分流仍可选择 `.exe` 或游戏目录。
 
 Linux 需要 cgroup v2、ip、nft（兼容 `nftables <= 1.0.8` 及 `CONFIG_NFT_SOCKET=m`）和相应权限。仅跟踪同用户所选程序。内核允许 fanotify 执行权限事件时在程序启动前附着，否则每 500 毫秒扫描运行中的程序，附着前已建立的连接不受约束。请查看应用结果，在附着后重建连接。关闭规则或退出房间时撤销本次设置。
