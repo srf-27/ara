@@ -353,10 +353,24 @@ pub struct LinuxRoutingPlan {
 /// Generate an atomic, idempotent `nft -f -` script that marks ONLY sockets belonging to
 /// `cgroup_rel_path` while excluding loopback, local/link-local addresses, host DNS (UDP/TCP 53),
 /// and Ara's underlay bypass mark (`0x0a4b`).
-fn build_linux_nft_script(cgroup_rel_path: &str, local_ip: IpAddr) -> io::Result<String> {
+fn build_linux_nft_script(
+    if_name: &str,
+    cgroup_rel_path: &str,
+    local_ip: IpAddr,
+) -> io::Result<String> {
     let level = validate_cgroup_rel_path(cgroup_rel_path)?;
     // The other address family must not fall through to the host default.
     let unsupported = if local_ip.is_ipv4() { "ipv6" } else { "ipv4" };
+    let snat_rule = match local_ip {
+        IpAddr::V4(v4) => format!(
+            "oifname \"{if_name}\" meta mark {mark:#06x} ip saddr != {v4} snat ip to {v4}",
+            mark = LINUX_FWMARK,
+        ),
+        IpAddr::V6(v6) => format!(
+            "oifname \"{if_name}\" meta mark {mark:#06x} ip6 saddr != {v6} snat ip6 to {v6}",
+            mark = LINUX_FWMARK,
+        ),
+    };
     // Separate create from the block: nftables <=1.0.8 silently drops inline chains on `create table`.
     Ok(format!(
         "create table inet {table}\n\
@@ -373,6 +387,10 @@ fn build_linux_nft_script(cgroup_rel_path: &str, local_ip: IpAddr) -> io::Result
                  socket cgroupv2 level {level} \"{cgroup_rel_path}\" meta nfproto {unsupported} drop\n\
                  socket cgroupv2 level {level} \"{cgroup_rel_path}\" meta mark set {mark:#06x}\n\
              }}\n\
+             chain postrouting {{\n\
+                 type nat hook postrouting priority srcnat; policy accept;\n\
+                 {snat_rule}\n\
+             }}\n\
          }}\n",
         table = LINUX_NFT_TABLE,
         bypass = LINUX_BYPASS_MARK,
@@ -387,7 +405,7 @@ pub fn build_linux_routing_plan(
     cgroup_rel_path: &str,
 ) -> io::Result<LinuxRoutingPlan> {
     validate_linux_if_name(if_name)?;
-    let nft_script = build_linux_nft_script(cgroup_rel_path, local_ip)?;
+    let nft_script = build_linux_nft_script(if_name, cgroup_rel_path, local_ip)?;
     let family_flag = match local_ip {
         IpAddr::V4(_) => "-4",
         IpAddr::V6(_) => "-6",
@@ -725,6 +743,23 @@ mod tests {
         assert!(plan.nft_script.contains("meta mark 0x0a4b return"));
         assert!(plan.nft_script.contains(
             "socket cgroupv2 level 2 \"ara-app-route.slice/session-42\" meta mark set 0x0a4a"
+        ));
+        assert!(plan.nft_script.contains(
+            "oifname \"ara0\" meta mark 0x0a4a ip saddr != 100.64.0.2 snat ip to 100.64.0.2"
+        ));
+        assert!(
+            plan.nft_script
+                .contains("type nat hook postrouting priority srcnat; policy accept;")
+        );
+        let v6_plan = build_linux_routing_plan(
+            "ara0",
+            "fd00::2".parse().unwrap(),
+            "ara-app-route.slice/session-43",
+        )
+        .unwrap();
+        assert!(v6_plan.ipv6);
+        assert!(v6_plan.nft_script.contains(
+            "oifname \"ara0\" meta mark 0x0a4a ip6 saddr != fd00::2 snat ip6 to fd00::2"
         ));
 
         // Ensure DNS returns appear BEFORE cgroup mark rule.

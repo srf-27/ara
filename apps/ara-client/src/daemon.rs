@@ -2490,20 +2490,18 @@ impl SplitAccessPolicy for TunSplitAccessPolicy {
 
 #[derive(Default)]
 struct ActiveAppRouteRuntime {
-    #[cfg_attr(not(windows), expect(dead_code))]
     policy: crate::windows_bypass::AppRoutePolicyConfig,
+    active: bool,
     #[cfg(windows)]
     pid_resolver: Option<Arc<ara_platform::app_routing::windows_pid::WindowsPidResolver>>,
     #[cfg(windows)]
     bypass_proxy: Option<Arc<crate::windows_bypass::DirectBypassProxy>>,
 }
 
-#[cfg(windows)]
 struct LocalAnySplitAccess {
     local_ip: IpAddr,
 }
 
-#[cfg(windows)]
 impl SplitAccessPolicy for LocalAnySplitAccess {
     fn allows_flow(
         &self,
@@ -2523,7 +2521,6 @@ impl SplitAccessPolicy for LocalAnySplitAccess {
     }
 }
 
-#[cfg(windows)]
 struct LocalSplitProxy {
     ingress: ProductionTcpSplitIngress<LocalAnySplitAccess>,
     evt_tx: mpsc::Sender<SplitFlowEvent>,
@@ -2532,7 +2529,6 @@ struct LocalSplitProxy {
     tuples: HashSet<(SocketAddr, SocketAddr)>,
 }
 
-#[cfg(windows)]
 impl LocalSplitProxy {
     fn new(scope: FlowScope, local_ip: IpAddr, max_flows: usize, now: Instant) -> Self {
         let mut ingress =
@@ -2676,7 +2672,6 @@ enum LocalProxyKind {
     Bypass,
 }
 
-#[cfg(windows)]
 async fn recv_local_proxy_event(proxy: &mut Option<LocalSplitProxy>) -> SplitFlowEvent {
     match proxy.as_mut() {
         Some(p) => match p.evt_rx.recv().await {
@@ -2698,12 +2693,6 @@ async fn recv_any_local_proxy_event(
     }
 }
 
-#[cfg(not(windows))]
-async fn recv_any_local_proxy_event() -> std::convert::Infallible {
-    std::future::pending().await
-}
-
-#[cfg(windows)]
 fn is_non_routable_exit_dst(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -4094,7 +4083,6 @@ impl PeerMesh {
                 let mut last_window_at = Instant::now();
                 let mut tx_discovery_limiter =
                     crate::lan_discovery::LanDiscoveryLimiter::new(Instant::now());
-                #[cfg(windows)]
                 let mut exit_proxy: Option<LocalSplitProxy> = None;
                 #[cfg(windows)]
                 let mut bypass_proxy_tcp: Option<LocalSplitProxy> = None;
@@ -4106,7 +4094,7 @@ impl PeerMesh {
                             .as_ref()
                             .is_some_and(|p| !p.flows.is_empty());
                     #[cfg(not(windows))]
-                    let proxies_active = false;
+                    let proxies_active = exit_proxy.as_ref().is_some_and(|p| !p.flows.is_empty());
                     let need_pump =
                         !drr_payloads.is_empty() || !split_flows.is_empty() || proxies_active;
                     let mut batch: Vec<(Instant, ara_proto::PacketBuffer)> = Vec::new();
@@ -4149,12 +4137,12 @@ impl PeerMesh {
                                 }
                             }
                         }
-                        #[cfg(windows)]
                         {
                             let now_p = Instant::now();
                             if let Some(p) = exit_proxy.as_mut() {
                                 p.drain_events(now_p);
                             }
+                            #[cfg(windows)]
                             if let Some(p) = bypass_proxy_tcp.as_mut() {
                                 p.drain_events(now_p);
                             }
@@ -4168,15 +4156,16 @@ impl PeerMesh {
                             run_window_maintenance = true;
                         }
                     } else {
-                        #[cfg(windows)]
                         let proxy_delay = {
                             let now_d = Instant::now();
-                            match (
-                                exit_proxy.as_ref().and_then(|p| p.next_deadline(now_d)),
-                                bypass_proxy_tcp
-                                    .as_ref()
-                                    .and_then(|p| p.next_deadline(now_d)),
-                            ) {
+                            let exit_d = exit_proxy.as_ref().and_then(|p| p.next_deadline(now_d));
+                            #[cfg(windows)]
+                            let bypass_d = bypass_proxy_tcp
+                                .as_ref()
+                                .and_then(|p| p.next_deadline(now_d));
+                            #[cfg(not(windows))]
+                            let bypass_d: Option<Duration> = None;
+                            match (exit_d, bypass_d) {
                                 (Some(a), Some(b)) => Some(a.min(b)),
                                 (a, b) => a.or(b),
                             }
@@ -4292,7 +4281,6 @@ impl PeerMesh {
                             }
                             changed = app_rt_rx.changed() => {
                                 if changed.is_ok() {
-                                    #[cfg(windows)]
                                     let prev_exit_peer = app_rt.policy.exit_peer_id;
                                     app_rt = app_rt_rx.borrow_and_update().clone();
                                     #[cfg(windows)]
@@ -4312,6 +4300,20 @@ impl PeerMesh {
                                             client_exit_udp.clear();
                                         }
                                     }
+                                    #[cfg(not(windows))]
+                                    {
+                                        let want_exit = app_rt.active
+                                            && matches!(
+                                                app_rt.policy.mode,
+                                                ara_platform::app_routing::AppRouteMode::PreferExit
+                                                    | ara_platform::app_routing::AppRouteMode::StrictExit
+                                            )
+                                            && app_rt.policy.exit_peer_id.is_some();
+                                        if !want_exit || prev_exit_peer != app_rt.policy.exit_peer_id {
+                                            exit_proxy = None;
+                                            client_exit_udp.clear();
+                                        }
+                                    }
                                 }
                             }
                             local_evt = {
@@ -4324,7 +4326,7 @@ impl PeerMesh {
                                 }
                                 #[cfg(not(windows))]
                                 {
-                                    recv_any_local_proxy_event()
+                                    recv_local_proxy_event(&mut exit_proxy)
                                 }
                             } => {
                                 #[cfg(windows)]
@@ -4344,7 +4346,11 @@ impl PeerMesh {
                                     }
                                 }
                                 #[cfg(not(windows))]
-                                match local_evt {}
+                                {
+                                    if let Some(p) = exit_proxy.as_mut() {
+                                        p.handle_event(local_evt, Instant::now());
+                                    }
+                                }
                             }
                             _ = window_tick.tick() => {
                                 run_window_maintenance = true;
@@ -4354,11 +4360,9 @@ impl PeerMesh {
                                 let delay = if !drr_payloads.is_empty() {
                                     Duration::from_millis(1)
                                 } else {
-                                    #[allow(unused_mut)]
                                     let mut best = ingress
                                         .next_deadline(now_d)
                                         .unwrap_or(Duration::from_millis(50));
-                                    #[cfg(windows)]
                                     if let Some(d) = proxy_delay {
                                         best = best.min(d);
                                     }
@@ -4699,15 +4703,24 @@ impl PeerMesh {
                                 continue;
                             }
                             let Some(&target_peer) = vip_snapshot.get(&meta.dst_ip) else {
-                                #[cfg(windows)]
-                                if matches!(
-                                    app_rt.policy.mode,
-                                    ara_platform::app_routing::AppRouteMode::PreferExit
-                                        | ara_platform::app_routing::AppRouteMode::StrictExit
-                                ) && !is_non_routable_exit_dst(meta.dst_ip)
-                                    && let (Some(pid_res), Some(bp)) =
-                                        (app_rt.pid_resolver.as_ref(), app_rt.bypass_proxy.as_ref())
+                                if app_rt.active
+                                    && matches!(
+                                        app_rt.policy.mode,
+                                        ara_platform::app_routing::AppRouteMode::PreferExit
+                                            | ara_platform::app_routing::AppRouteMode::StrictExit
+                                    )
+                                    && !is_non_routable_exit_dst(meta.dst_ip)
                                 {
+                                    #[cfg(windows)]
+                                    let win_ctx = app_rt
+                                        .pid_resolver
+                                        .as_ref()
+                                        .zip(app_rt.bypass_proxy.as_ref());
+                                    #[cfg(windows)]
+                                    let Some((pid_res, bp)) = win_ctx else {
+                                        continue;
+                                    };
+                                    #[cfg(windows)]
                                     if meta.tcp_tuple.is_none()
                                         && raw.first().is_some_and(|b| (b >> 4) == 4)
                                         && raw.get(9) == Some(&1)
@@ -4730,6 +4743,7 @@ impl PeerMesh {
                                         } else {
                                             continue;
                                         };
+                                    #[cfg(windows)]
                                     let matched = if dst_sa.port() == 53 {
                                         app_rt.policy.dns_via_exit
                                     } else {
@@ -4739,6 +4753,9 @@ impl PeerMesh {
                                             src_sa.port(),
                                         )
                                     };
+                                    #[cfg(not(windows))]
+                                    let matched = true;
+                                    #[cfg_attr(not(windows), allow(unused_assignments))]
                                     let mut send_via_bypass = !matched;
                                     if matched {
                                         let exit_peer_opt = app_rt
@@ -4832,6 +4849,7 @@ impl PeerMesh {
                                             send_via_bypass = true;
                                         }
                                     }
+                                    #[cfg(windows)]
                                     if send_via_bypass {
                                         if proto == 6 {
                                             let proxy = bypass_proxy_tcp.get_or_insert_with(|| {
@@ -4872,10 +4890,9 @@ impl PeerMesh {
                                             );
                                         }
                                     }
+                                    #[cfg(not(windows))]
+                                    let _ = send_via_bypass;
                                 }
-                                #[cfg(not(windows))]
-                                let _ = &app_rt;
-                                let _ = &client_exit_udp;
                                 continue;
                             };
                             if denied_set.contains(&target_peer) {
@@ -5098,7 +5115,6 @@ impl PeerMesh {
                             split_rx_tun_drops =
                                 split_rx_tun_drops.saturating_add(outcome.dropped_packets);
                         }
-                        #[cfg(windows)]
                         {
                             if let Some(proxy) = exit_proxy.as_mut() {
                                 proxy.drain_events(now);
@@ -5144,6 +5160,7 @@ impl PeerMesh {
                                 }
                                 proxy.pump_and_inject(&mut split_read_buf, &b, now);
                             }
+                            #[cfg(windows)]
                             if let Some(proxy) = bypass_proxy_tcp.as_mut() {
                                 proxy.drain_events(now);
                                 if let Some(bp) = app_rt.bypass_proxy.as_ref() {
@@ -5972,9 +5989,10 @@ impl PeerMesh {
             (None, None)
         };
         #[cfg(not(windows))]
-        let _ = (active, phys_uplink);
+        let _ = phys_uplink;
         let rt = ActiveAppRouteRuntime {
             policy,
+            active,
             #[cfg(windows)]
             pid_resolver,
             #[cfg(windows)]
