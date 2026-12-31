@@ -4,7 +4,7 @@ param(
     [string]$ReleaseDir,
     [Parameter(Mandatory = $true)]
     [string]$OutDir,
-    [string]$Version = "0.2.9",
+    [string]$Version = "0.2.10",
     [switch]$FetchWintun,
     [string]$SignPfxPath = "",
     [string]$SignPasswordEnv = "ARA_WIN_SIGN_PFX_PASSWORD",
