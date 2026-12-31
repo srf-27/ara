@@ -216,7 +216,7 @@ Windows 初次安装使用 setup.exe，升级或卸载时 Inno Setup 会先停�
 ```powershell
 # 生成 Windows 安装器（需安装 Inno Setup 6）
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy/installer/build_windows_installer.ps1 `
-  -ReleaseDir target\release -OutDir dist -Version 0.2.10 -FetchWintun
+  -ReleaseDir target\release -OutDir dist -Version 0.2.11 -FetchWintun
 
 ```
 
