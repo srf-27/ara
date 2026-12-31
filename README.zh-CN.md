@@ -23,7 +23,7 @@
 
 ## 架构与在线演示
 
-直接在浏览器中体验原生 `eframe + egui` 交互式工作台：**[https://srf-27.github.io/ara/](https://srf-27.github.io/ara/)**
+直接在浏览器中体验原生 `eframe + egui` 交互式工作台、演示终端、部署教程与版本更新日志：**[https://srf-27.github.io/ara/](https://srf-27.github.io/ara/)**
 
 ```text
   +-------------+      +------------+
@@ -54,9 +54,11 @@
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
-| Windows x86_64 | `ara-vX.Y.Z-windows-x86_64-setup.exe` | 当前用户安装器（默认免 UAC，可选加入 `PATH`） |
+| Windows x86_64 | `ara-vX.Y.Z-windows-x86_64-setup.exe` | 当前用户安装器（默认免 UAC，可选加入 `PATH`，内置官方签名 Wintun `0.14.1`） |
 | Linux x86_64 | `ara-vX.Y.Z-linux-x86_64.tar.gz` | 客户端包（`ara-desktop` + `ara-client`，要求 `glibc >= 2.35`） |
-| Linux x86_64 | `ara-vX.Y.Z-server-linux-x86_64.tar.gz` | 服务端包（`ara-control` + `ara-relayd` + `ara-tcp-bridge`） |
+| Linux x86_64 | `ara-vX.Y.Z-server-linux-x86_64.tar.gz` | 服务端 GNU 包（`ara-control` + `ara-relayd` + `ara-tcp-bridge`，要求 `glibc >= 2.35`） |
+| Linux x86_64 musl | `ara-vX.Y.Z-server-linux-x86_64-musl.tar.gz` | 服务端静态 musl 包（无 glibc 依赖） |
+| Linux ARM64 musl | `ara-vX.Y.Z-server-linux-aarch64-musl.tar.gz` | 服务端 ARM64 静态 musl 包（无 glibc 依赖） |
 
 ### 2. 使用单行通行密钥接入（`arakey1_...`）
 
@@ -88,8 +90,8 @@ ara-client send "$PEER_ID_OR_VIP" ./a.bin ./b.bin --wait
 
 | 二进制 | 角色 | 核心能力 |
 | --- | --- | --- |
-| `ara-desktop` | 原生桌面客户端 | 零 WebView `eframe + egui`，中/英热切换，深浅主题，点击即复制，免证书 Windows 按应用分流与可选出口节点，退出 UI 即停共享内核，1,024+ 成员虚拟化列表 |
-| `ara-client` | 共享守护进程与 CLI | 桌面与命令行共享同一本机 IPC 内核，支持 `status`、`ping`、`netcheck`、`transfers`、`app-routes`、无头 `--allow-exit` VPS 出口节点及断点续传 SHA-256 单/多文件传输（拒绝文件夹传输） |
+| `ara-desktop` | 原生桌面客户端 | 零 WebView `eframe + egui`，中/英热切换，深浅主题，点击即复制，免证书 Windows 按应用分流（`LanOnly` / `PreferExit` / `StrictExit`）与可选出口节点，多网卡直连 UDP 与禁用 Wintun 安全回退，退出 UI 即停共享内核，Ed25519 签名自更新，1,024+ 成员虚拟化列表 |
+| `ara-client` | 共享守护进程与 CLI | 桌面与命令行共享同一本机 IPC 内核，支持 `status`、`ping`、`netcheck`、`transfers`、`file-grant`、`lan-discovery`、`app-routes`（Windows 及 Linux `cgroup v2 + nftables` 含 `postrouting` SNAT）、`update`、无头 `--allow-exit` VPS 出口节点、瞬时 UDP 异常与出口重连自动恢复及断点续传 SHA-256 单/多文件传输（拒绝文件夹传输） |
 | `ara-control` | 控制面服务 | 内置 SQLite WAL 持久化（免外部数据库），设备注册、6 位房间码、Ed25519 签名快照、文件 ACL、单行 `arakey1_...` / `arakey-auth-...` 通行密钥签发，`device list/revoke` 联动撤销 |
 | `ara-relayd` | UDP 加密中继 | 动态分配转发，支持跨区双跳（`R1 -> R2`） |
 | `ara-tcp-bridge` | TCP 443 透明桥 | 面向封锁 UDP/QUIC 网络的配对字节桥（不终止业务 TLS） |
@@ -134,7 +136,7 @@ export ARA_CONTROL_METRICS_TOKEN="<different-random-token>"
   --admin-key-file /etc/ara/relay-admin.key
 ```
 
-单节点 Linux Docker 部署、内置 SQLite WAL 热备份、无头 VPS 出口节点（`ara-client daemon --allow-exit`）、跨区双跳中继、TCP 443 桥接、免证书 Windows 按应用分流以及源码构建（`Rust 1.95.0`）请参阅 **[docs/guide.md](docs/guide.md)**。
+单节点 Linux Docker 部署、内置 SQLite WAL 热备份、无头 VPS 出口节点（`ara-client daemon --allow-exit`）、跨区双跳中继、TCP 443 桥接、Windows 与 Linux（`cgroup v2 + nftables`）按应用出口分流、受控每房间局域网发现、Ed25519 签名自更新以及源码构建（`Rust 1.95.0`）请参阅 **[docs/guide.md](docs/guide.md)**。
 
 ---
 

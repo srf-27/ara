@@ -23,7 +23,7 @@
 
 ## Architecture & Live Demo
 
-Explore the interactive `eframe + egui` workbench directly in your browser: **[https://srf-27.github.io/ara/](https://srf-27.github.io/ara/)**
+Explore the interactive `eframe + egui` workbench, demo terminal, deployment guide, and release changelog directly in your browser: **[https://srf-27.github.io/ara/](https://srf-27.github.io/ara/)**
 
 ```text
   +-------------+      +------------+
@@ -54,9 +54,11 @@ Grab the latest binaries from [GitHub Releases](https://github.com/srf-27/ara/re
 
 | Platform | Package | Contents |
 | --- | --- | --- |
-| Windows x86_64 | `ara-vX.Y.Z-windows-x86_64-setup.exe` | Per-user installer (no UAC by default, optional `PATH` setup) |
+| Windows x86_64 | `ara-vX.Y.Z-windows-x86_64-setup.exe` | Per-user installer (no UAC by default, optional `PATH` setup, bundled signed Wintun `0.14.1`) |
 | Linux x86_64 | `ara-vX.Y.Z-linux-x86_64.tar.gz` | Client archive (`ara-desktop` + `ara-client`, `glibc >= 2.35`) |
-| Linux x86_64 | `ara-vX.Y.Z-server-linux-x86_64.tar.gz` | Server archive (`ara-control` + `ara-relayd` + `ara-tcp-bridge`) |
+| Linux x86_64 | `ara-vX.Y.Z-server-linux-x86_64.tar.gz` | Server GNU archive (`ara-control` + `ara-relayd` + `ara-tcp-bridge`, `glibc >= 2.35`) |
+| Linux x86_64 musl | `ara-vX.Y.Z-server-linux-x86_64-musl.tar.gz` | Static server archive (no glibc dependency) |
+| Linux ARM64 musl | `ara-vX.Y.Z-server-linux-aarch64-musl.tar.gz` | Static ARM64 server archive (no glibc dependency) |
 
 ### 2. Connect with a Single-Line Passkey (`arakey1_...`)
 
@@ -88,8 +90,8 @@ ara-client send "$PEER_ID_OR_VIP" ./a.bin ./b.bin --wait
 
 | Binary | Role | Highlights |
 | --- | --- | --- |
-| `ara-desktop` | Native desktop UI | Zero-WebView `eframe + egui`, live ZH/EN switch, light/dark themes, click-to-copy, zero-cert Windows per-app routing & opt-in Exit NAT, UI-bound shared daemon lifecycle, 1,024+ peer virtualized table |
-| `ara-client` | Shared daemon & CLI | Auto-discovered local IPC kernel for desktop + CLI, `status`, `ping`, `netcheck`, `transfers`, `app-routes`, headless `--allow-exit` VPS exit node, resumable concrete single/multi-file SHA-256 transfers (folders rejected) |
+| `ara-desktop` | Native desktop UI | Zero-WebView `eframe + egui`, live ZH/EN switch, light/dark themes, click-to-copy, zero-cert Windows per-app routing (`LanOnly` / `PreferExit` / `StrictExit`) & opt-in Exit NAT, multi-NIC direct UDP & safe Wintun-disable fallback, UI-bound shared daemon lifecycle, Ed25519-signed self-updates, 1,024+ peer virtualized table |
+| `ara-client` | Shared daemon & CLI | Auto-discovered local IPC kernel for desktop + CLI, `status`, `ping`, `netcheck`, `transfers`, `file-grant`, `lan-discovery`, `app-routes` (Windows + Linux `cgroup v2 + nftables` with `postrouting` SNAT), `update`, headless `--allow-exit` VPS exit node, automatic recovery across transient UDP errors & exit reconnect, resumable concrete single/multi-file SHA-256 transfers (folders rejected) |
 | `ara-control` | Control plane | Embedded SQLite WAL persistence (no external database), device enrollment, 6-digit room codes, Ed25519-signed snapshots, file ACLs, single-line `arakey1_...` / `arakey-auth-...` passkey issuance, `device list/revoke` |
 | `ara-relayd` | UDP relay | Dynamic encrypted UDP forwarding with optional cross-region dual-hop (`R1 -> R2`) |
 | `ara-tcp-bridge` | TCP 443 bridge | Paired transparent byte bridge for networks that block UDP/QUIC (does not terminate business TLS) |
@@ -134,7 +136,7 @@ Replace the placeholders and persist the seeds, HMAC secret and two independent 
   --admin-key-file /etc/ara/relay-admin.key
 ```
 
-For single-node Linux Docker deployment, embedded SQLite backup/restore, headless VPS exit nodes (`ara-client daemon --allow-exit`), cross-region dual-hop relays, TCP 443 bridging, zero-cert Windows per-app routing, and building from source (`Rust 1.95.0`), see **[docs/guide.md](docs/guide.md)**.
+For single-node Linux Docker deployment, embedded SQLite backup/restore, headless VPS exit nodes (`ara-client daemon --allow-exit`), cross-region dual-hop relays, TCP 443 bridging, Windows and Linux (`cgroup v2 + nftables`) per-app exit routing, controlled per-room LAN discovery, Ed25519-signed self-updates, and building from source (`Rust 1.95.0`), see **[docs/guide.md](docs/guide.md)**.
 
 ---
 

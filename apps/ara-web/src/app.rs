@@ -4,7 +4,7 @@ use egui::{
     Align, Color32, CursorIcon, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
 
-use crate::docs::{DocChapter, about_page, docs_page};
+use crate::docs::{DocChapter, about_page, changelog_page, docs_page};
 use crate::i18n::{Lang, detect_initial_lang};
 use crate::logo::paint_emblem;
 use crate::shell::{MockShell, ShellEnv};
@@ -21,15 +21,17 @@ enum WorkbenchWindow {
     Terminal,
     Peers,
     Docs,
+    Changelog,
     About,
 }
 
 impl WorkbenchWindow {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Topology,
         Self::Terminal,
         Self::Peers,
         Self::Docs,
+        Self::Changelog,
         Self::About,
     ];
 
@@ -39,11 +41,13 @@ impl WorkbenchWindow {
             (Lang::Zh, Self::Terminal) => "终端",
             (Lang::Zh, Self::Peers) => "房间成员 / P99 / 传输",
             (Lang::Zh, Self::Docs) => "部署与接入教程",
+            (Lang::Zh, Self::Changelog) => "更新日志",
             (Lang::Zh, Self::About) => "关于 Ara",
             (Lang::En, Self::Topology) => "Weak-Net Topology",
             (Lang::En, Self::Terminal) => "Terminal",
             (Lang::En, Self::Peers) => "Peers, P99 & Transfers",
             (Lang::En, Self::Docs) => "Deploy & Access Guide",
+            (Lang::En, Self::Changelog) => "Changelog",
             (Lang::En, Self::About) => "About Ara",
         }
     }
@@ -54,7 +58,8 @@ impl WorkbenchWindow {
             Self::Terminal => 1,
             Self::Peers => 2,
             Self::Docs => 3,
-            Self::About => 4,
+            Self::Changelog => 4,
+            Self::About => 5,
         }
     }
 
@@ -64,11 +69,13 @@ impl WorkbenchWindow {
             (Lang::Zh, Self::Terminal) => "终端",
             (Lang::Zh, Self::Peers) => "成员与传输",
             (Lang::Zh, Self::Docs) => "教程",
+            (Lang::Zh, Self::Changelog) => "更新",
             (Lang::Zh, Self::About) => "关于",
             (Lang::En, Self::Topology) => "Topology",
             (Lang::En, Self::Terminal) => "Terminal",
             (Lang::En, Self::Peers) => "Peers & P99",
             (Lang::En, Self::Docs) => "Guide",
+            (Lang::En, Self::Changelog) => "Updates",
             (Lang::En, Self::About) => "About",
         }
     }
@@ -79,6 +86,7 @@ impl WorkbenchWindow {
             Self::Terminal => "ara_web_win_terminal",
             Self::Peers => "ara_web_win_peers",
             Self::Docs => "ara_web_win_docs",
+            Self::Changelog => "ara_web_win_changelog",
             Self::About => "ara_web_win_about",
         }
     }
@@ -91,12 +99,13 @@ enum NarrowView {
 }
 
 impl NarrowView {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Intro,
         Self::Window(WorkbenchWindow::Topology),
         Self::Window(WorkbenchWindow::Terminal),
         Self::Window(WorkbenchWindow::Peers),
         Self::Window(WorkbenchWindow::Docs),
+        Self::Window(WorkbenchWindow::Changelog),
         Self::Window(WorkbenchWindow::About),
     ];
 
@@ -394,6 +403,7 @@ pub struct AraWebApp {
     win_terminal: bool,
     win_peers: bool,
     win_docs: bool,
+    win_changelog: bool,
     win_about: bool,
     narrow_active: NarrowView,
     organize_windows_pending: bool,
@@ -410,7 +420,7 @@ pub struct AraWebApp {
     last_time: f64,
     last_topbar_overlap: bool,
     last_topbar_height: f32,
-    last_window_rects: [Option<Rect>; 5],
+    last_window_rects: [Option<Rect>; 6],
 }
 
 impl AraWebApp {
@@ -424,6 +434,7 @@ impl AraWebApp {
             win_terminal: true,
             win_peers: false,
             win_docs: false,
+            win_changelog: false,
             win_about: false,
             narrow_active: NarrowView::Window(WorkbenchWindow::Topology),
             organize_windows_pending: false,
@@ -440,7 +451,7 @@ impl AraWebApp {
             last_time: 0.0,
             last_topbar_overlap: false,
             last_topbar_height: 0.0,
-            last_window_rects: [None; 5],
+            last_window_rects: [None; 6],
         };
         app.apply_preset(preset);
         app
@@ -481,7 +492,7 @@ impl AraWebApp {
         }
         match self.preset {
             DataPreset::WorstCase => {
-                "2026-12-26-prod-backup-cluster-east-asia-非常长的备份文件名-no-spaces-anywhere-v0.2.6-final-FINAL.tar.zst.enc"
+                "2026-12-31-prod-backup-cluster-east-asia-非常长的备份文件名-no-spaces-anywhere-v0.2.11-final-FINAL.tar.zst.enc"
             }
             DataPreset::Empty => "—",
             _ => "demo-bundle.tar.zst",
@@ -494,6 +505,7 @@ impl AraWebApp {
             WorkbenchWindow::Terminal => &mut self.win_terminal,
             WorkbenchWindow::Peers => &mut self.win_peers,
             WorkbenchWindow::Docs => &mut self.win_docs,
+            WorkbenchWindow::Changelog => &mut self.win_changelog,
             WorkbenchWindow::About => &mut self.win_about,
         }
     }
@@ -504,6 +516,7 @@ impl AraWebApp {
             WorkbenchWindow::Terminal => self.win_terminal,
             WorkbenchWindow::Peers => self.win_peers,
             WorkbenchWindow::Docs => self.win_docs,
+            WorkbenchWindow::Changelog => self.win_changelog,
             WorkbenchWindow::About => self.win_about,
         }
     }
@@ -525,7 +538,7 @@ impl AraWebApp {
         let screen = ui.max_rect();
         let narrow = screen.width() < NARROW_BREAKPOINT;
         if narrow {
-            self.last_window_rects = [None; 5];
+            self.last_window_rects = [None; 6];
             self.organize_windows_pending = true;
             if self.narrow_active != NarrowView::Window(WorkbenchWindow::Docs) {
                 self.doc_drawer_open = false;
@@ -717,6 +730,7 @@ impl AraWebApp {
                             && !self.win_terminal
                             && !self.win_peers
                             && !self.win_docs
+                            && !self.win_changelog
                             && !self.win_about
                             && ui
                                 .button(lang.tr("恢复默认窗口", "Restore defaults"))
@@ -934,6 +948,17 @@ impl AraWebApp {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            if ui.button(lang.tr("更新日志", "Changelog")).clicked() {
+                if narrow {
+                    self.narrow_active = NarrowView::Window(WorkbenchWindow::Changelog);
+                } else {
+                    self.win_changelog = true;
+                    ui.ctx().move_to_top(egui::LayerId::new(
+                        egui::Order::Middle,
+                        egui::Id::unique(WorkbenchWindow::Changelog.id_key()),
+                    ));
+                }
+            }
             if ui.button(lang.tr("关于", "About")).clicked() {
                 if narrow {
                     self.narrow_active = NarrowView::Window(WorkbenchWindow::About);
@@ -983,6 +1008,7 @@ impl AraWebApp {
                         self.win_terminal = false;
                         self.win_peers = false;
                         self.win_docs = false;
+                        self.win_changelog = false;
                         self.win_about = false;
                     }
                 });
@@ -1048,7 +1074,7 @@ impl AraWebApp {
             Some(pos)
         };
 
-        self.last_window_rects = [None; 5];
+        self.last_window_rects = [None; 6];
         let mut ping_ip: Option<String> = None;
 
         for win_kind in WorkbenchWindow::ALL {
@@ -1084,6 +1110,11 @@ impl AraWebApp {
                     760.0_f32.min(max_w),
                     540.0_f32.min(max_h),
                     pos2(central_rect.left() + 48.0, top_y + 24.0),
+                ),
+                WorkbenchWindow::Changelog => (
+                    640.0_f32.min(max_w),
+                    520.0_f32.min(max_h),
+                    pos2(central_rect.left() + 54.0, top_y + 30.0),
                 ),
                 WorkbenchWindow::About => (
                     620.0_f32.min(max_w),
@@ -1207,6 +1238,10 @@ impl AraWebApp {
                     content_w,
                 );
                 (None, changed)
+            }
+            WorkbenchWindow::Changelog => {
+                changelog_page(ui, self.lang, content_w);
+                (None, false)
             }
             WorkbenchWindow::About => {
                 about_page(ui, self.lang, content_w, RELEASES_URL);
@@ -1893,6 +1928,7 @@ mod tests {
                 app.win_terminal = true;
                 app.win_peers = all_open;
                 app.win_docs = all_open;
+                app.win_changelog = all_open;
                 app.win_about = all_open;
                 app.organize_windows_pending = organize;
                 app.apply_preset(if all_open {
@@ -1983,6 +2019,7 @@ mod tests {
                     app.win_terminal = true;
                     app.win_peers = true;
                     app.win_docs = true;
+                    app.win_changelog = true;
                     app.win_about = true;
                     app.organize_windows_pending = true;
                     for cmd in [
@@ -1995,7 +2032,7 @@ mod tests {
                             .execute(cmd, 0.0, &mut app.sim, &app.peers, app.preset, lang);
                     }
                     let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
-                    let mut base: Option<[Rect; 5]> = None;
+                    let mut base: Option<[Rect; 6]> = None;
                     let mut t = 0.0;
                     for frame in 0..60 {
                         t += 0.05;

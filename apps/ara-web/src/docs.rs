@@ -335,11 +335,18 @@ fn render_chapter(
             doc_p(
                 ui,
                 lang.tr(
-                    "面向 Linux x86_64（官方 Linux 包要求 glibc >= 2.35）：安装客户端、粘贴单行 arakey1_... 通行密钥并启动桌面端或无头守护进程。",
-                    "For Linux x86_64 (official Linux archives require glibc >= 2.35): install binaries, enroll with a single-line arakey1_... token, and launch desktop or headless daemon.",
+                    "面向 Windows x86_64（当前用户安装器默认免 UAC，内置官方签名 Wintun 0.14.1）与 Linux x86_64（官方客户端包要求 glibc >= 2.35）：安装客户端、粘贴单行 arakey1_... 通行密钥并启动桌面端或无头守护进程。",
+                    "For Windows x86_64 (per-user installer, no UAC by default, bundled signed Wintun 0.14.1) and Linux x86_64 (official client archive requires glibc >= 2.35): install binaries, enroll with a single-line arakey1_... token, and launch desktop or headless daemon.",
                 ),
             );
-            doc_h2(ui, lang.tr("1. 安装依赖与客户端包", "1. Install Packages"));
+            doc_h2(ui, lang.tr("1. 下载与安装客户端", "1. Download & Install"));
+            doc_p(
+                ui,
+                lang.tr(
+                    "Windows 用户下载并运行 ara-vX.Y.Z-windows-x86_64-setup.exe（默认当前用户免 UAC，可选加入 PATH）；Linux 用户安装如下：",
+                    "Windows users run ara-vX.Y.Z-windows-x86_64-setup.exe (per-user, no UAC by default, optional PATH setup); on Linux:",
+                ),
+            );
             code_block_copy(
                 ui,
                 "doc_qs_install",
@@ -434,23 +441,37 @@ ara-client netcheck --control-url https://ctrl.example.com:8443 --authority-peer
             );
             doc_h2(
                 ui,
-                lang.tr("多流文件传输 (C6 v2)", "Multi-Stream Transfers (C6 v2)"),
+                lang.tr(
+                    "多流传输、授权、分流与自更新",
+                    "Transfers, Grants, Split Routing & Updates",
+                ),
             );
             doc_p(
                 ui,
                 lang.tr(
-                    "默认使用 4–8 条 QUIC 并发流、断点续传、SHA-256 校验与默认拒绝 (Fail-Closed) 授权。",
-                    "Uses 4–8 parallel QUIC lanes, resume support, SHA-256 verification, and fail-closed authorization.",
+                    "支持 4–8 条 QUIC 并发流、断点续传、SHA-256 校验与默认拒绝授权；仅接受具体单/多文件（拒绝文件夹传输与符号链接）。按程序出口分流支持 Windows 与 Linux（cgroup v2 + nftables 含 postrouting SNAT）。",
+                    "Uses 4–8 parallel QUIC lanes, resume, SHA-256 verification, and fail-closed grants; concrete single/multi-file only (folders & symlinks rejected). Per-app exit routing works on Windows and Linux (cgroup v2 + nftables with postrouting SNAT).",
                 ),
             );
             code_block_copy(
                 ui,
                 "doc_cli_send",
-                "ara-client send \"$PEER_ID_OR_VIP\" ./archive.zip --wait --timeout-secs 300\n\
+                "# 发送具体单/多文件（拒绝文件夹）\n\
+ara-client send \"$PEER_ID_OR_VIP\" ./a.bin ./b.bin --wait --timeout-secs 300\n\
 ara-client transfers\n\
 \n\
-# 按程序路由（无路径参数时关闭）\n\
-ara-client app-routes /absolute/path/to/app",
+# 房主管理文件接收授权（默认拒绝）\n\
+ara-client file-grant --all-current-members --allow --ttl-secs 3600\n\
+\n\
+# 受控每房间 IPv4 UDP 局域网发现（默认关闭，退房自动关闭）\n\
+ara-client lan-discovery --enable\n\
+\n\
+# 按程序出口分流（Windows / Linux，出口端须以 --allow-exit 启动）\n\
+ara-client app-routes --mode strict-exit --exit-peer 10.100.0.2 /absolute/path/to/app\n\
+\n\
+# Ed25519 签名自更新检查与应用\n\
+ara-client update check\n\
+ara-client update apply",
                 lang,
                 inner_w,
             );
@@ -475,6 +496,13 @@ ara-client app-routes /absolute/path/to/app",
                 ui,
                 lang.tr("1. 安装服务端包与防火墙", "1. Install Server & UFW Rules"),
             );
+            doc_p(
+                ui,
+                lang.tr(
+                    "除了下方 GNU 包（glibc >= 2.35），发行页还提供无 glibc 依赖的静态包：server-linux-x86_64-musl.tar.gz 与 server-linux-aarch64-musl.tar.gz。单机容器部署可用 deploy/control/init-single-node.sh 与 sqlite3 .backup 在线热备。",
+                    "Alongside the GNU archive below (glibc >= 2.35), Releases also ship static server-linux-x86_64-musl.tar.gz and server-linux-aarch64-musl.tar.gz. Single-node Docker Compose lives in deploy/control/init-single-node.sh with sqlite3 .backup online snapshots.",
+                ),
+            );
             code_block_copy(
                 ui,
                 "doc_srv_ufw",
@@ -487,6 +515,13 @@ sudo ufw allow 8443/tcp && sudo ufw allow 51820/udp && sudo ufw allow 443/tcp"
                 ),
                 lang,
                 inner_w,
+            );
+            doc_p(
+                ui,
+                lang.tr(
+                    "如需在 Linux VPS 上兼作房间出口节点，可额外以无头模式运行 ara-client daemon --allow-exit（默认关闭，仅放行公网地址，始终拦截内网/环回/云元数据）。",
+                    "To act as a headless room exit node on a Linux VPS, run ara-client daemon --allow-exit (off by default, public destinations only, blocks RFC1918/loopback/metadata).",
+                ),
             );
             doc_h2(
                 ui,
@@ -846,6 +881,175 @@ fn code_block_copy(
                 });
         });
     ui.add_space(4.0);
+}
+
+struct ReleaseEntry {
+    version: &'static str,
+    date: &'static str,
+    default_open: bool,
+    items_zh: &'static [&'static str],
+    items_en: &'static [&'static str],
+}
+
+const RELEASES: &[ReleaseEntry] = &[
+    ReleaseEntry {
+        version: "0.2.11",
+        date: "2026-12-31",
+        default_open: true,
+        items_zh: &[
+            "修复 Linux 按程序出口转发：补齐 PreferExit / StrictExit TCP/UDP 转发与 ara0 postrouting SNAT（需 nft_nat）。",
+            "修复瞬时 OS UDP 发送/接收错误导致 Quinn 会话永久卡死的问题，仅将 WouldBlock 抛回发送队列。",
+            "ExitUdpNat 在重连或路径切换时自动刷新会话槽位，避免回包写入旧/排水会话。",
+        ],
+        items_en: &[
+            "Fixed Linux per-app exit routing: enabled PreferExit / StrictExit TCP/UDP forwarding and ara0 postrouting SNAT (requires nft_nat).",
+            "Prevented transient OS UDP send/recv errors from killing Quinn drivers permanently; only WouldBlock propagates on send.",
+            "Refreshed active session slots in ExitUdpNat across reconnect/failover so replies never stall on draining sessions.",
+        ],
+    },
+    ReleaseEntry {
+        version: "0.2.10",
+        date: "2026-12-31",
+        default_open: true,
+        items_zh: &[
+            "Windows 多网卡开启出口分流后，仍可通过其他网卡的直连 IPv4 网段向对端发送 UDP 与打洞包。",
+            "恢复上次房间并重新加入后，手动禁用 Wintun 会撤销分流路由与虚拟网卡 DNS 并保持用户态连接，需恢复时点“修复网络”或重新入房。",
+        ],
+        items_en: &[
+            "Windows multi-NIC exit split-tunneling keeps direct IPv4 peer UDP and hole-punch packets on matched on-link interfaces.",
+            "Disabling Wintun after rejoining a room revokes split routes and virtual DNS and stays in userspace until repair or rejoin.",
+        ],
+    },
+    ReleaseEntry {
+        version: "0.2.9",
+        date: "2026-12-30",
+        default_open: false,
+        items_zh: &[
+            "控制面切换为内置 SQLite WAL 持久化（无需外部数据库；旧 PostgreSQL 数据不自动导入），新增单机 Docker Compose 与 sqlite3 .backup 在线热备。",
+            "新增免证书 Windows 按应用分流（LanOnly / PreferExit / StrictExit）与可选出口节点 NAT（--allow-exit、0x58/0x59/0x5A 帧）。",
+            "文件传输收紧为仅支持具体单/多文件（拒绝文件夹与符号链接），并加固 Wintun 中断后的路由/DNS 回滚。",
+        ],
+        items_en: &[
+            "Switched ara-control to embedded SQLite WAL (no external DB; PostgreSQL data is not auto-imported) with single-node Docker Compose and sqlite3 .backup online backups.",
+            "Added zero-cert Windows per-app routing (LanOnly / PreferExit / StrictExit) and opt-in Exit NAT (--allow-exit, 0x58/0x59/0x5A frames).",
+            "Restricted transfers to concrete single/multiple files (rejecting folders and symlinks) and hardened Wintun interrupt rollback.",
+        ],
+    },
+    ReleaseEntry {
+        version: "0.2.8",
+        date: "2026-12-29",
+        default_open: false,
+        items_zh: &[
+            "新增受控每房间 IPv4 UDP 局域网发现（lan-discovery，默认关闭，退房自动关闭，含速率限制）。",
+            "新增 Linux x86_64 与 ARM64 静态 musl 服务端发布包（无 glibc 依赖）。",
+            "支持多文件传输并发队列（注：v0.2.9 起已收紧为仅接受具体文件，不再支持文件夹传输）。",
+        ],
+        items_en: &[
+            "Added opt-in per-room IPv4 UDP LAN discovery (lan-discovery, off by default, rate-limited, auto-disabled on room leave).",
+            "Added static Linux x86_64-musl and aarch64-musl server release archives (no glibc dependency).",
+            "Added multi-file transfer queueing (note: v0.2.9+ restricts transfers to concrete files and rejects folders).",
+        ],
+    },
+    ReleaseEntry {
+        version: "0.2.7",
+        date: "2026-12-28",
+        default_open: false,
+        items_zh: &[
+            "桌面端改为 UI 绑定共享内核生命周期，退出即停守护进程；新增 44 字符 128 位 arakey-auth-... 分离凭证与设备级联撤销。",
+            "Windows 安装包内嵌已验证官方签名的 Wintun 0.14.1（wintun.dll），支持按需提权与失败回退。",
+            "修复 nftables <= 1.0.8 兼容问题并上线新版 WebAssembly 工作台演示页。",
+        ],
+        items_en: &[
+            "Bound shared daemon lifecycle to desktop exit; added compact 44-char 128-bit arakey-auth-... tokens and cascading device revocation.",
+            "Bundled verified signed Wintun 0.14.1 (wintun.dll) in the Windows Inno Setup installer with opt-in elevation.",
+            "Fixed nftables <= 1.0.8 compatibility and refreshed the interactive WebAssembly workbench.",
+        ],
+    },
+    ReleaseEntry {
+        version: "0.2.6",
+        date: "2026-12-26",
+        default_open: false,
+        items_zh: &[
+            "首个统一版本发行（桌面端、共享 CLI、服务端），引入共享本机 IPC 内核、单行 arakey1_... 通行密钥与点击即复制。",
+            "新增统一 Ed25519 签名自更新清单 manifest.json、Windows Inno Setup 安装器与 GitHub Pages 在线演示页。",
+        ],
+        items_en: &[
+            "First unified release across desktop, CLI, and server with shared local IPC kernel, single-line arakey1_... passkeys, and click-to-copy UX.",
+            "Added unified Ed25519-signed manifest.json self-updates, Windows Inno Setup installer, and GitHub Pages showcase.",
+        ],
+    },
+];
+
+pub(crate) fn changelog_page(ui: &mut Ui, lang: Lang, _content_w: f32) {
+    let accent = ui.visuals().selection.stroke.color;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+        ui.heading(lang.tr("更新日志", "Release Changelog"));
+        ui.label(
+            RichText::new(format!("v{VERSION}"))
+                .monospace()
+                .strong()
+                .color(accent),
+        );
+        ui.hyperlink_to(
+            lang.tr("GitHub 发行版 ↗", "GitHub Releases ↗"),
+            "https://github.com/srf-27/ara/releases",
+        );
+    });
+    ui.add_space(2.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new(lang.tr(
+                "按时间倒序展示各正式版本的重点改动，点击版本标题可展开或折叠。",
+                "Key changes across official releases in reverse chronological order. Click a version header to expand or collapse.",
+            ))
+            .color(ui.visuals().weak_text_color()),
+        )
+        .wrap(),
+    );
+    ui.add_space(8.0);
+
+    for (idx, rel) in RELEASES.iter().enumerate() {
+        let is_latest = idx == 0;
+        let tag = format!("v{}", rel.version);
+        let tag_url = format!("https://github.com/srf-27/ara/releases/tag/{tag}");
+        let header_text = if is_latest {
+            format!("{tag}  ·  {}  ({})", rel.date, lang.tr("最新", "Latest"))
+        } else {
+            format!("{tag}  ·  {}", rel.date)
+        };
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                let w = ui.available_width().floor().max(100.0);
+                ui.set_width(w);
+                ui.set_max_width(w);
+                egui::CollapsingHeader::new(RichText::new(header_text).strong().color(
+                    if is_latest {
+                        accent
+                    } else {
+                        ui.visuals().text_color()
+                    },
+                ))
+                .id_salt(("ara_web_changelog", rel.version))
+                .default_open(rel.default_open)
+                .show(ui, |ui| {
+                    ui.add_space(2.0);
+                    let items = if lang.is_en() {
+                        rel.items_en
+                    } else {
+                        rel.items_zh
+                    };
+                    for item in items {
+                        ui.add(egui::Label::new(format!("• {item}")).wrap());
+                        ui.add_space(2.0);
+                    }
+                    ui.add_space(2.0);
+                    ui.hyperlink_to(lang.tr("查看发行说明 ↗", "Release ↗"), tag_url);
+                });
+            });
+        ui.add_space(6.0);
+    }
 }
 
 pub(crate) fn about_page(ui: &mut Ui, lang: Lang, _content_w: f32, releases_url: &str) {
@@ -1445,6 +1649,53 @@ mod tests {
                     assert!(
                         used.right() <= screen.right() + 2.0,
                         "about_page overflow at w={w} lang={lang:?} dark={dark}: used={} screen={}",
+                        used.right(),
+                        screen.right()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn changelog_page_all_open_no_overflow() {
+        for w in [320.0_f32, 430.0, 540.0, 620.0, 900.0] {
+            for lang in [Lang::Zh, Lang::En] {
+                for dark in [true, false] {
+                    let ctx = egui::Context::default();
+                    ctx.set_theme(if dark {
+                        egui::Theme::Dark
+                    } else {
+                        egui::Theme::Light
+                    });
+                    for rel in RELEASES {
+                        let header_id = egui::Id::unique(("ara_web_changelog", rel.version));
+                        let mut state =
+                            egui::collapsing_header::CollapsingState::load_with_default_open(
+                                &ctx, header_id, true,
+                            );
+                        state.set_open(true);
+                        state.store(&ctx);
+                    }
+                    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(w, 1800.0));
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            time: Some(0.1),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            egui::CentralPanel::default().show(ui, |ui| {
+                                let avail = ui.available_width().floor().max(120.0);
+                                changelog_page(ui, lang, avail);
+                            });
+                        },
+                    );
+                    out.textures_delta.clear();
+                    let used = ctx.globally_used_rect();
+                    assert!(
+                        used.right() <= screen.right() + 2.0,
+                        "changelog_page overflow at w={w} lang={lang:?} dark={dark}: used={} screen={}",
                         used.right(),
                         screen.right()
                     );

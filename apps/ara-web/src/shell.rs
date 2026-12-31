@@ -1102,7 +1102,7 @@ impl MockShell {
             )]),
             "send" => {
                 if args.len() < 3 {
-                    return CmdResult::err(2, "usage: ara-client send <PEER_ID_OR_VIP> <FILE>");
+                    return CmdResult::err(2, "usage: ara-client send <PEER_ID_OR_VIP> <FILE>...");
                 }
                 let target = args[1];
                 let file = args[2].to_owned();
@@ -1135,6 +1135,34 @@ impl MockShell {
                     }),
                 }
             }
+            "app-routes" => CmdResult::ok(vec![ShellLine::plain(
+                LineTone::Success,
+                "per-app routing updated (demo: Windows & Linux cgroup v2 + nftables SNAT)",
+            )]),
+            "lan-discovery" => {
+                let state = if args.iter().any(|a| a.eq_ignore_ascii_case("--enable")) {
+                    "enabled (20 pkt/s/src, auto-off on room leave)"
+                } else {
+                    "disabled"
+                };
+                CmdResult::ok(vec![ShellLine::plain(
+                    LineTone::Info,
+                    format!("lan-discovery: {state}"),
+                )])
+            }
+            "update" => match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+                None | Some("check") => CmdResult::ok(vec![ShellLine::plain(
+                    LineTone::Success,
+                    format!(
+                        "{{\"component\":\"client\",\"current\":\"{VERSION}\",\"latest\":\"{VERSION}\",\"status\":\"up_to_date\"}}"
+                    ),
+                )]),
+                Some("apply") => CmdResult::ok(vec![ShellLine::plain(
+                    LineTone::Info,
+                    format!("already up to date (ara-client {VERSION}, demo)"),
+                )]),
+                Some(other) => CmdResult::err(2, format!("unknown update subcommand '{other}'")),
+            },
             other => CmdResult::err(
                 2,
                 format!(
@@ -1147,10 +1175,7 @@ impl MockShell {
     fn cmd_ara_control(&mut self, args: &[&str]) -> CmdResult {
         if args.is_empty() || is_help_flag(args[0]) || args[0].eq_ignore_ascii_case("help") {
             return CmdResult::ok(vec![
-                ShellLine::plain(
-                    LineTone::Normal,
-                    "Ara S4-1 multi-region active-active control plane",
-                ),
+                ShellLine::plain(LineTone::Normal, "Ara embedded-SQLite control plane"),
                 ShellLine::plain(LineTone::Normal, ""),
                 ShellLine::plain(LineTone::Info, "Usage: ara-control [OPTIONS] [COMMAND]"),
                 ShellLine::plain(LineTone::Normal, ""),
@@ -1698,13 +1723,37 @@ fn cmd_ara_client_help(sub: Option<&str>) -> CmdResult {
             "  -h, --help                    Print help",
         ],
         Some("send") => vec![
-            "Send a file to a peer through the running local daemon",
+            "Send concrete file(s) to a peer through the running local daemon (folders rejected)",
             "",
-            "Usage: ara-client send <PEER_ID_OR_VIP> <FILE> [OPTIONS]",
+            "Usage: ara-client send <PEER_ID_OR_VIP> <FILE>... [OPTIONS]",
             "",
             "Options:",
             "      --wait                Wait for completion and check exit code",
             "      --timeout-secs <N>    Transfer timeout in seconds",
+            "  -h, --help                Print help",
+        ],
+        Some("app-routes") => vec![
+            "Configure per-app routing (Windows / Linux cgroup v2 + nftables SNAT)",
+            "",
+            "Usage: ara-client app-routes [--mode <MODE>] [--exit-peer <VIP>] [PATH...]",
+            "  -h, --help                Print help",
+        ],
+        Some("file-grant") => vec![
+            "Manage owner fail-closed file receive grants",
+            "",
+            "Usage: ara-client file-grant [--all-current-members|--peer <ID>] [--allow|--revoke]",
+            "  -h, --help                Print help",
+        ],
+        Some("lan-discovery") => vec![
+            "Toggle controlled per-room IPv4 UDP LAN discovery (default off)",
+            "",
+            "Usage: ara-client lan-discovery <--enable|--disable>",
+            "  -h, --help                Print help",
+        ],
+        Some("update") => vec![
+            "Check or apply Ed25519-signed GitHub Releases self-updates",
+            "",
+            "Usage: ara-client update <check|apply>",
             "  -h, --help                Print help",
         ],
         Some("up") => vec![
@@ -1730,8 +1779,12 @@ fn cmd_ara_client_help(sub: Option<&str>) -> CmdResult {
             "  transfers  List queued, active, and completed file transfers",
             "  ping       Measure end-to-end RTT to a peer over QUIC mesh",
             "  netcheck   Check control HTTPS, NAT mapping, and relay endpoint",
-            "  send       Send a file to a peer through the local daemon",
-            "  file       Headless C6 v2 multi-stream file transfer",
+            "  send           Send concrete file(s) to a peer (folders rejected)",
+            "  file-grant     Manage owner fail-closed file receive grants",
+            "  lan-discovery  Toggle controlled per-room IPv4 UDP LAN discovery",
+            "  app-routes     Configure Windows/Linux per-app exit routing",
+            "  update         Check or apply Ed25519-signed self-updates",
+            "  file           Headless C6 v2 multi-stream file transfer",
             "  help       Print this message or the help of a subcommand",
             "",
             "Options:",
@@ -1820,10 +1873,11 @@ fn cmd_ara_desktop(args: &[&str]) -> CmdResult {
                 "Usage: ara-desktop [OPTIONS]",
                 "",
                 "Options:",
+                "      --start-daemon           Start and own a matching sibling ara-client daemon",
                 "      --daemon-pid <PID>       Attach to an explicit ara-client daemon PID",
                 "      --socket-path <PATH>     Override Linux IPC Unix socket path",
                 "      --pipe-name <NAME>       Override Windows named pipe path",
-                "      --offscreen-smoke        Run offscreen rendering smoke check",
+                "      --offscreen-smoke        Run offscreen smoke check (test-harness)",
                 "  -h, --help                   Print help",
                 "  -V, --version                Print version",
             ]
@@ -2056,13 +2110,14 @@ fn build_vfs(sim: &NetSim) -> BTreeMap<String, VfsEntry> {
             format!(
                 "Ara Demo Terminal (v{VERSION})\n\n\
 Products & commands you can test here:\n\
-  ara-client      status | netcheck | ping <ip> | send <ip> <file> | transfers\n\
+  ara-client      status | netcheck | ping <ip> | send <ip> <file>... | transfers\n\
+                  file-grant | lan-discovery | app-routes | update check\n\
   ara-control     passkey create [--once] [--credential-only] | device list\n\
   ara-relayd      --help | --version  (UDP & dual-hop relay)\n\
   ara-tcp-bridge  --help | --version  (TCP 443 fallback bridge)\n\
   ara-desktop     --help | --version  (native egui desktop client)\n\
   sim             loss | rtt | nat | block-udp | cross-region | lanes | reset\n\n\
-Try: ara-client status  |  ara-client ping 10.100.0.2\n\
+Try: ara-client status  |  ara-client ping 10.100.0.2  |  ara-client update check\n\
      ara-control passkey create --credential-only  |  sim block-udp on\n\
 Type `help` for built-in commands."
             ),
