@@ -284,6 +284,7 @@ pub fn parse_udp_ip_packet(raw: &[u8]) -> Option<(SocketAddr, SocketAddr, &[u8])
 
 struct ServerNatEntry {
     socket: Arc<UdpSocket>,
+    session: Arc<StdMutex<Arc<BoundQuinnSession>>>,
     last_active: Instant,
 }
 
@@ -334,6 +335,10 @@ impl ExitUdpNat {
             guard.retain(|_, e| now.saturating_duration_since(e.last_active) < EXIT_UDP_IDLE_TTL);
             if let Some(entry) = guard.get_mut(&(peer_id, flow_id)) {
                 entry.last_active = now;
+                let mut s = entry.session.lock().unwrap_or_else(|e| e.into_inner());
+                if !Arc::ptr_eq(&*s, &session) {
+                    *s = session.clone();
+                }
                 Some(entry.socket.clone())
             } else {
                 None
@@ -365,6 +370,7 @@ impl ExitUdpNat {
                 return;
             };
             let sock = Arc::new(sock);
+            let sess_slot = Arc::new(StdMutex::new(session));
             let now = Instant::now();
             let inserted = {
                 let mut guard = flows.lock().unwrap_or_else(|e| e.into_inner());
@@ -384,6 +390,7 @@ impl ExitUdpNat {
                         (peer_id, flow_id),
                         ServerNatEntry {
                             socket: sock.clone(),
+                            session: sess_slot.clone(),
                             last_active: now,
                         },
                     );
@@ -391,11 +398,21 @@ impl ExitUdpNat {
                 }
             };
             if !inserted {
-                let existing = flows
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&(peer_id, flow_id))
-                    .map(|e| e.socket.clone());
+                let existing = {
+                    let mut guard = flows.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.get_mut(&(peer_id, flow_id)).map(|e| {
+                        e.last_active = now;
+                        let incoming = sess_slot
+                            .lock()
+                            .unwrap_or_else(|er| er.into_inner())
+                            .clone();
+                        let mut s = e.session.lock().unwrap_or_else(|er| er.into_inner());
+                        if !Arc::ptr_eq(&*s, &incoming) {
+                            *s = incoming;
+                        }
+                        e.socket.clone()
+                    })
+                };
                 if let Some(s) = existing {
                     let _ = s.send_to(&payload, dst).await;
                 }
@@ -405,7 +422,8 @@ impl ExitUdpNat {
             let mut buf = vec![0u8; MAX_EXIT_UDP_PAYLOAD + 64];
             let mut frag_seq = 0u64;
             loop {
-                if session.is_closed() {
+                let cur_sess = sess_slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if cur_sess.is_closed() {
                     break;
                 }
                 match tokio::time::timeout(EXIT_UDP_IDLE_TTL, sock.recv_from(&mut buf)).await {
@@ -418,10 +436,11 @@ impl ExitUdpNat {
                         {
                             entry.last_active = ts;
                         }
-                        if session.is_closed() {
+                        let cur_sess = sess_slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if cur_sess.is_closed() {
                             break;
                         }
-                        let max_dgram = session.max_datagram_size().unwrap_or(1200);
+                        let max_dgram = cur_sess.max_datagram_size().unwrap_or(1200);
                         for dgram in encode_exit_udp_datagrams(
                             flow_id,
                             from,
@@ -429,17 +448,20 @@ impl ExitUdpNat {
                             max_dgram,
                             &mut frag_seq,
                         ) {
-                            let _ = session.try_send_datagram(dgram);
+                            let _ = cur_sess.try_send_datagram(dgram);
                         }
                     }
                     Ok(Ok(_)) => continue,
                     Ok(Err(_)) | Err(_) => break,
                 }
             }
-            flows
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(peer_id, flow_id));
+            let mut guard = flows.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .get(&(peer_id, flow_id))
+                .is_some_and(|e| Arc::ptr_eq(&e.socket, &sock))
+            {
+                guard.remove(&(peer_id, flow_id));
+            }
         });
     }
 }

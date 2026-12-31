@@ -1570,42 +1570,36 @@ impl UdpPoller for RelayUdpPoller {
     }
 }
 
-/// Match `quinn-udp` send-side error handling so DF=1 DPLPMTUD probes and Windows ICMP
-/// unreachable notices drop the datagram instead of killing the QUIC connection.
+/// Match `quinn-udp` send-side error handling: only `WouldBlock` propagates back to Quinn;
+/// other OS send errors (EMSGSIZE, EPERM, ENETUNREACH, WSAECONNRESET, etc.) drop this datagram
+/// so `ConnectionDriver` stays alive and recovers when the link returns.
 fn is_ignorable_udp_send_error(err: &io::Error) -> bool {
+    err.kind() != io::ErrorKind::WouldBlock
+}
+
+fn is_transient_udp_recv_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
     #[cfg(target_os = "linux")]
     {
         err.raw_os_error() == Some(libc::EMSGSIZE)
     }
     #[cfg(windows)]
     {
-        matches!(err.raw_os_error(), Some(10040 | 10054))
+        matches!(err.raw_os_error(), Some(10040 | 10052 | 10054))
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly"
-        ))]
-        {
-            err.raw_os_error() == Some(40)
-        }
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly"
-        )))]
-        {
-            let _ = err;
-            false
-        }
+        false
     }
 }
 
@@ -1619,10 +1613,16 @@ pub(crate) fn unmap_rx_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
-fn map_udp_send_result(res: io::Result<usize>) -> io::Result<()> {
+fn map_udp_send_result(res: io::Result<usize>) -> io::Result<bool> {
     match res {
-        Ok(_) => Ok(()),
-        Err(err) if is_ignorable_udp_send_error(&err) => Ok(()),
+        Ok(_) => Ok(true),
+        Err(err) if is_ignorable_udp_send_error(&err) => {
+            tracing::debug!(
+                error = %err,
+                "dropping UDP datagram after non-fatal OS send error"
+            );
+            Ok(false)
+        }
         Err(err) => Err(err),
     }
 }
@@ -1648,9 +1648,10 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
                     Some(n) => &stack[..n],
                     None => chunk,
                 };
-                map_udp_send_result(self.try_send_direct(slice, dest))?;
-                self.wire_tx_bytes
-                    .fetch_add(slice.len() as u64, Ordering::Relaxed);
+                if map_udp_send_result(self.try_send_direct(slice, dest))? {
+                    self.wire_tx_bytes
+                        .fetch_add(slice.len() as u64, Ordering::Relaxed);
+                }
             }
             return Ok(());
         }
@@ -1703,17 +1704,18 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
                 let hdr = entry.signer.sign(ctr, chunk);
                 stack[..RelayHeader::LEN].copy_from_slice(&hdr.encode());
                 stack[RelayHeader::LEN..frame_len].copy_from_slice(chunk);
-                map_udp_send_result(
+                if map_udp_send_result(
                     self.udp
                         .try_send_to(&stack[..frame_len], self.map_tx_addr(entry.relay_udp)),
-                )?;
-                let hops = u64::from(entry.relay_hops.max(1));
-                self.wire_tx_bytes
-                    .fetch_add(frame_len as u64, Ordering::Relaxed);
-                self.relay_encap_bytes
-                    .fetch_add(RelayHeader::LEN as u64, Ordering::Relaxed);
-                self.relay_egress_bytes
-                    .fetch_add((frame_len as u64).saturating_mul(hops), Ordering::Relaxed);
+                )? {
+                    let hops = u64::from(entry.relay_hops.max(1));
+                    self.wire_tx_bytes
+                        .fetch_add(frame_len as u64, Ordering::Relaxed);
+                    self.relay_encap_bytes
+                        .fetch_add(RelayHeader::LEN as u64, Ordering::Relaxed);
+                    self.relay_egress_bytes
+                        .fetch_add((frame_len as u64).saturating_mul(hops), Ordering::Relaxed);
+                }
             }
             return Ok(());
         }
@@ -1795,10 +1797,7 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
                         let mut rb = ReadBuf::new(&mut scratch);
                         match self.udp.poll_recv_from(cx, &mut rb) {
                             Poll::Ready(Ok(addr)) => (rb.filled().len(), unmap_rx_addr(addr)),
-                            Poll::Ready(Err(err))
-                                if cfg!(windows)
-                                    && matches!(err.raw_os_error(), Some(10040 | 10054)) =>
-                            {
+                            Poll::Ready(Err(err)) if is_transient_udp_recv_error(&err) => {
                                 continue;
                             }
                             Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
@@ -1819,10 +1818,7 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
                         match self.udp.try_recv_from(&mut scratch) {
                             Ok((n, addr)) => (n, unmap_rx_addr(addr)),
                             Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(err)
-                                if cfg!(windows)
-                                    && matches!(err.raw_os_error(), Some(10040 | 10054)) =>
-                            {
+                            Err(err) if is_transient_udp_recv_error(&err) => {
                                 continue;
                             }
                             Err(_) => break,
@@ -1993,41 +1989,70 @@ mod tests {
     }
 
     #[test]
-    fn ignorable_udp_send_error_swallows_emsgsize_and_reset_only() {
+    fn udp_send_result_propagates_only_would_block_and_drops_os_errors() {
         #[cfg(target_os = "linux")]
         {
             let emsgsize = io::Error::from_raw_os_error(libc::EMSGSIZE);
+            let eperm = io::Error::from_raw_os_error(libc::EPERM);
+            let eagain = io::Error::from_raw_os_error(libc::EAGAIN);
             assert!(is_ignorable_udp_send_error(&emsgsize));
-            assert!(map_udp_send_result(Err(emsgsize)).is_ok());
-            assert!(!is_ignorable_udp_send_error(&io::Error::from_raw_os_error(
-                libc::EAGAIN
+            assert!(is_ignorable_udp_send_error(&eperm));
+            assert!(!map_udp_send_result(Err(emsgsize)).unwrap());
+            assert!(!map_udp_send_result(Err(eperm)).unwrap());
+            assert!(!is_ignorable_udp_send_error(&eagain));
+            assert!(is_transient_udp_recv_error(&io::Error::from_raw_os_error(
+                libc::EMSGSIZE
             )));
         }
         #[cfg(windows)]
         {
             let wsa_emsgsize = io::Error::from_raw_os_error(10040);
             let wsa_connreset = io::Error::from_raw_os_error(10054);
+            let wsa_netreset = io::Error::from_raw_os_error(10052);
+            let wsa_wouldblock = io::Error::from_raw_os_error(10035);
             assert!(is_ignorable_udp_send_error(&wsa_emsgsize));
             assert!(is_ignorable_udp_send_error(&wsa_connreset));
-            assert!(map_udp_send_result(Err(wsa_emsgsize)).is_ok());
-            assert!(map_udp_send_result(Err(wsa_connreset)).is_ok());
-            assert!(!is_ignorable_udp_send_error(&io::Error::from_raw_os_error(
-                10035
+            assert!(!map_udp_send_result(Err(wsa_emsgsize)).unwrap());
+            assert!(!map_udp_send_result(Err(wsa_connreset)).unwrap());
+            assert!(!is_ignorable_udp_send_error(&wsa_wouldblock));
+            assert!(is_transient_udp_recv_error(&io::Error::from_raw_os_error(
+                10040
+            )));
+            assert!(is_transient_udp_recv_error(&wsa_netreset));
+            assert!(is_transient_udp_recv_error(&io::Error::from_raw_os_error(
+                10054
             )));
         }
         let would_block = io::Error::from(io::ErrorKind::WouldBlock);
-        let perm = io::Error::from(io::ErrorKind::PermissionDenied);
         assert!(!is_ignorable_udp_send_error(&would_block));
-        assert!(!is_ignorable_udp_send_error(&perm));
         assert_eq!(
             map_udp_send_result(Err(would_block)).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
-        assert_eq!(
-            map_udp_send_result(Err(perm)).unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        assert!(map_udp_send_result(Ok(1200)).is_ok());
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::HostUnreachable,
+        ] {
+            let err = io::Error::from(kind);
+            assert!(is_ignorable_udp_send_error(&err));
+            assert!(!map_udp_send_result(Err(err)).unwrap());
+        }
+        assert!(map_udp_send_result(Ok(1200)).unwrap());
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::Interrupted,
+        ] {
+            assert!(is_transient_udp_recv_error(&io::Error::from(kind)));
+        }
+        assert!(!is_transient_udp_recv_error(&io::Error::from(
+            io::ErrorKind::Other
+        )));
+        assert!(!is_transient_udp_recv_error(&io::Error::from(
+            io::ErrorKind::InvalidInput
+        )));
     }
 
     #[tokio::test]

@@ -411,6 +411,42 @@ async fn exit_nat_split_tcp_and_udp_0x58_enforce_opt_in_and_ssrf_boundaries() {
     assert_eq!(decoded_large.flow_id, 79);
     assert_eq!(decoded_large.payload, large_payload.as_slice());
 
+    // 3c. Reconnect/failover refreshes the session slot on an existing UDP NAT flow
+    // even while the prior session remains open (e.g. draining).
+    let (sess_c2, sess_d2) = tokio::join!(
+        async {
+            let s = ep_cli
+                .connect(srv_addr, Duration::from_secs(5))
+                .await
+                .unwrap();
+            let ctx = s.room_bind_context(key_c.peer_id(), net_id).unwrap();
+            Arc::new(
+                s.authorize_with_lock(&key_c, ctx, &v_c, Duration::from_secs(5))
+                    .await
+                    .unwrap(),
+            )
+        },
+        async {
+            let s = ep_srv.accept(Duration::from_secs(5)).await.unwrap();
+            let ctx = s.room_bind_context(key_d.peer_id(), net_id).unwrap();
+            Arc::new(
+                s.authorize_with_lock(&key_d, ctx, &v_d, Duration::from_secs(5))
+                    .await
+                    .unwrap(),
+            )
+        }
+    );
+    let reconnect_frame = encode_exit_udp_datagram(77, allowed_udp, b"ping-after-reconnect");
+    exit_nat.forward_from_peer(key_c.peer_id(), sess_d2, &reconnect_frame, &exit_cfg);
+    let reply_c2 = tokio::time::timeout(Duration::from_secs(3), sess_c2.read_datagram())
+        .await
+        .expect("expected 0x58 UDP reply on refreshed session")
+        .unwrap();
+    let decoded_c2 = decode_exit_udp_datagram(&reply_c2).unwrap();
+    assert_eq!(decoded_c2.flow_id, 77);
+    assert_eq!(decoded_c2.addr, allowed_udp);
+    assert_eq!(decoded_c2.payload, b"ping-after-reconnect");
+
     // 4. Disallowed UDP port must receive zero bytes.
     let bad_udp_frame = encode_exit_udp_datagram(78, blocked_udp, b"should-block");
     exit_nat.forward_from_peer(key_c.peer_id(), sess_d, &bad_udp_frame, &exit_cfg);
