@@ -272,6 +272,14 @@ fn remove_installed_route(route: InstalledRoute) {
 /// Enumerate active non-loopback IPv4/IPv6 prefixes from OS adapters (excluding `exclude_iface`).
 #[cfg(windows)]
 pub fn host_interface_prefixes(exclude_iface: &str) -> Vec<IpNet> {
+    interface_networks(exclude_iface)
+        .into_iter()
+        .map(|(network, _)| network.trunc())
+        .collect()
+}
+
+#[cfg(windows)]
+fn interface_networks(exclude_iface: &str) -> Vec<(IpNet, u32)> {
     use ::windows::Win32::{
         Foundation::ERROR_BUFFER_OVERFLOW,
         NetworkManagement::IpHelper::{
@@ -285,7 +293,7 @@ pub fn host_interface_prefixes(exclude_iface: &str) -> Vec<IpNet> {
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut buf_len = 16 * 1024u32;
     let mut buf = vec![0u8; buf_len as usize];
-    for _ in 0..3 {
+    for attempt in 0..3 {
         let ret = unsafe {
             GetAdaptersAddresses(
                 AF_UNSPEC.0 as u32,
@@ -298,7 +306,7 @@ pub fn host_interface_prefixes(exclude_iface: &str) -> Vec<IpNet> {
         if ret == 0 {
             break;
         }
-        if ret == ERROR_BUFFER_OVERFLOW.0 && buf_len <= 1024 * 1024 {
+        if ret == ERROR_BUFFER_OVERFLOW.0 && attempt < 2 && buf_len <= 1024 * 1024 {
             buf.resize(buf_len as usize, 0);
             continue;
         }
@@ -324,14 +332,15 @@ pub fn host_interface_prefixes(exclude_iface: &str) -> Vec<IpNet> {
                         let pfx_len = u.OnLinkPrefixLength;
                         if family == AF_INET && pfx_len > 0 && pfx_len <= 32 {
                             let s4 = unsafe { &*(sa.cast::<SOCKADDR_IN>()) };
-                            let ip = Ipv4Addr::from(u32::from_ne_bytes(unsafe {
-                                s4.sin_addr.S_un.S_addr.to_ne_bytes()
-                            }));
+                            let ip =
+                                Ipv4Addr::from(unsafe { s4.sin_addr.S_un.S_addr }.to_ne_bytes());
                             if !ip.is_loopback()
                                 && !ip.is_link_local()
                                 && let Ok(n) = ipnet::Ipv4Net::new(ip, pfx_len)
                             {
-                                out.push(IpNet::V4(n.trunc()));
+                                out.push((IpNet::V4(n), unsafe {
+                                    adapter.Anonymous1.Anonymous.IfIndex
+                                }));
                             }
                         } else if family == AF_INET6 && pfx_len > 0 && pfx_len <= 128 {
                             let s6 = unsafe { &*(sa.cast::<SOCKADDR_IN6>()) };
@@ -340,7 +349,7 @@ pub fn host_interface_prefixes(exclude_iface: &str) -> Vec<IpNet> {
                                 && !ip.is_unicast_link_local()
                                 && let Ok(n) = ipnet::Ipv6Net::new(ip, pfx_len)
                             {
-                                out.push(IpNet::V6(n.trunc()));
+                                out.push((IpNet::V6(n), adapter.Ipv6IfIndex));
                             }
                         }
                     }

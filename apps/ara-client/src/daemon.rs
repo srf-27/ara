@@ -5602,8 +5602,12 @@ impl PeerMesh {
                     if g.as_ref()
                         .is_some_and(|(_, b)| std::ptr::eq(Arc::as_ptr(b), bridge_weak.as_ptr()))
                     {
+                        // Rejoining the same room can reuse the bridge across room epochs.
                         #[cfg(windows)]
-                        interrupted_epoch.store(room_epoch, Ordering::Release);
+                        interrupted_epoch.store(
+                            room_epoch.max(active_epoch.load(Ordering::Acquire)),
+                            Ordering::Release,
+                        );
                         g.take()
                     } else {
                         None
@@ -7298,6 +7302,8 @@ pub async fn run_control_sync_loop(
             let cur_ips = discover_local_lan_ips_for(&probe_targets);
             if !last_local_ips.is_empty() && cur_ips != last_local_ips {
                 tracing::info!("local network interface changed; triggering fast roam recovery");
+                #[cfg(windows)]
+                mesh.udp_socket.refresh_lan_links();
                 last_publish_attempt = None;
                 last_published = None;
                 last_alloc_attempt = None;

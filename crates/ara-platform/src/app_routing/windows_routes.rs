@@ -70,6 +70,88 @@ pub fn bind_socket_to_interface(
     Ok(())
 }
 
+/// Keep an on-link peer reachable when the shared UDP socket is pinned to another NIC.
+pub fn secondary_ipv4_links(uplink: u32) -> Vec<(ipnet::Ipv4Net, u32)> {
+    let mut links: Vec<_> = crate::interface_networks("ara0")
+        .into_iter()
+        .filter_map(|(net, idx)| match net {
+            ipnet::IpNet::V4(v4) if idx != 0 && v4.prefix_len() > 1 => Some((v4, idx)),
+            _ => None,
+        })
+        .collect();
+    links.sort_by_key(|(net, idx)| (std::cmp::Reverse(net.prefix_len()), *idx != uplink));
+    links
+}
+
+pub fn send_on_ipv4_link(
+    socket: RawSocket,
+    destination: std::net::SocketAddr,
+    bytes: &[u8],
+    source: Ipv4Addr,
+    if_index: u32,
+) -> io::Result<usize> {
+    use windows::Win32::Networking::WinSock::{
+        CMSGHDR, IN_PKTINFO, IP_PKTINFO, SOCKADDR_IN, SOCKADDR_IN6, WSABUF, WSAMSG, WSASendMsg,
+    };
+    use windows::core::PSTR;
+
+    #[repr(C)]
+    struct PacketInfo {
+        header: CMSGHDR,
+        info: IN_PKTINFO,
+    }
+    let mut control = PacketInfo {
+        header: CMSGHDR {
+            cmsg_len: size_of::<PacketInfo>(),
+            cmsg_level: IPPROTO_IP.0,
+            cmsg_type: IP_PKTINFO,
+        },
+        info: IN_PKTINFO {
+            ipi_addr: source.into(),
+            ipi_ifindex: if_index,
+        },
+    };
+    let mut addr = SOCKADDR_INET::from(destination);
+    let mut buf = WSABUF {
+        len: bytes
+            .len()
+            .try_into()
+            .map_err(|_| io::ErrorKind::InvalidInput)?,
+        buf: PSTR(bytes.as_ptr().cast_mut()),
+    };
+    let msg = WSAMSG {
+        name: (&raw mut addr).cast(),
+        namelen: if destination.is_ipv4() {
+            size_of::<SOCKADDR_IN>()
+        } else {
+            size_of::<SOCKADDR_IN6>()
+        } as i32,
+        lpBuffers: &raw mut buf,
+        dwBufferCount: 1,
+        Control: WSABUF {
+            len: size_of::<PacketInfo>() as u32,
+            buf: PSTR((&raw mut control).cast()),
+        },
+        dwFlags: 0,
+    };
+    let mut sent = 0;
+    // SAFETY: synchronous send only reads the payload and all descriptors live until it returns.
+    if unsafe {
+        WSASendMsg(
+            SOCKET(socket as usize),
+            &msg,
+            0,
+            Some(&mut sent),
+            None,
+            None,
+        )
+    } == SOCKET_ERROR
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(sent as usize)
+}
+
 pub fn discover_physical_uplink(exclude_luid: u64) -> io::Result<PhysicalUplink> {
     let mut dst = SOCKADDR_INET::default();
     dst.Ipv4.sin_family = AF_INET;

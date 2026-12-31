@@ -158,6 +158,8 @@ pub struct RelayMuxUdpSocket {
     local_addr: SocketAddr,
     dual_stack: bool,
     bind_if_index: Arc<AtomicU32>,
+    #[cfg(windows)]
+    lan_links: RwLock<Vec<(ipnet::Ipv4Net, u32)>>,
     routes: Arc<RwLock<Routes>>,
     pending: Mutex<PendingCtrl>,
     known_ctrl_relay: Mutex<Option<SocketAddr>>,
@@ -653,6 +655,8 @@ impl RelayMuxUdpSocket {
             local_addr,
             dual_stack,
             bind_if_index: Arc::new(AtomicU32::new(0)),
+            #[cfg(windows)]
+            lan_links: RwLock::default(),
             routes: Arc::new(RwLock::new(Routes::default())),
             pending: Mutex::new(PendingCtrl::default()),
             known_ctrl_relay: Mutex::new(None),
@@ -679,6 +683,7 @@ impl RelayMuxUdpSocket {
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawSocket;
+            self.refresh_lan_links();
             let raw = self.udp.as_raw_socket();
             if self.local_addr.is_ipv6() {
                 let _ = ara_platform::app_routing::windows_routes::bind_socket_to_interface(
@@ -695,6 +700,48 @@ impl RelayMuxUdpSocket {
                 );
             }
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn refresh_lan_links(&self) {
+        let idx = self.bind_if_index.load(Ordering::Acquire);
+        let links = if idx == 0 {
+            Vec::new()
+        } else {
+            ara_platform::app_routing::windows_routes::secondary_ipv4_links(idx)
+        };
+        *self.lan_links.write().unwrap_or_else(|e| e.into_inner()) = links;
+    }
+
+    fn try_send_direct(&self, buf: &[u8], dest: SocketAddr) -> io::Result<usize> {
+        let target = self.map_tx_addr(dest);
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            let uplink = self.bind_if_index.load(Ordering::Acquire);
+            if uplink != 0
+                && let SocketAddr::V4(v4) = unmap_rx_addr(dest)
+                && let Some((net, idx)) = self
+                    .lan_links
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .copied()
+                    .find(|(net, _)| net.contains(v4.ip()))
+                && idx != uplink
+            {
+                return self.udp.try_io(tokio::io::Interest::WRITABLE, || {
+                    ara_platform::app_routing::windows_routes::send_on_ipv4_link(
+                        self.udp.as_raw_socket(),
+                        target,
+                        buf,
+                        net.addr(),
+                        idx,
+                    )
+                });
+            }
+        }
+        self.udp.try_send_to(buf, target)
     }
 
     pub fn traffic_counters_snapshot(&self) -> crate::metrics_collector::WireCountersSnapshot {
@@ -744,8 +791,13 @@ impl RelayMuxUdpSocket {
         let mut pkt = [0u8; UDP_PUNCH_LEN];
         pkt[..8].copy_from_slice(UDP_PUNCH_MAGIC);
         pkt[8..16].copy_from_slice(&token);
-        let _ = self.udp.send_to(&pkt, self.map_tx_addr(target)).await?;
-        Ok(())
+        loop {
+            self.udp.writable().await?;
+            match self.try_send_direct(&pkt, target) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return result.map(|_| ()),
+            }
+        }
     }
 
     /// Install or replace the bidirectional relay mapping for `peer_id`.
@@ -1589,14 +1641,14 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
             .unwrap_or(transmit.contents.len())
             .max(1);
         let mut stack = [0u8; 2048];
-        // Lock-free fast path for Direct UDP packets (non-synthetic destination).
+        // Direct UDP packets do not need a relay lookup.
         if !is_synthetic_relay_addr(dest) {
             for chunk in transmit.contents.chunks(seg_size) {
                 let slice = match mask_long_header_if_wan(dest, chunk, &mut stack) {
                     Some(n) => &stack[..n],
                     None => chunk,
                 };
-                map_udp_send_result(self.udp.try_send_to(slice, self.map_tx_addr(dest)))?;
+                map_udp_send_result(self.try_send_direct(slice, dest))?;
                 self.wire_tx_bytes
                     .fetch_add(slice.len() as u64, Ordering::Relaxed);
             }
@@ -1805,6 +1857,36 @@ impl AsyncUdpSocket for RelayMuxUdpSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pinned_udp_keeps_its_port_on_another_ipv4_link() {
+        use ara_platform::app_routing::windows_routes::secondary_ipv4_links;
+
+        let Some((link, _)) = secondary_ipv4_links(1).into_iter().next() else {
+            return;
+        };
+        let peer = TokioUdpSocket::bind((link.addr(), 0)).await.unwrap();
+        let target = peer.local_addr().unwrap();
+        for bind in ["0.0.0.0:0", "[::]:0"] {
+            let sender = RelayMuxUdpSocket::bind(bind.parse().unwrap()).unwrap();
+            if !sender.can_reach_addr(target) {
+                continue;
+            }
+            sender.set_physical_uplink(Some(1));
+            sender.send_hole_punch(target, [7; 8]).await.unwrap();
+            let mut buf = [0; UDP_PUNCH_LEN];
+            let (len, src) = timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(len, UDP_PUNCH_LEN);
+            assert_eq!(&buf[8..], &[7; 8]);
+            assert_eq!(src, SocketAddr::new(target.ip(), sender.local_addr.port()));
+            sender.set_physical_uplink(None);
+            assert!(sender.lan_links.read().unwrap().is_empty());
+        }
+    }
 
     #[test]
     fn wan_dpi_mask_roundtrips_long_header_and_skips_short_header() {
