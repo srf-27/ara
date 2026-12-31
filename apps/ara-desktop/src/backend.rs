@@ -12,7 +12,7 @@ pub use actions::{PasskeyPreview, TransferAction};
 #[cfg(feature = "test-harness")]
 pub use demo::DemoDataset;
 pub use diagnostics::{ControlProbeState, DiagnosticsState};
-pub use updater::UpdateUiState;
+pub use updater::{UpdatePhase, UpdateUiState};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -207,6 +207,7 @@ pub struct AppBackend {
     pub diagnostics: DiagnosticsState,
     pub update_state: Arc<Mutex<UpdateUiState>>,
     pub auto_update_checked: bool,
+    pub(crate) update_prompt_pending: Arc<AtomicBool>,
     pub(crate) exit_requested: Arc<AtomicBool>,
 
     // Server enrollment passkey quick-connect, Ping & live NetStatus
@@ -380,6 +381,7 @@ impl AppBackend {
             diagnostics: DiagnosticsState::new(),
             update_state: Arc::new(Mutex::new(UpdateUiState::Idle)),
             auto_update_checked: false,
+            update_prompt_pending: Arc::new(AtomicBool::new(false)),
             exit_requested: Arc::new(AtomicBool::new(false)),
             passkey_input: String::new(),
             passkey_preview: None,

@@ -8229,6 +8229,7 @@ async fn run_daemon_update_loop(
     auto_update: bool,
     interval_secs: u64,
     shutdown_notify: Arc<tokio::sync::Notify>,
+    installer_shutdown: Arc<tokio::sync::Notify>,
 ) {
     use ara_proto::version::{Component, ProtocolSet, SemVer};
     use ara_update::{
@@ -8267,6 +8268,11 @@ async fn run_daemon_update_loop(
                         Ok(ApplyOutcome::Updated { from, to, .. }) => {
                             tracing::info!(from = %from, to = %to, "ara-client self-updated; shutting down for restart");
                             shutdown_notify.notify_one();
+                            break;
+                        }
+                        Ok(ApplyOutcome::InstallerLaunched { from, to }) => {
+                            tracing::info!(from = %from, to = %to, "ara-client installer launched; exiting without self-restart");
+                            installer_shutdown.notify_one();
                             break;
                         }
                         Ok(_) => {}
@@ -8477,6 +8483,7 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
             ara_update::cleanup_stale_backup(&exe);
         }
         let update_shutdown = Arc::new(tokio::sync::Notify::new());
+        let installer_shutdown = Arc::new(tokio::sync::Notify::new());
         let update_task = (config.update_check_interval_secs > 0).then(|| {
             tokio::spawn(run_daemon_update_loop(
                 service.clone(),
@@ -8484,6 +8491,7 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
                 config.auto_update,
                 config.update_check_interval_secs,
                 update_shutdown.clone(),
+                installer_shutdown.clone(),
             ))
         });
         let mut terminate = signal(SignalKind::terminate())?;
@@ -8551,6 +8559,7 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
                 _ = terminate.recv() => break false,
                 _ = interrupt.recv() => break false,
                 _ = update_shutdown.notified() => break true,
+                _ = installer_shutdown.notified() => break false,
                 _ = &mut parent_exit => break false,
                 res = server.accept_connection() => {
                     if let Some((permit, stream, session, generation)) = res? {
@@ -8760,6 +8769,7 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
                 config.auto_update,
                 config.update_check_interval_secs,
                 update_shutdown.clone(),
+                installer_exit.clone(),
             ))
         });
         if config.signal_ready {

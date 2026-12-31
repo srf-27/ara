@@ -1,10 +1,18 @@
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use ara_proto::version::{Component, ProtocolSet, SemVer};
 
 use crate::model::LogLevel;
 
 use super::AppBackend;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdatePhase {
+    Downloading,
+    Verifying,
+    Installing,
+}
 
 #[derive(Debug, Clone)]
 pub enum UpdateUiState {
@@ -20,10 +28,17 @@ pub enum UpdateUiState {
         version: String,
         reason: String,
     },
-    Downloading {
+    Updating {
         version: String,
+        phase: UpdatePhase,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        bytes_per_sec: f64,
     },
-    Error(String),
+    Error {
+        message: String,
+        retry_available: Option<(String, String, ara_update::ReleaseAsset)>,
+    },
 }
 
 fn major_upgrade(current: &SemVer, next: &SemVer) -> bool {
@@ -46,6 +61,10 @@ impl AppBackend {
             .unwrap_or(UpdateUiState::Idle)
     }
 
+    pub fn take_update_prompt_pending(&self) -> bool {
+        self.update_prompt_pending.swap(false, Ordering::AcqRel)
+    }
+
     pub fn take_exit_requested(&self) -> bool {
         self.exit_requested.swap(false, Ordering::AcqRel)
     }
@@ -59,10 +78,12 @@ impl AppBackend {
             Err(_) if silent => return,
             Err(_) => {
                 if let Ok(mut g) = self.update_state.lock() {
-                    *g = UpdateUiState::Error(
-                        "当前本地构建未内置发布验签公钥（需通过正式 Release 构建或设置 ARA_UPDATE_PUBLIC_KEY_HEX）".to_owned(),
-                    );
+                    *g = UpdateUiState::Error {
+                        message: "当前本地构建未内置发布验签公钥（需通过正式 Release 构建或设置 ARA_UPDATE_PUBLIC_KEY_HEX）".to_owned(),
+                        retry_available: None,
+                    };
                 }
+                self.update_prompt_pending.store(true, Ordering::Release);
                 return;
             }
         };
@@ -70,10 +91,7 @@ impl AppBackend {
             return;
         };
         if let Ok(mut g) = self.update_state.lock() {
-            if matches!(
-                *g,
-                UpdateUiState::Checking | UpdateUiState::Downloading { .. }
-            ) {
+            if matches!(*g, UpdateUiState::Checking | UpdateUiState::Updating { .. }) {
                 return;
             }
             *g = UpdateUiState::Checking;
@@ -90,6 +108,7 @@ impl AppBackend {
             peer_protocols,
         );
         let state_arc = self.update_state.clone();
+        let prompt_flag = self.update_prompt_pending.clone();
         let wake = ctx.clone();
         if !silent {
             self.push_log(LogLevel::Info, "ui::updater", "正在检查新版本…", now);
@@ -101,36 +120,77 @@ impl AppBackend {
                 .build()
                 .map_err(|e| ara_update::UpdateError::Io(e.to_string()))
                 .and_then(|rt| rt.block_on(ara_update::check_update(&cfg)));
-            let ui_state = match next {
-                Ok(ara_update::UpdateCheckResult::UpToDate { .. }) => UpdateUiState::UpToDate,
+            let (ui_state, should_prompt) = match next {
+                Ok(ara_update::UpdateCheckResult::UpToDate { .. }) => {
+                    (UpdateUiState::UpToDate, false)
+                }
                 Ok(ara_update::UpdateCheckResult::UpdateAvailable {
                     latest,
                     manifest,
                     asset,
                     ..
-                }) => UpdateUiState::Available {
-                    version: latest.to_string(),
-                    notes: manifest.notes,
-                    asset,
-                },
-                Ok(ara_update::UpdateCheckResult::Incompatible { latest, reason, .. }) => {
+                }) => (
+                    UpdateUiState::Available {
+                        version: latest.to_string(),
+                        notes: manifest.notes,
+                        asset,
+                    },
+                    true,
+                ),
+                Ok(ara_update::UpdateCheckResult::Incompatible { latest, reason, .. }) => (
                     UpdateUiState::Incompatible {
                         version: latest.to_string(),
                         reason,
-                    }
-                }
-                Err(_) if silent => UpdateUiState::Idle,
-                Err(e) => UpdateUiState::Error(format!("检查更新失败：{e}")),
+                    },
+                    !silent,
+                ),
+                Err(_) if silent => (UpdateUiState::Idle, false),
+                Err(e) => (
+                    UpdateUiState::Error {
+                        message: format!("检查更新失败：{e}"),
+                        retry_available: None,
+                    },
+                    !silent,
+                ),
             };
             if let Ok(mut g) = state_arc.lock() {
                 *g = ui_state;
+            }
+            if should_prompt {
+                prompt_flag.store(true, Ordering::Release);
             }
             wake.request_repaint();
         });
     }
 
+    pub fn retry_update(&mut self, ctx: &egui::Context, now: f64) {
+        let retry = match self.update_snapshot() {
+            UpdateUiState::Error {
+                retry_available, ..
+            } => retry_available,
+            _ => None,
+        };
+        if let Some((version, notes, asset)) = retry {
+            if let Ok(mut g) = self.update_state.lock() {
+                *g = UpdateUiState::Available {
+                    version,
+                    notes,
+                    asset,
+                };
+            }
+            self.apply_available_update(ctx, now);
+        } else {
+            self.check_for_updates(ctx, now, false);
+        }
+    }
+
     pub fn apply_available_update(&mut self, ctx: &egui::Context, now: f64) {
-        let UpdateUiState::Available { version, asset, .. } = self.update_snapshot() else {
+        let UpdateUiState::Available {
+            version,
+            notes,
+            asset,
+        } = self.update_snapshot()
+        else {
             return;
         };
         let Ok(pubkey) = ara_update::resolve_pinned_public_key(None) else {
@@ -143,26 +203,18 @@ impl AppBackend {
         let Ok(target_version) = SemVer::parse(&version) else {
             return;
         };
-        if major_upgrade(&current_version, &target_version) {
-            let lang = self.language();
-            let confirmed = rfd::MessageDialog::new()
-                .set_level(rfd::MessageLevel::Warning)
-                .set_title(lang.tr("确认大版本升级", "Confirm major upgrade"))
-                .set_description(format!("v{current_version} → v{target_version}\n{}", lang.tr(
-                    "新版本可能与现有配置不兼容或导致数据丢失。请先备份。继续更新？",
-                    "This upgrade may be incompatible with existing settings or cause data loss. Back up first. Continue?")))
-                .set_buttons(rfd::MessageButtons::YesNo).show();
-            if confirmed != rfd::MessageDialogResult::Yes {
-                return;
-            }
-        }
         let Ok(exe_path) = std::env::current_exe() else {
             self.notify("无法定位当前程序路径", now);
             return;
         };
+        let total_bytes = asset.size;
         if let Ok(mut g) = self.update_state.lock() {
-            *g = UpdateUiState::Downloading {
+            *g = UpdateUiState::Updating {
                 version: version.clone(),
+                phase: UpdatePhase::Downloading,
+                downloaded_bytes: 0,
+                total_bytes,
+                bytes_per_sec: 0.0,
             };
         }
         self.push_log(
@@ -183,19 +235,103 @@ impl AppBackend {
             peer_protocols,
         );
         let state_arc = self.update_state.clone();
+        let prompt_flag = self.update_prompt_pending.clone();
         let relaunch_flag = self.exit_requested.clone();
         let wake = ctx.clone();
+        let retry_payload = (version.clone(), notes, asset.clone());
         std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut last_emit = Instant::now() - Duration::from_millis(100);
+            let set_phase = |phase: UpdatePhase, downloaded_bytes: u64, bytes_per_sec: f64| {
+                if let Ok(mut g) = state_arc.lock() {
+                    *g = UpdateUiState::Updating {
+                        version: version.clone(),
+                        phase,
+                        downloaded_bytes,
+                        total_bytes,
+                        bytes_per_sec,
+                    };
+                }
+                wake.request_repaint();
+            };
+
             let outcome = tokio::runtime::Builder::new_current_thread()
                 .enable_io()
                 .enable_time()
                 .build()
                 .map_err(|e| ara_update::UpdateError::Io(e.to_string()))
                 .and_then(|rt| {
+                    if asset.is_inno_installer() {
+                        let staging = ara_update::create_private_temp_staging_dir("desktop")?;
+                        let staged = rt.block_on(ara_update::download_and_stage_with_progress(
+                            &cfg,
+                            &asset,
+                            &staging,
+                            |done, total| {
+                                let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                                if done >= total || last_emit.elapsed() >= Duration::from_millis(60)
+                                {
+                                    last_emit = Instant::now();
+                                    set_phase(
+                                        UpdatePhase::Downloading,
+                                        done,
+                                        done as f64 / elapsed,
+                                    );
+                                }
+                            },
+                        ));
+                        let staged = match staged {
+                            Ok(p) => p,
+                            Err(err) => {
+                                let _ = std::fs::remove_dir_all(&staging);
+                                return Err(err);
+                            }
+                        };
+                        set_phase(UpdatePhase::Verifying, total_bytes, 0.0);
+                        let Some(install_dir) = exe_path.parent() else {
+                            let _ = std::fs::remove_dir_all(&staging);
+                            return Err(ara_update::UpdateError::InvalidTarget(
+                                "无法定位当前程序目录".to_owned(),
+                            ));
+                        };
+                        set_phase(UpdatePhase::Installing, total_bytes, 0.0);
+                        crate::win_platform::release_single_instance_lock();
+                        // Keep `staging` alive while `setup.exe` executes from it; cleaned on next launch.
+                        if let Err(err) = ara_update::spawn_inno_installer(
+                            &staged,
+                            &asset.sha256,
+                            install_dir,
+                            true,
+                        ) {
+                            let _ = std::fs::remove_dir_all(&staging);
+                            return Err(err);
+                        }
+                        return Ok(());
+                    }
+
                     let staging = ara_update::create_private_staging_dir(&exe_path, "desktop")?;
                     let res = rt.block_on(async {
-                        let staged = ara_update::download_and_stage(&cfg, &asset, &staging).await?;
+                        let staged = ara_update::download_and_stage_with_progress(
+                            &cfg,
+                            &asset,
+                            &staging,
+                            |done, total| {
+                                let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                                if done >= total || last_emit.elapsed() >= Duration::from_millis(60)
+                                {
+                                    last_emit = Instant::now();
+                                    set_phase(
+                                        UpdatePhase::Downloading,
+                                        done,
+                                        done as f64 / elapsed,
+                                    );
+                                }
+                            },
+                        )
+                        .await?;
+                        set_phase(UpdatePhase::Verifying, total_bytes, 0.0);
                         ara_update::smoke_verify_binary(&staged, &target_version)?;
+                        set_phase(UpdatePhase::Installing, total_bytes, 0.0);
                         let expected_sha = asset.binary_sha256.as_deref().unwrap_or(&asset.sha256);
                         ara_update::install_binary_atomic_verified(
                             &exe_path,
@@ -241,8 +377,12 @@ impl AppBackend {
                 }
                 Err(err) => {
                     if let Ok(mut g) = state_arc.lock() {
-                        *g = UpdateUiState::Error(format!("更新失败：{err}"));
+                        *g = UpdateUiState::Error {
+                            message: format!("更新失败：{err}"),
+                            retry_available: Some(retry_payload),
+                        };
                     }
+                    prompt_flag.store(true, Ordering::Release);
                 }
             }
             wake.request_repaint();

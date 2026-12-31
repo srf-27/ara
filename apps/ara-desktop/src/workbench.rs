@@ -89,6 +89,9 @@ pub struct AraWorkbenchApp {
     pub close_prompt_open: bool,
     close_remember: bool,
     close_modal_flash_until: f64,
+    pub update_modal_open: bool,
+    update_major_ack: bool,
+    update_modal_flash_until: f64,
     organize_windows_pending: bool,
     mini_mode: bool,
     window_mode: WindowMode,
@@ -120,6 +123,9 @@ impl AraWorkbenchApp {
             close_prompt_open: false,
             close_remember: false,
             close_modal_flash_until: 0.0,
+            update_modal_open: false,
+            update_major_ack: false,
+            update_modal_flash_until: 0.0,
             organize_windows_pending: false,
             mini_mode: false,
             window_mode: WindowMode::Launcher,
@@ -216,6 +222,10 @@ impl AraWorkbenchApp {
             if self.backend.prefs.auto_check_updates {
                 self.backend.check_for_updates(ctx, now, true);
             }
+        }
+        if self.backend.take_update_prompt_pending() {
+            self.update_modal_open = true;
+            self.update_major_ack = false;
         }
 
         #[cfg(windows)]
@@ -317,6 +327,9 @@ impl AraWorkbenchApp {
             shared_modals_ui(&ctx, &mut self.backend, &mut self.create_room_open);
             if self.close_prompt_open {
                 self.close_prompt_modal_ui(&ctx, now);
+            }
+            if self.update_modal_open {
+                self.update_modal_ui(&ctx, now);
             }
             if !is_maximized {
                 let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
@@ -528,6 +541,9 @@ impl AraWorkbenchApp {
         if self.close_prompt_open {
             self.close_prompt_modal_ui(&ctx, now);
         }
+        if self.update_modal_open {
+            self.update_modal_ui(&ctx, now);
+        }
 
         shared_modals_ui(&ctx, &mut self.backend, &mut self.create_room_open);
 
@@ -723,6 +739,110 @@ mod tests {
                 .flatten()
                 .any(|cmd| matches!(cmd, ViewportCommand::Close))
         );
+    }
+
+    #[test]
+    fn update_modal_renders_all_states_without_panic() {
+        use crate::backend::{UpdatePhase, UpdateUiState};
+
+        let ctx = egui::Context::default();
+        configure_native_egui_fonts(&ctx);
+        let mk_asset = |ver: &str| ara_update::ReleaseAsset {
+            target: "x86_64-pc-windows-msvc".to_owned(),
+            filename: format!("ara-v{ver}-windows-x86_64-setup.exe"),
+            url: format!(
+                "https://github.com/srf-27/ara/releases/download/v{ver}/ara-v{ver}-windows-x86_64-setup.exe"
+            ),
+            sha256: "ab".repeat(32),
+            size: 7_130_316,
+            archive_member: None,
+            binary_sha256: None,
+            installer: Some("inno".to_owned()),
+        };
+
+        let states = [
+            UpdateUiState::Available {
+                version: "0.2.12".to_owned(),
+                notes: "• 弹窗式更新\n• 实时进度条".to_owned(),
+                asset: mk_asset("0.2.12"),
+            },
+            UpdateUiState::Available {
+                version: "1.0.0".to_owned(),
+                notes: "• 大版本配置升级".to_owned(),
+                asset: mk_asset("1.0.0"),
+            },
+            UpdateUiState::Updating {
+                version: "0.2.12".to_owned(),
+                phase: UpdatePhase::Downloading,
+                downloaded_bytes: 3_500_000,
+                total_bytes: 7_130_316,
+                bytes_per_sec: 3_600_000.0,
+            },
+            UpdateUiState::Updating {
+                version: "0.2.12".to_owned(),
+                phase: UpdatePhase::Verifying,
+                downloaded_bytes: 7_130_316,
+                total_bytes: 7_130_316,
+                bytes_per_sec: 0.0,
+            },
+            UpdateUiState::Updating {
+                version: "0.2.12".to_owned(),
+                phase: UpdatePhase::Installing,
+                downloaded_bytes: 7_130_316,
+                total_bytes: 7_130_316,
+                bytes_per_sec: 0.0,
+            },
+            UpdateUiState::Error {
+                message: "下载中断：TLS 连接超时".to_owned(),
+                retry_available: Some((
+                    "0.2.12".to_owned(),
+                    "• 弹窗式更新".to_owned(),
+                    mk_asset("0.2.12"),
+                )),
+            },
+            UpdateUiState::Incompatible {
+                version: "0.9.0".to_owned(),
+                reason: "IPC range mismatch".to_owned(),
+            },
+        ];
+
+        let mut backend = AppBackend::new(true);
+        backend.auto_update_checked = true;
+        backend.sim_running = false;
+        let mut app = AraWorkbenchApp::new(backend, &ctx);
+        let mut t = 0.0_f64;
+
+        for (in_room, size) in [(false, vec2(460.0, 380.0)), (true, vec2(960.0, 640.0))] {
+            if in_room {
+                app.backend.enter_demo_room(t);
+            }
+            for st in &states {
+                *app.backend.update_state.lock().unwrap() = st.clone();
+                app.update_modal_open = true;
+                app.update_major_ack = false;
+                for lang in [Language::ZhCn, Language::EnUs] {
+                    app.backend.prefs.language = Some(lang);
+                    for dark in [true, false] {
+                        ctx.set_theme(if dark {
+                            egui::Theme::Dark
+                        } else {
+                            egui::Theme::Light
+                        });
+                        t += 0.016;
+                        let mut out = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                                time: Some(t),
+                                ..Default::default()
+                            },
+                            |ui| app.draw_ui(ui),
+                        );
+                        out.textures_delta.clear();
+                        assert!(app.update_modal_open);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

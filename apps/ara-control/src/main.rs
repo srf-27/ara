@@ -748,6 +748,17 @@ async fn run_update_cli(action: UpdateAction) -> Result<(), Box<dyn std::error::
                         })
                     );
                 }
+                ApplyOutcome::InstallerLaunched { from, to } => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "installer_launched",
+                            "component": "control",
+                            "from": from.to_string(),
+                            "to": to.to_string(),
+                        })
+                    );
+                }
             }
         }
     }
@@ -1602,6 +1613,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Ok(ApplyOutcome::Updated { from, to, .. }) => {
                                     info!(from = %from, to = %to, "ara-control self-updated; shutting down for restart");
                                     updated.store(true, std::sync::atomic::Ordering::Release);
+                                    notify.notify_one();
+                                    break;
+                                }
+                                Ok(ApplyOutcome::InstallerLaunched { from, to }) => {
+                                    info!(from = %from, to = %to, "ara-control installer launched; exiting without self-restart");
                                     notify.notify_one();
                                     break;
                                 }

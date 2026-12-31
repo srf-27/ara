@@ -46,7 +46,7 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
 
   build-windows:
-    name: Build Windows x86_64 (Installer + updater binaries)
+    name: Build Windows x86_64 (Installer)
     needs: detect
     if: needs.detect.outputs.should_release == 'true'
     runs-on: windows-latest
@@ -118,23 +118,10 @@ jobs:
             }
           }
 
-      - name: Stage raw binaries for updater binary SHA-256 calculation
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Path dist-raw -Force | Out-Null
-          Copy-Item "target/x86_64-pc-windows-msvc/release/ara-client.exe" "dist-raw/ara-client.exe"
-          Copy-Item "target/x86_64-pc-windows-msvc/release/ara-desktop.exe" "dist-raw/ara-desktop.exe"
-
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-windows
           path: dist/*
-          if-no-files-found: error
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: raw-windows
-          path: dist-raw/*
           if-no-files-found: error
 
   build-linux:
@@ -323,11 +310,6 @@ jobs:
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: raw-windows
-          path: raw-win
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
           name: raw-linux
           path: raw-linux
 
@@ -344,22 +326,20 @@ jobs:
       - name: Build ara-release-tool without signing secret
         run: cargo +1.95.0 build --release --locked -p ara-update --bin ara-release-tool
 
-      - name: Sign unified manifest and generate SHA256SUMS.txt
+      - name: Sign unified manifest
         env:
           ARA_RELEASE_SIGNING_KEY_HEX: ${{ secrets.ARA_RELEASE_SIGNING_KEY_HEX }}
           EXPECTED_PUBKEY: ${{ vars.ARA_UPDATE_PUBLIC_KEY_HEX }}
         run: |
           VER="${{ needs.detect.outputs.version }}"
           TAG="${{ needs.detect.outputs.tag }}"
-          WIN_DESKTOP="ara-v$VER-windows-x86_64-desktop.exe"
-          WIN_CLIENT="ara-v$VER-windows-x86_64-client.exe"
-          cp raw-win/ara-desktop.exe "dist/$WIN_DESKTOP"
-          cp raw-win/ara-client.exe "dist/$WIN_CLIENT"
           WIN_SETUP="ara-v${VER}-windows-x86_64-setup.exe"
           LIN_CLIENT="ara-v${VER}-linux-x86_64.tar.gz"
           LIN_SERVER="ara-v${VER}-server-linux-x86_64.tar.gz"
           LIN_SERVER_MUSL="ara-v${VER}-server-linux-x86_64-musl.tar.gz"
           LIN_SERVER_ARM64_MUSL="ara-v${VER}-server-linux-aarch64-musl.tar.gz"
+
+          python3 deploy/release/extract_release_notes.py --version "$VER" --out dist/manifest-notes.txt
 
           TOOL="target/release/ara-release-tool"
           PUBKEY="$("$TOOL" pubkey --signing-key-env ARA_RELEASE_SIGNING_KEY_HEX)"
@@ -371,22 +351,20 @@ jobs:
           "$TOOL" sign-suite \
             --version "$VER" \
             --tag "$TAG" \
-            --asset "desktop:x86_64-pc-windows-msvc=$WIN_DESKTOP=dist/$WIN_DESKTOP" \
-            --asset "client:x86_64-pc-windows-msvc=$WIN_CLIENT=dist/$WIN_CLIENT" \
+            --asset "desktop:x86_64-pc-windows-msvc=${WIN_SETUP}=dist/${WIN_SETUP}=inno" \
+            --asset "client:x86_64-pc-windows-msvc=${WIN_SETUP}=dist/${WIN_SETUP}=inno" \
             --asset "desktop:x86_64-unknown-linux-gnu=${LIN_CLIENT}=dist/${LIN_CLIENT}=ara-v${VER}-linux-x86_64/ara-desktop:raw-linux/ara-desktop" \
             --asset "client:x86_64-unknown-linux-gnu=${LIN_CLIENT}=dist/${LIN_CLIENT}=ara-v${VER}-linux-x86_64/ara-client:raw-linux/ara-client" \
             --asset "control:x86_64-unknown-linux-gnu=${LIN_SERVER}=dist/${LIN_SERVER}=ara-v${VER}-server-linux-x86_64/ara-control:raw-linux/ara-control" \
             --asset "control:x86_64-unknown-linux-musl=${LIN_SERVER_MUSL}=dist/${LIN_SERVER_MUSL}=ara-v${VER}-server-linux-x86_64-musl/ara-control:raw-linux/ara-control-musl" \
             --asset "control:aarch64-unknown-linux-musl=${LIN_SERVER_ARM64_MUSL}=dist/${LIN_SERVER_ARM64_MUSL}=ara-v${VER}-server-linux-aarch64-musl/ara-control:raw-linux-arm64/ara-control-arm64-musl" \
-            --notes "Ara ${TAG} unified release" \
+            --notes-file dist/manifest-notes.txt \
             --signing-key-env ARA_RELEASE_SIGNING_KEY_HEX \
             --out dist/manifest.json
 
           for comp in desktop client control; do
             "$TOOL" verify --manifest dist/manifest.json --component "$comp" --public-key-hex "$PUBKEY"
           done
-
-          (cd dist && sha256sum "$WIN_SETUP" "$WIN_DESKTOP" "$WIN_CLIENT" "$LIN_CLIENT" "$LIN_SERVER" "$LIN_SERVER_MUSL" "$LIN_SERVER_ARM64_MUSL" manifest.json > SHA256SUMS.txt)
 
       - name: Create single GitHub Release
         env:
@@ -432,8 +410,7 @@ jobs:
           | Linux x86_64 | \`ara-${TAG}-server-linux-x86_64.tar.gz\` | 服务端 GNU 包（\`glibc >= 2.35\`） |
           | Linux x86_64 musl | \`ara-${TAG}-server-linux-x86_64-musl.tar.gz\` | 服务端静态 musl 包（无 glibc 依赖） |
           | Linux ARM64 musl | \`ara-${TAG}-server-linux-aarch64-musl.tar.gz\` | 服务端 ARM64 静态 musl 包（无 glibc 依赖，CI 构建） |
-          | Checksums | \`SHA256SUMS.txt\` | 所有发行包与清单的 SHA-256 校验值 |
-          | Updater | \`manifest.json\` | Ed25519 签名统一更新清单 |
+          | Updater | \`manifest.json\` | Ed25519 签名统一更新清单（各包 SHA-256 见 GitHub Releases 原生摘要） |
           EOF
 
           FLAGS="--notes-file dist/RELEASE_NOTES.md --generate-notes"
@@ -447,11 +424,8 @@ jobs:
             --title "Ara ${TAG}" \
             $FLAGS \
             "dist/ara-v${VER}-windows-x86_64-setup.exe" \
-            "dist/ara-v$VER-windows-x86_64-desktop.exe" \
-            "dist/ara-v$VER-windows-x86_64-client.exe" \
             "dist/ara-v${VER}-linux-x86_64.tar.gz" \
             "dist/ara-v${VER}-server-linux-x86_64.tar.gz" \
             "dist/ara-v${VER}-server-linux-x86_64-musl.tar.gz" \
             "dist/ara-v${VER}-server-linux-aarch64-musl.tar.gz" \
-            "dist/SHA256SUMS.txt" \
             "dist/manifest.json"

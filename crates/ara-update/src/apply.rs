@@ -10,7 +10,7 @@ use std::{
 use ara_proto::version::{Component, ProtocolSet, SemVer};
 
 use crate::{
-    http::{download_to_file_verified, fetch_bytes, verify_file_sha256},
+    http::{download_to_file_verified_with_progress, fetch_bytes, verify_file_sha256},
     manifest::{
         MAX_MANIFEST_BYTES, ReleaseAsset, ReleaseManifest, UpdateError, current_target_triple,
         manifest_url, select_asset_for_target, verify_signed_manifest,
@@ -46,6 +46,21 @@ fn private_directory(dir: &Path, fresh: bool) -> io::Result<()> {
 mod staging_windows;
 #[cfg(windows)]
 use staging_windows::private_directory;
+
+/// Create a private CSPRNG-named `0700` staging directory under the system temp directory.
+pub fn create_private_temp_staging_dir(label: &str) -> Result<PathBuf, UpdateError> {
+    if label.is_empty()
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(UpdateError::InvalidTarget("invalid staging label".into()));
+    }
+    let rand = random_hex_16()?;
+    let dir = std::env::temp_dir().join(format!(".ara-stage-{label}-{rand}"));
+    private_directory(&dir, true)?;
+    Ok(dir)
+}
 
 /// Create a private CSPRNG-named `0700` staging directory beside `target_exe` (or temp fallback).
 pub fn create_private_staging_dir(target_exe: &Path, label: &str) -> Result<PathBuf, UpdateError> {
@@ -137,6 +152,10 @@ pub enum ApplyOutcome {
         to: SemVer,
         backup_path: PathBuf,
     },
+    InstallerLaunched {
+        from: SemVer,
+        to: SemVer,
+    },
 }
 
 pub async fn check_update(cfg: &UpdateConfig) -> Result<UpdateCheckResult, UpdateError> {
@@ -189,15 +208,28 @@ pub async fn download_and_stage(
     asset: &ReleaseAsset,
     staging_dir: &Path,
 ) -> Result<PathBuf, UpdateError> {
+    download_and_stage_with_progress(cfg, asset, staging_dir, |_, _| {}).await
+}
+
+pub async fn download_and_stage_with_progress<F>(
+    cfg: &UpdateConfig,
+    asset: &ReleaseAsset,
+    staging_dir: &Path,
+    on_progress: F,
+) -> Result<PathBuf, UpdateError>
+where
+    F: FnMut(u64, u64),
+{
     private_directory(staging_dir, false)?;
     let staged = staging_dir.join(&asset.filename);
-    download_to_file_verified(
+    download_to_file_verified_with_progress(
         &asset.url,
         &staged,
         asset.size,
         &asset.sha256,
         DEFAULT_DOWNLOAD_TIMEOUT,
         cfg.allow_loopback_http,
+        on_progress,
     )
     .await?;
     let binary_path = if let Some(member) = asset.archive_member.as_deref() {
@@ -455,6 +487,32 @@ pub fn install_binary_atomic_verified(
     Ok(backup)
 }
 
+/// Re-verify `installer_exe`'s SHA-256 and launch the Windows Inno Setup installer silently.
+pub fn spawn_inno_installer(
+    installer_exe: &Path,
+    expected_sha256_hex: &str,
+    install_dir: &Path,
+    relaunch_desktop: bool,
+) -> Result<(), UpdateError> {
+    verify_file_sha256(installer_exe, expected_sha256_hex)?;
+    let mut cmd = Command::new(installer_exe);
+    cmd.args([
+        "/VERYSILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        "/CLOSEAPPLICATIONS",
+    ])
+    .arg(format!("/DIR={}", install_dir.display()));
+    if relaunch_desktop {
+        cmd.arg("/RELAUNCH=1");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
 pub async fn check_and_apply(
     cfg: &UpdateConfig,
     target_exe: &Path,
@@ -478,6 +536,36 @@ pub async fn check_and_apply(
             asset,
             ..
         } => {
+            if asset.is_inno_installer() {
+                let staging = create_private_temp_staging_dir(cfg.component.as_str())?;
+                let staged = match download_and_stage(cfg, &asset, &staging).await {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let _ = fs::remove_dir_all(&staging);
+                        return Err(err);
+                    }
+                };
+                let Some(install_dir) = target_exe.parent() else {
+                    let _ = fs::remove_dir_all(&staging);
+                    return Err(UpdateError::InvalidTarget(
+                        "target executable has no parent dir".to_owned(),
+                    ));
+                };
+                // Leave `staging` intact on success because `setup.exe` executes from it.
+                if let Err(err) = spawn_inno_installer(
+                    &staged,
+                    &asset.sha256,
+                    install_dir,
+                    cfg.component == Component::Desktop,
+                ) {
+                    let _ = fs::remove_dir_all(&staging);
+                    return Err(err);
+                }
+                return Ok(ApplyOutcome::InstallerLaunched {
+                    from: current,
+                    to: latest,
+                });
+            }
             let staging = create_private_staging_dir(target_exe, cfg.component.as_str())?;
             let res = async {
                 let staged = download_and_stage(cfg, &asset, &staging).await?;
@@ -499,7 +587,7 @@ pub async fn check_and_apply(
     }
 }
 
-/// Remove a leftover `<exe>.old` backup created by a prior self-update.
+/// Remove a leftover `<exe>.old` backup and aged installer staging dirs from prior updates.
 pub fn cleanup_stale_backup(current_exe: &Path) {
     let backup = backup_path_for(current_exe);
     if let Ok(meta) = fs::symlink_metadata(&backup)
@@ -507,6 +595,27 @@ pub fn cleanup_stale_backup(current_exe: &Path) {
         && meta.is_file()
     {
         let _ = fs::remove_file(&backup);
+    }
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(600))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if !(name_s.starts_with(".ara-stage-desktop-")
+                || name_s.starts_with(".ara-stage-client-"))
+            {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(entry.path())
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+                && meta.modified().is_ok_and(|mtime| mtime < cutoff)
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
     }
 }
 

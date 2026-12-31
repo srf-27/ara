@@ -4,11 +4,10 @@ use egui::{
     vec2,
 };
 
-#[cfg(windows)]
-use crate::backend::{AppBackend, AppScene};
+use crate::backend::{AppBackend, AppScene, UpdatePhase, UpdateUiState};
 #[cfg(windows)]
 use crate::model::LogLevel;
-use crate::model::{CloseBehavior, format_rate};
+use crate::model::{CloseBehavior, format_iec_bytes, format_rate};
 #[cfg(windows)]
 use crate::tray::TrayAction;
 use crate::win_platform::play_windows_alert_beep;
@@ -488,6 +487,368 @@ impl AraWorkbenchApp {
         }
         if now < self.close_modal_flash_until {
             let phase = ((self.close_modal_flash_until - now) * 18.0) as i32;
+            if phase % 2 == 0 {
+                let flash_color = ctx.style_of(ctx.theme()).visuals.selection.stroke.color;
+                ctx.debug_painter().rect_stroke(
+                    modal.response.rect.expand(1.5),
+                    8.0,
+                    Stroke::new(2.0, flash_color),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    pub(super) fn update_modal_ui(&mut self, ctx: &egui::Context, now: f64) {
+        let lang = self.backend.language();
+        let state = self.backend.update_snapshot();
+        if matches!(state, UpdateUiState::Idle | UpdateUiState::UpToDate) {
+            self.update_modal_open = false;
+            return;
+        }
+        let is_major = self.backend.major_update_available();
+        let close_locked = matches!(
+            state,
+            UpdateUiState::Updating {
+                phase: UpdatePhase::Installing,
+                ..
+            }
+        );
+        let title = match &state {
+            UpdateUiState::Available { .. } if is_major => {
+                lang.tr("确认大版本升级", "Confirm Major Upgrade")
+            }
+            UpdateUiState::Available { .. } => lang.tr("发现新版本", "Update Available"),
+            UpdateUiState::Updating { .. } => lang.tr("正在更新", "Updating Ara"),
+            UpdateUiState::Error { .. } => lang.tr("更新失败", "Update Failed"),
+            UpdateUiState::Incompatible { .. } => lang.tr("版本不兼容", "Incompatible Update"),
+            UpdateUiState::Checking => lang.tr("检查更新", "Check Updates"),
+            UpdateUiState::Idle | UpdateUiState::UpToDate => "",
+        };
+
+        let modal =
+            egui::Modal::new(ctx.viewport_id().0.with("ara_update_modal")).show(ctx, |ui| {
+                ui.set_width(276.0);
+
+                let header_h = 22.0;
+                let (header_rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), header_h), Sense::hover());
+                ui.painter().text(
+                    header_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    title,
+                    egui::FontId::proportional(14.5),
+                    ui.visuals().strong_text_color(),
+                );
+                let close_rect = Rect::from_min_size(
+                    pos2(header_rect.right() - 22.0, header_rect.top()),
+                    vec2(22.0, header_h),
+                );
+                let close_sense = if close_locked {
+                    Sense::hover()
+                } else {
+                    Sense::click()
+                };
+                let close_resp = ui.interact(
+                    close_rect,
+                    ui.scope_id().with("ara_update_modal_x"),
+                    close_sense,
+                );
+                if !close_locked && close_resp.hovered() {
+                    ui.painter().rect_filled(
+                        close_rect,
+                        ui.visuals().widgets.hovered.corner_radius,
+                        ui.visuals().widgets.hovered.bg_fill,
+                    );
+                }
+                let c = close_rect.center();
+                let x_color = if close_locked {
+                    ui.visuals().weak_text_color()
+                } else {
+                    ui.visuals().text_color()
+                };
+                let st = Stroke::new(1.3, x_color);
+                ui.painter()
+                    .line_segment([pos2(c.x - 4.0, c.y - 4.0), pos2(c.x + 4.0, c.y + 4.0)], st);
+                ui.painter()
+                    .line_segment([pos2(c.x + 4.0, c.y - 4.0), pos2(c.x - 4.0, c.y + 4.0)], st);
+                if !close_locked && close_resp.clicked() {
+                    self.update_modal_open = false;
+                }
+
+                ui.separator();
+                let w = ui.available_width();
+                let cur = env!("CARGO_PKG_VERSION");
+
+                match state {
+                    UpdateUiState::Available {
+                        version,
+                        notes,
+                        asset,
+                    } => {
+                        ui.vertical_centered(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.monospace(
+                                    RichText::new(format!("v{cur} → v{version}")).strong(),
+                                );
+                                ui.weak(format!("· {}", format_iec_bytes(asset.size)));
+                            });
+                        });
+                        if is_major {
+                            ui.add_space(2.0);
+                            ui.vertical_centered(|ui| {
+                                ui.colored_label(
+                                    ui.visuals().warn_fg_color,
+                                    lang.tr(
+                                        "大版本升级可能不兼容旧配置，请先备份。",
+                                        "Major upgrades may break old settings. Back up first.",
+                                    ),
+                                );
+                            });
+                        }
+                        ui.add_space(4.0);
+                        egui::Frame::group(ui.style())
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.strong(lang.tr("更新内容", "What's new"));
+                                ui.add_space(2.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("ara_update_notes_scroll")
+                                    .max_height(112.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        let lines: Vec<&str> = notes
+                                            .lines()
+                                            .map(str::trim)
+                                            .filter(|l| !l.is_empty())
+                                            .collect();
+                                        if lines.is_empty() {
+                                            ui.weak(lang.tr(
+                                                "暂无详细更新说明。",
+                                                "No release notes provided.",
+                                            ));
+                                        } else {
+                                            for line in lines {
+                                                let text = if line.starts_with('•')
+                                                    || line.starts_with('-')
+                                                    || line.starts_with('*')
+                                                {
+                                                    line.to_owned()
+                                                } else {
+                                                    format!("• {line}")
+                                                };
+                                                ui.add(egui::Label::new(text).wrap());
+                                            }
+                                        }
+                                    });
+                            });
+                        if is_major {
+                            ui.add_space(4.0);
+                            ui.vertical_centered(|ui| {
+                                ui.checkbox(
+                                    &mut self.update_major_ack,
+                                    lang.tr("我已备份，确认继续升级", "I have backed up my data"),
+                                );
+                            });
+                        }
+                        ui.add_space(6.0);
+                        let can_start = !is_major || self.update_major_ack;
+                        let sel_bg = ui.visuals().selection.bg_fill;
+                        let sel_fg = ui.visuals().selection.stroke.color;
+                        if ui
+                            .add_enabled(
+                                can_start,
+                                egui::Button::new(
+                                    RichText::new(lang.tr("立即更新", "Update Now")).color(sel_fg),
+                                )
+                                .fill(sel_bg)
+                                .min_size(vec2(w, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            self.backend.apply_available_update(ctx, now);
+                        }
+                        ui.add_space(4.0);
+                        if ui
+                            .add_sized([w, 26.0], egui::Button::new(lang.tr("稍后提醒", "Later")))
+                            .clicked()
+                        {
+                            self.update_modal_open = false;
+                        }
+                    }
+                    UpdateUiState::Updating {
+                        version,
+                        phase,
+                        downloaded_bytes,
+                        total_bytes,
+                        bytes_per_sec,
+                    } => {
+                        ui.vertical_centered(|ui| {
+                            ui.monospace(RichText::new(format!("v{cur} → v{version}")).strong());
+                        });
+                        ui.add_space(4.0);
+                        let (frac, bar_text, sub_text) = match phase {
+                            UpdatePhase::Downloading => {
+                                let f = if total_bytes > 0 {
+                                    (downloaded_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let bar = format!(
+                                    "{:.0}% · {} / {}",
+                                    f * 100.0,
+                                    format_iec_bytes(downloaded_bytes),
+                                    format_iec_bytes(total_bytes)
+                                );
+                                let sub = if bytes_per_sec >= 1.0 && total_bytes > downloaded_bytes
+                                {
+                                    let eta_s = ((total_bytes - downloaded_bytes) as f64
+                                        / bytes_per_sec)
+                                        .ceil()
+                                        .max(1.0)
+                                        as u64;
+                                    if lang.is_en() {
+                                        format!(
+                                            "{} · ETA ~{eta_s}s",
+                                            format_rate(bytes_per_sec as u64)
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} · 剩余约 {eta_s} 秒",
+                                            format_rate(bytes_per_sec as u64)
+                                        )
+                                    }
+                                } else {
+                                    lang.tr("正在连接下载服务器…", "Connecting…").to_owned()
+                                };
+                                (f, bar, sub)
+                            }
+                            UpdatePhase::Verifying => (
+                                0.95,
+                                lang.tr("正在校验签名…", "Verifying signature…").to_owned(),
+                                lang.tr("校验 Ed25519 与 SHA-256", "Verifying Ed25519 & SHA-256")
+                                    .to_owned(),
+                            ),
+                            UpdatePhase::Installing => (
+                                1.0,
+                                lang.tr("正在静默安装…", "Installing silently…").to_owned(),
+                                lang.tr("完成后自动重启 Ara", "Ara will restart automatically")
+                                    .to_owned(),
+                            ),
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(w)
+                                .desired_height(20.0)
+                                .animate(phase != UpdatePhase::Installing)
+                                .text(bar_text),
+                        );
+                        ui.add_space(2.0);
+                        ui.vertical_centered(|ui| {
+                            ui.weak(sub_text);
+                        });
+                        ui.add_space(6.0);
+                        let bg_label = if close_locked {
+                            lang.tr("正在安装…", "Installing…")
+                        } else {
+                            lang.tr("后台更新", "Hide to background")
+                        };
+                        if ui
+                            .add_enabled(
+                                !close_locked,
+                                egui::Button::new(bg_label).min_size(vec2(w, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            self.update_modal_open = false;
+                        }
+                    }
+                    UpdateUiState::Error { message, .. } => {
+                        ui.add_space(2.0);
+                        ui.vertical_centered(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(message).color(ui.visuals().error_fg_color),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(2.0);
+                            ui.weak(if lang.is_en() {
+                                format!("Installed v{cur} is untouched")
+                            } else {
+                                format!("当前版本 v{cur} 未受影响")
+                            });
+                        });
+                        ui.add_space(6.0);
+                        let sel_bg = ui.visuals().selection.bg_fill;
+                        let sel_fg = ui.visuals().selection.stroke.color;
+                        if ui
+                            .add_sized(
+                                [w, 26.0],
+                                egui::Button::new(
+                                    RichText::new(lang.tr("重试更新", "Retry")).color(sel_fg),
+                                )
+                                .fill(sel_bg),
+                            )
+                            .clicked()
+                        {
+                            self.backend.retry_update(ctx, now);
+                        }
+                        ui.add_space(4.0);
+                        if ui
+                            .add_sized([w, 26.0], egui::Button::new(lang.tr("关闭", "Close")))
+                            .clicked()
+                        {
+                            self.update_modal_open = false;
+                        }
+                    }
+                    UpdateUiState::Incompatible { version, reason } => {
+                        ui.vertical_centered(|ui| {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                if lang.is_en() {
+                                    format!("v{version} is incompatible")
+                                } else {
+                                    format!("v{version} 协议不兼容")
+                                },
+                            );
+                            ui.add_space(2.0);
+                            ui.add(egui::Label::new(reason).wrap());
+                        });
+                        ui.add_space(6.0);
+                        if ui
+                            .add_sized([w, 26.0], egui::Button::new(lang.tr("关闭", "Close")))
+                            .clicked()
+                        {
+                            self.update_modal_open = false;
+                        }
+                    }
+                    UpdateUiState::Checking => {
+                        ui.add_space(4.0);
+                        ui.vertical_centered(|ui| {
+                            crate::egui_official::spinner(ui);
+                            ui.weak(lang.tr("正在检查新版本…", "Checking for updates…"));
+                        });
+                        ui.add_space(6.0);
+                        if ui
+                            .add_sized([w, 26.0], egui::Button::new(lang.tr("关闭", "Close")))
+                            .clicked()
+                        {
+                            self.update_modal_open = false;
+                        }
+                    }
+                    UpdateUiState::Idle | UpdateUiState::UpToDate => {}
+                }
+            });
+
+        if modal.backdrop_response.clicked() || modal.backdrop_response.secondary_clicked() {
+            play_windows_alert_beep();
+            self.update_modal_flash_until = now + 0.28;
+        }
+        if now < self.update_modal_flash_until {
+            let phase = ((self.update_modal_flash_until - now) * 18.0) as i32;
             if phase % 2 == 0 {
                 let flash_color = ctx.style_of(ctx.theme()).visuals.selection.stroke.color;
                 ctx.debug_painter().rect_stroke(

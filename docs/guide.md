@@ -206,17 +206,17 @@ printf '%s\n' "$ARA_PASSKEY" | ara-client up --auth-key-stdin
 - `ara-vX.Y.Z-server-linux-x86_64.tar.gz`（Linux x86_64 服务端 GNU 包，CI 上限 `--max-glibc 2.35`，运行库要求 `glibc >= 2.35`：Ubuntu 22.04+ / Debian 12+ / RHEL 9+ / Alibaba Cloud Linux 3）
 - `ara-vX.Y.Z-server-linux-x86_64-musl.tar.gz`（Linux x86_64 服务端静态 musl 包，无 glibc 依赖，适合较老或 musl 发行版）
 - `ara-vX.Y.Z-server-linux-aarch64-musl.tar.gz`（Linux ARM64 服务端静态 musl 包，无 glibc 依赖；CI 构建产出，ARM64 物理实机待单独验收）
-- `SHA256SUMS.txt` 与统一 Ed25519 签名清单 `manifest.json`（自更新按 OS/架构/ABI 精确匹配，不会跨 GNU/musl 下载）
+- 统一 Ed25519 签名清单 `manifest.json`（各包 SHA-256 由 GitHub Releases 原生显示；自更新按 OS/架构/ABI 精确匹配，不会跨 GNU/musl 下载）
 - Release CI 密钥隔离：构建任务仅读取公开仓库变量 `vars.ARA_UPDATE_PUBLIC_KEY_HEX`，签名私钥 `secrets.ARA_RELEASE_SIGNING_KEY_HEX` 仅在最终 `publish` 的独立签名步骤中读取并校验公钥一致性。
 
-Windows 初次安装使用 setup.exe，升级或卸载时 Inno Setup 会先停止 `ara-desktop.exe` 再停止 `ara-client.exe`。发布页另外提供由 manifest.json 校验的 client.exe 和 desktop.exe 更新文件。Linux 包含相应的 systemd 单元。部署中继时，建议同步升级控制端和中继节点，旧节点不支持按原地址续租时会回退到更换路由句柄。
+Windows 仅发布 `setup.exe` 安装包，升级或卸载时 Inno Setup 会先停止 `ara-desktop.exe` 再停止 `ara-client.exe`。桌面端启动时自动检测或在使用页点击「检查更新」，经 `manifest.json` 验签后直接下载 `setup.exe` 静默升级并重启。Linux 包含相应的 systemd 单元。部署中继时，建议同步升级控制端和中继节点，旧节点不支持按原地址续租时会回退到更换路由句柄。
 
 ### 本地打包命令
 
 ```powershell
 # 生成 Windows 安装器（需安装 Inno Setup 6）
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy/installer/build_windows_installer.ps1 `
-  -ReleaseDir target\release -OutDir dist -Version 0.2.11 -FetchWintun
+  -ReleaseDir target\release -OutDir dist -Version 0.2.12 -FetchWintun
 
 ```
 

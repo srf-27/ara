@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import detect_release as dr  # noqa: E402
+import extract_release_notes as ern  # noqa: E402
 
 
 def _workspace_toml(version: str) -> str:
@@ -91,6 +92,17 @@ class DetectReleaseTests(unittest.TestCase):
             manual=True,
         )
         self.assertFalse(res_exists["create_tag"])
+
+    def test_extract_release_notes_from_docs_and_fallback(self) -> None:
+        docs_path = Path(__file__).resolve().parents[2] / "apps" / "ara-web" / "src" / "docs.rs"
+        notes_latest = ern.build_release_notes("0.2.12", docs_path, use_git_fallback=False)
+        self.assertTrue(notes_latest.startswith("• "))
+        self.assertIn("setup.exe", notes_latest)
+        notes = ern.build_release_notes("0.2.11", docs_path, use_git_fallback=False)
+        self.assertTrue(notes.startswith("• "))
+        self.assertIn("SNAT", notes)
+        missing = ern.build_release_notes("99.99.99", docs_path, use_git_fallback=False)
+        self.assertEqual(missing, "Ara v99.99.99 统一发行版")
 
 
 if __name__ == "__main__":

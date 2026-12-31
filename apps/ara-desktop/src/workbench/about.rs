@@ -1,7 +1,7 @@
 use egui::{Align, Color32, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::ara_logo::paint_ara_logo;
-use crate::backend::UpdateUiState;
+use crate::backend::{UpdatePhase, UpdateUiState};
 use crate::egui_official::hover_easter_label;
 use crate::model::PathKind;
 use crate::win_platform::open_external_url;
@@ -209,7 +209,7 @@ impl AraWorkbenchApp {
                                 let update_state = self.backend.update_snapshot();
                                 let busy = matches!(
                                     update_state,
-                                    UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+                                    UpdateUiState::Checking | UpdateUiState::Updating { .. }
                                 );
                                 if ui
                                     .add_enabled(
@@ -236,14 +236,14 @@ impl AraWorkbenchApp {
                                     UpdateUiState::Available { version, notes, .. } => {
                                         if ui
                                             .small_button(if lang.is_en() {
-                                                format!("Update to v{version}")
+                                                format!("View v{version}")
                                             } else {
-                                                format!("立即更新至 v{version}")
+                                                format!("查看更新 v{version}")
                                             })
                                             .on_hover_text(notes)
                                             .clicked()
                                         {
-                                            self.backend.apply_available_update(ctx, now);
+                                            self.update_modal_open = true;
                                         }
                                     }
                                     UpdateUiState::Incompatible { version, reason } => {
@@ -257,16 +257,43 @@ impl AraWorkbenchApp {
                                         )
                                         .on_hover_text(reason);
                                     }
-                                    UpdateUiState::Downloading { version } => {
-                                        crate::egui_official::spinner(ui);
-                                        ui.weak(if lang.is_en() {
-                                            format!("Updating to v{version}…")
-                                        } else {
-                                            format!("正在更新至 v{version}…")
-                                        });
+                                    UpdateUiState::Updating {
+                                        version,
+                                        phase,
+                                        downloaded_bytes,
+                                        total_bytes,
+                                        ..
+                                    } => {
+                                        let label = match phase {
+                                            UpdatePhase::Downloading => {
+                                                let pct = if total_bytes > 0 {
+                                                    (downloaded_bytes as f32 / total_bytes as f32
+                                                        * 100.0)
+                                                        .clamp(0.0, 100.0)
+                                                } else {
+                                                    0.0
+                                                };
+                                                format!("v{version} · {pct:.0}%")
+                                            }
+                                            UpdatePhase::Verifying => {
+                                                format!(
+                                                    "v{version} · {}",
+                                                    lang.tr("校验中", "Verifying")
+                                                )
+                                            }
+                                            UpdatePhase::Installing => {
+                                                format!(
+                                                    "v{version} · {}",
+                                                    lang.tr("安装中", "Installing")
+                                                )
+                                            }
+                                        };
+                                        if ui.small_button(label).clicked() {
+                                            self.update_modal_open = true;
+                                        }
                                     }
-                                    UpdateUiState::Error(err) => {
-                                        ui.colored_label(ui.visuals().error_fg_color, err);
+                                    UpdateUiState::Error { message, .. } => {
+                                        ui.colored_label(ui.visuals().error_fg_color, message);
                                     }
                                 }
                             });

@@ -40,7 +40,7 @@ enum Command {
         signing_key_env: String,
     },
     /// Build and sign a unified multi-component `vX.Y.Z` release manifest.
-    /// Each `--asset` descriptor is `<component>:<target>=<filename>=<archive_path>[=<member>:<raw_bin_path>]`.
+    /// Each `--asset` descriptor is `<component>:<target>=<filename>=<path>[=inno|<member>:<raw_bin_path>]`.
     SignSuite {
         #[arg(long)]
         version: String,
@@ -50,6 +50,8 @@ enum Command {
         assets: Vec<String>,
         #[arg(long, default_value = "")]
         notes: String,
+        #[arg(long)]
+        notes_file: Option<PathBuf>,
         #[arg(long)]
         signing_key_env: String,
         #[arg(long)]
@@ -63,11 +65,13 @@ enum Command {
         version: String,
         #[arg(long)]
         tag: String,
-        /// Asset descriptor formatted as `<target>=<filename>=<local_path>`.
+        /// Asset descriptor formatted as `<target>=<filename>=<local_path>[=inno|<member>:<raw_bin_path>]`.
         #[arg(long = "asset", required = true)]
         assets: Vec<String>,
         #[arg(long, default_value = "")]
         notes: String,
+        #[arg(long)]
+        notes_file: Option<PathBuf>,
         #[arg(long)]
         signing_key_env: String,
         #[arg(long)]
@@ -108,17 +112,19 @@ fn parse_asset(spec: &str, tag: &str) -> Result<ReleaseAsset, Box<dyn std::error
     };
     let path = PathBuf::from(path_str);
     let (sha256, size) = sha256_and_size(&path)?;
-    let (archive_member, binary_sha256) = if let Some(member_spec) = parts.next() {
-        let Some((member, raw_bin_path)) = member_spec.split_once(':') else {
-            return Err(format!(
-                "invalid archive member spec (expected member:raw_bin_path): {member_spec}"
-            )
-            .into());
-        };
-        let (bin_sha, _) = sha256_and_size(&PathBuf::from(raw_bin_path))?;
-        (Some(member.to_owned()), Some(bin_sha))
-    } else {
-        (None, None)
+    let (archive_member, binary_sha256, installer) = match parts.next() {
+        Some("inno") => (None, None, Some("inno".to_owned())),
+        Some(member_spec) => {
+            let Some((member, raw_bin_path)) = member_spec.split_once(':') else {
+                return Err(format!(
+                    "invalid archive member spec (expected inno or member:raw_bin_path): {member_spec}"
+                )
+                .into());
+            };
+            let (bin_sha, _) = sha256_and_size(&PathBuf::from(raw_bin_path))?;
+            (Some(member.to_owned()), Some(bin_sha), None)
+        }
+        None => (None, None, None),
     };
     Ok(ReleaseAsset {
         target: target.to_owned(),
@@ -128,6 +134,7 @@ fn parse_asset(spec: &str, tag: &str) -> Result<ReleaseAsset, Box<dyn std::error
         size,
         archive_member,
         binary_sha256,
+        installer,
     })
 }
 
@@ -275,9 +282,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tag,
             assets,
             notes,
+            notes_file,
             signing_key_env,
             out,
         } => {
+            let notes = match notes_file {
+                Some(path) => fs::read_to_string(&path)?.trim().to_owned(),
+                None => notes,
+            };
             let semver = SemVer::parse(&version)?;
             let expected_tag = format!("{UNIFIED_TAG_PREFIX}{semver}");
             if tag != expected_tag {
@@ -356,9 +368,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tag,
             assets,
             notes,
+            notes_file,
             signing_key_env,
             out,
         } => {
+            let notes = match notes_file {
+                Some(path) => fs::read_to_string(&path)?.trim().to_owned(),
+                None => notes,
+            };
             let comp = Component::parse(&component)
                 .ok_or_else(|| format!("unknown component: {component}"))?;
             let semver = SemVer::parse(&version)?;

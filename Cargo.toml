@@ -18,7 +18,7 @@ members = [
 exclude = ["apps/ara-web"]
 
 [workspace.package]
-version = "0.2.11"
+version = "0.2.12"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"

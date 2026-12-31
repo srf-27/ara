@@ -492,7 +492,7 @@ impl AraWebApp {
         }
         match self.preset {
             DataPreset::WorstCase => {
-                "2026-12-31-prod-backup-cluster-east-asia-非常长的备份文件名-no-spaces-anywhere-v0.2.11-final-FINAL.tar.zst.enc"
+                "2026-12-31-prod-backup-cluster-east-asia-非常长的备份文件名-no-spaces-anywhere-v0.2.12-final-FINAL.tar.zst.enc"
             }
             DataPreset::Empty => "—",
             _ => "demo-bundle.tar.zst",

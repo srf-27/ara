@@ -2,7 +2,7 @@
 ; Defaults to per-user install (no UAC required); user may choose All Users if desired.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.11"
+  #define MyAppVersion "0.2.12"
 #endif
 #ifndef ReleaseDir
   #define ReleaseDir "..\..\target\x86_64-pc-windows-msvc\release"
@@ -79,8 +79,13 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--wait-relaunch"; Flags: nowait postinstall; Check: ShouldRelaunchAfterSilent
 
 [Code]
+function ShouldRelaunchAfterSilent(): Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:relaunch|0}') = '1');
+end;
 function InitializeSetup(): Boolean;
 var
   Key, Version, Location, Uninstaller: String;

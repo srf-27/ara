@@ -142,6 +142,15 @@ pub struct ReleaseAsset {
     /// Expected SHA-256 of the extracted binary when `archive_member` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary_sha256: Option<String>,
+    /// Optional installer kind (currently `"inno"` for Windows Inno Setup `setup.exe`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installer: Option<String>,
+}
+
+impl ReleaseAsset {
+    pub fn is_inno_installer(&self) -> bool {
+        self.installer.as_deref() == Some("inno")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -439,6 +448,26 @@ pub fn verify_signed_manifest(
                 "unsafe asset filename: {}",
                 asset.filename
             )));
+        }
+        if let Some(kind) = asset.installer.as_deref() {
+            if kind != "inno" {
+                return Err(UpdateError::InvalidManifest(format!(
+                    "unsupported installer kind {kind} for {}",
+                    asset.filename
+                )));
+            }
+            if asset.archive_member.is_some() || asset.binary_sha256.is_some() {
+                return Err(UpdateError::InvalidManifest(format!(
+                    "installer asset {} must not specify archive_member or binary_sha256",
+                    asset.filename
+                )));
+            }
+            if !asset.filename.to_ascii_lowercase().ends_with(".exe") {
+                return Err(UpdateError::InvalidManifest(format!(
+                    "inno installer asset {} must be an .exe",
+                    asset.filename
+                )));
+            }
         }
         if let Some(member) = asset.archive_member.as_deref() {
             if !is_safe_archive_member(member) {

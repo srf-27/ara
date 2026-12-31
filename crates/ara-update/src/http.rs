@@ -602,6 +602,30 @@ pub async fn download_to_file_verified(
     req_timeout: Duration,
     allow_loopback_http: bool,
 ) -> Result<(), UpdateError> {
+    download_to_file_verified_with_progress(
+        url,
+        dest,
+        expected_size,
+        expected_sha256_hex,
+        req_timeout,
+        allow_loopback_http,
+        |_, _| {},
+    )
+    .await
+}
+
+pub async fn download_to_file_verified_with_progress<F>(
+    url: &str,
+    dest: &Path,
+    expected_size: u64,
+    expected_sha256_hex: &str,
+    req_timeout: Duration,
+    allow_loopback_http: bool,
+    mut on_progress: F,
+) -> Result<(), UpdateError>
+where
+    F: FnMut(u64, u64),
+{
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -609,9 +633,12 @@ pub async fn download_to_file_verified(
         let (stream, head) = open_following_redirects(url, allow_loopback_http).await?;
         let mut file = create_new_private_file(dest)?;
         let mut hasher = Sha256::new();
+        let mut downloaded = 0u64;
         let written = stream_body(stream, head, expected_size, |chunk| {
             file.write_all(chunk)?;
             hasher.update(chunk);
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            on_progress(downloaded, expected_size);
             Ok(())
         })
         .await?;

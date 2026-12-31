@@ -7,10 +7,11 @@ mod manifest;
 pub use apply::{
     ApplyOutcome, DEFAULT_CHECK_TIMEOUT, DEFAULT_DOWNLOAD_TIMEOUT, UpdateCheckResult, UpdateConfig,
     check_and_apply, check_update, cleanup_stale_backup, create_private_staging_dir,
-    download_and_stage, install_binary_atomic, install_binary_atomic_verified, smoke_verify_binary,
-    spawn_relaunch,
+    create_private_temp_staging_dir, download_and_stage, download_and_stage_with_progress,
+    install_binary_atomic, install_binary_atomic_verified, smoke_verify_binary,
+    spawn_inno_installer, spawn_relaunch,
 };
-pub use http::{download_to_file_verified, fetch_bytes};
+pub use http::{download_to_file_verified, download_to_file_verified_with_progress, fetch_bytes};
 pub use manifest::{
     ComponentEntry, GITHUB_DOWNLOAD_PREFIX, GITHUB_REPO, MANIFEST_SCHEMA_VERSION,
     ManifestProtocols, ReleaseAsset, ReleaseManifest, SIGNING_DOMAIN, SignedReleaseManifest,

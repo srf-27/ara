@@ -893,6 +893,19 @@ struct ReleaseEntry {
 
 const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "0.2.12",
+        date: "2026-12-31",
+        default_open: true,
+        items_zh: &[
+            "桌面端更新提示改为原生极简弹窗，支持展示更新细则、实时下载/校验/安装进度条、后台更新与失败重试，并可在启动页、关于页与常规配置页随时检查更新。",
+            "Windows 发行版精简为仅发布 setup.exe 安装包，移除冗余 SHA256SUMS.txt，保留 Ed25519 签名 manifest.json 并写入逐条更新细则，支持软件内验签后静默升级与自动重启。",
+        ],
+        items_en: &[
+            "Replaced inline desktop update prompts with a minimalist native egui modal featuring per-version release notes, live download/verify/install progress bar, background hide, retry, and manual check buttons in Launcher, About, and General settings.",
+            "Streamlined Windows Releases to setup.exe only, dropped redundant SHA256SUMS.txt while keeping Ed25519-signed manifest.json with real changelog notes, and added signed silent setup.exe self-upgrade with automatic relaunch.",
+        ],
+    },
+    ReleaseEntry {
         version: "0.2.11",
         date: "2026-12-31",
         default_open: true,
@@ -910,7 +923,7 @@ const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
         version: "0.2.10",
         date: "2026-12-31",
-        default_open: true,
+        default_open: false,
         items_zh: &[
             "Windows 多网卡开启出口分流后，仍可通过其他网卡的直连 IPv4 网段向对端发送 UDP 与打洞包。",
             "恢复上次房间并重新加入后，手动禁用 Wintun 会撤销分流路由与虚拟网卡 DNS 并保持用户态连接，需恢复时点“修复网络”或重新入房。",

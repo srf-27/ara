@@ -2006,6 +2006,18 @@ fn run_update(command: UpdateCommand) -> io::Result<()> {
                     );
                     Ok(())
                 }
+                ApplyOutcome::InstallerLaunched { from, to } => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "installer_launched",
+                            "component": "client",
+                            "from": from.to_string(),
+                            "to": to.to_string(),
+                        })
+                    );
+                    Ok(())
+                }
             }
         }
     }

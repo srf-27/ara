@@ -1,7 +1,7 @@
 use egui::{Align, Layout, RichText, Sense, Ui, pos2, vec2};
 
 use crate::ara_logo::paint_ara_wordmark;
-use crate::backend::{AppScene, UpdateUiState};
+use crate::backend::{AppScene, UpdatePhase, UpdateUiState};
 use crate::egui_official::click_to_copy;
 use crate::model::{PathKind, format_rate};
 use crate::shared_views::{daemon_status_indicator, room_code_pill_ui};
@@ -190,20 +190,54 @@ impl AraWorkbenchApp {
                         });
                     });
                 }
-                if let UpdateUiState::Available { version, .. } = self.backend.update_snapshot() {
-                    ui.separator();
-                    if ui
-                        .small_button(
-                            RichText::new(format!(
-                                "{} v{version}",
-                                lang.tr("⬆ 新版本", "⬆ Update")
-                            ))
-                            .color(ui.visuals().selection.stroke.color),
-                        )
-                        .clicked()
-                    {
-                        self.backend.apply_available_update(ui.ctx(), now);
+                match self.backend.update_snapshot() {
+                    UpdateUiState::Available { version, .. } => {
+                        ui.separator();
+                        if ui
+                            .small_button(
+                                RichText::new(format!(
+                                    "{} v{version}",
+                                    lang.tr("⬆ 新版本", "⬆ Update")
+                                ))
+                                .color(ui.visuals().selection.stroke.color),
+                            )
+                            .clicked()
+                        {
+                            self.update_modal_open = true;
+                        }
                     }
+                    UpdateUiState::Updating {
+                        phase,
+                        downloaded_bytes,
+                        total_bytes,
+                        ..
+                    } if !self.update_modal_open => {
+                        ui.separator();
+                        let label = match phase {
+                            UpdatePhase::Downloading => {
+                                let pct = if total_bytes > 0 {
+                                    (downloaded_bytes as f32 / total_bytes as f32 * 100.0)
+                                        .clamp(0.0, 100.0)
+                                } else {
+                                    0.0
+                                };
+                                format!("⬇ {pct:.0}%")
+                            }
+                            UpdatePhase::Verifying => lang.tr("⬇ 校验中", "⬇ Verifying").to_owned(),
+                            UpdatePhase::Installing => {
+                                lang.tr("⬇ 安装中", "⬇ Installing").to_owned()
+                            }
+                        };
+                        if ui
+                            .small_button(
+                                RichText::new(label).color(ui.visuals().selection.stroke.color),
+                            )
+                            .clicked()
+                        {
+                            self.update_modal_open = true;
+                        }
+                    }
+                    _ => {}
                 }
                 if let Some(toast) = self.backend.current_toast(now) {
                     ui.separator();

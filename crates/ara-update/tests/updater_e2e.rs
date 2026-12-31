@@ -41,6 +41,7 @@ fn sample_manifest(
             size: payload.len() as u64,
             archive_member: None,
             binary_sha256: None,
+            installer: None,
         }],
         components: Vec::new(),
     }
@@ -82,6 +83,7 @@ fn manifest_sign_verify_and_tamper_rejections() {
                 size: 9,
                 archive_member: Some("ara-suite-0.2.0/bin/ara-desktop.exe".to_owned()),
                 binary_sha256: Some(hex::encode(Sha256::digest(b"exe-bytes"))),
+                installer: None,
             }],
         }],
     };
@@ -299,6 +301,7 @@ async fn archive_backed_download_and_stage_verifies_member_sha256() {
                 size: archive_bytes.len() as u64,
                 archive_member: Some("pkg/ara-client".to_owned()),
                 binary_sha256: Some(hex::encode(Sha256::digest(&raw_bin))),
+                installer: None,
             }],
         }],
     };
@@ -421,6 +424,7 @@ async fn imp10_updater_e2e_components_major_upgrade_smoke_fail_rollback_and_sani
             size: 1,
             archive_member: None,
             binary_sha256: None,
+            installer: None,
         }],
         components: Vec::new(),
     };
@@ -482,6 +486,7 @@ async fn imp10_updater_e2e_components_major_upgrade_smoke_fail_rollback_and_sani
                         size,
                         archive_member: None,
                         binary_sha256: None,
+                        installer: None,
                     }],
                 })
                 .collect(),
@@ -697,6 +702,7 @@ fn imp08_imp09_target_triples_abi_selection_and_duplicate_rejection() {
         size: 3,
         archive_member: None,
         binary_sha256: None,
+        installer: None,
     };
     let manifest = ReleaseManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
@@ -732,4 +738,120 @@ fn imp08_imp09_target_triples_abi_selection_and_duplicate_rejection() {
         verify_signed_manifest(&dup_raw, Component::Control, &pubkey, false),
         Err(UpdateError::InvalidManifest(ref msg)) if msg.contains("duplicate asset target")
     ));
+}
+
+#[tokio::test]
+async fn inno_installer_manifest_validation_and_progress_callbacks() {
+    use ara_update::download_and_stage_with_progress;
+
+    let (seed, pubkey) = test_keypair();
+    let payload: Vec<u8> = (0..(48 * 1024)).map(|i| (i % 251) as u8).collect();
+    let sha = hex::encode(Sha256::digest(&payload));
+
+    let make_inno =
+        |filename: &str, installer: Option<&str>, member: Option<&str>| ReleaseManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            component: "desktop".to_owned(),
+            version: "0.2.12".to_owned(),
+            tag: "v0.2.12".to_owned(),
+            notes: "• modal update\n• setup.exe only".to_owned(),
+            expires_at_unix_secs: None,
+            protocols: ManifestProtocols::from_protocol_set(ProtocolSet::for_component(
+                Component::Desktop,
+            )),
+            assets: vec![ReleaseAsset {
+                target: current_target_triple().to_owned(),
+                filename: filename.to_owned(),
+                url: format!("https://github.com/srf-27/ara/releases/download/v0.2.12/{filename}"),
+                sha256: sha.clone(),
+                size: payload.len() as u64,
+                archive_member: member.map(str::to_owned),
+                binary_sha256: member.map(|_| sha.clone()),
+                installer: installer.map(str::to_owned),
+            }],
+            components: Vec::new(),
+        };
+
+    let valid_raw = serde_json::to_vec(
+        &sign_manifest(
+            &make_inno("ara-v0.2.12-windows-x86_64-setup.exe", Some("inno"), None),
+            &seed,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let verified = verify_signed_manifest(&valid_raw, Component::Desktop, &pubkey, false).unwrap();
+    assert!(verified.assets[0].is_inno_installer());
+
+    for bad in [
+        make_inno("ara-v0.2.12-windows-x86_64-setup.exe", Some("msi"), None),
+        make_inno("ara-v0.2.12-windows-x86_64-setup.bin", Some("inno"), None),
+        make_inno(
+            "ara-v0.2.12-windows-x86_64-setup.exe",
+            Some("inno"),
+            Some("bin/ara-desktop.exe"),
+        ),
+    ] {
+        let raw = serde_json::to_vec(&sign_manifest(&bad, &seed).unwrap()).unwrap();
+        assert!(verify_signed_manifest(&raw, Component::Desktop, &pubkey, false).is_err());
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound = listener.local_addr().unwrap();
+    let body = payload.clone();
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            for chunk in body.chunks(8192) {
+                let _ = stream.write_all(chunk).await;
+            }
+        }
+    });
+
+    let cfg = UpdateConfig {
+        component: Component::Desktop,
+        current_version: SemVer::parse("0.2.11").unwrap(),
+        public_key: pubkey,
+        peer_protocols: None,
+        manifest_url_override: None,
+        allow_loopback_http: true,
+    };
+    let asset = ReleaseAsset {
+        target: current_target_triple().to_owned(),
+        filename: "ara-v0.2.12-windows-x86_64-setup.exe".to_owned(),
+        url: format!("http://{bound}/setup.exe"),
+        sha256: sha,
+        size: payload.len() as u64,
+        archive_member: None,
+        binary_sha256: None,
+        installer: Some("inno".to_owned()),
+    };
+    let stage = std::env::temp_dir().join(format!("ara-inno-prog-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&stage);
+    let mut events = Vec::new();
+    let staged = download_and_stage_with_progress(&cfg, &asset, &stage, |done, total| {
+        events.push((done, total));
+    })
+    .await
+    .unwrap();
+    assert_eq!(fs::read(&staged).unwrap(), payload);
+    assert!(events.len() >= 2, "expected multiple progress updates");
+    assert!(
+        events
+            .windows(2)
+            .all(|w| w[0].0 <= w[1].0 && w[0].1 == payload.len() as u64)
+    );
+    assert_eq!(
+        events.last().copied(),
+        Some((payload.len() as u64, payload.len() as u64))
+    );
+
+    let _ = fs::remove_dir_all(&stage);
+    server.abort();
 }

@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use egui::{Align, Layout, Ui};
 
+use crate::backend::{UpdatePhase, UpdateUiState};
 use crate::egui_official::click_to_copy;
 use crate::i18n::Language;
 use crate::model::{
@@ -618,11 +619,102 @@ impl AraWorkbenchApp {
             .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {
                 ui.set_width(card_inner_w);
-                ui.strong(lang.tr("常规与安全", "General & Security"));
-                let version = concat!("Ara v", env!("CARGO_PKG_VERSION"));
-                if click_to_copy(ui, "cfg_version", version, version, lang.tr("复制当前版本", "Copy version"), lang.tr("已复制", "Copied")) {
-                    self.backend.notify(lang.tr("已复制版本号", "Version copied"), ui.input(|i| i.time));
-                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(lang.tr("常规与安全", "General & Security"));
+                    let now = ui.input(|i| i.time);
+                    let version = concat!("Ara v", env!("CARGO_PKG_VERSION"));
+                    if click_to_copy(
+                        ui,
+                        "cfg_version",
+                        version,
+                        version,
+                        lang.tr("复制当前版本", "Copy version"),
+                        lang.tr("已复制", "Copied"),
+                    ) {
+                        self.backend
+                            .notify(lang.tr("已复制版本号", "Version copied"), now);
+                    }
+                    let update_state = self.backend.update_snapshot();
+                    let busy = matches!(
+                        update_state,
+                        UpdateUiState::Checking | UpdateUiState::Updating { .. }
+                    );
+                    if ui
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new(lang.tr("检查更新", "Check updates")).small(),
+                        )
+                        .clicked()
+                    {
+                        self.backend.check_for_updates(ui.ctx(), now, false);
+                    }
+                    match update_state {
+                        UpdateUiState::Checking => {
+                            crate::egui_official::spinner(ui);
+                            ui.weak(lang.tr("正在检查…", "Checking…"));
+                        }
+                        UpdateUiState::UpToDate => {
+                            ui.colored_label(
+                                crate::model::PathKind::Direct.color(ui.visuals().dark_mode),
+                                lang.tr("已是最新版本", "Up to date"),
+                            );
+                        }
+                        UpdateUiState::Available { version, .. } => {
+                            if ui
+                                .small_button(if lang.is_en() {
+                                    format!("View v{version}")
+                                } else {
+                                    format!("查看更新 v{version}")
+                                })
+                                .clicked()
+                            {
+                                self.update_modal_open = true;
+                            }
+                        }
+                        UpdateUiState::Updating {
+                            phase,
+                            downloaded_bytes,
+                            total_bytes,
+                            ..
+                        } => {
+                            let label = match phase {
+                                UpdatePhase::Downloading => {
+                                    let pct = if total_bytes > 0 {
+                                        (downloaded_bytes as f32 / total_bytes as f32 * 100.0)
+                                            .clamp(0.0, 100.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    format!("⬇ {pct:.0}%")
+                                }
+                                UpdatePhase::Verifying => {
+                                    lang.tr("⬇ 校验中", "⬇ Verifying").to_owned()
+                                }
+                                UpdatePhase::Installing => {
+                                    lang.tr("⬇ 安装中", "⬇ Installing").to_owned()
+                                }
+                            };
+                            if ui.small_button(label).clicked() {
+                                self.update_modal_open = true;
+                            }
+                        }
+                        UpdateUiState::Incompatible { version, reason } => {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                if lang.is_en() {
+                                    format!("v{version} incompatible")
+                                } else {
+                                    format!("v{version} 协议不兼容")
+                                },
+                            )
+                            .on_hover_text(reason);
+                        }
+                        UpdateUiState::Error { message, .. } => {
+                            ui.colored_label(ui.visuals().error_fg_color, message);
+                        }
+                        UpdateUiState::Idle => {}
+                    }
+                });
                 if self.backend.major_update_available() {
                     ui.colored_label(ui.visuals().warn_fg_color, lang.tr("检测到大版本更新，可能与现有数据不兼容。请先备份。", "Major upgrade available. Existing data may be incompatible. Back up first."));
                 }

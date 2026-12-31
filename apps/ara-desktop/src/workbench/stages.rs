@@ -1,7 +1,7 @@
 use egui::{Align, Layout, RichText, Ui};
 
 use crate::ara_logo::paint_ara_wordmark;
-use crate::backend::{AppScene, UpdateUiState};
+use crate::backend::{AppScene, UpdatePhase, UpdateUiState};
 use crate::model::{
     normalize_room_code, validate_control_url, validate_server_name, validate_username,
 };
@@ -156,20 +156,65 @@ impl AraWorkbenchApp {
                                 {
                                     self.backend.enter_demo_mode(now);
                                 }
-                                if let UpdateUiState::Available { version, .. } =
-                                    self.backend.update_snapshot()
-                                    && ui
-                                        .small_button(format!(
-                                            "{} v{version}",
-                                            lang.tr("更新", "Update")
-                                        ))
-                                        .on_hover_text(lang.tr(
-                                            "点击下载校验并自动重启",
-                                            "Click to download, verify, and restart",
-                                        ))
-                                        .clicked()
-                                {
-                                    self.backend.apply_available_update(ui.ctx(), now);
+                                match self.backend.update_snapshot() {
+                                    UpdateUiState::Available { version, .. } => {
+                                        if ui
+                                            .small_button(format!(
+                                                "{} v{version}",
+                                                lang.tr("更新", "Update")
+                                            ))
+                                            .on_hover_text(lang.tr(
+                                                "查看更新内容并开始更新",
+                                                "View release notes and update",
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.update_modal_open = true;
+                                        }
+                                    }
+                                    UpdateUiState::Updating {
+                                        phase,
+                                        downloaded_bytes,
+                                        total_bytes,
+                                        ..
+                                    } => {
+                                        let label = match phase {
+                                            UpdatePhase::Downloading => {
+                                                let pct = if total_bytes > 0 {
+                                                    (downloaded_bytes as f32 / total_bytes as f32
+                                                        * 100.0)
+                                                        .clamp(0.0, 100.0)
+                                                } else {
+                                                    0.0
+                                                };
+                                                format!("⬇ {pct:.0}%")
+                                            }
+                                            UpdatePhase::Verifying => {
+                                                lang.tr("⬇ 校验中", "⬇ Verifying").to_owned()
+                                            }
+                                            UpdatePhase::Installing => {
+                                                lang.tr("⬇ 安装中", "⬇ Installing").to_owned()
+                                            }
+                                        };
+                                        if ui.small_button(label).clicked() {
+                                            self.update_modal_open = true;
+                                        }
+                                    }
+                                    UpdateUiState::Checking => {
+                                        let _ = ui.add_enabled(
+                                            false,
+                                            egui::Button::new(lang.tr("检查中…", "Checking…"))
+                                                .small(),
+                                        );
+                                    }
+                                    _ => {
+                                        if ui
+                                            .small_button(lang.tr("检查更新", "Check updates"))
+                                            .clicked()
+                                        {
+                                            self.backend.check_for_updates(ui.ctx(), now, false);
+                                        }
+                                    }
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     egui::widgets::global_theme_preference_buttons(ui);
