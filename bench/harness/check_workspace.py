@@ -12,8 +12,7 @@ import subprocess
 LIBS = {"ara-proto", "ara-identity", "ara-transport", "ara-core", "ara-platform",
         "ara-proxy", "ara-transfer", "ara-relay", "ara-update"}
 APPS = {"ara-client", "ara-control", "ara-desktop", "ara-relayd"}
-FORBIDDEN_TRACKED = ("*.key", "*.pem",
-                     "tmp-bench-data/*")
+FORBIDDEN_TRACKED = ("*.key", "*.pem", "tmp-bench-data/*")
 GLIBC_RE = re.compile(r"GLIBC_(\d+)\.(\d+)")
 
 
@@ -82,12 +81,19 @@ def check_linux_glibc(binary, max_glibc):
     raise ValueError(f"neither readelf nor objdump available to check glibc: {last_err}")
 
 
+def git_ls_files(*args):
+    return subprocess.check_output(["git", "ls-files", *args], stdin=subprocess.DEVNULL,
+                                   timeout=15, encoding="utf-8").splitlines()
+
+
 def check_no_tracked_secrets(tracked_files=None):
+    ignored = []
     if tracked_files is None:
-        tracked_files = subprocess.check_output(
-            ["git", "ls-files"], stdin=subprocess.DEVNULL, timeout=15, encoding="utf-8"
-        ).splitlines()
-    bad = [
+        tracked_files = git_ls_files()
+        # Private file names live in untracked .git/info/exclude, so catch any tracked
+        # file the ignore rules cover instead of naming them in this public script.
+        ignored = git_ls_files("-ci", "--exclude-standard")
+    bad = ignored + [
         path for path in tracked_files
         if any(fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(Path(path).name, pat)
                for pat in FORBIDDEN_TRACKED)

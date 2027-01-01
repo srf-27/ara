@@ -1,17 +1,12 @@
-.git
-target
-target-harness
-tmp-bench-data
-*.key
-*.pem
-*.arakey
-deploy/control/.env
-deploy/control/secrets
-deploy/control/data
-deploy/control/*.sql
-deploy/control/*.bak
+# Allowlist: the Dockerfiles only COPY these, so local files never need naming here.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!apps
 apps/ara-web
-docs
-bench
-AGENTS.md
+**/target
 **/__pycache__
+**/*.key
+**/*.pem
+**/*.arakey

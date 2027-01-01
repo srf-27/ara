@@ -63,3 +63,10 @@ class WorkspaceTests(unittest.TestCase):
         for bad in ("dir/admin.key", "cert.pem", "tmp-bench-data/a.json"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 check_no_tracked_secrets([bad])
+        with patch("check_workspace.subprocess.check_output") as run:
+            run.side_effect = ["README.md\nprivate.txt\n", ""]
+            check_no_tracked_secrets()
+            run.side_effect = ["README.md\nprivate.txt\n", "private.txt\n"]
+            with self.assertRaisesRegex(ValueError, "private.txt"):
+                check_no_tracked_secrets()
+            self.assertEqual(run.call_args.args[0], ["git", "ls-files", "-ci", "--exclude-standard"])
