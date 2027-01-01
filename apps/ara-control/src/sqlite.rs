@@ -271,15 +271,88 @@ impl SqliteStore {
 
     /// Open (or create) a persistent WAL-mode SQLite database at `path`.
     pub async fn open_file(path: &Path) -> Result<Self, ControlError> {
+        #[cfg(unix)]
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+        #[cfg(unix)]
+        fn current_euid() -> u32 {
+            unsafe extern "C" {
+                fn geteuid() -> u32;
+            }
+            // SAFETY: geteuid takes no arguments and has no side effects.
+            unsafe { geteuid() }
+        }
+
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)
-                .map_err(|_| ControlError::internal("cannot create db directory"))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            match std::fs::symlink_metadata(parent) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    let mut builder = std::fs::DirBuilder::new();
+                    builder.recursive(true);
+                    #[cfg(unix)]
+                    builder.mode(0o700);
+                    builder
+                        .create(parent)
+                        .map_err(|_| ControlError::internal("cannot create db directory"))?;
+                    #[cfg(unix)]
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                        .map_err(|_| {
+                            ControlError::internal("cannot set permissions on new db directory")
+                        })?;
+                }
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(ControlError::forbidden(
+                            "db parent path must be a non-symlink directory",
+                        ));
+                    }
+                    #[cfg(unix)]
+                    {
+                        let euid = current_euid();
+                        if meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+                            tracing::warn!(
+                                path = %parent.display(),
+                                uid = meta.uid(),
+                                euid,
+                                mode = format_args!("{:o}", meta.mode() & 0o777),
+                                "refusing to use non-private pre-existing db parent directory"
+                            );
+                            return Err(ControlError::forbidden(
+                                "db parent directory must be owner-only (0700)",
+                            ));
+                        }
+                    }
+                }
+                Err(_) => {
+                    return Err(ControlError::internal("cannot inspect db directory"));
+                }
+            }
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(ControlError::forbidden(
+                        "db path must be a regular non-symlink file",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                {
+                    let file = std::fs::OpenOptions::new()
+                        .create_new(true)
+                        .read(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(path)
+                        .map_err(|_| ControlError::internal("cannot create db file"))?;
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .map_err(|_| ControlError::internal("cannot set db file permissions"))?;
+                }
+            }
+            Err(_) => {
+                return Err(ControlError::internal("cannot inspect db file"));
             }
         }
         let opts = SqliteConnectOptions::new()
@@ -294,16 +367,41 @@ impl SqliteStore {
             .connect_with(opts)
             .await
             .map_err(db_err)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
         let store = Self {
             pool,
             write_lock: Arc::new(Mutex::new(())),
         };
         store.init_schema().await?;
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|_| ControlError::internal("cannot set db file permissions"))?;
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = path.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                let sidecar_path = Path::new(&sidecar);
+                match std::fs::symlink_metadata(sidecar_path) {
+                    Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                        std::fs::set_permissions(
+                            sidecar_path,
+                            std::fs::Permissions::from_mode(0o600),
+                        )
+                        .map_err(|_| {
+                            ControlError::internal("cannot set db sidecar permissions")
+                        })?;
+                    }
+                    Ok(_) => {
+                        return Err(ControlError::forbidden(
+                            "db sidecar path must be a regular non-symlink file",
+                        ));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        return Err(ControlError::internal("cannot inspect db sidecar file"));
+                    }
+                }
+            }
+        }
         Ok(store)
     }
 
@@ -1281,6 +1379,12 @@ impl SqliteStore {
         .fetch_all(&mut **tx)
         .await
         .map_err(db_err)?;
+        if occupied_rows.len() >= ara_proto::control::MAX_ROOM_MEMBERS {
+            return Err(ControlError::busy(
+                axum::http::StatusCode::CONFLICT,
+                "room member limit reached",
+            ));
+        }
         let occupied: HashSet<Vec<u8>> = occupied_rows
             .into_iter()
             .map(|r| r.get::<Vec<u8>, _>("virtual_ip"))
@@ -2131,56 +2235,127 @@ impl SqliteStore {
         network_id: [u8; 16],
         now: u64,
     ) -> Result<Vec<CandidateLeaseDto>, ControlError> {
+        let (list, _) = self
+            .list_candidates_paginated(caller, network_id, None, None, now)
+            .await?;
+        Ok(list)
+    }
+
+    pub async fn list_candidates_paginated(
+        &self,
+        caller: PeerId,
+        network_id: [u8; 16],
+        after_peer_id: Option<PeerId>,
+        limit: Option<usize>,
+        now: u64,
+    ) -> Result<(Vec<CandidateLeaseDto>, Option<String>), ControlError> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         Self::ensure_active_member_tx(&mut tx, network_id, caller).await?;
-        let denied = Self::load_denied_pairs_tx(&mut tx, network_id).await?;
-        let blocked: HashSet<PeerId> = denied
-            .into_iter()
-            .filter_map(|(a, b)| {
-                if a == caller {
-                    Some(b)
-                } else if b == caller {
-                    Some(a)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let rows = sqlx::query(
-            "SELECT l.peer_id, l.generation, l.lease_expires_at_unix_secs, l.candidates_json
-             FROM nat_candidate_leases l
-             JOIN room_members m ON m.network_id = l.network_id AND m.peer_id = l.peer_id
-             JOIN devices d ON d.peer_id = l.peer_id
-             WHERE l.network_id = ?
-               AND l.lease_expires_at_unix_secs > ?
-               AND m.revoked_at_unix_secs IS NULL
-               AND d.revoked_at_unix_secs IS NULL
-             ORDER BY l.peer_id ASC",
-        )
-        .bind(&network_id[..])
-        .bind(i64_from_u64(now)?)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
-        let mut out = Vec::new();
-        for r in rows {
-            let pid_b: Vec<u8> = r.get("peer_id");
-            let pid = peer_from_bytes(&pid_b)?;
-            if blocked.contains(&pid) {
-                continue;
+        if let Some(req_limit) = limit {
+            let effective = req_limit.clamp(1, ara_proto::control::MAX_CANDIDATES_PAGE_LIMIT);
+            let fetch_len = i64::try_from(effective + 1).unwrap_or(i64::MAX);
+            let mut qb = sqlx::QueryBuilder::<Sqlite>::new(
+                "SELECT l.peer_id, l.generation, l.lease_expires_at_unix_secs, l.candidates_json
+                 FROM nat_candidate_leases l
+                 JOIN room_members m ON m.network_id = l.network_id AND m.peer_id = l.peer_id
+                 JOIN devices d ON d.peer_id = l.peer_id
+                 WHERE l.network_id = ",
+            );
+            qb.push_bind(&network_id[..])
+                .push(" AND l.lease_expires_at_unix_secs > ")
+                .push_bind(i64_from_u64(now)?)
+                .push(" AND m.revoked_at_unix_secs IS NULL AND d.revoked_at_unix_secs IS NULL")
+                .push(
+                    " AND NOT EXISTS (
+                        SELECT 1 FROM room_acl_rules r
+                        WHERE r.network_id = l.network_id
+                          AND r.allow_network = 0
+                          AND ((r.src_peer_id = ",
+                )
+                .push_bind(&caller.0[..])
+                .push(" AND r.dst_peer_id = l.peer_id) OR (r.src_peer_id = l.peer_id AND r.dst_peer_id = ")
+                .push_bind(&caller.0[..])
+                .push(")))");
+            if let Some(after) = after_peer_id {
+                qb.push(" AND l.peer_id > ").push_bind(&after.0[..]);
             }
-            let json: String = r.get("candidates_json");
-            let candidates: Vec<CandidateEndpoint> =
-                serde_json::from_str(&json).unwrap_or_default();
-            out.push(CandidateLeaseDto {
-                peer_id: hex::encode(pid.0),
-                generation: u64_from_i64(r.get("generation"))?,
-                lease_expires_at_unix_secs: u64_from_i64(r.get("lease_expires_at_unix_secs"))?,
-                candidates,
-            });
+            qb.push(" ORDER BY l.peer_id ASC LIMIT ")
+                .push_bind(fetch_len);
+            let mut rows = qb.build().fetch_all(&mut *tx).await.map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
+            let has_more = rows.len() > effective;
+            if has_more {
+                rows.truncate(effective);
+            }
+            let mut out = Vec::with_capacity(rows.len());
+            let mut last_hex = None;
+            for r in rows {
+                let pid_b: Vec<u8> = r.get("peer_id");
+                let pid = peer_from_bytes(&pid_b)?;
+                let pid_hex = hex::encode(pid.0);
+                last_hex = Some(pid_hex.clone());
+                let json: String = r.get("candidates_json");
+                let candidates: Vec<CandidateEndpoint> =
+                    serde_json::from_str(&json).unwrap_or_default();
+                out.push(CandidateLeaseDto {
+                    peer_id: pid_hex,
+                    generation: u64_from_i64(r.get("generation"))?,
+                    lease_expires_at_unix_secs: u64_from_i64(r.get("lease_expires_at_unix_secs"))?,
+                    candidates,
+                });
+            }
+            let cursor = if has_more { last_hex } else { None };
+            Ok((out, cursor))
+        } else {
+            let denied = Self::load_denied_pairs_tx(&mut tx, network_id).await?;
+            let blocked: HashSet<PeerId> = denied
+                .into_iter()
+                .filter_map(|(a, b)| {
+                    if a == caller {
+                        Some(b)
+                    } else if b == caller {
+                        Some(a)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let rows = sqlx::query(
+                "SELECT l.peer_id, l.generation, l.lease_expires_at_unix_secs, l.candidates_json
+                 FROM nat_candidate_leases l
+                 JOIN room_members m ON m.network_id = l.network_id AND m.peer_id = l.peer_id
+                 JOIN devices d ON d.peer_id = l.peer_id
+                 WHERE l.network_id = ?
+                   AND l.lease_expires_at_unix_secs > ?
+                   AND m.revoked_at_unix_secs IS NULL
+                   AND d.revoked_at_unix_secs IS NULL
+                 ORDER BY l.peer_id ASC",
+            )
+            .bind(&network_id[..])
+            .bind(i64_from_u64(now)?)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
+            let mut out = Vec::new();
+            for r in rows {
+                let pid_b: Vec<u8> = r.get("peer_id");
+                let pid = peer_from_bytes(&pid_b)?;
+                if blocked.contains(&pid) {
+                    continue;
+                }
+                let json: String = r.get("candidates_json");
+                let candidates: Vec<CandidateEndpoint> =
+                    serde_json::from_str(&json).unwrap_or_default();
+                out.push(CandidateLeaseDto {
+                    peer_id: hex::encode(pid.0),
+                    generation: u64_from_i64(r.get("generation"))?,
+                    lease_expires_at_unix_secs: u64_from_i64(r.get("lease_expires_at_unix_secs"))?,
+                    candidates,
+                });
+            }
+            Ok((out, None))
         }
-        Ok(out)
     }
 
     pub async fn get_directory(
@@ -2609,6 +2784,71 @@ impl SqliteStore {
         })
     }
 
+    pub async fn has_valid_bootstrap_passkey(
+        &self,
+        key_id: [u8; PASSKEY_KEY_ID_LEN],
+        secret: &[u8],
+        hmac_secret: &[u8; 32],
+        permanent: bool,
+        expected_max_uses: Option<u32>,
+        now: u64,
+    ) -> Result<bool, ControlError> {
+        use subtle::ConstantTimeEq;
+        let row = sqlx::query(
+            "SELECT kind, secret_mac, expires_at_unix_secs, max_uses, use_count, revoked_at_unix_secs
+             FROM passkeys WHERE key_id = ?",
+        )
+        .bind(&key_id[..])
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let kind: String = row.get("kind");
+        if kind != "enrollment" {
+            return Ok(false);
+        }
+        let revoked: Option<i64> = row.get("revoked_at_unix_secs");
+        if revoked.is_some() {
+            return Ok(false);
+        }
+        let expires_at = opt_u64(row.get("expires_at_unix_secs"))?;
+        if expires_at.is_none() != permanent || expires_at.is_some_and(|exp| exp <= now) {
+            return Ok(false);
+        }
+        let max_uses: Option<u32> = row
+            .get::<Option<i64>, _>("max_uses")
+            .map(|v| v.max(0) as u32);
+        let use_count = row.get::<i64, _>("use_count").max(0) as u32;
+        if max_uses != expected_max_uses || max_uses.is_some_and(|m| use_count >= m) {
+            return Ok(false);
+        }
+        let stored_mac: Vec<u8> = row.get("secret_mac");
+        let computed = compute_passkey_mac(hmac_secret, secret);
+        Ok(stored_mac.len() == computed.len() && bool::from(stored_mac.ct_eq(&computed[..])))
+    }
+
+    pub async fn create_bootstrap_passkey(
+        &self,
+        req: CreatePasskeyRequest,
+        control_url: &str,
+        authority_peer_id: PeerId,
+        hmac_secret: &[u8; 32],
+        now: u64,
+        persist_token: impl FnOnce(&str) -> std::io::Result<()>,
+    ) -> Result<CreatePasskeyResponse, ControlError> {
+        self.create_passkey_inner(
+            req,
+            control_url,
+            authority_peer_id,
+            hmac_secret,
+            now,
+            Some(persist_token),
+        )
+        .await
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub async fn create_passkey(
         &self,
@@ -2625,12 +2865,42 @@ impl SqliteStore {
                 "room passkeys are disabled; use enrollment passkeys",
             ));
         }
+        self.create_passkey_inner::<fn(&str) -> std::io::Result<()>>(
+            req,
+            control_url,
+            authority_peer_id,
+            hmac_secret,
+            now,
+            None,
+        )
+        .await
+    }
+
+    async fn create_passkey_inner<F>(
+        &self,
+        req: CreatePasskeyRequest,
+        control_url: &str,
+        authority_peer_id: PeerId,
+        hmac_secret: &[u8; 32],
+        now: u64,
+        persist_token: Option<F>,
+    ) -> Result<CreatePasskeyResponse, ControlError>
+    where
+        F: FnOnce(&str) -> std::io::Result<()>,
+    {
         let (label, expires_at, max_uses) = validate_passkey_create_req(&req, now)?;
         let _w = self.write_lock.lock().await;
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // Count only currently redeemable enrollment passkeys so expired/exhausted history
+        // (kept for revocation provenance) never wedges server startup or issuance.
         let active_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM passkeys WHERE kind = 'enrollment' AND revoked_at_unix_secs IS NULL",
+            "SELECT COUNT(*) FROM passkeys
+             WHERE kind = 'enrollment'
+               AND revoked_at_unix_secs IS NULL
+               AND (expires_at_unix_secs IS NULL OR expires_at_unix_secs > ?)
+               AND (max_uses IS NULL OR use_count < max_uses)",
         )
+        .bind(i64_from_u64(now)?)
         .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
@@ -2675,6 +2945,12 @@ impl SqliteStore {
                 ));
             }
             return Err(db_err(err));
+        }
+        if let Some(persist) = persist_token {
+            persist(&encoded).map_err(|err| {
+                tracing::error!(error = %err, "failed to write bootstrap passkey file");
+                ControlError::internal("failed to write bootstrap passkey file")
+            })?;
         }
         tx.commit().await.map_err(db_err)?;
         Ok(CreatePasskeyResponse {

@@ -1032,7 +1032,7 @@ async fn spawn_mesh_stub(
                                             serde_json::to_vec(&lease).unwrap(),
                                         )
                                     }
-                                    ("GET", p) if p.ends_with("/candidates") => {
+                                    ("GET", p) if p.split('?').next().unwrap_or(p).ends_with("/candidates") => {
                                         let list: Vec<serde_json::Value> = g
                                             .members
                                             .iter()
@@ -3310,7 +3310,7 @@ async fn spawn_https_control_stub(
                                             serde_json::to_vec(&lease).unwrap(),
                                         )
                                     }
-                                    ("GET", p) if p.ends_with("/candidates") => {
+                                    ("GET", p) if p.split('?').next().unwrap_or(p).ends_with("/candidates") => {
                                         let list: Vec<serde_json::Value> = g
                                             .members
                                             .iter()
@@ -4899,6 +4899,299 @@ async fn imp06_small_file_finishes_while_large_file_transfers_concurrently() {
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
     let _ = send_exp;
+
+    drop(ipc_a);
+    drop(ipc_b);
+    for t in tasks {
+        t.abort();
+    }
+    mesh_a.shutdown();
+    mesh_b.shutdown();
+    stub_task.abort();
+    for d in [dir_a, dir_b, files_a, files_b] {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+#[tokio::test]
+async fn p1_early_sender_cancel_independent_sems_and_pinned_grant_epoch() {
+    use ara_client::{
+        daemon::{PeerMesh, run_control_sync_loop, run_mesh_accept_loop},
+        daemon_transfer::{DaemonTransferCoordinator, TRANSFER_EVENT_QUEUE_CAP},
+        ipc::grants::FileGrantPurpose,
+    };
+    use ara_proto::ipc::{AcceptFile, SendFile, TransferState};
+    use std::time::{Duration, Instant};
+
+    let dir_a = temp_state_dir("p1-sem-a");
+    let dir_b = temp_state_dir("p1-sem-b");
+    let files_a = temp_state_dir("p1-sem-fa");
+    let files_b = temp_state_dir("p1-sem-fb");
+    let authority = DeviceKey::from_seed(&[0x61; 32]);
+    let authority_id = authority.peer_id();
+    let net_id = [0x9b; 16];
+    let stub = Arc::new(Mutex::new(MeshStubState {
+        authority: Some(authority),
+        network_id: net_id,
+        room_code: "445566".to_owned(),
+        allow_revoked_poll: true,
+        allow_files: true,
+        ..Default::default()
+    }));
+    let (addr, stub_task) = spawn_mesh_stub(stub.clone()).await;
+    let endpoint = ControlEndpoint::parse(&format!("http://{addr}")).unwrap();
+
+    let bridge_a = Arc::new(
+        ControlBridge::connect(&dir_a, endpoint.clone(), "p1-a", Some(authority_id))
+            .await
+            .unwrap(),
+    );
+    let bridge_b = Arc::new(
+        ControlBridge::connect(&dir_b, endpoint, "p1-b", Some(authority_id))
+            .await
+            .unwrap(),
+    );
+    let peer_a = bridge_a.self_peer_id();
+    let peer_b = bridge_b.self_peer_id();
+
+    let (svc_a, principal_a) = open_daemon_service(&dir_a).unwrap();
+    let (svc_b, principal_b) = open_daemon_service(&dir_b).unwrap();
+    let mesh_a = PeerMesh::bind_for_control(&bridge_a).unwrap();
+    let mesh_b = PeerMesh::bind_for_control(&bridge_b).unwrap();
+
+    let (tx_a, rx_a) = tokio::sync::mpsc::channel(TRANSFER_EVENT_QUEUE_CAP);
+    let (tx_b, rx_b) = tokio::sync::mpsc::channel(TRANSFER_EVENT_QUEUE_CAP);
+    svc_a.lock().await.backend_mut().attach_transfer_events(tx_a);
+    svc_b.lock().await.backend_mut().attach_transfer_events(tx_b);
+
+    let coord_a = DaemonTransferCoordinator::new(
+        svc_a.clone(),
+        bridge_a.clone(),
+        mesh_a.clone(),
+        dir_a.join("transfers"),
+    )
+    .with_offer_timeout(Duration::from_secs(120));
+    let coord_b = DaemonTransferCoordinator::new(
+        svc_b.clone(),
+        bridge_b.clone(),
+        mesh_b.clone(),
+        dir_b.join("transfers"),
+    )
+    .with_offer_timeout(Duration::from_secs(120));
+    coord_a.attach_to_mesh();
+    coord_b.attach_to_mesh();
+
+    let sess_a = SessionId([0xe1; 16]);
+    let sess_b = SessionId([0xe2; 16]);
+    let (mut ipc_a, srv_a) = tokio::io::duplex(64 * 1024);
+    let (mut ipc_b, srv_b) = tokio::io::duplex(64 * 1024);
+    let (svc_a_i, bridge_a_i, mesh_a_i) = (svc_a.clone(), bridge_a.clone(), mesh_a.clone());
+    let (svc_b_i, bridge_b_i, mesh_b_i) = (svc_b.clone(), bridge_b.clone(), mesh_b.clone());
+    let tasks = vec![
+        tokio::spawn(run_mesh_accept_loop(mesh_a.clone(), bridge_a.clone())),
+        tokio::spawn(run_mesh_accept_loop(mesh_b.clone(), bridge_b.clone())),
+        tokio::spawn(run_control_sync_loop(svc_a.clone(), bridge_a.clone(), mesh_a.clone())),
+        tokio::spawn(run_control_sync_loop(svc_b.clone(), bridge_b.clone(), mesh_b.clone())),
+        tokio::spawn(coord_a.clone().run_event_loop(rx_a)),
+        tokio::spawn(coord_b.clone().run_event_loop(rx_b)),
+        tokio::spawn(async move {
+            let _ = serve_daemon_connection(
+                srv_a, svc_a_i, principal_a, sess_a, 1, bridge_a_i, mesh_a_i,
+            )
+            .await;
+        }),
+        tokio::spawn(async move {
+            let _ = serve_daemon_connection(
+                srv_b, svc_b_i, principal_b, sess_b, 1, bridge_b_i, mesh_b_i,
+            )
+            .await;
+        }),
+    ];
+
+    let ea = bridge_a.begin_room_op();
+    let ja = bridge_a.create_room(ea, "P1 Room").await.unwrap();
+    bridge_a.install_room(&ja).unwrap();
+    svc_a
+        .lock()
+        .await
+        .backend_mut()
+        .set_verified_room(ja.room_name.clone(), ja.room_code.clone(), ja.peers.clone())
+        .unwrap();
+    let eb = bridge_b.begin_room_op();
+    let jb = bridge_b.join_room(eb, ja.room_code.as_deref().unwrap()).await.unwrap();
+    bridge_b.install_room(&jb).unwrap();
+    svc_b
+        .lock()
+        .await
+        .backend_mut()
+        .set_verified_room(jb.room_name.clone(), jb.room_code.clone(), jb.peers.clone())
+        .unwrap();
+
+    // P1-09: set_file_grant_for_room rejects mismatched epoch / network_id with Busy.
+    assert_eq!(
+        bridge_a
+            .set_file_grant_for_room(ja.epoch.wrapping_add(1), net_id, peer_b, true, None)
+            .await,
+        Err(ErrorCode::Busy)
+    );
+    assert_eq!(
+        bridge_a
+            .set_file_grant_for_room(ja.epoch, [0x01; 16], peer_b, true, None)
+            .await,
+        Err(ErrorCode::Busy)
+    );
+
+    // Wait for Direct session.
+    let dl = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        if mesh_a.session_and_path(&peer_b).is_some()
+            && mesh_b.session_and_path(&peer_a).is_some()
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < dl, "mesh did not connect");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    let send_file = async |ipc: &mut tokio::io::DuplexStream,
+                           svc: &Arc<tokio::sync::Mutex<ara_client::ipc::C7Service<ara_client::daemon::DaemonBackend>>>,
+                           principal,
+                           sess,
+                           dst_peer: PeerId,
+                           path: &std::path::Path,
+                           req_id: u64|
+           -> u64 {
+        let g = svc
+            .lock()
+            .await
+            .grants_mut()
+            .issue(
+                principal,
+                sess,
+                FileGrantPurpose::SendSource,
+                path.to_path_buf(),
+                Duration::from_secs(30),
+                Instant::now(),
+            )
+            .unwrap();
+        write_c7_frame(
+            ipc,
+            &encode_c7_request(
+                req_id,
+                Command::SendFile(SendFile {
+                    peer_id: Bytes::copy_from_slice(&dst_peer.0),
+                    source_grant: Bytes::copy_from_slice(&g.token),
+                }),
+            )
+            .unwrap(),
+            MAX_REQUEST_LEN,
+        )
+        .await
+        .unwrap();
+        let resp = read_c7_response(ipc).await.unwrap();
+        let (_, Body::TransferId(tid)) = resp else {
+            panic!("expected TransferId, got {resp:?}");
+        };
+        tid
+    };
+
+    let wait_offer = async |svc: &Arc<tokio::sync::Mutex<ara_client::ipc::C7Service<ara_client::daemon::DaemonBackend>>>,
+                            name: &str|
+           -> u64 {
+        let dl = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let snap = svc.lock().await.backend_mut().snapshot();
+            if let Some(t) = snap.transfers.iter().find(|t| {
+                t.incoming && t.display_name == name && t.state == TransferState::Offered as i32
+            }) {
+                return t.transfer_id;
+            }
+            assert!(tokio::time::Instant::now() < dl, "offer timeout for {name}");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    };
+
+    // P1-02: Sender cancels while receiver waits in Offered (120s timeout) -> receiver exits promptly.
+    let cancel_src = files_a.join("early-cancel.bin");
+    fs::write(&cancel_src, vec![0xabu8; 16 * 1024]).unwrap();
+    let cancel_tid = send_file(&mut ipc_a, &svc_a, principal_a, sess_a, peer_b, &cancel_src, 1).await;
+    let recv_cancel = wait_offer(&svc_b, "early-cancel.bin").await;
+    write_c7_frame(
+        &mut ipc_a,
+        &encode_c7_request(2, Command::CancelTransfer(cancel_tid)).unwrap(),
+        MAX_REQUEST_LEN,
+    )
+    .await
+    .unwrap();
+    let _ = read_c7_response(&mut ipc_a).await.unwrap();
+
+    let cancel_dl = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let sb = svc_b.lock().await.backend_mut().snapshot();
+        let tb = sb.transfers.iter().find(|t| t.transfer_id == recv_cancel).unwrap();
+        if tb.state != TransferState::Offered as i32 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < cancel_dl, "receiver stuck in Offered after sender cancel: {tb:?}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // P1-03: 4 concurrent incoming offers on A (filling A's receive_sem=4) must NOT block A sending to B.
+    let mut held_paths = Vec::new();
+    for idx in 0..4u8 {
+        let p = files_b.join(format!("hold-{idx}.bin"));
+        fs::write(&p, vec![idx; 4096]).unwrap();
+        let _ = send_file(&mut ipc_b, &svc_b, principal_b, sess_b, peer_a, &p, 10 + u64::from(idx)).await;
+        let _ = wait_offer(&svc_a, &format!("hold-{idx}.bin")).await;
+        held_paths.push(p);
+    }
+
+    let rev_src = files_a.join("reverse-send.bin");
+    let rev_dst = files_b.join("reverse-recv.bin");
+    let rev_payload = vec![0x5au8; 8192];
+    fs::write(&rev_src, &rev_payload).unwrap();
+    let _ = send_file(&mut ipc_a, &svc_a, principal_a, sess_a, peer_b, &rev_src, 20).await;
+    let rev_recv = wait_offer(&svc_b, "reverse-send.bin").await;
+    let g_rev = svc_b
+        .lock()
+        .await
+        .grants_mut()
+        .issue(
+            principal_b,
+            sess_b,
+            FileGrantPurpose::ReceiveDestination,
+            rev_dst.clone(),
+            Duration::from_secs(30),
+            Instant::now(),
+        )
+        .unwrap();
+    write_c7_frame(
+        &mut ipc_b,
+        &encode_c7_request(
+            21,
+            Command::AcceptFile(AcceptFile {
+                transfer_id: rev_recv,
+                destination_grant: Bytes::copy_from_slice(&g_rev.token),
+            }),
+        )
+        .unwrap(),
+        MAX_REQUEST_LEN,
+    )
+    .await
+    .unwrap();
+    let _ = read_c7_response(&mut ipc_b).await.unwrap();
+
+    let rev_dl = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let sb = svc_b.lock().await.backend_mut().snapshot();
+        let tb = sb.transfers.iter().find(|t| t.transfer_id == rev_recv).unwrap();
+        if tb.state == TransferState::Complete as i32 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < rev_dl, "reverse send blocked by 4 receives: {tb:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(fs::read(&rev_dst).unwrap(), rev_payload);
 
     drop(ipc_a);
     drop(ipc_b);

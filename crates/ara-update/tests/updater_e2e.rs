@@ -855,3 +855,398 @@ async fn inno_installer_manifest_validation_and_progress_callbacks() {
     let _ = fs::remove_dir_all(&stage);
     server.abort();
 }
+
+#[test]
+fn p1_build_restart_args_deduplicates_and_stops_at_double_dash() {
+    use std::ffi::OsString;
+    let raw = [
+        "ara-client",
+        "daemon",
+        "--allow-exit",
+        "--allow-exit",
+        "--exit-allow-local-port=8080",
+        "--exit-allow-local-port",
+        "8080",
+        "--exit-allow-local-port=9090",
+        "--control-url=https://old.example",
+        "--authority-peer-id",
+        "1111",
+        "--auth-key=secret",
+        "--signal-ready",
+        "--",
+        "--allow-exit",
+        "--auth-key=keep",
+    ]
+    .into_iter()
+    .map(OsString::from);
+    let extra = [
+        "--control-url=https://new.example",
+        "--authority-peer-id=2222",
+    ]
+    .into_iter()
+    .map(OsString::from);
+    let out: Vec<String> = ara_update::build_restart_args(raw, extra)
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        out.iter().filter(|s| s.as_str() == "--allow-exit").count(),
+        2,
+        "one before `--`, one preserved verbatim after `--`: {out:?}"
+    );
+    assert_eq!(
+        out.iter()
+            .filter(|s| s.contains("exit-allow-local-port") || s.as_str() == "8080")
+            .count(),
+        2,
+        "duplicate port 8080 must be stripped: {out:?}"
+    );
+    assert_eq!(
+        out.iter().filter(|s| s.starts_with("--control-url")).count(),
+        1
+    );
+    assert_eq!(
+        out.iter()
+            .filter(|s| s.starts_with("--authority-peer-id"))
+            .count(),
+        1
+    );
+    assert!(out.contains(&"--auth-key=keep".to_owned()));
+    assert!(!out.contains(&"--auth-key=secret".to_owned()));
+    assert!(!out.contains(&"--signal-ready".to_owned()));
+}
+
+#[test]
+fn p1_install_binary_atomic_preserves_existing_backup_on_failure_and_cleans_temp() {
+    let dir = std::env::temp_dir().join(format!("ara-backup-preserve-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("ara-app.exe");
+    let backup = dir.join("ara-app.exe.old");
+    let bad_candidate = dir.join("missing.exe");
+    fs::write(&target, b"live-v1").unwrap();
+    fs::write(&backup, b"prev-v0").unwrap();
+
+    // Missing candidate must fail before touching either live binary or existing .old backup.
+    assert!(install_binary_atomic(&target, &bad_candidate).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"live-v1");
+    assert_eq!(fs::read(&backup).unwrap(), b"prev-v0");
+
+    // Replacing a regular file updates target and rotates backup without leaving .new/.bak temp files.
+    let good = dir.join("cand.exe");
+    fs::write(&good, b"live-v2").unwrap();
+    let got_backup = install_binary_atomic(&target, &good).unwrap();
+    assert_eq!(got_backup, backup);
+    assert_eq!(fs::read(&target).unwrap(), b"live-v2");
+    assert_eq!(fs::read(&backup).unwrap(), b"live-v1");
+    let leftovers: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".new") || n.contains(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "temp files leaked: {leftovers:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn p1_coordinated_desktop_update_single_archive_no_downgrade_incompatible_and_rollback() {
+    use ara_update::{
+        CoordinatedApplyOutcome, ComponentEntry, apply_coordinated_desktop_update,
+        check_update_from_manifest, read_binary_version,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Compile tiny fake binaries or copy current test harness? On Windows a .cmd isn't directly
+    // spawned via Command::new without cmd, so compile real tiny native executables using rustc.
+    let dir = std::env::temp_dir().join(format!("ara-coord-upd-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let exe_ext = std::env::consts::EXE_SUFFIX;
+    let build_stub = |name: &str, out_line: &str| {
+        let src = dir.join(format!("{name}.rs"));
+        let bin = dir.join(format!("{name}{exe_ext}"));
+        fs::write(&src, format!("fn main() {{ println!(\"{out_line}\"); }}\n")).unwrap();
+        let st = std::process::Command::new("rustc")
+            .args(["-O", "-o"])
+            .arg(&bin)
+            .arg(&src)
+            .status()
+            .expect("rustc must be available");
+        assert!(st.success(), "rustc failed for {name}");
+        bin
+    };
+
+    let desk_v1 = build_stub("desk_v1", "ara-desktop 0.2.11");
+    let desk_v2 = build_stub("desk_v2", "ara-desktop 0.2.12");
+    let cli_v1 = build_stub("cli_v1", "ara-client 0.2.11");
+    let cli_v2 = build_stub("cli_v2", "ara-client 0.2.12");
+    let cli_v3 = build_stub("cli_v3", "ara-client 0.2.13");
+    assert_eq!(
+        read_binary_version(&cli_v1, Component::Client).unwrap(),
+        SemVer::parse("0.2.11").unwrap()
+    );
+    assert!(read_binary_version(&cli_v1, Component::Desktop).is_err());
+
+    // Build one shared tar.gz containing both v2 binaries using system `tar`.
+    let desk_member = format!("ara/ara-desktop{exe_ext}");
+    let cli_member = format!("ara/ara-client{exe_ext}");
+    let desk_v2_bytes = fs::read(&desk_v2).unwrap();
+    let cli_v2_bytes = fs::read(&cli_v2).unwrap();
+    let tar_src = dir.join("tar_src").join("ara");
+    fs::create_dir_all(&tar_src).unwrap();
+    fs::write(tar_src.join(format!("ara-desktop{exe_ext}")), &desk_v2_bytes).unwrap();
+    fs::write(tar_src.join(format!("ara-client{exe_ext}")), &cli_v2_bytes).unwrap();
+    let archive_name = format!("ara-v0.2.12-{}.tar.gz", current_target_triple());
+    let archive_path = dir.join(&archive_name);
+    let tar_st = std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(dir.join("tar_src"))
+        .arg(&desk_member)
+        .arg(&cli_member)
+        .status()
+        .expect("tar must be available");
+    assert!(tar_st.success(), "tar failed");
+    let tar_gz = fs::read(&archive_path).unwrap();
+    let archive_sha = hex::encode(Sha256::digest(&tar_gz));
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound = listener.local_addr().unwrap();
+    let server = tokio::spawn({
+        let body = tar_gz.clone();
+        let hits = hits.clone();
+        async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            }
+        }
+    });
+
+    let (_, pubkey) = test_keypair();
+    let archive_url = format!("http://{bound}/{archive_name}");
+    let suite = ReleaseManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        component: "suite".to_owned(),
+        version: "0.2.12".to_owned(),
+        tag: "v0.2.12".to_owned(),
+        notes: "coord".to_owned(),
+        expires_at_unix_secs: None,
+        protocols: ManifestProtocols::from_protocol_set(ProtocolSet::for_component(
+            Component::Desktop,
+        )),
+        assets: Vec::new(),
+        components: vec![
+            ComponentEntry {
+                component: "desktop".to_owned(),
+                protocols: ManifestProtocols::from_protocol_set(ProtocolSet::for_component(
+                    Component::Desktop,
+                )),
+                assets: vec![ReleaseAsset {
+                    target: current_target_triple().to_owned(),
+                    filename: archive_name.clone(),
+                    url: archive_url.clone(),
+                    sha256: archive_sha.clone(),
+                    size: tar_gz.len() as u64,
+                    archive_member: Some(desk_member.clone()),
+                    binary_sha256: Some(hex::encode(Sha256::digest(&desk_v2_bytes))),
+                    installer: None,
+                }],
+            },
+            ComponentEntry {
+                component: "client".to_owned(),
+                protocols: ManifestProtocols::from_protocol_set(ProtocolSet::for_component(
+                    Component::Client,
+                )),
+                assets: vec![ReleaseAsset {
+                    target: current_target_triple().to_owned(),
+                    filename: archive_name.clone(),
+                    url: archive_url.clone(),
+                    sha256: archive_sha.clone(),
+                    size: tar_gz.len() as u64,
+                    archive_member: Some(cli_member.clone()),
+                    binary_sha256: Some(hex::encode(Sha256::digest(&cli_v2_bytes))),
+                    installer: None,
+                }],
+            },
+        ],
+    };
+
+    let desk_cfg = UpdateConfig {
+        component: Component::Desktop,
+        current_version: SemVer::parse("0.2.11").unwrap(),
+        public_key: pubkey,
+        peer_protocols: None,
+        manifest_url_override: None,
+        allow_loopback_http: true,
+    };
+    let UpdateCheckResult::UpdateAvailable {
+        asset: desk_asset, ..
+    } = check_update_from_manifest(&desk_cfg, &suite).unwrap()
+    else {
+        panic!("expected desktop update available");
+    };
+
+    // Case 1: Coordinated update downloads shared tarball EXACTLY ONCE and updates both binaries.
+    let run1 = dir.join("run1");
+    let stage1 = dir.join("stage1");
+    fs::create_dir_all(&run1).unwrap();
+    fs::create_dir_all(&stage1).unwrap();
+    let d1 = run1.join(format!("ara-desktop{exe_ext}"));
+    let c1 = run1.join(format!("ara-client{exe_ext}"));
+    fs::copy(&desk_v1, &d1).unwrap();
+    fs::copy(&cli_v1, &c1).unwrap();
+    let out1 = apply_coordinated_desktop_update(
+        &desk_cfg,
+        &suite,
+        &desk_asset,
+        &d1,
+        Some(&c1),
+        &stage1,
+        |_, _| {},
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        out1,
+        CoordinatedApplyOutcome::Updated {
+            client_backup: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "shared archive fetched once");
+    assert_eq!(
+        read_binary_version(&d1, Component::Desktop).unwrap(),
+        SemVer::parse("0.2.12").unwrap()
+    );
+    assert_eq!(
+        read_binary_version(&c1, Component::Client).unwrap(),
+        SemVer::parse("0.2.12").unwrap()
+    );
+
+    // Case 2: Newer sibling client (0.2.13 > 0.2.12) is never downgraded.
+    let run2 = dir.join("run2");
+    let stage2 = dir.join("stage2");
+    fs::create_dir_all(&run2).unwrap();
+    fs::create_dir_all(&stage2).unwrap();
+    let d2 = run2.join(format!("ara-desktop{exe_ext}"));
+    let c2 = run2.join(format!("ara-client{exe_ext}"));
+    fs::copy(&desk_v1, &d2).unwrap();
+    fs::copy(&cli_v3, &c2).unwrap();
+    let out2 = apply_coordinated_desktop_update(
+        &desk_cfg,
+        &suite,
+        &desk_asset,
+        &d2,
+        Some(&c2),
+        &stage2,
+        |_, _| {},
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        out2,
+        CoordinatedApplyOutcome::Updated {
+            client_backup: None,
+            ..
+        }
+    ));
+    assert_eq!(
+        read_binary_version(&c2, Component::Client).unwrap(),
+        SemVer::parse("0.2.13").unwrap()
+    );
+
+    // Case 3: Incompatible peer protocol aborts before downloading anything.
+    let hits_before_incompat = hits.load(Ordering::SeqCst);
+    let mut incompat_cfg = desk_cfg.clone();
+    let mut peer_protos = ProtocolSet::for_component(Component::Desktop);
+    peer_protos.ipc = Some(ProtocolRange { min: 99, max: 99 });
+    incompat_cfg.peer_protocols = Some(peer_protos);
+    let out3 = apply_coordinated_desktop_update(
+        &incompat_cfg,
+        &suite,
+        &desk_asset,
+        &d2,
+        Some(&c2),
+        &dir.join("stage3"),
+        |_, _| {},
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out3, CoordinatedApplyOutcome::Incompatible { .. }));
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_incompat);
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_release_tool_keygen_requires_explicit_target_and_guards_overwrite() {
+    let bin = env!("CARGO_BIN_EXE_ara-release-tool");
+    let dir = std::env::temp_dir().join(format!("ara-keygen-p1-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let key_path = dir.join("release.seed");
+
+    // Bare keygen must fail.
+    let bare = std::process::Command::new(bin).arg("keygen").output().unwrap();
+    assert!(!bare.status.success());
+
+    // --print-private-key succeeds without creating any file.
+    let printed = std::process::Command::new(bin)
+        .args(["keygen", "--print-private-key"])
+        .output()
+        .unwrap();
+    assert!(printed.status.success());
+    let stdout = String::from_utf8_lossy(&printed.stdout);
+    assert!(stdout.contains("\"private_seed_hex\""));
+    assert!(!key_path.exists());
+
+    // --private-out creates a new file and refuses overwrite without --overwrite.
+    let created = std::process::Command::new(bin)
+        .args(["keygen", "--private-out"])
+        .arg(&key_path)
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    let first = fs::read_to_string(&key_path).unwrap();
+    assert_eq!(first.trim().len(), 64);
+
+    let refused = std::process::Command::new(bin)
+        .args(["keygen", "--private-out"])
+        .arg(&key_path)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert_eq!(fs::read_to_string(&key_path).unwrap(), first);
+
+    // --overwrite atomically rotates the key.
+    let rotated = std::process::Command::new(bin)
+        .args(["keygen", "--private-out"])
+        .arg(&key_path)
+        .arg("--overwrite")
+        .output()
+        .unwrap();
+    assert!(rotated.status.success(), "{}", String::from_utf8_lossy(&rotated.stderr));
+    let second = fs::read_to_string(&key_path).unwrap();
+    assert_eq!(second.trim().len(), 64);
+    assert_ne!(second, first);
+
+    let _ = fs::remove_dir_all(&dir);
+}

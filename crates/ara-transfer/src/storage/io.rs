@@ -271,11 +271,51 @@ pub(super) fn io_err(_: io::Error) -> ErrorCode {
     ErrorCode::Unspecified
 }
 
+#[cfg(unix)]
+pub(super) fn file_link_count(file: &File) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink())
+}
+
+#[cfg(windows)]
+pub(super) fn file_link_count(file: &File) -> io::Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+    // SAFETY: valid owned file handle and properly aligned output struct.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let info = unsafe { info.assume_init() };
+    Ok(u64::from(info.nNumberOfLinks))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn file_link_count(_file: &File) -> io::Result<u64> {
+    Ok(1)
+}
+
 pub(super) fn hash_file_with_progress(
     file: &mut File,
     expected_len: u64,
-    mut on_progress: impl FnMut(u64),
+    on_progress: impl FnMut(u64),
 ) -> Result<[u8; 32], ErrorCode> {
+    hash_file_with_progress_cancelable(file, expected_len, on_progress, || false)
+}
+
+pub(super) fn hash_file_with_progress_cancelable(
+    file: &mut File,
+    expected_len: u64,
+    mut on_progress: impl FnMut(u64),
+    is_cancelled: impl Fn() -> bool,
+) -> Result<[u8; 32], ErrorCode> {
+    if is_cancelled() {
+        return Err(ErrorCode::Unspecified);
+    }
     let meta = file.metadata().map_err(io_err)?;
     if !meta.is_file() || meta.len() != expected_len {
         return Err(ErrorCode::InvalidLength);
@@ -285,6 +325,9 @@ pub(super) fn hash_file_with_progress(
     let mut buf = vec![0u8; BLOCK_SIZE as usize];
     let mut read_total = 0u64;
     loop {
+        if is_cancelled() {
+            return Err(ErrorCode::Unspecified);
+        }
         let n = file.read(&mut buf).map_err(io_err)?;
         if n == 0 {
             break;

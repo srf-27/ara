@@ -125,6 +125,24 @@ pub fn prefs_file_path() -> PathBuf {
     std::env::temp_dir().join("ara_ui_prefs.json")
 }
 
+#[cfg(any(not(test), not(windows)))]
+fn sanitize_loaded_prefs(prefs: &mut UiPrefs) {
+    if prefs.default_save_dir.trim().is_empty() {
+        prefs.default_save_dir = default_downloads_dir().to_string_lossy().into_owned();
+    }
+    prefs.log_max_entries = prefs.log_max_entries.clamp(200, 5000);
+    #[cfg(not(windows))]
+    {
+        if prefs.close_behavior == CloseBehavior::HideToTray {
+            prefs.close_behavior = CloseBehavior::Ask;
+        }
+        if prefs.app_route_mode == 2 {
+            prefs.app_route_mode = 0;
+        }
+        prefs.start_hidden_to_tray = false;
+    }
+}
+
 impl UiPrefs {
     pub fn load() -> Self {
         #[cfg(test)]
@@ -135,17 +153,7 @@ impl UiPrefs {
             if let Ok(text) = std::fs::read_to_string(&path)
                 && let Ok(mut prefs) = serde_json::from_str::<UiPrefs>(&text)
             {
-                if prefs.default_save_dir.trim().is_empty() {
-                    prefs.default_save_dir = default_downloads_dir().to_string_lossy().into_owned();
-                }
-                prefs.log_max_entries = prefs.log_max_entries.clamp(200, 5000);
-                #[cfg(not(windows))]
-                {
-                    if prefs.close_behavior == CloseBehavior::HideToTray {
-                        prefs.close_behavior = CloseBehavior::Ask;
-                    }
-                    prefs.start_hidden_to_tray = false;
-                }
+                sanitize_loaded_prefs(&mut prefs);
                 return prefs;
             }
             Self::default()
@@ -248,11 +256,14 @@ impl UiPrefs {
 }
 
 /// Resolves a destination path inside `save_dir` applying `FileConflictPolicy`.
-pub fn resolve_receive_path(
+/// Under `Rename`, returns `(original_candidate, Some(renamed))` when `original_candidate` already
+/// exists so a lost-`Complete` retry can confirm its receipt on the original path before falling
+/// back to `renamed` for unrelated existing files.
+pub fn resolve_receive_path_with_fallback(
     save_dir: &str,
     display_name: &str,
     policy: FileConflictPolicy,
-) -> PathBuf {
+) -> (PathBuf, Option<PathBuf>) {
     let dir = if save_dir.trim().is_empty() {
         default_downloads_dir()
     } else {
@@ -266,7 +277,7 @@ pub fn resolve_receive_path(
 
     let candidate = dir.join(safe_name);
     if policy == FileConflictPolicy::Overwrite || !candidate.exists() {
-        return candidate;
+        return (candidate, None);
     }
 
     let stem = Path::new(safe_name)
@@ -282,10 +293,19 @@ pub fn resolve_receive_path(
         };
         let p = dir.join(renamed);
         if !p.exists() {
-            return p;
+            return (candidate, Some(p));
         }
     }
-    candidate
+    (candidate, None)
+}
+
+pub fn resolve_receive_path(
+    save_dir: &str,
+    display_name: &str,
+    policy: FileConflictPolicy,
+) -> PathBuf {
+    let (primary, fallback) = resolve_receive_path_with_fallback(save_dir, display_name, policy);
+    fallback.unwrap_or(primary)
 }
 
 #[cfg(test)]
@@ -324,5 +344,47 @@ mod tests {
         assert!(decoded.lan_discovery_enabled);
         assert_eq!(decoded.extra_lan_ports, "25565, 8211");
         assert!(decoded.allow_mdns);
+    }
+
+    #[test]
+    fn resolve_receive_path_with_fallback_keeps_original_candidate_on_rename() {
+        let dir = std::env::temp_dir().join(format!("ara-prefs-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let save_dir = dir.to_string_lossy().into_owned();
+
+        let (primary, fallback) = super::resolve_receive_path_with_fallback(
+            &save_dir,
+            "report.bin",
+            super::FileConflictPolicy::AutoRename,
+        );
+        assert_eq!(primary, dir.join("report.bin"));
+        assert_eq!(fallback, None);
+
+        std::fs::write(&primary, b"existing").unwrap();
+        let (primary2, fallback2) = super::resolve_receive_path_with_fallback(
+            &save_dir,
+            "report.bin",
+            super::FileConflictPolicy::AutoRename,
+        );
+        assert_eq!(primary2, dir.join("report.bin"));
+        assert_eq!(fallback2, Some(dir.join("report (1).bin")));
+        assert_eq!(
+            super::resolve_receive_path(
+                &save_dir,
+                "report.bin",
+                super::FileConflictPolicy::AutoRename
+            ),
+            dir.join("report (1).bin")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_sanitizes_prefer_exit_mode_to_off() {
+        let mut prefs: UiPrefs = serde_json::from_str(r#"{"app_route_mode":2}"#).unwrap();
+        super::sanitize_loaded_prefs(&mut prefs);
+        assert_eq!(prefs.app_route_mode, 0);
     }
 }

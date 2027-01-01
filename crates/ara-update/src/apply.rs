@@ -158,6 +158,55 @@ pub enum ApplyOutcome {
     },
 }
 
+#[cfg(all(unix, target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    unix,
+    target_os = "linux",
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(unix, not(target_os = "linux")))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn empty() -> Self {
+        Self { path: None }
+    }
+
+    fn arm(&mut self, path: PathBuf) {
+        self.path = Some(path);
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum CoordinatedApplyOutcome {
+    Updated {
+        desktop_backup: PathBuf,
+        client_backup: Option<PathBuf>,
+    },
+    Incompatible {
+        version: SemVer,
+        reason: String,
+    },
+}
+
 pub async fn check_update(cfg: &UpdateConfig) -> Result<UpdateCheckResult, UpdateError> {
     let url = cfg
         .manifest_url_override
@@ -174,6 +223,20 @@ pub async fn check_update(cfg: &UpdateConfig) -> Result<UpdateCheckResult, Updat
         &raw,
         cfg.component,
         &cfg.public_key,
+        cfg.allow_loopback_http,
+    )?;
+    check_update_from_manifest(cfg, &manifest)
+}
+
+/// Evaluate an update against an already signature-verified manifest (including unified `suite`
+/// manifests) without performing any network requests.
+pub fn check_update_from_manifest(
+    cfg: &UpdateConfig,
+    verified_manifest: &ReleaseManifest,
+) -> Result<UpdateCheckResult, UpdateError> {
+    let manifest = crate::manifest::resolve_verified_component_manifest(
+        verified_manifest,
+        cfg.component,
         cfg.allow_loopback_http,
     )?;
     let latest = SemVer::parse(&manifest.version)
@@ -201,6 +264,51 @@ pub async fn check_update(cfg: &UpdateConfig) -> Result<UpdateCheckResult, Updat
         manifest: Box::new(manifest),
         asset,
     })
+}
+
+fn extract_verified_archive_member(
+    archive_path: &Path,
+    staging_dir: &Path,
+    asset: &ReleaseAsset,
+) -> Result<PathBuf, UpdateError> {
+    let member = asset.archive_member.as_deref().ok_or_else(|| {
+        UpdateError::InvalidManifest("archive asset missing archive_member".to_owned())
+    })?;
+    if !crate::manifest::is_safe_archive_member(member) {
+        return Err(UpdateError::InvalidManifest(format!(
+            "unsafe archive member path: {member}"
+        )));
+    }
+    let expected_bin_sha = asset.binary_sha256.as_deref().ok_or_else(|| {
+        UpdateError::InvalidManifest("archive asset missing binary_sha256".to_owned())
+    })?;
+    let out = Command::new("tar")
+        .arg("-xf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(staging_dir)
+        .arg(member)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| UpdateError::Io(format!("failed to invoke tar for extraction: {e}")))?;
+    if !out.status.success() {
+        return Err(UpdateError::Io(format!(
+            "failed to extract {member} from {}: {}",
+            asset.filename,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let extracted = staging_dir.join(member);
+    let emeta = fs::symlink_metadata(&extracted)?;
+    if emeta.file_type().is_symlink() || !emeta.is_file() {
+        return Err(UpdateError::InvalidTarget(
+            "extracted archive member must be a regular non-symlink file".to_owned(),
+        ));
+    }
+    verify_file_sha256(&extracted, expected_bin_sha)?;
+    Ok(extracted)
 }
 
 pub async fn download_and_stage(
@@ -232,42 +340,8 @@ where
         on_progress,
     )
     .await?;
-    let binary_path = if let Some(member) = asset.archive_member.as_deref() {
-        if !crate::manifest::is_safe_archive_member(member) {
-            return Err(UpdateError::InvalidManifest(format!(
-                "unsafe archive member path: {member}"
-            )));
-        }
-        let expected_bin_sha = asset.binary_sha256.as_deref().ok_or_else(|| {
-            UpdateError::InvalidManifest("archive asset missing binary_sha256".to_owned())
-        })?;
-        let out = Command::new("tar")
-            .arg("-xf")
-            .arg(&staged)
-            .arg("-C")
-            .arg(staging_dir)
-            .arg(member)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| UpdateError::Io(format!("failed to invoke tar for extraction: {e}")))?;
-        if !out.status.success() {
-            return Err(UpdateError::Io(format!(
-                "failed to extract {member} from {}: {}",
-                asset.filename,
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-        let extracted = staging_dir.join(member);
-        let emeta = fs::symlink_metadata(&extracted)?;
-        if emeta.file_type().is_symlink() || !emeta.is_file() {
-            return Err(UpdateError::InvalidTarget(
-                "extracted archive member must be a regular non-symlink file".to_owned(),
-            ));
-        }
-        verify_file_sha256(&extracted, expected_bin_sha)?;
-        extracted
+    let binary_path = if asset.archive_member.is_some() {
+        extract_verified_archive_member(&staged, staging_dir, asset)?
     } else {
         staged
     };
@@ -281,7 +355,7 @@ where
     Ok(binary_path)
 }
 
-pub fn smoke_verify_binary(candidate: &Path, expected_version: &SemVer) -> Result<(), UpdateError> {
+fn run_binary_version_command(candidate: &Path) -> Result<String, UpdateError> {
     let mut cmd = Command::new(candidate);
     cmd.arg("--version")
         .env_clear()
@@ -329,7 +403,48 @@ pub fn smoke_verify_binary(candidate: &Path, expected_version: &SemVer) -> Resul
             output.status
         )));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Read and strictly parse `<binary_name> <semver>` from a non-symlink regular executable.
+pub fn read_binary_version(
+    binary: &Path,
+    expected_component: Component,
+) -> Result<SemVer, UpdateError> {
+    let meta = fs::symlink_metadata(binary).map_err(|e| {
+        UpdateError::InvalidTarget(format!("cannot stat {}: {e}", binary.display()))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(UpdateError::InvalidTarget(format!(
+            "binary path {} must be a regular non-symlink file",
+            binary.display()
+        )));
+    }
+    let stdout = run_binary_version_command(binary)?;
+    let line = stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .ok_or_else(|| UpdateError::SmokeCheckFailed("empty --version output".to_owned()))?;
+    let mut parts = line.split_whitespace();
+    let (Some(name), Some(ver), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(UpdateError::SmokeCheckFailed(format!(
+            "unexpected --version format: {line}"
+        )));
+    };
+    if name != expected_component.binary_name() {
+        return Err(UpdateError::SmokeCheckFailed(format!(
+            "component name mismatch: expected {}, got {name}",
+            expected_component.binary_name()
+        )));
+    }
+    SemVer::parse(ver).map_err(|e| {
+        UpdateError::SmokeCheckFailed(format!("invalid semver in --version output {line:?}: {e}"))
+    })
+}
+
+pub fn smoke_verify_binary(candidate: &Path, expected_version: &SemVer) -> Result<(), UpdateError> {
+    let stdout = run_binary_version_command(candidate)?;
     let expected = expected_version.to_string();
     if !stdout.contains(&expected) {
         return Err(UpdateError::SmokeCheckFailed(format!(
@@ -338,6 +453,207 @@ pub fn smoke_verify_binary(candidate: &Path, expected_version: &SemVer) -> Resul
         )));
     }
     Ok(())
+}
+
+/// Update `desktop_exe` and an optional sibling `ara-client` binary from one pinned verified
+/// manifest: reads sibling's actual `--version`, downloads shared archives once, stages and
+/// smoke-verifies both before installing either, never downgrades a newer sibling, aborts on
+/// incompatibility, and rolls back `desktop_exe` if the sibling install fails.
+#[expect(clippy::too_many_arguments)]
+pub async fn apply_coordinated_desktop_update<FP, FS>(
+    desktop_cfg: &UpdateConfig,
+    verified_manifest: &ReleaseManifest,
+    desktop_asset: &ReleaseAsset,
+    desktop_exe: &Path,
+    sibling_client: Option<&Path>,
+    staging_root: &Path,
+    mut on_download_progress: FP,
+    mut on_stage: FS,
+) -> Result<CoordinatedApplyOutcome, UpdateError>
+where
+    FP: FnMut(u64, u64),
+    FS: FnMut(&'static str),
+{
+    let desktop_manifest = crate::manifest::resolve_verified_component_manifest(
+        verified_manifest,
+        Component::Desktop,
+        desktop_cfg.allow_loopback_http,
+    )?;
+    let target_version = SemVer::parse(&desktop_manifest.version)
+        .map_err(|e| UpdateError::InvalidManifest(e.to_string()))?;
+    let desktop_next_protocols = desktop_manifest.protocols.to_protocol_set()?;
+    if let Some(peer) = desktop_cfg.peer_protocols
+        && let Err(err) = desktop_next_protocols.check_compatible(&peer)
+    {
+        return Ok(CoordinatedApplyOutcome::Incompatible {
+            version: target_version,
+            reason: err.to_string(),
+        });
+    }
+
+    let client_plan: Option<(PathBuf, ReleaseAsset)> = if let Some(client_path) = sibling_client {
+        match fs::symlink_metadata(client_path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(UpdateError::InvalidTarget(format!(
+                    "cannot stat sibling client {}: {e}",
+                    client_path.display()
+                )));
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(UpdateError::InvalidTarget(format!(
+                        "sibling client {} must be a regular non-symlink file",
+                        client_path.display()
+                    )));
+                }
+                let actual_ver = read_binary_version(client_path, Component::Client)?;
+                let client_cfg = UpdateConfig {
+                    component: Component::Client,
+                    current_version: actual_ver,
+                    public_key: desktop_cfg.public_key,
+                    peer_protocols: desktop_cfg.peer_protocols,
+                    manifest_url_override: None,
+                    allow_loopback_http: desktop_cfg.allow_loopback_http,
+                };
+                match check_update_from_manifest(&client_cfg, verified_manifest)? {
+                    UpdateCheckResult::UpToDate { .. } => None,
+                    UpdateCheckResult::Incompatible { latest, reason, .. } => {
+                        return Ok(CoordinatedApplyOutcome::Incompatible {
+                            version: latest,
+                            reason,
+                        });
+                    }
+                    UpdateCheckResult::UpdateAvailable {
+                        latest,
+                        manifest: client_manifest,
+                        asset: client_asset,
+                        ..
+                    } => {
+                        if client_asset.is_inno_installer() {
+                            return Err(UpdateError::InvalidManifest(
+                                "coordinated non-installer update cannot mix with Inno client asset"
+                                    .to_owned(),
+                            ));
+                        }
+                        let client_next_protocols = client_manifest.protocols.to_protocol_set()?;
+                        if let Err(err) =
+                            desktop_next_protocols.check_compatible(&client_next_protocols)
+                        {
+                            return Ok(CoordinatedApplyOutcome::Incompatible {
+                                version: latest,
+                                reason: err.to_string(),
+                            });
+                        }
+                        Some((client_path.to_path_buf(), client_asset))
+                    }
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    let desktop_dir = staging_root.join("desktop");
+    private_directory(&desktop_dir, false)?;
+    let staged_desktop = download_and_stage_with_progress(
+        desktop_cfg,
+        desktop_asset,
+        &desktop_dir,
+        |done, total| on_download_progress(done, total),
+    )
+    .await?;
+
+    let staged_client = if let Some((client_path, client_asset)) = client_plan {
+        let same_archive = desktop_asset.archive_member.is_some()
+            && client_asset.archive_member.is_some()
+            && desktop_asset.url == client_asset.url
+            && desktop_asset.filename == client_asset.filename
+            && desktop_asset.sha256 == client_asset.sha256
+            && desktop_asset.size == client_asset.size;
+        let client_dir = staging_root.join("client");
+        private_directory(&client_dir, false)?;
+        let staged = if same_archive {
+            let archive_path = desktop_dir.join(&desktop_asset.filename);
+            let extracted =
+                extract_verified_archive_member(&archive_path, &client_dir, &client_asset)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = fs::metadata(&extracted)?.permissions();
+                perms.set_mode(0o700);
+                fs::set_permissions(&extracted, perms)?;
+            }
+            extracted
+        } else {
+            let client_cfg = UpdateConfig {
+                component: Component::Client,
+                current_version: desktop_cfg.current_version.clone(),
+                public_key: desktop_cfg.public_key,
+                peer_protocols: desktop_cfg.peer_protocols,
+                manifest_url_override: None,
+                allow_loopback_http: desktop_cfg.allow_loopback_http,
+            };
+            download_and_stage_with_progress(
+                &client_cfg,
+                &client_asset,
+                &client_dir,
+                |done, total| on_download_progress(done, total),
+            )
+            .await?
+        };
+        Some((client_path, client_asset, staged))
+    } else {
+        None
+    };
+
+    on_stage("verifying");
+    let got_desktop_ver = read_binary_version(&staged_desktop, Component::Desktop)?;
+    if got_desktop_ver != target_version {
+        return Err(UpdateError::SmokeCheckFailed(format!(
+            "staged desktop version mismatch: expected {target_version}, got {got_desktop_ver}"
+        )));
+    }
+    if let Some((_, _, ref staged_c)) = staged_client {
+        let got_client_ver = read_binary_version(staged_c, Component::Client)?;
+        if got_client_ver != target_version {
+            return Err(UpdateError::SmokeCheckFailed(format!(
+                "staged client version mismatch: expected {target_version}, got {got_client_ver}"
+            )));
+        }
+    }
+
+    on_stage("installing");
+    let desktop_sha = desktop_asset
+        .binary_sha256
+        .as_deref()
+        .unwrap_or(&desktop_asset.sha256);
+    let desktop_backup = install_binary_atomic_verified(desktop_exe, &staged_desktop, Some(desktop_sha))?;
+    let client_backup = if let Some((client_path, client_asset, staged_c)) = staged_client {
+        let client_sha = client_asset
+            .binary_sha256
+            .as_deref()
+            .unwrap_or(&client_asset.sha256);
+        match install_binary_atomic_verified(&client_path, &staged_c, Some(client_sha)) {
+            Ok(backup) => Some(backup),
+            Err(err) => {
+                if let Err(rb_err) = fs::rename(&desktop_backup, desktop_exe) {
+                    return Err(UpdateError::Io(format!(
+                        "sibling client install failed ({err}) and desktop rollback failed ({rb_err})"
+                    )));
+                }
+                return Err(UpdateError::Io(format!(
+                    "sibling client install failed (desktop rolled back): {err}"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    Ok(CoordinatedApplyOutcome::Updated {
+        desktop_backup,
+        client_backup,
+    })
 }
 
 fn backup_path_for(target_exe: &Path) -> PathBuf {
@@ -376,112 +692,78 @@ pub fn install_binary_atomic_verified(
     let temp_new = parent.join(format!(".ara-update-{rand}.new"));
     let backup = backup_path_for(target_exe);
 
+    let mut temp_new_guard = TempFileGuard::empty();
     {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-            const O_NOFOLLOW: i32 = 0o100000;
-            #[cfg(all(
-                target_os = "linux",
-                not(any(target_arch = "aarch64", target_arch = "arm"))
-            ))]
-            const O_NOFOLLOW: i32 = 0o400000;
-            #[cfg(not(target_os = "linux"))]
-            const O_NOFOLLOW: i32 = 0x0100;
-            opts.mode(0o755).custom_flags(O_NOFOLLOW);
+            opts.mode(0o755).custom_flags(UNIX_O_NOFOLLOW);
         }
         let mut dst = opts.open(&temp_new)?;
+        temp_new_guard.arm(temp_new.clone());
         let mut src = fs::File::open(staged_bin)?;
         io::copy(&mut src, &mut dst)?;
         dst.sync_all()?;
     }
-    if let Some(expected) = expected_sha256_hex
-        && let Err(err) = verify_file_sha256(&temp_new, expected)
-    {
-        let _ = fs::remove_file(&temp_new);
-        return Err(err);
+    if let Some(expected) = expected_sha256_hex {
+        verify_file_sha256(&temp_new, expected)?;
     }
 
-    if let Ok(bm) = fs::symlink_metadata(&backup) {
-        if bm.file_type().is_symlink() || !bm.is_file() {
-            let _ = fs::remove_file(&temp_new);
+    match fs::symlink_metadata(&backup) {
+        Ok(bm) if bm.file_type().is_symlink() || !bm.is_file() => {
             return Err(UpdateError::InvalidTarget(
                 "backup path is not a regular non-symlink file".to_owned(),
             ));
         }
-        let _ = fs::remove_file(&backup);
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(UpdateError::Io(format!("failed to stat backup: {e}"))),
     }
 
     #[cfg(windows)]
     {
-        if let Err(err) = fs::rename(target_exe, &backup) {
-            let _ = fs::remove_file(&temp_new);
-            return Err(UpdateError::Io(format!(
-                "failed to move current binary to backup: {err}"
-            )));
-        }
+        fs::rename(target_exe, &backup)
+            .map_err(|err| UpdateError::Io(format!("failed to move current binary to backup: {err}")))?;
         if let Err(err) = fs::rename(&temp_new, target_exe) {
             let _ = fs::rename(&backup, target_exe);
-            let _ = fs::remove_file(&temp_new);
             return Err(UpdateError::Io(format!(
                 "failed to install new binary (rolled back): {err}"
             )));
         }
+        temp_new_guard.disarm();
     }
 
     #[cfg(not(windows))]
     {
         let backup_tmp = parent.join(format!(".ara-backup-{rand}.old"));
+        let mut backup_tmp_guard = TempFileGuard::empty();
         {
             use std::os::unix::fs::OpenOptionsExt;
-            #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-            const O_NOFOLLOW: i32 = 0o100000;
-            #[cfg(all(
-                target_os = "linux",
-                not(any(target_arch = "aarch64", target_arch = "arm"))
-            ))]
-            const O_NOFOLLOW: i32 = 0o400000;
-            #[cfg(not(target_os = "linux"))]
-            const O_NOFOLLOW: i32 = 0x0100;
-            let mut bdst = match fs::OpenOptions::new()
+            let mut bdst = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o700)
-                .custom_flags(O_NOFOLLOW)
+                .custom_flags(UNIX_O_NOFOLLOW)
                 .open(&backup_tmp)
-            {
-                Ok(f) => f,
-                Err(err) => {
-                    let _ = fs::remove_file(&temp_new);
-                    return Err(UpdateError::Io(format!("failed to create backup: {err}")));
-                }
-            };
-            let mut cur = match fs::File::open(target_exe) {
-                Ok(f) => f,
-                Err(err) => {
-                    let _ = fs::remove_file(&backup_tmp);
-                    let _ = fs::remove_file(&temp_new);
-                    return Err(UpdateError::Io(format!(
-                        "failed to read current binary: {err}"
-                    )));
-                }
-            };
-            if let Err(err) = io::copy(&mut cur, &mut bdst).and_then(|_| bdst.sync_all()) {
-                let _ = fs::remove_file(&backup_tmp);
-                let _ = fs::remove_file(&temp_new);
-                return Err(UpdateError::Io(format!(
-                    "failed to back up current binary: {err}"
-                )));
-            }
+                .map_err(|err| UpdateError::Io(format!("failed to create backup: {err}")))?;
+            backup_tmp_guard.arm(backup_tmp.clone());
+            let mut cur = fs::File::open(target_exe)
+                .map_err(|err| UpdateError::Io(format!("failed to read current binary: {err}")))?;
+            io::copy(&mut cur, &mut bdst)
+                .and_then(|_| bdst.sync_all())
+                .map_err(|err| UpdateError::Io(format!("failed to back up current binary: {err}")))?;
         }
-        let _ = fs::rename(&backup_tmp, &backup);
-        if let Err(err) = fs::rename(&temp_new, target_exe) {
-            let _ = fs::remove_file(&temp_new);
-            return Err(UpdateError::Io(format!("failed to replace binary: {err}")));
-        }
+        // Fail closed if backup commit fails so existing `.old` and `target_exe` stay intact.
+        fs::rename(&backup_tmp, &backup)
+            .map_err(|err| UpdateError::Io(format!("failed to commit backup: {err}")))?;
+        backup_tmp_guard.disarm();
+        let _ = fs::File::open(parent).and_then(|d| d.sync_all());
+        fs::rename(&temp_new, target_exe)
+            .map_err(|err| UpdateError::Io(format!("failed to replace binary: {err}")))?;
+        temp_new_guard.disarm();
+        let _ = fs::File::open(parent).and_then(|d| d.sync_all());
     }
 
     Ok(backup)

@@ -15,7 +15,7 @@ use crate::model::{
     TransferState, valid_room_code,
 };
 #[cfg(any(target_os = "linux", windows))]
-use crate::prefs::resolve_receive_path;
+use crate::prefs::resolve_receive_path_with_fallback;
 
 use super::{AppBackend, AppScene};
 
@@ -720,12 +720,12 @@ impl AppBackend {
                 .collect();
             for (tid, name) in to_accept {
                 self.auto_accepted_transfers.insert(tid);
-                let dest = resolve_receive_path(
+                let (dest, fallback) = resolve_receive_path_with_fallback(
                     &self.prefs.default_save_dir,
                     &name,
                     self.prefs.file_conflict_policy,
                 );
-                self.accept_transfer(tid, dest, now);
+                self.accept_transfer_with_fallback(tid, dest, fallback, now);
             }
         }
     }

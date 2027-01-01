@@ -275,7 +275,11 @@ impl AraWorkbenchApp {
                                     .selected_text(mode_label(self.backend.app_route_mode))
                                     .width(210.0)
                                     .show_ui(ui, |ui| {
-                                        for m in [0u32, 1, 2, 3] {
+                                        #[cfg(windows)]
+                                        let modes: &[u32] = &[0, 1, 2, 3];
+                                        #[cfg(target_os = "linux")]
+                                        let modes: &[u32] = &[0, 1, 3];
+                                        for &m in modes {
                                             if ui
                                                 .selectable_value(
                                                     &mut self.backend.app_route_mode,
@@ -288,18 +292,31 @@ impl AraWorkbenchApp {
                                             }
                                         }
                                     });
+                                #[cfg(windows)]
                                 ui.weak(lang.tr(
                                     "无需付费证书：LAN Only 仅降低 ara0 跃点；Exit 模式按进程树分流。",
                                     "Zero-cert: LanOnly tunes ara0 metric; Exit modes split by PID tree.",
                                 ));
+                                #[cfg(target_os = "linux")]
+                                ui.weak(lang.tr(
+                                    "Linux 按 cgroup v2 分流：LAN Only 仅房间网段走 ara0（公网直连）；Strict Exit 强制走出口节点。",
+                                    "Linux cgroup v2: LanOnly routes room subnet only (internet direct); Strict Exit forces exit peer.",
+                                ));
+                                #[cfg(windows)]
+                                let show_app_picker = self.backend.app_route_mode >= 2;
+                                #[cfg(target_os = "linux")]
+                                let show_app_picker =
+                                    self.backend.app_route_mode == 1 || self.backend.app_route_mode == 3;
+                                #[cfg(windows)]
                                 if self.backend.app_route_mode == 1 {
                                     ui.weak(lang.tr(
                                         "仅局域网优先模式无需选择程序；切换至 Exit 模式后可添加 .exe 或游戏目录。",
                                         "LAN Only needs no program list; switch to Exit mode to pick .exe or game folders.",
                                     ));
-                                } else if self.backend.app_route_mode >= 2 {
+                                }
+                                if show_app_picker {
                                     ui.horizontal_wrapped(|ui| {
-                                        if ui.small_button(lang.tr("添加程序…", "Add .exe…")).clicked()
+                                        if ui.small_button(lang.tr("添加程序…", "Add app…")).clicked()
                                             && let Some(paths) = rfd::FileDialog::new().pick_files()
                                         {
                                             for p in paths {
@@ -310,6 +327,7 @@ impl AraWorkbenchApp {
                                                 }
                                             }
                                         }
+                                        #[cfg(windows)]
                                         if ui.small_button(lang.tr("添加游戏目录…", "Add folder…")).clicked()
                                             && let Some(dir) = rfd::FileDialog::new().pick_folder()
                                         {
@@ -337,6 +355,8 @@ impl AraWorkbenchApp {
                                         self.backend.app_route_paths.remove(idx);
                                         self.backend.app_route_dirty = true;
                                     }
+                                }
+                                if self.backend.app_route_mode >= 2 {
                                     let peer_tag = |id: &[u8; 32]| {
                                         if self.backend.peer_exit_capable.contains(id) {
                                             lang.tr("[出口]", "[Exit]")

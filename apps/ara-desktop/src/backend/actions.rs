@@ -9,7 +9,7 @@ use crate::model::{
 };
 #[cfg(feature = "test-harness")]
 use crate::model::{MIB, TransferStatus, format_iec_bytes, format_rate};
-use crate::prefs::resolve_receive_path;
+use crate::prefs::resolve_receive_path_with_fallback;
 
 use super::AppBackend;
 #[cfg(feature = "test-harness")]
@@ -233,6 +233,14 @@ impl AppBackend {
     }
 
     pub fn apply_app_route_policy(&mut self, now: f64) {
+        #[cfg(not(windows))]
+        if self.app_route_mode == 2 {
+            self.app_route_dirty = false;
+            self.app_route_detail =
+                Some("Linux 不支持 PreferExit，请改用 StrictExit 或 LanOnly".to_owned());
+            self.notify("Linux 不支持 PreferExit，请改用 StrictExit 或 LanOnly", now);
+            return;
+        }
         self.app_route_dirty = false;
         self.prefs.app_route_mode = self.app_route_mode;
         self.prefs.app_route_paths = self.app_route_paths.clone();
@@ -648,7 +656,18 @@ impl AppBackend {
     }
 
     pub fn accept_transfer(&mut self, transfer_id: u64, dest: PathBuf, now: f64) {
-        self.saved_transfer_paths.insert(transfer_id, dest.clone());
+        self.accept_transfer_with_fallback(transfer_id, dest, None, now);
+    }
+
+    pub fn accept_transfer_with_fallback(
+        &mut self,
+        transfer_id: u64,
+        dest: PathBuf,
+        fallback: Option<PathBuf>,
+        now: f64,
+    ) {
+        self.saved_transfer_paths
+            .insert(transfer_id, fallback.clone().unwrap_or_else(|| dest.clone()));
         #[cfg(feature = "test-harness")]
         if self.demo_mode {
             if let Some(t) = self
@@ -671,9 +690,11 @@ impl AppBackend {
         #[cfg(any(target_os = "linux", windows))]
         if let Some(driver) = &self.live_driver {
             let dest_path = dest.to_string_lossy().into_owned();
+            let fallback_dest_path = fallback.map(|p| p.to_string_lossy().into_owned());
             match driver.send(LiveCommand::AcceptFile {
                 transfer_id,
                 dest_path: dest_path.clone(),
+                fallback_dest_path,
             }) {
                 Ok(()) => {
                     self.push_log(
@@ -696,12 +717,12 @@ impl AppBackend {
                 .find(|t| t.transfer_id == transfer_id)
                 .map(|t| t.display_name.clone())
                 .unwrap_or_else(|| format!("transfer_{transfer_id}.bin"));
-            let dest = resolve_receive_path(
+            let (dest, fallback) = resolve_receive_path_with_fallback(
                 &self.prefs.default_save_dir,
                 &name,
                 self.prefs.file_conflict_policy,
             );
-            self.accept_transfer(transfer_id, dest, now);
+            self.accept_transfer_with_fallback(transfer_id, dest, fallback, now);
             return;
         }
 

@@ -40,13 +40,13 @@ enum Command {
     AppRoutes {
         #[command(flatten)]
         attach: DaemonAttachArgs,
-        /// Mode: off, lan-only, prefer-exit, strict-exit.
+        /// Mode: off, lan-only, prefer-exit (Windows only), strict-exit.
         #[arg(long)]
         mode: Option<String>,
-        /// Exit peer hex ID prefix or virtual IP (for prefer-exit / strict-exit).
+        /// Exit peer hex ID prefix or virtual IP (for prefer-exit on Windows / strict-exit).
         #[arg(long)]
         exit_peer: Option<String>,
-        /// Route UDP/TCP port 53 through the chosen exit peer.
+        /// Route UDP/TCP port 53 through the chosen exit peer (Linux routes direct/public port-53 only without editing /etc/resolv.conf).
         #[arg(long)]
         dns_via_exit: bool,
         paths: Vec<String>,
@@ -2023,6 +2023,39 @@ fn run_update(command: UpdateCommand) -> io::Result<()> {
     }
 }
 
+#[cfg(any(target_os = "linux", windows))]
+fn parse_app_route_mode_arg(
+    mode: Option<&str>,
+    has_paths: bool,
+) -> io::Result<ara_proto::ipc::v3::AppRouteModeV3> {
+    use ara_proto::ipc::v3::AppRouteModeV3;
+    match mode {
+        Some("off") => Ok(AppRouteModeV3::Off),
+        Some("lan-only") => Ok(AppRouteModeV3::LanOnly),
+        Some("prefer-exit") => {
+            #[cfg(target_os = "linux")]
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "prefer-exit is not supported on Linux; use strict-exit or lan-only",
+                ))
+            }
+            #[cfg(not(target_os = "linux"))]
+            Ok(AppRouteModeV3::PreferExit)
+        }
+        Some("strict-exit") => Ok(AppRouteModeV3::StrictExit),
+        Some(other) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid --mode {other:?} (use off|lan-only|prefer-exit|strict-exit)"),
+        )),
+        None => Ok(if has_paths {
+            AppRouteModeV3::LanOnly
+        } else {
+            AppRouteModeV3::Off
+        }),
+    }
+}
+
 fn main() -> ExitCode {
     let _ = tracing_subscriber::fmt()
         .with_writer(io::stderr)
@@ -2105,25 +2138,7 @@ fn main() -> ExitCode {
             .and_then(|runtime| {
                 runtime.block_on(async move {
                     use ara_proto::ipc::v3::{AppRouteModeV3, BodyV3, CommandV3, SetAppRoutePolicyV3};
-                    let parsed_mode = match mode.as_deref() {
-                        Some("off") => AppRouteModeV3::Off,
-                        Some("lan-only") => AppRouteModeV3::LanOnly,
-                        Some("prefer-exit") => AppRouteModeV3::PreferExit,
-                        Some("strict-exit") => AppRouteModeV3::StrictExit,
-                        Some(other) => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!("invalid --mode {other:?} (use off|lan-only|prefer-exit|strict-exit)"),
-                            ));
-                        }
-                        None => {
-                            if paths.is_empty() {
-                                AppRouteModeV3::Off
-                            } else {
-                                AppRouteModeV3::LanOnly
-                            }
-                        }
-                    };
+                    let parsed_mode = parse_app_route_mode_arg(mode.as_deref(), !paths.is_empty())?;
                     let mut stream = connect_attach(&attach).await?;
                     let base = fresh_cli_req_id()?;
                     let exit_peer_id = if let Some(sel) = exit_peer.as_deref() {
@@ -2469,6 +2484,61 @@ mod tests {
                 "--auth-key-stdin"
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn p1_app_routes_mode_arg_and_restart_args_roundtrip() {
+        use ara_proto::ipc::v3::AppRouteModeV3;
+        let cli = Cli::try_parse_from(["ara-client", "app-routes", "--mode", "prefer-exit"]);
+        assert!(cli.is_ok(), "app-routes --mode prefer-exit must parse");
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            parse_app_route_mode_arg(Some("prefer-exit"), true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(
+            parse_app_route_mode_arg(Some("prefer-exit"), true).unwrap(),
+            AppRouteModeV3::PreferExit
+        );
+        assert_eq!(
+            parse_app_route_mode_arg(None, false).unwrap(),
+            AppRouteModeV3::Off
+        );
+        assert_eq!(
+            parse_app_route_mode_arg(None, true).unwrap(),
+            AppRouteModeV3::LanOnly
+        );
+
+        let rebuilt: Vec<String> = ara_update::build_restart_args(
+            [
+                "ara-client",
+                "daemon",
+                "--state-dir",
+                "s",
+                "--allow-exit",
+                "--allow-exit",
+                "--exit-allow-local-port=8080",
+                "--exit-allow-local-port=8080",
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+            [
+                "--control-url=http://127.0.0.1:8080",
+                "--authority-peer-id=0000000000000000000000000000000000000000000000000000000000000000",
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(
+            Cli::try_parse_from(&rebuilt).is_ok(),
+            "rebuilt restart args must parse cleanly: {rebuilt:?}"
         );
     }
 }

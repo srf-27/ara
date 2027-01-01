@@ -4,7 +4,11 @@
 //! All installed `ip rule`, table `42742` routes, `nft` table `inet ara_app_route`, and the
 //! temporary cgroup directory are cleaned up on `Drop` and on partial-install rollback.
 
-use super::{AppRoutingSpec, LinuxRoutingPlan, build_linux_routing_plan, same_executable};
+use super::{
+    AppRoutingSpec, LINUX_FWMARK, LINUX_NFT_TABLE, LINUX_ROUTE_TABLE, LINUX_RULE_PREF,
+    LinuxRoutingPlan, build_linux_routing_plan, ip_rule_output_matches_ara,
+    nft_output_matches_ara, same_executable,
+};
 use std::{
     collections::HashMap,
     ffi::CString,
@@ -300,6 +304,80 @@ fn monitor(
     }
 }
 
+const LINUX_ROUTING_LOCK_NAME: &str = "ara-app-route-owner-v1";
+
+fn acquire_routing_lock(name: &str) -> io::Result<std::os::unix::net::UnixListener> {
+    use std::os::linux::net::SocketAddrExt;
+    let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
+    std::os::unix::net::UnixListener::bind_addr(&addr).map_err(|err| {
+        if err.kind() == ErrorKind::AddrInUse {
+            io::Error::new(
+                ErrorKind::AddrInUse,
+                "another Ara instance already owns Linux per-app routing in this network namespace",
+            )
+        } else {
+            err
+        }
+    })
+}
+
+fn run_command_stdout(program: &str, args: &[String]) -> Option<String> {
+    let out = std::process::Command::new(program).args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn cleanup_stale_ara_rules(ip_path: &str, nft_path: &str) {
+    let mut found_stale_nft = false;
+    let list_nft = vec!["list".to_owned(), "table".to_owned(), "inet".to_owned(), LINUX_NFT_TABLE.to_owned()];
+    if let Some(stdout) = run_command_stdout(nft_path, &list_nft)
+        && nft_output_matches_ara(&stdout)
+    {
+        found_stale_nft = true;
+        let del_nft = vec!["delete".to_owned(), "table".to_owned(), "inet".to_owned(), LINUX_NFT_TABLE.to_owned()];
+        let _ = run_command_checked(nft_path, &del_nft, None);
+    }
+    let fwmark_arg = format!("{LINUX_FWMARK:#06x}/0xffff");
+    let table_arg = LINUX_ROUTE_TABLE.to_string();
+    let pref_arg = LINUX_RULE_PREF.to_string();
+    for family in ["-4", "-6"] {
+        let list_rule = vec![
+            family.to_owned(),
+            "rule".to_owned(),
+            "list".to_owned(),
+            "pref".to_owned(),
+            pref_arg.clone(),
+        ];
+        let found_stale_rule = run_command_stdout(ip_path, &list_rule)
+            .is_some_and(|stdout| ip_rule_output_matches_ara(&stdout));
+        if found_stale_rule {
+            let del_rule = vec![
+                family.to_owned(),
+                "rule".to_owned(),
+                "del".to_owned(),
+                "fwmark".to_owned(),
+                fwmark_arg.clone(),
+                "lookup".to_owned(),
+                table_arg.clone(),
+                "pref".to_owned(),
+                pref_arg.clone(),
+            ];
+            let _ = run_command_checked(ip_path, &del_rule, None);
+        }
+        if found_stale_nft || found_stale_rule {
+            let flush_route = vec![
+                family.to_owned(),
+                "route".to_owned(),
+                "flush".to_owned(),
+                "table".to_owned(),
+                table_arg.clone(),
+            ];
+            let _ = run_command_checked(ip_path, &flush_route, None);
+        }
+    }
+}
+
 pub struct LinuxAppRouter {
     group: Arc<ProcessGroup>,
     monitor: Option<(UnixStream, JoinHandle<()>)>,
@@ -309,6 +387,8 @@ pub struct LinuxAppRouter {
     nft_path: &'static str,
     nft_installed: bool,
     ip_installed: usize,
+    // Keep last so exclusive ownership drops only after all rules/cgroups are cleaned up.
+    _owner_lock: Option<std::os::unix::net::UnixListener>,
 }
 
 impl LinuxAppRouter {
@@ -321,13 +401,20 @@ impl LinuxAppRouter {
             ));
         }
 
+        let owner_lock = acquire_routing_lock(LINUX_ROUTING_LOCK_NAME)?;
         let ip_path = ip_bin()?;
         let nft_path = nft_bin()?;
 
         let seq = CGROUP_SEQ.fetch_add(1, Ordering::Relaxed);
         let cgroup_rel = format!("ara-app-route-{}-{seq}", std::process::id());
-        let plan =
-            build_linux_routing_plan(&spec.target.if_name, spec.target.local_ip, &cgroup_rel)?;
+        let plan = build_linux_routing_plan(
+            &spec.target.if_name,
+            spec.target.local_ip,
+            &cgroup_rel,
+            spec.mode,
+            spec.dns_via_exit,
+            &spec.lan_routes,
+        )?;
         let cgroup_dir = cgroup_root.join(&cgroup_rel);
 
         fs::create_dir(&cgroup_dir).map_err(|err| {
@@ -352,17 +439,11 @@ impl LinuxAppRouter {
             nft_path,
             nft_installed: false,
             ip_installed: 0,
+            _owner_lock: Some(owner_lock),
         };
 
-        // Best-effort cleanup of stale table/rules left behind by a prior crash so restarts are idempotent.
-        for cmd in &router.plan.teardown_ip_commands {
-            let _ = run_command_checked(router.ip_path, &cmd.args, None);
-        }
-        let _ = run_command_checked(
-            router.nft_path,
-            &router.plan.teardown_nft_command.args,
-            None,
-        );
+        // Clean up verified stale rules only after acquiring the net_ns-scoped ownership lock.
+        cleanup_stale_ara_rules(router.ip_path, router.nft_path);
 
         // Apply atomic nftables policy + policy-routing table & rule.
         // If any step fails, dropping `router` rolls back all partial changes automatically.
@@ -444,12 +525,25 @@ impl Drop for LinuxAppRouter {
         if let Err(err) = fs::remove_dir(&self.group.dir) {
             tracing::warn!(%err,"could not remove app routing cgroup");
         }
+        drop(self._owner_lock.take());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abstract_routing_lock_prevents_concurrent_owners_and_releases_on_drop() {
+        let name = format!("ara-app-route-test-{}-{}", std::process::id(), CGROUP_SEQ.fetch_add(1, Ordering::Relaxed));
+        let first = acquire_routing_lock(&name).expect("first lock succeeds");
+        let err = acquire_routing_lock(&name).expect_err("second lock must fail");
+        assert_eq!(err.kind(), ErrorKind::AddrInUse);
+        drop(first);
+        let third = acquire_routing_lock(&name).expect("lock succeeds after drop");
+        drop(third);
+    }
+
     #[test]
     fn monitor_stops_and_never_attaches_itself() {
         let group = Arc::new(ProcessGroup {
@@ -468,6 +562,9 @@ mod tests {
                 interface_luid: None,
             },
             app_paths: vec![exe],
+            mode: super::super::AppRouteMode::StrictExit,
+            dns_via_exit: false,
+            lan_routes: Vec::new(),
             self_exe: None,
         };
         let (tx, rx) = UnixStream::pair().unwrap();

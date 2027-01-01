@@ -375,8 +375,19 @@ pub fn verify_signed_manifest(
         .verify_strict(&message, &sig)
         .map_err(|e| UpdateError::SignatureVerificationFailed(e.to_string()))?;
 
-    let mut manifest: ReleaseManifest = serde_json::from_str(&signed.payload_json)
+    let manifest: ReleaseManifest = serde_json::from_str(&signed.payload_json)
         .map_err(|e| UpdateError::InvalidManifest(format!("malformed payload JSON: {e}")))?;
+    resolve_verified_component_manifest(&manifest, expected_component, allow_loopback_urls)
+}
+
+/// Validate expiry, component entry, protocol ranges, and every asset of an already
+/// signature-verified `ReleaseManifest` for `expected_component`.
+pub fn resolve_verified_component_manifest(
+    source_manifest: &ReleaseManifest,
+    expected_component: Component,
+    allow_loopback_urls: bool,
+) -> Result<ReleaseManifest, UpdateError> {
+    let mut manifest = source_manifest.clone();
     if manifest.schema_version != MANIFEST_SCHEMA_VERSION {
         return Err(UpdateError::InvalidManifest(format!(
             "unsupported schema_version {}",

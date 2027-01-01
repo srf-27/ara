@@ -449,8 +449,8 @@ ara-client netcheck --control-url https://ctrl.example.com:8443 --authority-peer
             doc_p(
                 ui,
                 lang.tr(
-                    "支持 4–8 条 QUIC 并发流、断点续传、SHA-256 校验与默认拒绝授权；仅接受具体单/多文件（拒绝文件夹传输与符号链接）。按程序出口分流支持 Windows 与 Linux（cgroup v2 + nftables 含 postrouting SNAT）。",
-                    "Uses 4–8 parallel QUIC lanes, resume, SHA-256 verification, and fail-closed grants; concrete single/multi-file only (folders & symlinks rejected). Per-app exit routing works on Windows and Linux (cgroup v2 + nftables with postrouting SNAT).",
+                    "支持 4–8 条 QUIC 并发流、断点续传、SHA-256 校验与默认拒绝授权；仅接受具体单/多文件（拒绝文件夹传输与符号链接）。按程序出口分流支持 Windows（LanOnly / PreferExit / StrictExit）与 Linux（cgroup v2 + nftables，仅 LanOnly 与 StrictExit，含 postrouting SNAT）。",
+                    "Uses 4–8 parallel QUIC lanes, resume, SHA-256 verification, and fail-closed grants; concrete single/multi-file only (folders & symlinks rejected). Per-app exit routing works on Windows (LanOnly / PreferExit / StrictExit) and Linux (cgroup v2 + nftables, LanOnly & StrictExit only, with postrouting SNAT).",
                 ),
             );
             code_block_copy(

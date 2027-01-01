@@ -12,17 +12,21 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use windows::Win32::{
     NetworkManagement::{
         IpHelper::{
-            ConvertInterfaceIndexToLuid, CreateIpForwardEntry2, DeleteIpForwardEntry2,
-            FreeMibTable, GetBestRoute2, GetIpForwardTable2, GetIpInterfaceEntry, ICMP_ECHO_REPLY,
-            IP_OPTION_INFORMATION, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho2Ex,
-            InitializeIpForwardEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
-            MIB_IPINTERFACE_ROW, SetIpInterfaceEntry,
+            ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
+            DeleteIpForwardEntry2, FreeMibTable, GetBestRoute2, GetIpForwardTable2,
+            GetIpInterfaceEntry, ICMP_ECHO_REPLY, IP_OPTION_INFORMATION, IcmpCloseHandle,
+            IcmpCreateFile, IcmpSendEcho2Ex, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
+            MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, SetIpInterfaceEntry,
         },
         Ndis::NET_LUID_LH,
     },
     Networking::WinSock::{
         AF_INET, IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, SOCKADDR_INET, SOCKET,
         SOCKET_ERROR, setsockopt,
+    },
+    System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+        RegOpenKeyExW, RegQueryValueExW,
     },
 };
 
@@ -222,11 +226,231 @@ struct OwnedRoute(MIB_IPFORWARD_ROW2);
 unsafe impl Send for OwnedRoute {}
 unsafe impl Sync for OwnedRoute {}
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SavedIpv4Dns {
+    Dhcp,
+    StaticNone,
+    Static(Vec<Ipv4Addr>),
+}
+
+pub(crate) fn parse_registry_dns_servers(raw: &str) -> io::Result<Vec<Ipv4Addr>> {
+    let mut out = Vec::new();
+    for tok in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        let trimmed = tok.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ip = trimmed.parse::<Ipv4Addr>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid IPv4 DNS address in registry NameServer: {trimmed}"),
+            )
+        })?;
+        out.push(ip);
+    }
+    Ok(out)
+}
+
+pub(crate) fn build_netsh_set_dns_commands(if_index: u32, servers: &[Ipv4Addr]) -> Vec<Vec<String>> {
+    let name_arg = format!("name={if_index}");
+    let Some((first, rest)) = servers.split_first() else {
+        return vec![vec![
+            "interface".into(),
+            "ipv4".into(),
+            "set".into(),
+            "dnsservers".into(),
+            name_arg,
+            "source=static".into(),
+            "address=none".into(),
+            "validate=no".into(),
+        ]];
+    };
+    let mut cmds = vec![vec![
+        "interface".into(),
+        "ipv4".into(),
+        "set".into(),
+        "dnsservers".into(),
+        name_arg.clone(),
+        "source=static".into(),
+        format!("address={first}"),
+        "register=primary".into(),
+        "validate=no".into(),
+    ]];
+    for (idx, srv) in rest.iter().enumerate() {
+        cmds.push(vec![
+            "interface".into(),
+            "ipv4".into(),
+            "add".into(),
+            "dnsservers".into(),
+            name_arg.clone(),
+            format!("address={srv}"),
+            format!("index={}", idx + 2),
+            "validate=no".into(),
+        ]);
+    }
+    cmds
+}
+
+pub(crate) fn build_netsh_restore_dns_commands(
+    if_index: u32,
+    saved: &SavedIpv4Dns,
+) -> Vec<Vec<String>> {
+    let name_arg = format!("name={if_index}");
+    match saved {
+        SavedIpv4Dns::Dhcp => vec![vec![
+            "interface".into(),
+            "ipv4".into(),
+            "set".into(),
+            "dnsservers".into(),
+            name_arg,
+            "source=dhcp".into(),
+        ]],
+        SavedIpv4Dns::StaticNone => build_netsh_set_dns_commands(if_index, &[]),
+        SavedIpv4Dns::Static(servers) => build_netsh_set_dns_commands(if_index, servers),
+    }
+}
+
+fn run_netsh_checked(args: &[String]) -> io::Result<()> {
+    let out = std::process::Command::new("netsh")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(args)
+        .output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(io::Error::other(format!(
+            "netsh {} failed ({}): {detail}",
+            args.join(" "),
+            out.status
+        )));
+    }
+    Ok(())
+}
+
+fn query_reg_value(key: HKEY, name: &str) -> io::Result<Option<(u32, Vec<u8>)>> {
+    use windows::core::PCWSTR;
+    let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut val_type = REG_VALUE_TYPE::default();
+    let mut len = 0u32;
+    let rc = unsafe {
+        RegQueryValueExW(
+            key,
+            PCWSTR(wide_name.as_ptr()),
+            None,
+            Some(&mut val_type),
+            None,
+            Some(&mut len),
+        )
+    };
+    if rc.0 == 2 {
+        return Ok(None);
+    }
+    if rc.is_err() {
+        return Err(io::Error::other(format!("RegQueryValueExW({name}) size failed: {rc:?}")));
+    }
+    let mut buf = vec![0u8; len as usize];
+    let rc = unsafe {
+        RegQueryValueExW(
+            key,
+            PCWSTR(wide_name.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+    };
+    if rc.is_err() {
+        return Err(io::Error::other(format!("RegQueryValueExW({name}) read failed: {rc:?}")));
+    }
+    buf.truncate(len as usize);
+    Ok(Some((val_type.0, buf)))
+}
+
+pub(crate) fn read_ipv4_dns_config(luid: NET_LUID_LH) -> io::Result<SavedIpv4Dns> {
+    use windows::core::{GUID, PCWSTR};
+    let mut guid = GUID::zeroed();
+    unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid).ok() }
+        .map_err(|e| io::Error::other(format!("ConvertInterfaceLuidToGuid failed: {e}")))?;
+    let guid_str = format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        guid.data1,
+        guid.data2,
+        guid.data3,
+        guid.data4[0],
+        guid.data4[1],
+        guid.data4[2],
+        guid.data4[3],
+        guid.data4[4],
+        guid.data4[5],
+        guid.data4[6],
+        guid.data4[7],
+    );
+    let subkey = format!(
+        "SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\{guid_str}"
+    );
+    let wide_subkey: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut hkey = HKEY::default();
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(wide_subkey.as_ptr()),
+            None,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if rc.is_err() {
+        return Err(io::Error::other(format!("RegOpenKeyExW({subkey}) failed: {rc:?}")));
+    }
+    struct RegGuard(HKEY);
+    impl Drop for RegGuard {
+        fn drop(&mut self) {
+            let _ = unsafe { RegCloseKey(self.0) };
+        }
+    }
+    let _guard = RegGuard(hkey);
+
+    let name_server = match query_reg_value(hkey, "NameServer")? {
+        Some((ty, bytes)) if ty == REG_SZ.0 => {
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&u| u != 0)
+                .collect();
+            String::from_utf16(&units)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-16 NameServer"))?
+        }
+        Some(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected registry type for NameServer",
+            ));
+        }
+        None => String::new(),
+    };
+    let servers = parse_registry_dns_servers(&name_server)?;
+    if !servers.is_empty() {
+        return Ok(SavedIpv4Dns::Static(servers));
+    }
+    let enable_dhcp = match query_reg_value(hkey, "EnableDHCP")? {
+        Some((ty, bytes)) if ty == REG_DWORD.0 && bytes.len() >= 4 => {
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != 0
+        }
+        _ => true,
+    };
+    Ok(if enable_dhcp {
+        SavedIpv4Dns::Dhcp
+    } else {
+        SavedIpv4Dns::StaticNone
+    })
+}
+
 /// RAII handle owning temporary Windows routes, `ara0` IPv4 metric override, and optional DNS.
 pub struct WindowsRouteSession {
     routes: Vec<OwnedRoute>,
     saved_metric: Option<SavedMetric>,
-    dns_if_index: Option<u32>,
+    saved_dns: Option<(u32, SavedIpv4Dns)>,
 }
 
 impl WindowsRouteSession {
@@ -242,7 +466,7 @@ impl WindowsRouteSession {
         Ok(Self {
             routes: Vec::new(),
             saved_metric: Some(saved_metric),
-            dns_if_index: None,
+            saved_dns: None,
         })
     }
 
@@ -259,7 +483,7 @@ impl WindowsRouteSession {
         let mut session = Self {
             routes: Vec::new(),
             saved_metric: None,
-            dns_if_index: None,
+            saved_dns: None,
         };
 
         session.saved_metric = Some(set_ipv4_metric(tun_luid, target_metric)?);
@@ -282,37 +506,11 @@ impl WindowsRouteSession {
         }
 
         if dns_via_exit {
-            let name_arg = format!("name={tun_if_index}");
-            let ok = std::process::Command::new("netsh")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    "interface",
-                    "ipv4",
-                    "set",
-                    "dnsservers",
-                    &name_arg,
-                    "static",
-                    "1.1.1.1",
-                    "primary",
-                    "validate=no",
-                ])
-                .status()
-                .is_ok_and(|s| s.success());
-            if ok {
-                let _ = std::process::Command::new("netsh")
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .args([
-                        "interface",
-                        "ipv4",
-                        "add",
-                        "dnsservers",
-                        &name_arg,
-                        "8.8.8.8",
-                        "index=2",
-                        "validate=no",
-                    ])
-                    .status();
-                session.dns_if_index = Some(tun_if_index);
+            let saved = read_ipv4_dns_config(tun_luid)?;
+            session.saved_dns = Some((tun_if_index, saved));
+            let servers = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
+            for args in build_netsh_set_dns_commands(tun_if_index, &servers) {
+                run_netsh_checked(&args)?;
             }
         }
 
@@ -322,12 +520,17 @@ impl WindowsRouteSession {
 
 impl Drop for WindowsRouteSession {
     fn drop(&mut self) {
-        if let Some(if_index) = self.dns_if_index.take() {
-            let name_arg = format!("name={if_index}");
-            let _ = std::process::Command::new("netsh")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args(["interface", "ipv4", "set", "dnsservers", &name_arg, "dhcp"])
-                .status();
+        if let Some((if_index, saved)) = self.saved_dns.take() {
+            for args in build_netsh_restore_dns_commands(if_index, &saved) {
+                if let Err(err) = run_netsh_checked(&args) {
+                    tracing::warn!(
+                        if_index,
+                        ?saved,
+                        error = %err,
+                        "failed to restore Windows IPv4 DNS settings"
+                    );
+                }
+            }
         }
         for OwnedRoute(row) in self.routes.drain(..).rev() {
             let _ = unsafe { DeleteIpForwardEntry2(&row) };
@@ -495,6 +698,91 @@ mod tests {
         if let Ok(u) = discover_physical_uplink(0) {
             assert!(u.if_index > 0);
             assert_ne!(u.if_luid, 0);
+            let luid = NET_LUID_LH { Value: u.if_luid };
+            // Read-only smoke check against the real Windows registry.
+            let _ = read_ipv4_dns_config(luid).expect("read_ipv4_dns_config on uplink");
         }
+    }
+
+    #[test]
+    fn parse_registry_dns_servers_handles_separators_and_rejects_bad_ip() {
+        assert!(parse_registry_dns_servers("").unwrap().is_empty());
+        assert!(parse_registry_dns_servers("  ,  ").unwrap().is_empty());
+        assert_eq!(
+            parse_registry_dns_servers("1.1.1.1, 8.8.8.8  9.9.9.9").unwrap(),
+            vec![
+                Ipv4Addr::new(1, 1, 1, 1),
+                Ipv4Addr::new(8, 8, 8, 8),
+                Ipv4Addr::new(9, 9, 9, 9),
+            ]
+        );
+        assert!(parse_registry_dns_servers("1.1.1.1 not-an-ip").is_err());
+    }
+
+    #[test]
+    fn netsh_dns_commands_use_locale_invariant_english_and_numeric_index() {
+        let set_cmds = build_netsh_set_dns_commands(
+            17,
+            &[Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)],
+        );
+        assert_eq!(set_cmds.len(), 2);
+        assert_eq!(
+            set_cmds[0],
+            vec![
+                "interface",
+                "ipv4",
+                "set",
+                "dnsservers",
+                "name=17",
+                "source=static",
+                "address=1.1.1.1",
+                "register=primary",
+                "validate=no",
+            ]
+        );
+        assert_eq!(
+            set_cmds[1],
+            vec![
+                "interface",
+                "ipv4",
+                "add",
+                "dnsservers",
+                "name=17",
+                "address=8.8.8.8",
+                "index=2",
+                "validate=no",
+            ]
+        );
+        assert_eq!(
+            build_netsh_restore_dns_commands(17, &SavedIpv4Dns::Dhcp),
+            vec![vec![
+                "interface",
+                "ipv4",
+                "set",
+                "dnsservers",
+                "name=17",
+                "source=dhcp",
+            ]]
+        );
+        assert_eq!(
+            build_netsh_restore_dns_commands(17, &SavedIpv4Dns::StaticNone),
+            vec![vec![
+                "interface",
+                "ipv4",
+                "set",
+                "dnsservers",
+                "name=17",
+                "source=static",
+                "address=none",
+                "validate=no",
+            ]]
+        );
+        assert_eq!(
+            build_netsh_restore_dns_commands(
+                17,
+                &SavedIpv4Dns::Static(vec![Ipv4Addr::new(10, 0, 0, 1)]),
+            )[0][6],
+            "address=10.0.0.1"
+        );
     }
 }

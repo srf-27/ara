@@ -869,3 +869,193 @@ fn c7_v2_get_version_info_reports_component_ranges_and_update() {
     drop(svc_arc);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn p1_issue_receive_grant_confirms_only_matching_published_receipt() {
+    use ara_client::daemon::IncomingOfferMeta;
+    use ara_transfer::storage::{ReceiverTaskStore, TransferTaskKey, sha256_bytes};
+    use std::time::Instant;
+
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("ara-c7-rcpt-confirm-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let dst = dir.join("received.bin");
+    let state_dir = dir.join("state");
+    let payload = b"already published receipt payload";
+    let sha: [u8; 32] = sha256_bytes(payload);
+
+    let (service, principal) = open_daemon_service(&dir).unwrap();
+    let session = SessionId([0x55; 16]);
+    let mut conn = ConnectionState::new(1);
+    let mut svc = service.lock().await;
+    let now = Instant::now();
+
+    // Arbitrary existing file with no matching offer/receipt must remain Forbidden.
+    fs::write(&dst, payload).unwrap();
+    assert_eq!(
+        svc.dispatch_v2(
+            &mut conn,
+            principal,
+            session,
+            1,
+            CommandV2::IssueFileGrant(IssueFileGrant {
+                purpose: GrantPurpose::ReceiveDestination as i32,
+                path: dst.to_string_lossy().into_owned(),
+            }),
+            now,
+        ),
+        BodyV2::Error(ErrorCode::Forbidden as i32)
+    );
+
+    // Seed a real published receipt for attempt 1 at `dst`.
+    fs::remove_file(&dst).unwrap();
+    let task_key = TransferTaskKey {
+        network_id: [0x11; 16],
+        sender: PeerId([0x22; 32]),
+        receiver: PeerId([0x33; 32]),
+        transfer_id: 500,
+    };
+    let parent_id = ara_client::ipc::grants::hash_dir_identity(&dir).unwrap();
+    let name_hash = *blake3::hash(b"received.bin").as_bytes();
+    let local_principal = ara_transfer::storage::LocalPrincipalBinding {
+        local_user_id: principal,
+        target_dir_id: parent_id,
+        target_name_hash: name_hash,
+    };
+    let mut store = ReceiverTaskStore::open_or_create(
+        state_dir.clone(),
+        task_key,
+        payload.len() as u64,
+        sha,
+        local_principal,
+        1,
+    )
+    .unwrap();
+    let mut bm = store.verify_page_against_manifest(0, &sha, |_| {}).unwrap().0;
+    store
+        .write_and_commit_chunk(&mut bm, 0, &sha, &[(0, payload)])
+        .unwrap();
+    store.publish_verified(&dst, 1, || Ok(()), |_| {}).unwrap();
+    drop(store);
+
+    // Register Offered retry (attempt 2) with matching metadata -> read-only confirm grant allowed!
+    let tid = svc
+        .backend_mut()
+        .register_transfer(
+            TransferStatus {
+                transfer_id: 0,
+                peer_id: Bytes::from_static(&[0x22; 32]),
+                display_name: "received.bin".to_owned(),
+                size: payload.len() as u64,
+                persisted: 0,
+                bytes_per_sec: 0,
+                incoming: true,
+                state: TransferState::Offered as i32,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    svc.backend_mut().attach_incoming_offer_meta(
+        tid,
+        IncomingOfferMeta {
+            task_key,
+            attempt: 2,
+            size: payload.len() as u64,
+            sha256: sha,
+            state_dir: state_dir.clone(),
+        },
+    );
+
+    let BodyV2::FileGrant(confirm_tok) = svc.dispatch_v2(
+        &mut conn,
+        principal,
+        session,
+        2,
+        CommandV2::IssueFileGrant(IssueFileGrant {
+            purpose: GrantPurpose::ReceiveDestination as i32,
+            path: dst.to_string_lossy().into_owned(),
+        }),
+        now,
+    ) else {
+        panic!("expected read-only confirm grant for matching published receipt");
+    };
+
+    // Unrelated transfer id must NOT match if its offer metadata doesn't match.
+    let other_tid = svc
+        .backend_mut()
+        .register_transfer(
+            TransferStatus {
+                transfer_id: 0,
+                peer_id: Bytes::from_static(&[0x22; 32]),
+                display_name: "other.bin".to_owned(),
+                size: payload.len() as u64,
+                persisted: 0,
+                bytes_per_sec: 0,
+                incoming: true,
+                state: TransferState::Offered as i32,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    svc.backend_mut().attach_incoming_offer_meta(
+        other_tid,
+        IncomingOfferMeta {
+            task_key: TransferTaskKey {
+                transfer_id: 999,
+                ..task_key
+            },
+            attempt: 2,
+            size: payload.len() as u64,
+            sha256: sha,
+            state_dir,
+        },
+    );
+    assert_eq!(
+        svc.dispatch(
+            &mut conn,
+            principal,
+            session,
+            3,
+            Command::AcceptFile(ara_proto::ipc::AcceptFile {
+                transfer_id: other_tid,
+                destination_grant: confirm_tok,
+            }),
+            now,
+        ),
+        Body::Error(ErrorCode::Forbidden as i32)
+    );
+    // Grants are single-use; re-issue a fresh read-only confirm grant and accept the matching transfer.
+    let BodyV2::FileGrant(confirm_tok_2) = svc.dispatch_v2(
+        &mut conn,
+        principal,
+        session,
+        4,
+        CommandV2::IssueFileGrant(IssueFileGrant {
+            purpose: GrantPurpose::ReceiveDestination as i32,
+            path: dst.to_string_lossy().into_owned(),
+        }),
+        now,
+    ) else {
+        panic!("expected fresh read-only confirm grant for matching published receipt");
+    };
+    assert_eq!(
+        svc.dispatch(
+            &mut conn,
+            principal,
+            session,
+            5,
+            Command::AcceptFile(ara_proto::ipc::AcceptFile {
+                transfer_id: tid,
+                destination_grant: confirm_tok_2,
+            }),
+            now,
+        ),
+        Body::Success(())
+    );
+
+    drop(svc);
+    let _ = fs::remove_dir_all(dir);
+}

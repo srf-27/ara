@@ -71,6 +71,9 @@ pub struct AppRoutingSpec {
     pub target: AppRoutingTarget,
     pub app_paths: Vec<PathBuf>,
     pub self_exe: Option<PathBuf>,
+    pub mode: AppRouteMode,
+    pub dns_via_exit: bool,
+    pub lan_routes: Vec<ipnet::IpNet>,
 }
 
 impl AppRoutingSpec {
@@ -78,6 +81,24 @@ impl AppRoutingSpec {
         target: AppRoutingTarget,
         raw_app_paths: &[String],
         self_exe: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        Self::from_raw_with_policy(
+            target,
+            raw_app_paths,
+            self_exe,
+            AppRouteMode::StrictExit,
+            false,
+            Vec::new(),
+        )
+    }
+
+    pub fn from_raw_with_policy(
+        target: AppRoutingTarget,
+        raw_app_paths: &[String],
+        self_exe: Option<PathBuf>,
+        mode: AppRouteMode,
+        dns_via_exit: bool,
+        lan_routes: Vec<ipnet::IpNet>,
     ) -> io::Result<Self> {
         validate_target_if_name(&target.if_name)?;
         let app_paths = normalize_app_paths(raw_app_paths)?;
@@ -92,6 +113,9 @@ impl AppRoutingSpec {
             target,
             app_paths,
             self_exe,
+            mode,
+            dns_via_exit,
+            lan_routes,
         })
     }
 
@@ -99,6 +123,24 @@ impl AppRoutingSpec {
         tun: &OsTunDevice,
         local_ip: IpAddr,
         raw_app_paths: &[String],
+    ) -> io::Result<Self> {
+        Self::from_tun_device_with_policy(
+            tun,
+            local_ip,
+            raw_app_paths,
+            AppRouteMode::StrictExit,
+            false,
+            Vec::new(),
+        )
+    }
+
+    pub fn from_tun_device_with_policy(
+        tun: &OsTunDevice,
+        local_ip: IpAddr,
+        raw_app_paths: &[String],
+        mode: AppRouteMode,
+        dns_via_exit: bool,
+        lan_routes: Vec<ipnet::IpNet>,
     ) -> io::Result<Self> {
         let if_name = tun.inner.name()?;
         #[cfg(windows)]
@@ -116,7 +158,7 @@ impl AppRoutingSpec {
         #[cfg(not(windows))]
         let interface_luid = None;
         let self_exe = std::env::current_exe().ok();
-        Self::from_raw(
+        Self::from_raw_with_policy(
             AppRoutingTarget {
                 if_name,
                 local_ip,
@@ -124,6 +166,9 @@ impl AppRoutingSpec {
             },
             raw_app_paths,
             self_exe,
+            mode,
+            dns_via_exit,
+            lan_routes,
         )
     }
 }
@@ -350,17 +395,75 @@ pub struct LinuxRoutingPlan {
     pub teardown_nft_command: LinuxCommandSpec,
 }
 
+/// Verify that `nft list table inet ara_app_route` output belongs to Ara before deleting.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn nft_output_matches_ara(stdout: &str) -> bool {
+    stdout.contains(LINUX_NFT_TABLE)
+        && (stdout.contains(&format!("{LINUX_FWMARK:#06x}"))
+            || stdout.contains(&format!("{LINUX_FWMARK:#x}"))
+            || stdout.contains("cgroupv2"))
+}
+
+/// Verify that `ip rule list pref 5182` output belongs to Ara before deleting.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn ip_rule_output_matches_ara(stdout: &str) -> bool {
+    let table = LINUX_ROUTE_TABLE.to_string();
+    stdout.lines().any(|line| {
+        line.contains(&table)
+            && (line.contains(&format!("{LINUX_FWMARK:#06x}"))
+                || line.contains(&format!("{LINUX_FWMARK:#x}")))
+    })
+}
+
 /// Generate an atomic, idempotent `nft -f -` script that marks ONLY sockets belonging to
-/// `cgroup_rel_path` while excluding loopback, local/link-local addresses, host DNS (UDP/TCP 53),
-/// and Ara's underlay bypass mark (`0x0a4b`).
+/// `cgroup_rel_path` while excluding loopback, local/link-local addresses, Ara's underlay bypass
+/// mark (`0x0a4b`), and (unless `StrictExit` with `dns_via_exit`) host DNS (UDP/TCP 53).
+/// In `LanOnly` mode, only room `lan_routes` matching `local_ip`'s address family are marked.
 fn build_linux_nft_script(
     if_name: &str,
     cgroup_rel_path: &str,
     local_ip: IpAddr,
+    mode: AppRouteMode,
+    dns_via_exit: bool,
+    family_routes: &[ipnet::IpNet],
 ) -> io::Result<String> {
     let level = validate_cgroup_rel_path(cgroup_rel_path)?;
-    // The other address family must not fall through to the host default.
-    let unsupported = if local_ip.is_ipv4() { "ipv6" } else { "ipv4" };
+    let dns_rules = if mode == AppRouteMode::StrictExit && dns_via_exit {
+        String::new()
+    } else {
+        format!(
+            "        udp dport {DNS_PORT} return\n\
+             \x20       tcp dport {DNS_PORT} return\n"
+        )
+    };
+    let mark_rules = match mode {
+        AppRouteMode::LanOnly => {
+            let family = if local_ip.is_ipv4() { "ip" } else { "ip6" };
+            let daddr = if family_routes.len() == 1 {
+                family_routes[0].to_string()
+            } else {
+                let items: Vec<String> = family_routes.iter().map(ToString::to_string).collect();
+                format!("{{ {} }}", items.join(", "))
+            };
+            format!(
+                "        socket cgroupv2 level {level} \"{cgroup_rel_path}\" {family} daddr {daddr} meta mark set {LINUX_FWMARK:#06x}\n"
+            )
+        }
+        AppRouteMode::StrictExit => {
+            // The other address family must not fall through to the host default in StrictExit.
+            let unsupported = if local_ip.is_ipv4() { "ipv6" } else { "ipv4" };
+            format!(
+                "        socket cgroupv2 level {level} \"{cgroup_rel_path}\" meta nfproto {unsupported} drop\n\
+                 \x20       socket cgroupv2 level {level} \"{cgroup_rel_path}\" meta mark set {LINUX_FWMARK:#06x}\n"
+            )
+        }
+        AppRouteMode::Off | AppRouteMode::PreferExit => {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "unsupported Linux app routing mode",
+            ));
+        }
+    };
     let snat_rule = match local_ip {
         IpAddr::V4(v4) => format!(
             "oifname \"{if_name}\" meta mark {mark:#06x} ip saddr != {v4} snat ip to {v4}",
@@ -382,11 +485,7 @@ fn build_linux_nft_script(
                  ip6 daddr {{ ::1, fe80::/10 }} return\n\
                  fib daddr type {{ local, broadcast, multicast }} return\n\
                  meta mark {bypass:#06x} return\n\
-                 udp dport {dns} return\n\
-                 tcp dport {dns} return\n\
-                 socket cgroupv2 level {level} \"{cgroup_rel_path}\" meta nfproto {unsupported} drop\n\
-                 socket cgroupv2 level {level} \"{cgroup_rel_path}\" meta mark set {mark:#06x}\n\
-             }}\n\
+         {dns_rules}{mark_rules}    }}\n\
              chain postrouting {{\n\
                  type nat hook postrouting priority srcnat; policy accept;\n\
                  {snat_rule}\n\
@@ -394,8 +493,6 @@ fn build_linux_nft_script(
          }}\n",
         table = LINUX_NFT_TABLE,
         bypass = LINUX_BYPASS_MARK,
-        dns = DNS_PORT,
-        mark = LINUX_FWMARK,
     ))
 }
 
@@ -403,9 +500,52 @@ pub fn build_linux_routing_plan(
     if_name: &str,
     local_ip: IpAddr,
     cgroup_rel_path: &str,
+    mode: AppRouteMode,
+    dns_via_exit: bool,
+    lan_routes: &[ipnet::IpNet],
 ) -> io::Result<LinuxRoutingPlan> {
     validate_linux_if_name(if_name)?;
-    let nft_script = build_linux_nft_script(if_name, cgroup_rel_path, local_ip)?;
+    let family_routes: Vec<ipnet::IpNet> = match mode {
+        AppRouteMode::Off => {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "cannot build Linux routing plan for Off mode",
+            ));
+        }
+        AppRouteMode::PreferExit => {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "PreferExit is not supported on Linux; use StrictExit or LanOnly",
+            ));
+        }
+        AppRouteMode::LanOnly => {
+            let matching: Vec<ipnet::IpNet> = lan_routes
+                .iter()
+                .copied()
+                .filter(|net| match (local_ip, net) {
+                    (IpAddr::V4(_), ipnet::IpNet::V4(_)) => true,
+                    (IpAddr::V6(_), ipnet::IpNet::V6(_)) => true,
+                    _ => false,
+                })
+                .collect();
+            if matching.is_empty() {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "LanOnly mode on Linux requires at least one matching room route prefix",
+                ));
+            }
+            matching
+        }
+        AppRouteMode::StrictExit => Vec::new(),
+    };
+    let nft_script = build_linux_nft_script(
+        if_name,
+        cgroup_rel_path,
+        local_ip,
+        mode,
+        dns_via_exit,
+        &family_routes,
+    )?;
     let family_flag = match local_ip {
         IpAddr::V4(_) => "-4",
         IpAddr::V6(_) => "-6",
@@ -414,65 +554,73 @@ pub fn build_linux_routing_plan(
     let table_arg = LINUX_ROUTE_TABLE.to_string();
     let pref_arg = LINUX_RULE_PREF.to_string();
 
-    let setup_ip_commands = vec![
-        LinuxCommandSpec {
-            program: "ip",
-            args: vec![
-                family_flag.to_owned(),
-                "route".to_owned(),
-                "add".to_owned(),
-                "default".to_owned(),
-                "dev".to_owned(),
-                if_name.to_owned(),
-                "table".to_owned(),
-                table_arg.clone(),
-            ],
-        },
-        LinuxCommandSpec {
-            program: "ip",
-            args: vec![
-                family_flag.to_owned(),
-                "rule".to_owned(),
-                "add".to_owned(),
-                "fwmark".to_owned(),
-                fwmark_arg.clone(),
-                "lookup".to_owned(),
-                table_arg.clone(),
-                "pref".to_owned(),
-                pref_arg.clone(),
-            ],
-        },
-    ];
+    let route_targets: Vec<String> = if mode == AppRouteMode::LanOnly {
+        family_routes.iter().map(ToString::to_string).collect()
+    } else {
+        vec!["default".to_owned()]
+    };
 
-    let teardown_ip_commands = vec![
-        LinuxCommandSpec {
+    let mut setup_ip_commands = Vec::with_capacity(route_targets.len() + 1);
+    for dst in &route_targets {
+        setup_ip_commands.push(LinuxCommandSpec {
             program: "ip",
             args: vec![
                 family_flag.to_owned(),
-                "rule".to_owned(),
-                "del".to_owned(),
-                "fwmark".to_owned(),
-                fwmark_arg,
-                "lookup".to_owned(),
+                "route".to_owned(),
+                "add".to_owned(),
+                dst.clone(),
+                "dev".to_owned(),
+                if_name.to_owned(),
+                "table".to_owned(),
                 table_arg.clone(),
-                "pref".to_owned(),
-                pref_arg,
             ],
-        },
-        LinuxCommandSpec {
+        });
+    }
+    setup_ip_commands.push(LinuxCommandSpec {
+        program: "ip",
+        args: vec![
+            family_flag.to_owned(),
+            "rule".to_owned(),
+            "add".to_owned(),
+            "fwmark".to_owned(),
+            fwmark_arg.clone(),
+            "lookup".to_owned(),
+            table_arg.clone(),
+            "pref".to_owned(),
+            pref_arg.clone(),
+        ],
+    });
+
+    let mut teardown_ip_commands = Vec::with_capacity(route_targets.len() + 1);
+    teardown_ip_commands.push(LinuxCommandSpec {
+        program: "ip",
+        args: vec![
+            family_flag.to_owned(),
+            "rule".to_owned(),
+            "del".to_owned(),
+            "fwmark".to_owned(),
+            fwmark_arg,
+            "lookup".to_owned(),
+            table_arg.clone(),
+            "pref".to_owned(),
+            pref_arg,
+        ],
+    });
+    for dst in route_targets.iter().rev() {
+        teardown_ip_commands.push(LinuxCommandSpec {
             program: "ip",
             args: vec![
                 family_flag.to_owned(),
                 "route".to_owned(),
                 "del".to_owned(),
-                "default".to_owned(),
+                dst.clone(),
                 "dev".to_owned(),
                 if_name.to_owned(),
                 "table".to_owned(),
-                table_arg,
+                table_arg.clone(),
             ],
-        },
-    ];
+        });
+    }
 
     let teardown_nft_command = LinuxCommandSpec {
         program: "nft",
@@ -516,6 +664,9 @@ pub const fn is_os_supported(os: &str) -> bool {
 /// Automatically tears down all installed OS filters/rules when dropped.
 pub struct AppRoutingSession {
     app_paths: Vec<PathBuf>,
+    mode: AppRouteMode,
+    dns_via_exit: bool,
+    lan_routes: Vec<ipnet::IpNet>,
     #[cfg(target_os = "linux")]
     if_name: String,
     backend: BackendSession,
@@ -524,6 +675,9 @@ pub struct AppRoutingSession {
 impl AppRoutingSession {
     pub fn install(spec: AppRoutingSpec) -> io::Result<Self> {
         let app_paths = spec.app_paths.clone();
+        let mode = spec.mode;
+        let dns_via_exit = spec.dns_via_exit;
+        let lan_routes = spec.lan_routes.clone();
         #[cfg(target_os = "linux")]
         let if_name = spec.target.if_name.clone();
 
@@ -532,6 +686,9 @@ impl AppRoutingSession {
             let router = linux::LinuxAppRouter::install(&spec)?;
             Ok(Self {
                 app_paths,
+                mode,
+                dns_via_exit,
+                lan_routes,
                 if_name,
                 backend: BackendSession::Linux(router),
             })
@@ -539,7 +696,7 @@ impl AppRoutingSession {
 
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (app_paths, spec);
+            let _ = (app_paths, mode, dns_via_exit, lan_routes, spec);
             Err(io::Error::new(
                 ErrorKind::Unsupported,
                 "AppRoutingSession is only used on Linux; Windows uses windows_routes + windows_pid",
@@ -556,8 +713,39 @@ impl AppRoutingSession {
         Self::install(spec)
     }
 
+    pub fn for_tun_device_with_policy(
+        tun: &OsTunDevice,
+        local_ip: IpAddr,
+        raw_app_paths: &[String],
+        mode: AppRouteMode,
+        dns_via_exit: bool,
+        lan_routes: Vec<ipnet::IpNet>,
+    ) -> io::Result<Self> {
+        let spec = AppRoutingSpec::from_tun_device_with_policy(
+            tun,
+            local_ip,
+            raw_app_paths,
+            mode,
+            dns_via_exit,
+            lan_routes,
+        )?;
+        Self::install(spec)
+    }
+
     pub fn app_paths(&self) -> &[PathBuf] {
         &self.app_paths
+    }
+
+    pub fn mode(&self) -> AppRouteMode {
+        self.mode
+    }
+
+    pub fn dns_via_exit(&self) -> bool {
+        self.dns_via_exit
+    }
+
+    pub fn lan_routes(&self) -> &[ipnet::IpNet] {
+        &self.lan_routes
     }
 
     pub fn app_path_strings(&self) -> Vec<String> {
@@ -579,19 +767,27 @@ impl AppRoutingSession {
     pub fn summary_detail(&self) -> String {
         match &self.backend {
             #[cfg(target_os = "linux")]
-            BackendSession::Linux(l) => format!(
-                "已启用按程序强制路由（{}，接口 {}，{} 个程序，cgroup {}，已附着 {} 个进程，{}，主机 DNS/回环已放行）",
-                self.backend_name(),
-                self.if_name,
-                self.app_paths.len(),
-                l.cgroup_path().display(),
-                l.attached_pid_count(),
-                if l.before_exec {
-                    "启动前附着"
-                } else {
-                    "仅定期跟踪，启动初期需重连"
-                },
-            ),
+            BackendSession::Linux(l) => {
+                let mode_desc = match (self.mode, self.dns_via_exit) {
+                    (AppRouteMode::LanOnly, _) => "仅房间网段走 ara0，公网直连，主机 DNS/回环已放行",
+                    (AppRouteMode::StrictExit, true) => "严格出口，直连/公网 DNS(53) 经出口，回环已放行",
+                    _ => "严格出口，主机 DNS/回环已放行",
+                };
+                format!(
+                    "已启用按程序路由（{}，接口 {}，{} 个程序，cgroup {}，已附着 {} 个进程，{}，{}）",
+                    self.backend_name(),
+                    self.if_name,
+                    self.app_paths.len(),
+                    l.cgroup_path().display(),
+                    l.attached_pid_count(),
+                    if l.before_exec {
+                        "启动前附着"
+                    } else {
+                        "仅定期跟踪，启动初期需重连"
+                    },
+                    mode_desc,
+                )
+            }
             #[cfg(not(target_os = "linux"))]
             BackendSession::Unsupported(never) => match *never {},
         }
@@ -716,6 +912,9 @@ mod tests {
             "ara0",
             IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)),
             "ara-app-route.slice/session-42",
+            AppRouteMode::StrictExit,
+            false,
+            &[],
         )
         .unwrap();
 
@@ -755,12 +954,78 @@ mod tests {
             "ara0",
             "fd00::2".parse().unwrap(),
             "ara-app-route.slice/session-43",
+            AppRouteMode::StrictExit,
+            false,
+            &[],
         )
         .unwrap();
         assert!(v6_plan.ipv6);
         assert!(v6_plan.nft_script.contains(
             "oifname \"ara0\" meta mark 0x0a4a ip6 saddr != fd00::2 snat ip6 to fd00::2"
         ));
+
+        // StrictExit with dns_via_exit omits port 53 returns so public DNS routes via exit.
+        let dns_plan = build_linux_routing_plan(
+            "ara0",
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)),
+            "ara-app-route.slice/session-44",
+            AppRouteMode::StrictExit,
+            true,
+            &[],
+        )
+        .unwrap();
+        assert!(!dns_plan.nft_script.contains("udp dport 53 return"));
+        assert!(!dns_plan.nft_script.contains("tcp dport 53 return"));
+
+        // PreferExit is explicitly unsupported on Linux.
+        let prefer_err = build_linux_routing_plan(
+            "ara0",
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)),
+            "ara-app-route.slice/session-45",
+            AppRouteMode::PreferExit,
+            false,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(prefer_err.kind(), ErrorKind::Unsupported);
+
+        // LanOnly marks only matching room prefixes and installs no default route or nfproto drop.
+        let lan_cidr: ipnet::IpNet = "10.100.0.0/16".parse().unwrap();
+        let lan_plan = build_linux_routing_plan(
+            "ara0",
+            IpAddr::V4(Ipv4Addr::new(10, 100, 0, 2)),
+            "ara-app-route.slice/session-46",
+            AppRouteMode::LanOnly,
+            true,
+            &[lan_cidr],
+        )
+        .unwrap();
+        assert!(!lan_plan.nft_script.contains("meta nfproto ipv6 drop"));
+        assert!(lan_plan.nft_script.contains("ip daddr 10.100.0.0/16 meta mark set 0x0a4a"));
+        assert!(lan_plan.nft_script.contains("udp dport 53 return"));
+        assert_eq!(
+            lan_plan.setup_ip_commands[0].args,
+            vec!["-4", "route", "add", "10.100.0.0/16", "dev", "ara0", "table", "42742"]
+        );
+        assert!(
+            lan_plan.setup_ip_commands.iter().all(|c| !c.args.iter().any(|a| a == "default"))
+        );
+        assert!(
+            build_linux_routing_plan(
+                "ara0",
+                IpAddr::V4(Ipv4Addr::new(10, 100, 0, 2)),
+                "ara-app-route.slice/session-47",
+                AppRouteMode::LanOnly,
+                false,
+                &[],
+            )
+            .is_err()
+        );
+        assert!(nft_output_matches_ara("table inet ara_app_route { meta mark set 0x0a4a }"));
+        assert!(!nft_output_matches_ara("table inet unrelated { }"));
+        assert!(ip_rule_output_matches_ara("5182:\tfrom all fwmark 0xa4a/0xffff lookup 42742"));
+        assert!(ip_rule_output_matches_ara("5182:\tfrom all fwmark 0x0a4a/0xffff lookup 42742"));
+        assert!(!ip_rule_output_matches_ara("5182:\tfrom all fwmark 0x1234/0xffff lookup 100"));
 
         // Ensure DNS returns appear BEFORE cgroup mark rule.
         let udp_pos = plan.nft_script.find("udp dport 53 return").unwrap();
@@ -824,15 +1089,37 @@ mod tests {
 
         // Reject shell/nft injection in interface name or cgroup path.
         assert!(
-            build_linux_routing_plan("ara0; rm -rf /", IpAddr::V4(Ipv4Addr::LOCALHOST), "ok")
-                .is_err()
+            build_linux_routing_plan(
+                "ara0; rm -rf /",
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "ok",
+                AppRouteMode::StrictExit,
+                false,
+                &[],
+            )
+            .is_err()
         );
         assert!(
-            build_linux_routing_plan("ara0", IpAddr::V4(Ipv4Addr::LOCALHOST), "../escape").is_err()
+            build_linux_routing_plan(
+                "ara0",
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "../escape",
+                AppRouteMode::StrictExit,
+                false,
+                &[],
+            )
+            .is_err()
         );
         assert!(
-            build_linux_routing_plan("ara0", IpAddr::V4(Ipv4Addr::LOCALHOST), "bad\"quote")
-                .is_err()
+            build_linux_routing_plan(
+                "ara0",
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "bad\"quote",
+                AppRouteMode::StrictExit,
+                false,
+                &[],
+            )
+            .is_err()
         );
     }
 

@@ -29,6 +29,13 @@ pub struct SessionBind {
     pub confirmation: Bytes,
 }
 
+/// Shared control-plane capacity limits aligned with v0.2.12 client receive bounds.
+pub const MAX_ROOM_MEMBERS: usize = 1024;
+pub const MAX_CONTROL_JSON_RESPONSE_BYTES: usize = 256 * 1024;
+/// Keeps hex-encoded `SnapshotEnvelopeDto` JSON under `MAX_CONTROL_JSON_RESPONSE_BYTES` (256 KiB).
+pub const MAX_CONTROL_SNAPSHOT_WIRE_BYTES: usize = 124 * 1024;
+pub const MAX_CANDIDATES_PAGE_LIMIT: usize = 64;
+
 #[derive(Clone, PartialEq, Message)]
 pub struct SignedSnapshot {
     #[prost(bytes = "bytes", tag = "1")]

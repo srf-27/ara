@@ -51,6 +51,7 @@ struct BudgetState {
     memory_used: u64,
     manifest_hash_used: u64,
     disk_reserved: u64,
+    disk_persisted: u64,
     stream_permits_used: usize,
     next_waiter_id: u64,
     scheduler: FairCreditScheduler,
@@ -135,6 +136,7 @@ impl DeviceTransferBudget {
                 memory_used: 0,
                 manifest_hash_used: 0,
                 disk_reserved: 0,
+                disk_persisted: 0,
                 stream_permits_used: 0,
                 next_waiter_id: 1,
                 scheduler: FairCreditScheduler::new(),
@@ -177,6 +179,19 @@ impl DeviceTransferBudget {
 
     pub fn disk_reserved(&self) -> u64 {
         self.state.lock().unwrap().disk_reserved
+    }
+
+    pub fn disk_persisted(&self) -> u64 {
+        self.state.lock().unwrap().disk_persisted
+    }
+
+    pub fn disk_used(&self) -> u64 {
+        let state = self.state.lock().unwrap();
+        state.disk_reserved.saturating_add(state.disk_persisted)
+    }
+
+    pub fn set_persisted_disk_bytes(&self, bytes: u64) {
+        self.state.lock().unwrap().disk_persisted = bytes;
     }
 
     pub fn stream_permits_used(&self) -> usize {
@@ -272,14 +287,17 @@ impl DeviceTransferBudget {
         bytes: u64,
     ) -> Result<DiskQuotaGuard, ErrorCode> {
         let mut state = self.state.lock().map_err(|_| ErrorCode::Busy)?;
-        let next = state
+        let next_reserved = state
             .disk_reserved
             .checked_add(bytes)
             .ok_or(ErrorCode::Busy)?;
-        if next > self.config.disk_quota_bytes {
+        let total = next_reserved
+            .checked_add(state.disk_persisted)
+            .ok_or(ErrorCode::Busy)?;
+        if total > self.config.disk_quota_bytes {
             return Err(ErrorCode::Busy);
         }
-        state.disk_reserved = next;
+        state.disk_reserved = next_reserved;
         Ok(DiskQuotaGuard {
             budget: self.clone(),
             bytes,
@@ -827,4 +845,33 @@ async fn concurrent_lanes_share_one_device_rate() {
         budget.pace(4000, &rate)
     );
     assert!(start.elapsed() >= std::time::Duration::from_millis(80));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_disk_bytes_count_toward_quota_without_inflating_active_reserved() {
+        let budget = DeviceTransferBudget::new(BudgetConfig {
+            disk_quota_bytes: 1_000,
+            ..BudgetConfig::default()
+        });
+        budget.set_persisted_disk_bytes(600);
+        assert_eq!(budget.disk_persisted(), 600);
+        assert_eq!(budget.disk_reserved(), 0);
+        assert_eq!(budget.disk_used(), 600);
+
+        let g1 = budget.try_reserve_disk_quota(300).unwrap();
+        assert_eq!(budget.disk_reserved(), 300);
+        assert_eq!(budget.disk_used(), 900);
+        assert_eq!(budget.try_reserve_disk_quota(101).err(), Some(ErrorCode::Busy));
+
+        let g2 = budget.try_reserve_disk_quota(100).unwrap();
+        assert_eq!(budget.disk_used(), 1_000);
+        drop(g1);
+        drop(g2);
+        assert_eq!(budget.disk_reserved(), 0);
+        assert_eq!(budget.disk_used(), 600);
+    }
 }

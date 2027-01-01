@@ -5,6 +5,79 @@ mod io;
 mod records;
 mod store;
 
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublishGateState {
+    Open,
+    Cancelled,
+    Committed,
+}
+
+/// Synchronizes transfer cancellation with the final atomic destination publish step.
+/// Once `try_commit` / `try_commit_or_retry` succeeds, cancellation is permanently rejected.
+pub struct PublishCommitGate {
+    state: Mutex<PublishGateState>,
+    cancelled: AtomicBool,
+}
+
+impl Default for PublishCommitGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PublishCommitGate {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(PublishGateState::Open),
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    /// Attempt to cancel before publication commits. Returns `false` if already committed.
+    pub fn try_cancel(&self) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == PublishGateState::Committed {
+            return false;
+        }
+        *guard = PublishGateState::Cancelled;
+        self.cancelled.store(true, Ordering::Release);
+        true
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn is_committed(&self) -> bool {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) == PublishGateState::Committed
+    }
+
+    /// Execute an atomic publish commit if not yet cancelled.
+    /// Returning `Ok(Some(v))` transitions to `Committed`; `Ok(None)` leaves the gate `Open`
+    /// so a cross-device fallback can prepare outside the lock and retry.
+    pub fn try_commit_or_retry<T>(
+        &self,
+        f: impl FnOnce() -> Result<Option<T>, ErrorCode>,
+    ) -> Result<Option<T>, ErrorCode> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match *guard {
+            PublishGateState::Cancelled => return Err(ErrorCode::Unspecified),
+            PublishGateState::Committed => return Err(ErrorCode::InvalidFrame),
+            PublishGateState::Open => {}
+        }
+        let res = f()?;
+        if res.is_some() {
+            *guard = PublishGateState::Committed;
+        }
+        Ok(res)
+    }
+}
+
 pub use io::{
     CommitPolicy, FileIdentity, StagingWriter, block_len, chunk_len, file_identity,
     is_symlink_or_reparse, page_chunk_count, sha256_bytes, sha256_file_and_len,
@@ -14,7 +87,13 @@ pub use records::{
     BITMAP_BYTES_PER_PAGE, LocalPrincipalBinding, METADATA_OVERHEAD_BYTES, PageBitmap,
     PublishIntent, PublishReceipt, StoreRecoveryState, TaskBindingRecord, TransferTaskKey,
 };
-pub use store::{ReceiverTaskStore, peek_highest_attempt};
+pub use store::{
+    DEFAULT_PARTIAL_STAGING_RETENTION, DEFAULT_RECEIPT_RETENTION, ReceiverTaskStore,
+    dir_disk_usage_bytes, peek_highest_attempt, remove_unlocked_unpublished_task_dir,
+    scan_and_prune_managed_task_dirs,
+};
+
+use ara_proto::ErrorCode;
 
 #[cfg(test)]
 mod tests {

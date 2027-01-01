@@ -39,6 +39,7 @@ pub struct RedeemedGrant {
     pub path: PathBuf,
     pub file_identity: Option<FileIdentity>,
     pub dir_identity_hash: [u8; 32],
+    pub receipt_confirm_only: bool,
 }
 
 struct GrantEntry {
@@ -49,6 +50,7 @@ struct GrantEntry {
     file_identity: Option<FileIdentity>,
     dir_identity_hash: [u8; 32],
     expires_at: Instant,
+    receipt_confirm_only: bool,
 }
 
 /// Derive a stable 32-byte hash of the actual kernel OS user identity (Linux real/effective UID
@@ -215,6 +217,7 @@ impl FileGrantStore {
                 file_identity: Some(captured_id),
                 dir_identity_hash,
                 expires_at,
+                receipt_confirm_only: false,
             },
         );
         Ok(IssuedGrant {
@@ -224,7 +227,70 @@ impl FileGrantStore {
         })
     }
 
-    fn prune_expired(&mut self, now: Instant) {
+    /// Issue a read-only `ReceiveDestination` grant strictly for confirming an already-published
+    /// receipt on retry without ever allowing destination overwrite.
+    pub fn issue_receive_receipt_confirm(
+        &mut self,
+        user_id_hash: [u8; 32],
+        session_id: SessionId,
+        path: PathBuf,
+        ttl: Duration,
+        now: Instant,
+    ) -> Result<IssuedGrant, ErrorCode> {
+        self.prune_expired(now);
+        if self.entries.len() >= self.max_entries {
+            return Err(ErrorCode::Busy);
+        }
+        if path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let parent = path.parent().ok_or(ErrorCode::InvalidFrame)?;
+        let sym_parent = fs::symlink_metadata(parent).map_err(|_| ErrorCode::NotFound)?;
+        if sym_parent.file_type().is_symlink() || !sym_parent.file_type().is_dir() {
+            return Err(ErrorCode::Forbidden);
+        }
+        let dir_identity_hash = hash_dir_identity(parent).map_err(|_| ErrorCode::NotFound)?;
+        let sym = fs::symlink_metadata(&path).map_err(|_| ErrorCode::NotFound)?;
+        if ara_transfer::is_symlink_or_reparse(&sym) || !sym.file_type().is_file() {
+            return Err(ErrorCode::Forbidden);
+        }
+        let file = fs::File::open(&path).map_err(|_| ErrorCode::NotFound)?;
+        let meta = file.metadata().map_err(|_| ErrorCode::Unspecified)?;
+        if !meta.is_file() {
+            return Err(ErrorCode::Forbidden);
+        }
+        let captured_id = file_identity(&file).map_err(|_| ErrorCode::Unspecified)?;
+
+        let mut token = [0u8; GRANT_TOKEN_LEN];
+        fill_secure_random(&mut token)?;
+        if self.entries.contains_key(&token) {
+            return Err(ErrorCode::Busy);
+        }
+        let expires_at = now.checked_add(ttl).ok_or(ErrorCode::InvalidFrame)?;
+        self.entries.insert(
+            token,
+            GrantEntry {
+                user_id_hash,
+                session_id,
+                purpose: FileGrantPurpose::ReceiveDestination,
+                path,
+                file_identity: Some(captured_id),
+                dir_identity_hash,
+                expires_at,
+                receipt_confirm_only: true,
+            },
+        );
+        Ok(IssuedGrant {
+            token,
+            user_id_hash,
+            expires_at,
+        })
+    }
+
+    pub fn prune_expired(&mut self, now: Instant) {
         self.entries.retain(|_, entry| entry.expires_at > now);
     }
 
@@ -292,6 +358,7 @@ impl FileGrantStore {
                 file_identity: captured_id,
                 dir_identity_hash,
                 expires_at,
+                receipt_confirm_only: false,
             },
         );
         Ok(IssuedGrant {
@@ -350,6 +417,7 @@ impl FileGrantStore {
             path: entry.path,
             file_identity: entry.file_identity,
             dir_identity_hash: entry.dir_identity_hash,
+            receipt_confirm_only: entry.receipt_confirm_only,
         })
     }
 }

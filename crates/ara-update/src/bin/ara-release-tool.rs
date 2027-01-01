@@ -11,10 +11,10 @@ use ara_update::{
     ComponentEntry, MANIFEST_SCHEMA_VERSION, ManifestProtocols, ReleaseAsset, ReleaseManifest,
     asset_download_url, parse_hex_fixed, sign_manifest, verify_signed_manifest,
 };
-use clap::{Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Parser)]
 #[command(
@@ -29,10 +29,17 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Generate a fresh Ed25519 release signing keypair.
+    #[command(group(ArgGroup::new("output").required(true).args(["private_out", "print_private_key"])))]
     Keygen {
-        /// Write the private seed hex to an owner-only file instead of printing it to stdout.
-        #[arg(long)]
+        /// Write the private seed hex to a new owner-only file (refuses to overwrite unless `--overwrite` is passed).
+        #[arg(long, conflicts_with = "print_private_key")]
         private_out: Option<PathBuf>,
+        /// Explicitly overwrite an existing key file at `--private-out` (for intentional key rotation).
+        #[arg(long, requires = "private_out")]
+        overwrite: bool,
+        /// Explicitly print `private_seed_hex` to stdout (avoid in CI/build logs; prefer `--private-out`).
+        #[arg(long, conflicts_with = "private_out")]
+        print_private_key: bool,
     },
     /// Derive the 64-hex Ed25519 public key from a private seed environment variable.
     Pubkey {
@@ -140,12 +147,16 @@ fn parse_asset(spec: &str, tag: &str) -> Result<ReleaseAsset, Box<dyn std::error
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().command {
-        Command::Keygen { private_out } => {
+        Command::Keygen {
+            private_out,
+            overwrite,
+            print_private_key: _,
+        } => {
             let mut seed = [0u8; 32];
             getrandom::fill(&mut seed).map_err(|e| format!("OS RNG failed: {e}"))?;
             let signing_key = SigningKey::from_bytes(&seed);
             let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
-            let mut seed_hex = hex::encode(seed);
+            let seed_hex = Zeroizing::new(hex::encode(seed));
             seed.zeroize();
             let out = if let Some(path) = private_out {
                 if let Some(parent) = path.parent()
@@ -156,16 +167,83 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 #[cfg(unix)]
                 {
                     use std::io::Write;
-                    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-                    let mut f = fs::OpenOptions::new()
-                        .create(true)
-                        .truncate(true)
-                        .write(true)
-                        .mode(0o600)
-                        .open(&path)?;
-                    f.set_permissions(fs::Permissions::from_mode(0o600))?;
-                    f.write_all(seed_hex.as_bytes())?;
-                    f.sync_all()?;
+                    use std::os::unix::fs::OpenOptionsExt;
+                    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+                    const O_NOFOLLOW: i32 = 0o100000;
+                    #[cfg(all(
+                        target_os = "linux",
+                        not(any(target_arch = "aarch64", target_arch = "arm"))
+                    ))]
+                    const O_NOFOLLOW: i32 = 0o400000;
+                    #[cfg(not(target_os = "linux"))]
+                    const O_NOFOLLOW: i32 = 0x0100;
+                    if overwrite {
+                        match fs::symlink_metadata(&path) {
+                            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                                return Err(
+                                    "private_out must not be a symlink or non-regular file".into(),
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                        let mut nonce = [0u8; 8];
+                        getrandom::fill(&mut nonce).map_err(|e| format!("OS RNG failed: {e}"))?;
+                        let parent = path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| std::path::Path::new("."));
+                        let tmp = parent.join(format!(
+                            ".ara-release-key-{:016x}.tmp",
+                            u64::from_be_bytes(nonce)
+                        ));
+                        let mut f = fs::OpenOptions::new()
+                            .create_new(true)
+                            .write(true)
+                            .mode(0o600)
+                            .custom_flags(O_NOFOLLOW)
+                            .open(&tmp)?;
+                        if let Err(e) = f
+                            .write_all(seed_hex.as_bytes())
+                            .and_then(|()| f.sync_all())
+                        {
+                            drop(f);
+                            let _ = fs::remove_file(&tmp);
+                            return Err(e.into());
+                        }
+                        drop(f);
+                        if let Err(e) = fs::rename(&tmp, &path) {
+                            let _ = fs::remove_file(&tmp);
+                            return Err(e.into());
+                        }
+                    } else {
+                        let mut f = fs::OpenOptions::new()
+                            .create_new(true)
+                            .write(true)
+                            .mode(0o600)
+                            .custom_flags(O_NOFOLLOW)
+                            .open(&path)
+                            .map_err(|e| {
+                                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                                    format!(
+                                        "refusing to overwrite existing key file {} (pass --overwrite to rotate)",
+                                        path.display()
+                                    )
+                                    .into()
+                                } else {
+                                    Box::<dyn std::error::Error>::from(e)
+                                }
+                            })?;
+                        if let Err(e) = f
+                            .write_all(seed_hex.as_bytes())
+                            .and_then(|()| f.sync_all())
+                        {
+                            drop(f);
+                            let _ = fs::remove_file(&path);
+                            return Err(e.into());
+                        }
+                    }
                 }
                 #[cfg(not(unix))]
                 {
@@ -188,6 +266,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "private_out must not be a symlink, reparse point, or non-regular file"
                                     .into(),
                             );
+                        }
+                        Ok(_) if !overwrite => {
+                            return Err(format!(
+                                "refusing to overwrite existing key file {} (pass --overwrite to rotate)",
+                                path.display()
+                            )
+                            .into());
                         }
                         Ok(_) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -241,13 +326,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     drop(f);
                     let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
                     let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-                    let moved = unsafe {
-                        MoveFileExW(
-                            src_w.as_ptr(),
-                            dst_w.as_ptr(),
-                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                        )
+                    let flags = if overwrite {
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+                    } else {
+                        MOVEFILE_WRITE_THROUGH
                     };
+                    let moved = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), flags) };
                     if moved == 0 {
                         let err = std::io::Error::last_os_error();
                         let _ = fs::remove_file(&tmp);
@@ -263,11 +347,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "warning: private_seed_hex printed to stdout; prefer --private-out <file>"
                 );
                 serde_json::json!({
-                    "private_seed_hex": seed_hex,
+                    "private_seed_hex": seed_hex.as_str(),
                     "public_key_hex": pub_hex,
                 })
             };
-            seed_hex.zeroize();
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         Command::Pubkey { signing_key_env } => {

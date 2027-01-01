@@ -2459,3 +2459,282 @@ async fn imp06_offer_wait_120s_accepts_and_cancel_or_decline_frees_resources() {
         .try_reserve_streams(2)
         .expect("stream slots must be freed after cancel/expiry");
 }
+
+#[tokio::test]
+async fn p1_publish_gate_receipt_confirm_only_and_resume_disk_quota() {
+    use ara_transfer::PublishCommitGate;
+
+    // 1. P1-01: Pre-cancelled PublishCommitGate aborts publish without creating destination.
+    let tmp = TempDir::new("p1-gate-confirm-quota");
+    let data = synthetic_bytes(64 * 1024, 9);
+    let digest = sha256_of(&data);
+    let src_path = tmp.path().join("src.bin");
+    let dst_cancel = tmp.path().join("dst-cancel.bin");
+    let state_cancel = tmp.path().join("state-cancel");
+    fs::write(&src_path, &data).unwrap();
+
+    let pair = make_bound_pair(ALPN_PEER_V2).await;
+    let cfg = MultistreamConfig::default();
+    let cancel_key = TransferTaskKey {
+        network_id: pair.network_id,
+        sender: pair.sender_id,
+        receiver: pair.receiver_id,
+        transfer_id: 950,
+    };
+    let gate = Arc::new(PublishCommitGate::new());
+    assert!(gate.try_cancel());
+    assert!(gate.is_cancelled());
+    assert!(!gate.is_committed());
+
+    let sender = MultistreamSender::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        cfg.clone(),
+    );
+    let receiver = MultistreamReceiver::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        cfg.clone(),
+    )
+    .with_publish_gate(gate.clone());
+    let (s_cancel, r_cancel) = tokio::join!(
+        sender.send_attempt(
+            &pair.client,
+            MultistreamSource {
+                task_key: cancel_key,
+                attempt: 1,
+                offer: Offer {
+                    display_name: "cancel.bin".into(),
+                    size: data.len() as u64,
+                    sha256: Bytes::copy_from_slice(&digest),
+                },
+                source_path: src_path.clone(),
+                allow_receipt_shortcut: false,
+                lane_pref: LanePreference::default(),
+            },
+            live_auth(pair.client_trust.clone(), &pair.client),
+            None,
+        ),
+        receiver.receive_attempt(
+            &pair.server,
+            MultistreamTarget {
+                task_key: cancel_key,
+                size: data.len() as u64,
+                sha256: digest,
+                principal: make_principal(9),
+                state_dir: state_cancel,
+                dest_path: dst_cancel.clone(),
+                lane_pref: LanePreference::default(),
+            },
+            live_auth(pair.server_trust.clone(), &pair.server),
+            None,
+            None,
+        )
+    );
+    assert!(s_cancel.is_err() && r_cancel.is_err());
+    assert!(!dst_cancel.exists(), "cancelled publish must not create destination");
+
+    // 2. P1-01 committed gate rejects cancel; P1-04 receipt_confirm_only confirms match & rejects tamper.
+    let ok_key = TransferTaskKey {
+        transfer_id: 951,
+        ..cancel_key
+    };
+    let dst_ok = tmp.path().join("dst-ok.bin");
+    let state_ok = tmp.path().join("state-ok");
+    let ok_gate = Arc::new(PublishCommitGate::new());
+    let receiver_ok = MultistreamReceiver::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        cfg.clone(),
+    )
+    .with_publish_gate(ok_gate.clone());
+    let (s_ok, r_ok) = tokio::join!(
+        sender.send_attempt(
+            &pair.client,
+            MultistreamSource {
+                task_key: ok_key,
+                attempt: 1,
+                offer: Offer {
+                    display_name: "ok.bin".into(),
+                    size: data.len() as u64,
+                    sha256: Bytes::copy_from_slice(&digest),
+                },
+                source_path: src_path.clone(),
+                allow_receipt_shortcut: false,
+                lane_pref: LanePreference::default(),
+            },
+            live_auth(pair.client_trust.clone(), &pair.client),
+            None,
+        ),
+        receiver_ok.receive_attempt(
+            &pair.server,
+            MultistreamTarget {
+                task_key: ok_key,
+                size: data.len() as u64,
+                sha256: digest,
+                principal: make_principal(9),
+                state_dir: state_ok.clone(),
+                dest_path: dst_ok.clone(),
+                lane_pref: LanePreference::default(),
+            },
+            live_auth(pair.server_trust.clone(), &pair.server),
+            None,
+            None,
+        )
+    );
+    assert!(s_ok.is_ok() && r_ok.is_ok());
+    assert!(ok_gate.is_committed());
+    assert!(!ok_gate.try_cancel(), "committed gate must refuse cancellation");
+
+    let confirm_receiver = MultistreamReceiver::new(
+        DeviceTransferBudget::new(BudgetConfig::default()),
+        cfg.clone(),
+    )
+    .with_receipt_confirm_only(true);
+    let (s_confirm, r_confirm) = tokio::join!(
+        sender.send_attempt(
+            &pair.client,
+            MultistreamSource {
+                task_key: ok_key,
+                attempt: 2,
+                offer: Offer {
+                    display_name: "ok.bin".into(),
+                    size: data.len() as u64,
+                    sha256: Bytes::copy_from_slice(&digest),
+                },
+                source_path: src_path.clone(),
+                allow_receipt_shortcut: true,
+                lane_pref: LanePreference::default(),
+            },
+            live_auth(pair.client_trust.clone(), &pair.client),
+            None,
+        ),
+        confirm_receiver.receive_attempt(
+            &pair.server,
+            MultistreamTarget {
+                task_key: ok_key,
+                size: data.len() as u64,
+                sha256: digest,
+                principal: make_principal(9),
+                state_dir: state_ok.clone(),
+                dest_path: dst_ok.clone(),
+                lane_pref: LanePreference::default(),
+            },
+            live_auth(pair.server_trust.clone(), &pair.server),
+            None,
+            None,
+        )
+    );
+    assert_eq!(s_confirm, Ok(ResumeStats::default()));
+    assert_eq!(r_confirm, Ok(ReceiveOutcome::AlreadyPublished));
+
+    // Tampered destination under receipt_confirm_only must be rejected without rewriting it.
+    let mut tampered = data.clone();
+    tampered[0] ^= 0xff;
+    fs::write(&dst_ok, &tampered).unwrap();
+    let (s_tamper, r_tamper) = tokio::join!(
+        sender.send_attempt(
+            &pair.client,
+            MultistreamSource {
+                task_key: ok_key,
+                attempt: 3,
+                offer: Offer {
+                    display_name: "ok.bin".into(),
+                    size: data.len() as u64,
+                    sha256: Bytes::copy_from_slice(&digest),
+                },
+                source_path: src_path.clone(),
+                allow_receipt_shortcut: true,
+                lane_pref: LanePreference::default(),
+            },
+            live_auth(pair.client_trust.clone(), &pair.client),
+            None,
+        ),
+        confirm_receiver.receive_attempt(
+            &pair.server,
+            MultistreamTarget {
+                task_key: ok_key,
+                size: data.len() as u64,
+                sha256: digest,
+                principal: make_principal(9),
+                state_dir: state_ok,
+                dest_path: dst_ok.clone(),
+                lane_pref: LanePreference::default(),
+            },
+            live_auth(pair.server_trust.clone(), &pair.server),
+            None,
+            None,
+        )
+    );
+    assert!(s_tamper.is_err() && r_tamper.is_err());
+    assert_eq!(fs::read(&dst_ok).unwrap(), tampered);
+
+    // 3. P1-07: Resuming a partially staged transfer does not double-count persisted bytes.
+    let resume_key = TransferTaskKey {
+        transfer_id: 952,
+        ..cancel_key
+    };
+    let state_resume = tmp.path().join("state-resume");
+    let dst_resume = tmp.path().join("dst-resume.bin");
+    let mut pre_store = ReceiverTaskStore::open_or_create(
+        state_resume.clone(),
+        resume_key,
+        data.len() as u64,
+        digest,
+        make_principal(9),
+        1,
+    )
+    .unwrap();
+    let mut bm = pre_store
+        .verify_page_against_manifest(0, &digest, |_| {})
+        .unwrap()
+        .0;
+    pre_store
+        .write_and_commit_chunk(&mut bm, 0, &digest, &[(0, &data)])
+        .unwrap();
+    let existing_bytes = pre_store.dir_disk_usage_bytes();
+    drop(pre_store);
+
+    // Give disk quota only just enough room for existing persisted + metadata overhead (NOT 2x!).
+    let tight_budget = DeviceTransferBudget::new(BudgetConfig {
+        disk_quota_bytes: existing_bytes + METADATA_OVERHEAD_BYTES + 4096,
+        ..BudgetConfig::default()
+    });
+    tight_budget.set_persisted_disk_bytes(existing_bytes);
+    let tight_receiver = MultistreamReceiver::new(tight_budget.clone(), cfg);
+    let (s_res, r_res) = tokio::join!(
+        sender.send_attempt(
+            &pair.client,
+            MultistreamSource {
+                task_key: resume_key,
+                attempt: 2,
+                offer: Offer {
+                    display_name: "resume.bin".into(),
+                    size: data.len() as u64,
+                    sha256: Bytes::copy_from_slice(&digest),
+                },
+                source_path: src_path,
+                allow_receipt_shortcut: false,
+                lane_pref: LanePreference::default(),
+            },
+            live_auth(pair.client_trust.clone(), &pair.client),
+            None,
+        ),
+        tight_receiver.receive_attempt(
+            &pair.server,
+            MultistreamTarget {
+                task_key: resume_key,
+                size: data.len() as u64,
+                sha256: digest,
+                principal: make_principal(9),
+                state_dir: state_resume,
+                dest_path: dst_resume.clone(),
+                lane_pref: LanePreference::default(),
+            },
+            live_auth(pair.server_trust.clone(), &pair.server),
+            None,
+            None,
+        )
+    );
+    assert!(s_res.is_ok(), "resume sender failed: {s_res:?}");
+    assert!(r_res.is_ok(), "resume receiver failed: {r_res:?}");
+    assert_eq!(fs::read(&dst_resume).unwrap(), data);
+    assert_eq!(tight_budget.disk_reserved(), 0);
+}

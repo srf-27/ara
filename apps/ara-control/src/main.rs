@@ -1530,6 +1530,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(passkey_path) = &cli.bootstrap_passkey_file {
         let url = public_url.as_deref().unwrap_or("http://127.0.0.1:8080");
+        let normalized_url = url.trim_end_matches('/');
         let ttl_secs = if cli.bootstrap_passkey_permanent {
             None
         } else {
@@ -1540,30 +1541,96 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             Some(cli.bootstrap_passkey_max_uses.unwrap_or(1))
         };
-        let created = state
-            .store()
-            .create_passkey(
-                None,
-                None,
-                CreatePasskeyRequest {
-                    label: "bootstrap".to_owned(),
-                    ttl_secs,
-                    max_uses,
-                },
-                url,
-                state.authority_peer_id(),
-                &hmac_secret,
-                state.now(),
-            )
-            .await?;
-        write_secret_file(passkey_path, &format!("{}\n", created.passkey_token))?;
-        info!(
-            key_id = %created.key_id,
-            path = %passkey_path.display(),
-            ttl_secs = ?ttl_secs,
-            max_uses = ?max_uses,
-            "bootstrap enrollment passkey written"
-        );
+        let mut reused_key_id: Option<String> = None;
+        match std::fs::symlink_metadata(passkey_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "bootstrap passkey path must be a regular non-symlink file",
+                    )
+                    .into());
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    unsafe extern "C" {
+                        fn geteuid() -> u32;
+                    }
+                    let euid = unsafe { geteuid() };
+                    if meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "existing bootstrap passkey file must be owner-only (0600)",
+                        )
+                        .into());
+                    }
+                }
+                if meta.len() as usize <= ara_proto::passkey::MAX_PASSKEY_INPUT_BYTES {
+                    let mut raw = String::new();
+                    let file = std::fs::File::open(passkey_path)?;
+                    file.take(ara_proto::passkey::MAX_PASSKEY_INPUT_BYTES as u64 + 1)
+                        .read_to_string(&mut raw)?;
+                    let parsed = ara_proto::passkey::parse_passkey_input(raw.trim());
+                    raw.zeroize();
+                    if let Ok(tok) = parsed
+                        && tok.kind == ara_proto::passkey::PasskeyKind::Enrollment
+                        && tok.authority_peer_id == state.authority_peer_id()
+                        && tok.control_url == normalized_url
+                        && tok.expires_at_unix_secs.is_none() == cli.bootstrap_passkey_permanent
+                        && tok.max_uses == max_uses
+                        && state
+                            .store()
+                            .has_valid_bootstrap_passkey(
+                                tok.key_id,
+                                &tok.secret,
+                                &hmac_secret,
+                                cli.bootstrap_passkey_permanent,
+                                max_uses,
+                                state.now(),
+                            )
+                            .await?
+                    {
+                        reused_key_id = Some(hex::encode(tok.key_id));
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        if let Some(key_id) = reused_key_id {
+            info!(
+                key_id = %key_id,
+                path = %passkey_path.display(),
+                ttl_secs = ?ttl_secs,
+                max_uses = ?max_uses,
+                "reusing existing valid bootstrap enrollment passkey"
+            );
+        } else {
+            let persist_path = passkey_path.clone();
+            let created = state
+                .store()
+                .create_bootstrap_passkey(
+                    CreatePasskeyRequest {
+                        label: "bootstrap".to_owned(),
+                        ttl_secs,
+                        max_uses,
+                    },
+                    url,
+                    state.authority_peer_id(),
+                    &hmac_secret,
+                    state.now(),
+                    move |token| write_secret_file(&persist_path, &format!("{token}\n")),
+                )
+                .await?;
+            info!(
+                key_id = %created.key_id,
+                path = %passkey_path.display(),
+                ttl_secs = ?ttl_secs,
+                max_uses = ?max_uses,
+                "bootstrap enrollment passkey written"
+            );
+        }
     }
 
     if cli.room_idle_ttl_secs != 0 {

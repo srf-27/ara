@@ -586,6 +586,7 @@ impl AraWorkbenchApp {
                         version,
                         notes,
                         asset,
+                        ..
                     } => {
                         ui.vertical_centered(|ui| {
                             ui.horizontal_wrapped(|ui| {

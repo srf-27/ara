@@ -11,6 +11,7 @@ const BINDING_MAGIC: &[u8; 4] = b"ARM2";
 const PAGE_MAGIC: &[u8; 4] = b"ARB2";
 const INTENT_MAGIC: &[u8; 4] = b"ARI2";
 const RECEIPT_MAGIC: &[u8; 4] = b"ARR2";
+const PENDING_OP_MAGIC: &[u8; 4] = b"ARP2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TransferTaskKey {
@@ -425,4 +426,73 @@ pub enum StoreRecoveryState {
     Unpublished,
     Published(PublishReceipt),
     PublishConflict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum PendingOpKind {
+    Init = 1,
+    Rebuild = 2,
+}
+
+/// Checksummed crash-recovery marker written before destructive staging init or rebuild steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StorePendingOp {
+    pub kind: PendingOpKind,
+    pub task_key: TransferTaskKey,
+    pub size: u64,
+    pub sha256: [u8; 32],
+    pub principal: LocalPrincipalBinding,
+}
+
+impl StorePendingOp {
+    pub(super) fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + 1 + 88 + 8 + 32 + 96 + 32);
+        out.extend_from_slice(PENDING_OP_MAGIC);
+        out.push(self.kind as u8);
+        self.task_key.write_to(&mut out);
+        out.extend_from_slice(&self.size.to_be_bytes());
+        out.extend_from_slice(&self.sha256);
+        self.principal.write_to(&mut out);
+        append_checksum(out)
+    }
+
+    pub(super) fn decode(raw: &[u8]) -> Result<Self, ErrorCode> {
+        let mut body = verify_checksum(raw, PENDING_OP_MAGIC).ok_or(ErrorCode::InvalidFrame)?;
+        let kind_byte = body.try_get_u8().map_err(|_| ErrorCode::InvalidFrame)?;
+        let kind = match kind_byte {
+            1 => PendingOpKind::Init,
+            2 => PendingOpKind::Rebuild,
+            _ => return Err(ErrorCode::InvalidFrame),
+        };
+        let task_key = TransferTaskKey::read_from(&mut body).ok_or(ErrorCode::InvalidFrame)?;
+        let size = take_u64(&mut body).ok_or(ErrorCode::InvalidFrame)?;
+        let sha256 = take_array::<32>(&mut body).ok_or(ErrorCode::InvalidFrame)?;
+        let principal = LocalPrincipalBinding::read_from(&mut body).ok_or(ErrorCode::InvalidFrame)?;
+        if !body.is_empty() || task_key.transfer_id == 0 {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        Ok(Self {
+            kind,
+            task_key,
+            size,
+            sha256,
+            principal,
+        })
+    }
+
+    pub(super) fn matches(
+        &self,
+        expected_kind: PendingOpKind,
+        task_key: TransferTaskKey,
+        size: u64,
+        sha256: [u8; 32],
+        principal: LocalPrincipalBinding,
+    ) -> bool {
+        self.kind == expected_kind
+            && self.task_key == task_key
+            && self.size == size
+            && self.sha256 == sha256
+            && self.principal == principal
+    }
 }

@@ -71,6 +71,7 @@ pub enum LiveCommand {
     AcceptFile {
         transfer_id: u64,
         dest_path: String,
+        fallback_dest_path: Option<String>,
     },
     SetPeerFileGrantV3 {
         scope: ara_proto::ipc::v3::FileGrantScope,

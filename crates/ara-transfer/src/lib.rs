@@ -18,7 +18,7 @@ pub use resumable::{
     receive_resumable, send_resumable,
 };
 pub mod storage;
-pub use storage::{CommitPolicy, is_symlink_or_reparse};
+pub use storage::{CommitPolicy, PublishCommitGate, is_symlink_or_reparse};
 
 use ara_core::{PeerSessionHandle, StreamPurpose};
 use ara_proto::{

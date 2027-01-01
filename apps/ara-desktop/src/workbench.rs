@@ -760,16 +760,33 @@ mod tests {
             installer: Some("inno".to_owned()),
         };
 
+        let mk_manifest = |ver: &str| {
+            Box::new(ara_update::ReleaseManifest {
+                schema_version: ara_update::MANIFEST_SCHEMA_VERSION,
+                component: "desktop".to_owned(),
+                version: ver.to_owned(),
+                tag: format!("v{ver}"),
+                published_at: "2026-12-31T00:00:00Z".to_owned(),
+                expires_at_unix_secs: None,
+                notes: String::new(),
+                protocols: ara_update::ManifestProtocols::default(),
+                assets: vec![mk_asset(ver)],
+                components: Vec::new(),
+            })
+        };
+
         let states = [
             UpdateUiState::Available {
                 version: "0.2.12".to_owned(),
                 notes: "• 弹窗式更新\n• 实时进度条".to_owned(),
                 asset: mk_asset("0.2.12"),
+                manifest: mk_manifest("0.2.12"),
             },
             UpdateUiState::Available {
                 version: "1.0.0".to_owned(),
                 notes: "• 大版本配置升级".to_owned(),
                 asset: mk_asset("1.0.0"),
+                manifest: mk_manifest("1.0.0"),
             },
             UpdateUiState::Updating {
                 version: "0.2.12".to_owned(),
@@ -798,6 +815,7 @@ mod tests {
                     "0.2.12".to_owned(),
                     "• 弹窗式更新".to_owned(),
                     mk_asset("0.2.12"),
+                    mk_manifest("0.2.12"),
                 )),
             },
             UpdateUiState::Incompatible {

@@ -9,7 +9,7 @@ const MAX_PROBES_PER_STREAM: u16 = 256;
 pub const MAX_BULK_STREAM_BYTES: u64 = 256 * 1024 * 1024;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -32,14 +32,18 @@ use ara_proto::{
 use ara_proxy::split::{RemoteSplitConnector, is_valid_remote_target};
 use ara_transfer::{
     LanePreference, MultistreamConfig, MultistreamReceiver, MultistreamSender, MultistreamSource,
-    MultistreamTarget, ReceiveOutcome,
+    MultistreamTarget, PublishCommitGate, ReceiveOutcome,
     budget::{BudgetConfig, DeviceTransferBudget},
     multistream::{ControlSignal, MultistreamTransport},
     prehash_file_and_chunks,
-    storage::{LocalPrincipalBinding, TransferTaskKey, file_identity},
+    storage::{
+        DEFAULT_PARTIAL_STAGING_RETENTION, DEFAULT_RECEIPT_RETENTION, LocalPrincipalBinding,
+        TransferTaskKey, file_identity, remove_unlocked_unpublished_task_dir,
+        scan_and_prune_managed_task_dirs,
+    },
 };
 use ara_transport::{BoundQuinnSession, ReliableStream};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt, join},
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
@@ -47,7 +51,7 @@ use tokio::{
 
 use crate::{
     control_client::ControlBridge,
-    daemon::{PeerMesh, SharedDaemonService},
+    daemon::{IncomingOfferMeta, PeerMesh, SharedDaemonService},
     ipc::grants::RedeemedGrant,
 };
 
@@ -101,6 +105,34 @@ async fn write_coord_cancel<W: tokio::io::AsyncWrite + Unpin>(
     .await;
 }
 
+fn try_decode_early_sender_cancel(buf: &mut BytesMut) -> Option<TransferState> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let len_bytes: [u8; 4] = buf[..4].try_into().ok()?;
+    let frame_len = u32::from_be_bytes(len_bytes) as usize;
+    if frame_len == 0 || frame_len > ara_proto::file::FileMessage::MAX_LEN {
+        return Some(TransferState::Failed);
+    }
+    let total = 4usize.checked_add(frame_len)?;
+    if buf.len() < total {
+        return None;
+    }
+    let frame_bytes = buf.split_to(total);
+    let body = frame_bytes.freeze().slice(4..);
+    match CoordFrame::decode_body(body, false) {
+        Ok(CoordFrame::V1(FileMessage {
+            body: Some(File::Cancel(code)),
+            ..
+        })) => match ErrorCode::try_from(code) {
+            Ok(ErrorCode::Expired) => Some(TransferState::Expired),
+            Ok(ErrorCode::Unspecified) => Some(TransferState::Cancelled),
+            _ => Some(TransferState::Failed),
+        },
+        _ => Some(TransferState::Failed),
+    }
+}
+
 /// Control event sent synchronously from `DaemonBackend` C7 handlers to `DaemonTransferCoordinator`.
 pub enum DaemonTransferEvent {
     StartSend {
@@ -115,6 +147,7 @@ pub enum DaemonTransferEvent {
         transfer_id: u64,
         grant: RedeemedGrant,
         ctrl_rx: mpsc::Receiver<ControlSignal>,
+        publish_gate: Arc<PublishCommitGate>,
     },
     DeclineIncoming {
         transfer_id: u64,
@@ -125,6 +158,7 @@ enum IncomingOfferDecision {
     Accept {
         grant: RedeemedGrant,
         ctrl_rx: mpsc::Receiver<ControlSignal>,
+        publish_gate: Arc<PublishCommitGate>,
     },
     Decline,
 }
@@ -401,14 +435,15 @@ pub struct DaemonTransferCoordinator {
     mesh: Arc<PeerMesh>,
     budget: Arc<DeviceTransferBudget>,
     transfers_state_dir: PathBuf,
-    transfer_sem: Arc<Semaphore>,
-    receive_queue: Semaphore,
+    send_sem: Arc<Semaphore>,
+    receive_sem: Arc<Semaphore>,
     peek_sem: Arc<Semaphore>,
     split_sem: Arc<Semaphore>,
     pending_offers: Arc<StdMutex<HashMap<u64, oneshot::Sender<IncomingOfferDecision>>>>,
     routers: RouterMap,
     rate_limit_bytes_per_sec: Arc<AtomicU64>,
     offer_timeout_ms: AtomicU64,
+    accepted_queue_timeout_ms: AtomicU64,
     allow_bulk_stream: bool,
 }
 
@@ -419,20 +454,34 @@ impl DaemonTransferCoordinator {
         mesh: Arc<PeerMesh>,
         transfers_state_dir: PathBuf,
     ) -> Arc<Self> {
+        // Keep inbound and outbound admission independent (4 send + 4 receive = 8 tasks * 4 lanes = 32 streams).
+        let budget = DeviceTransferBudget::new(BudgetConfig {
+            max_tasks: MAX_CONCURRENT_DAEMON_TRANSFERS * 2,
+            ..BudgetConfig::default()
+        });
+        let persisted = scan_and_prune_managed_task_dirs(
+            &transfers_state_dir,
+            DEFAULT_PARTIAL_STAGING_RETENTION,
+            DEFAULT_RECEIPT_RETENTION,
+            &HashSet::new(),
+            SystemTime::now(),
+        );
+        budget.set_persisted_disk_bytes(persisted);
         Arc::new(Self {
             service,
             control,
             mesh,
-            budget: DeviceTransferBudget::new(BudgetConfig::default()),
+            budget,
             transfers_state_dir,
-            receive_queue: Semaphore::new(MAX_CONCURRENT_DAEMON_TRANSFERS),
-            transfer_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_TRANSFERS)),
+            send_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_TRANSFERS)),
+            receive_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_TRANSFERS)),
             peek_sem: Arc::new(Semaphore::new(MAX_STREAM_PEEK_TASKS)),
             split_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_SPLIT_STREAMS)),
             pending_offers: Arc::new(StdMutex::new(HashMap::new())),
             routers: Arc::new(StdMutex::new(HashMap::new())),
             rate_limit_bytes_per_sec: Arc::new(AtomicU64::new(0)),
             offer_timeout_ms: AtomicU64::new(INCOMING_OFFER_TIMEOUT.as_millis() as u64),
+            accepted_queue_timeout_ms: AtomicU64::new(ACCEPTED_QUEUE_TIMEOUT.as_millis() as u64),
             allow_bulk_stream: false,
         })
     }
@@ -451,6 +500,40 @@ impl DaemonTransferCoordinator {
 
     fn offer_timeout(&self) -> Duration {
         Duration::from_millis(self.offer_timeout_ms.load(Ordering::Acquire))
+    }
+
+    pub fn set_accepted_queue_timeout(&self, timeout: Duration) {
+        let ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        self.accepted_queue_timeout_ms.store(ms, Ordering::Release);
+    }
+
+    pub fn with_accepted_queue_timeout(self: Arc<Self>, timeout: Duration) -> Arc<Self> {
+        self.set_accepted_queue_timeout(timeout);
+        self
+    }
+
+    fn accepted_queue_timeout(&self) -> Duration {
+        Duration::from_millis(self.accepted_queue_timeout_ms.load(Ordering::Acquire))
+    }
+
+    async fn refresh_storage_budget(&self) {
+        let protected = self.service.lock().await.backend().active_incoming_state_dirs();
+        let root = self.transfers_state_dir.clone();
+        let budget = self.budget.clone();
+        let persisted = tokio::task::spawn_blocking(move || {
+            scan_and_prune_managed_task_dirs(
+                &root,
+                DEFAULT_PARTIAL_STAGING_RETENTION,
+                DEFAULT_RECEIPT_RETENTION,
+                &protected,
+                SystemTime::now(),
+            )
+        })
+        .await
+        .unwrap_or(0);
+        budget.set_persisted_disk_bytes(persisted);
     }
 
     pub fn set_rate_limit_handle(&mut self, handle: Arc<AtomicU64>) {
@@ -1005,10 +1088,21 @@ impl DaemonTransferCoordinator {
                     return;
                 }
 
+                let xfer_state_dir = self.transfers_state_dir.join(format!(
+                    "{}-{:016x}",
+                    hex::encode(peer_id.0),
+                    hdr.transfer_id
+                ));
+                let task_key = TransferTaskKey {
+                    network_id: ctx.network_id,
+                    sender: peer_id,
+                    receiver: self.control.self_peer_id(),
+                    transfer_id: hdr.transfer_id,
+                };
                 // Register the Offered transfer and insert its decision channel while holding
                 // `self.service` so an immediate AcceptFile/DeclineFile/CancelTransfer cannot miss
                 // `pending_offers`. Lock order is strictly `service -> pending_offers` (acyclic).
-                let (decision_tx, decision_rx) = oneshot::channel::<IncomingOfferDecision>();
+                let (decision_tx, mut decision_rx) = oneshot::channel::<IncomingOfferDecision>();
                 let reg_res = {
                     let mut svc = self.service.lock().await;
                     let mut offers = self
@@ -1033,6 +1127,16 @@ impl DaemonTransferCoordinator {
                             None,
                         ) {
                             Ok(id) => {
+                                svc.backend_mut().attach_incoming_offer_meta(
+                                    id,
+                                    IncomingOfferMeta {
+                                        task_key,
+                                        attempt: hdr.attempt,
+                                        size: offer.size,
+                                        sha256: expected_sha256,
+                                        state_dir: xfer_state_dir.clone(),
+                                    },
+                                );
                                 offers.insert(id, decision_tx);
                                 Ok(id)
                             }
@@ -1053,26 +1157,51 @@ impl DaemonTransferCoordinator {
                     Accept {
                         grant: RedeemedGrant,
                         ctrl_rx: mpsc::Receiver<ControlSignal>,
+                        publish_gate: Arc<PublishCommitGate>,
                     },
                     Decline,
                     Expired,
+                    RemoteEnded(TransferState),
                     SessionClosed,
                 }
-                let decision = tokio::select! {
-                    biased;
-                    res = decision_rx => match res {
-                        Ok(IncomingOfferDecision::Accept { grant, ctrl_rx }) => {
-                            OfferWaitOutcome::Accept { grant, ctrl_rx }
-                        }
-                        Ok(IncomingOfferDecision::Decline) | Err(_) => OfferWaitOutcome::Decline,
-                    },
-                    _ = session.closed() => OfferWaitOutcome::SessionClosed,
-                    _ = tokio::time::sleep(self.offer_timeout()) => OfferWaitOutcome::Expired,
+                let mut early_rx_buf = BytesMut::new();
+                let offer_deadline = tokio::time::sleep(self.offer_timeout());
+                tokio::pin!(offer_deadline);
+                let decision = loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut decision_rx => break match res {
+                            Ok(IncomingOfferDecision::Accept {
+                                grant,
+                                ctrl_rx,
+                                publish_gate,
+                            }) => OfferWaitOutcome::Accept {
+                                grant,
+                                ctrl_rx,
+                                publish_gate,
+                            },
+                            Ok(IncomingOfferDecision::Decline) | Err(_) => OfferWaitOutcome::Decline,
+                        },
+                        read_res = rx.read_buf(&mut early_rx_buf) => match read_res {
+                            Ok(0) | Err(_) => break OfferWaitOutcome::RemoteEnded(TransferState::Failed),
+                            Ok(_) => {
+                                if let Some(state) = try_decode_early_sender_cancel(&mut early_rx_buf) {
+                                    break OfferWaitOutcome::RemoteEnded(state);
+                                }
+                            }
+                        },
+                        _ = session.closed() => break OfferWaitOutcome::SessionClosed,
+                        _ = &mut offer_deadline => break OfferWaitOutcome::Expired,
+                    }
                 };
                 drop(_offer_guard);
 
-                let (grant, mut ctrl_rx) = match decision {
-                    OfferWaitOutcome::Accept { grant, ctrl_rx } => (grant, ctrl_rx),
+                let (grant, mut ctrl_rx, publish_gate) = match decision {
+                    OfferWaitOutcome::Accept {
+                        grant,
+                        ctrl_rx,
+                        publish_gate,
+                    } => (grant, ctrl_rx, publish_gate),
                     OfferWaitOutcome::Decline => {
                         // ErrorCode::Unspecified signals explicit user decline/cancel on File::Cancel.
                         write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Unspecified).await;
@@ -1088,6 +1217,11 @@ impl DaemonTransferCoordinator {
                             .finish_transfer(local_id, 0, TransferState::Expired);
                         return;
                     }
+                    OfferWaitOutcome::RemoteEnded(state) => {
+                        let mut svc = self.service.lock().await;
+                        svc.backend_mut().finish_transfer(local_id, 0, state);
+                        return;
+                    }
                     OfferWaitOutcome::SessionClosed => {
                         let mut svc = self.service.lock().await;
                         svc.backend_mut()
@@ -1096,9 +1230,9 @@ impl DaemonTransferCoordinator {
                     }
                 };
 
-                let queue_deadline = tokio::time::sleep(ACCEPTED_QUEUE_TIMEOUT);
+                let queue_deadline = tokio::time::sleep(self.accepted_queue_timeout());
                 tokio::pin!(queue_deadline);
-                let _turn = loop {
+                let _permit = loop {
                     tokio::select! {
                         biased;
                         sig = ctrl_rx.recv() => match sig {
@@ -1107,6 +1241,18 @@ impl DaemonTransferCoordinator {
                                 return;
                             }
                             Some(ControlSignal::Pause | ControlSignal::Resume) => continue,
+                        },
+                        read_res = rx.read_buf(&mut early_rx_buf) => match read_res {
+                            Ok(0) | Err(_) => {
+                                self.service.lock().await.backend_mut().finish_transfer(local_id, 0, TransferState::Failed);
+                                return;
+                            }
+                            Ok(_) => {
+                                if let Some(state) = try_decode_early_sender_cancel(&mut early_rx_buf) {
+                                    self.service.lock().await.backend_mut().finish_transfer(local_id, 0, state);
+                                    return;
+                                }
+                            }
                         },
                         _ = session.closed() => {
                             self.service.lock().await.backend_mut().finish_transfer(local_id, 0, TransferState::Failed);
@@ -1117,8 +1263,8 @@ impl DaemonTransferCoordinator {
                             self.service.lock().await.backend_mut().finish_transfer(local_id, 0, TransferState::Expired);
                             return;
                         }
-                        turn = self.receive_queue.acquire() => {
-                            break turn.expect("receive queue stays open");
+                        turn = self.receive_sem.clone().acquire_owned() => {
+                            break turn.expect("receive semaphore stays open");
                         }
                     }
                 };
@@ -1132,13 +1278,6 @@ impl DaemonTransferCoordinator {
                     write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Unspecified).await;
                     return;
                 }
-                let Ok(_permit) = self.transfer_sem.clone().try_acquire_owned() else {
-                    write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Busy).await;
-                    let mut svc = self.service.lock().await;
-                    svc.backend_mut()
-                        .finish_transfer(local_id, 0, TransferState::Failed);
-                    return;
-                };
 
                 let route_key = (hdr.transfer_id, hdr.attempt);
                 let data_queue = BoundedStreamQueue::new(usize::from(MAX_LANES).max(8));
@@ -1165,11 +1304,6 @@ impl DaemonTransferCoordinator {
                     queue: data_queue.clone(),
                 };
 
-                let xfer_state_dir = self.transfers_state_dir.join(format!(
-                    "{}-{:016x}",
-                    hex::encode(peer_id.0),
-                    hdr.transfer_id
-                ));
                 if let Err(err) = crate::ipc::service::ensure_private_dir(&xfer_state_dir) {
                     let wire_code = match err {
                         ErrorCode::Unspecified => ErrorCode::Busy,
@@ -1181,10 +1315,11 @@ impl DaemonTransferCoordinator {
                         .finish_transfer(local_id, 0, TransferState::Failed);
                     return;
                 }
-                let mut prefixed = Vec::with_capacity(18 + 4 + body.len());
+                let mut prefixed = Vec::with_capacity(18 + 4 + body.len() + early_rx_buf.len());
                 prefixed.extend_from_slice(&hdr_bytes);
                 prefixed.extend_from_slice(&len_buf);
                 prefixed.extend_from_slice(&body);
+                prefixed.extend_from_slice(&early_rx_buf);
                 let coord_rx: Box<dyn AsyncRead + Send + Unpin> =
                     Box::new(io::Cursor::new(prefixed).chain(rx));
                 let transport = PreopenedSessionTransport {
@@ -1207,12 +1342,7 @@ impl DaemonTransferCoordinator {
                     target_dir_id: grant.dir_identity_hash,
                     target_name_hash,
                 };
-                let task_key = TransferTaskKey {
-                    network_id: ctx.network_id,
-                    sender: peer_id,
-                    receiver: self.control.self_peer_id(),
-                    transfer_id: hdr.transfer_id,
-                };
+                self.refresh_storage_budget().await;
                 let progress = Arc::new(AtomicU64::new(0));
                 let pump = spawn_progress_pump(
                     self.service.clone(),
@@ -1245,7 +1375,9 @@ impl DaemonTransferCoordinator {
                 )
                 .with_progress_counter(progress.clone())
                 .with_remote_cancel_flag(remote_cancel.clone())
-                .with_remote_pause_hook(pause_hook);
+                .with_remote_pause_hook(pause_hook)
+                .with_publish_gate(publish_gate.clone())
+                .with_receipt_confirm_only(grant.receipt_confirm_only);
                 let verifier = ctx.verifier.clone();
                 let sess_auth = session.clone();
                 let res = receiver
@@ -1256,7 +1388,7 @@ impl DaemonTransferCoordinator {
                             size: offer.size,
                             sha256: expected_sha256,
                             principal,
-                            state_dir: xfer_state_dir,
+                            state_dir: xfer_state_dir.clone(),
                             dest_path: grant.path,
                             lane_pref: LanePreference {
                                 requested: DEFAULT_DAEMON_LANES,
@@ -1274,6 +1406,16 @@ impl DaemonTransferCoordinator {
                     )
                     .await;
                 pump.abort();
+                let cancelled = res.is_err()
+                    && (remote_cancel.load(Ordering::Acquire) || publish_gate.is_cancelled());
+                if cancelled {
+                    let cleanup_dir = xfer_state_dir;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        remove_unlocked_unpublished_task_dir(&cleanup_dir)
+                    })
+                    .await;
+                }
+                self.refresh_storage_budget().await;
                 let mut svc = self.service.lock().await;
                 match res {
                     Ok(ReceiveOutcome::Completed(_) | ReceiveOutcome::AlreadyPublished) => {
@@ -1286,7 +1428,7 @@ impl DaemonTransferCoordinator {
                     Err(err) => {
                         tracing::debug!(local_id, code = ?err, "daemon receive failed");
                         let cur = progress.load(Ordering::Acquire).min(offer.size);
-                        let state = if remote_cancel.load(Ordering::Acquire) {
+                        let state = if cancelled {
                             TransferState::Cancelled
                         } else {
                             TransferState::Failed
@@ -1306,6 +1448,7 @@ impl DaemonTransferCoordinator {
                     transfer_id,
                     grant,
                     ctrl_rx,
+                    publish_gate,
                 } => {
                     let tx = self
                         .pending_offers
@@ -1313,7 +1456,11 @@ impl DaemonTransferCoordinator {
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&transfer_id);
                     if let Some(sender) = tx {
-                        let _ = sender.send(IncomingOfferDecision::Accept { grant, ctrl_rx });
+                        let _ = sender.send(IncomingOfferDecision::Accept {
+                            grant,
+                            ctrl_rx,
+                            publish_gate,
+                        });
                     } else {
                         let mut svc = self.service.lock().await;
                         svc.backend_mut()
@@ -1338,7 +1485,7 @@ impl DaemonTransferCoordinator {
                     size,
                     ctrl_rx,
                 } => {
-                    let Ok(permit) = self.transfer_sem.clone().try_acquire_owned() else {
+                    let Ok(permit) = self.send_sem.clone().try_acquire_owned() else {
                         let mut svc = self.service.lock().await;
                         svc.backend_mut()
                             .finish_transfer(transfer_id, 0, TransferState::Failed);
@@ -1474,7 +1621,11 @@ impl DaemonTransferCoordinator {
                     require_exact: false,
                 },
                 idle_timeout: TRANSFER_IDLE_TIMEOUT,
-                offer_timeout: Some(self.offer_timeout().saturating_add(Duration::from_secs(15))),
+                offer_timeout: Some(
+                    self.offer_timeout()
+                        .saturating_add(self.accepted_queue_timeout())
+                        .saturating_add(Duration::from_secs(15)),
+                ),
                 ..Default::default()
             },
         )

@@ -36,7 +36,7 @@ use zeroize::Zeroize;
 use crate::{
     idempotency::{HEADER_IDEMPOTENCY_REPLAYED, extract_idempotency_key},
     model::{
-        AclRuleDto, CandidateLeaseDto, ControlError, CreatePasskeyRequest, CreateRoomRequest,
+        AclRuleDto, ControlError, CreatePasskeyRequest, CreateRoomRequest,
         DeleteAclRuleRequest, DirectoryResponse, FileGrantEntryDto, FileGrantRequest,
         JoinRoomRequest, NetcheckResponse, PublishSnapshotRequest, RedeemPasskeyRequest,
         RegisterDeviceRequest, RelayDirectoryEntry, RelayHeartbeatRequest, RelayRouteLeaseDto,
@@ -1340,21 +1340,41 @@ async fn upsert_candidates(
     ))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct CandidatesQuery {
+    after_peer_id: Option<String>,
+    limit: Option<usize>,
+}
+
 async fn list_candidates(
     State(state): State<ControlState>,
     credentials: Credentials,
     Path(network_id_hex): Path<String>,
-) -> Result<Json<Vec<CandidateLeaseDto>>, ControlError> {
+    Query(query): Query<CandidatesQuery>,
+) -> Result<Response, ControlError> {
     let caller = authenticate_caller(&state, &credentials).await?;
     let network_id = parse_network_id(&network_id_hex)?;
     ensure_acl_capable_client(&state, &credentials.headers, network_id).await?;
+    let after_peer = query
+        .after_peer_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_peer_id)
+        .transpose()?;
     let now = state.now();
-    let list = state
+    let (list, next_cursor) = state
         .inner
         .store
-        .list_candidates(caller, network_id, now)
+        .list_candidates_paginated(caller, network_id, after_peer, query.limit, now)
         .await?;
-    Ok(Json(list))
+    let mut resp = Json(list).into_response();
+    if let Some(cursor) = next_cursor
+        && let Ok(val) = HeaderValue::from_str(&cursor)
+    {
+        resp.headers_mut().insert("x-ara-next-cursor", val);
+    }
+    Ok(resp)
 }
 
 async fn get_directory(

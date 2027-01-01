@@ -15,8 +15,8 @@ use crate::{
     ResumeStats,
     budget::DeviceTransferBudget,
     storage::{
-        CommitPolicy, METADATA_OVERHEAD_BYTES, ReceiverTaskStore, StoreRecoveryState,
-        page_chunk_count, total_chunks, total_pages,
+        CommitPolicy, METADATA_OVERHEAD_BYTES, PublishCommitGate, ReceiverTaskStore,
+        StoreRecoveryState, page_chunk_count, total_chunks, total_pages,
     },
 };
 use ara_proto::{
@@ -52,6 +52,8 @@ pub struct MultistreamReceiver {
     progress_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
     remote_pause_hook: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     remote_cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    publish_gate: Option<Arc<PublishCommitGate>>,
+    receipt_confirm_only: bool,
 }
 
 impl MultistreamReceiver {
@@ -62,6 +64,8 @@ impl MultistreamReceiver {
             progress_bytes: None,
             remote_pause_hook: None,
             remote_cancel_flag: None,
+            publish_gate: None,
+            receipt_confirm_only: false,
         }
     }
 
@@ -77,6 +81,16 @@ impl MultistreamReceiver {
 
     pub fn with_remote_cancel_flag(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.remote_cancel_flag = Some(flag);
+        self
+    }
+
+    pub fn with_publish_gate(mut self, gate: Arc<PublishCommitGate>) -> Self {
+        self.publish_gate = Some(gate);
+        self
+    }
+
+    pub fn with_receipt_confirm_only(mut self, enabled: bool) -> Self {
+        self.receipt_confirm_only = enabled;
         self
     }
 
@@ -144,8 +158,13 @@ impl MultistreamReceiver {
             }
         };
 
-        match store.reconcile_on_open(&target.dest_path)? {
-            StoreRecoveryState::Published(_) => {
+        let reconcile_res = if self.receipt_confirm_only {
+            store.reconcile_on_open_readonly(&target.dest_path)
+        } else {
+            store.reconcile_on_open(&target.dest_path)
+        };
+        match reconcile_res {
+            Ok(StoreRecoveryState::Published(_)) => {
                 if let Err(err) = authorize() {
                     send_pre_accept_cancel(&mut coord_tx, hdr.transfer_id, wire_failure_code(err))
                         .await;
@@ -169,11 +188,28 @@ impl MultistreamReceiver {
                 }
                 return Ok(ReceiveOutcome::AlreadyPublished);
             }
-            StoreRecoveryState::PublishConflict => {
+            Ok(StoreRecoveryState::PublishConflict) => {
                 send_pre_accept_cancel(&mut coord_tx, hdr.transfer_id, ErrorCode::Forbidden).await;
                 return Err(ErrorCode::Forbidden);
             }
-            StoreRecoveryState::Unpublished => {}
+            Ok(StoreRecoveryState::Unpublished) => {
+                if self.receipt_confirm_only {
+                    send_pre_accept_cancel(&mut coord_tx, hdr.transfer_id, ErrorCode::Forbidden)
+                        .await;
+                    return Err(ErrorCode::Forbidden);
+                }
+            }
+            Err(err) => {
+                if self.receipt_confirm_only {
+                    send_pre_accept_cancel(
+                        &mut coord_tx,
+                        hdr.transfer_id,
+                        wire_failure_code(err),
+                    )
+                    .await;
+                }
+                return Err(err);
+            }
         }
 
         let agreed = hdr.requested_lanes.min(target.lane_pref.requested);
@@ -196,7 +232,11 @@ impl MultistreamReceiver {
             send_pre_accept_cancel(&mut coord_tx, hdr.transfer_id, ErrorCode::InvalidLength).await;
             return Err(ErrorCode::InvalidLength);
         };
-        let _disk_guard = match self.budget.try_reserve_disk_quota(disk_needed) {
+        let existing_bytes = store
+            .dir_disk_usage_bytes()
+            .min(self.budget.disk_persisted());
+        let reserve_bytes = disk_needed.saturating_sub(existing_bytes);
+        let _disk_guard = match self.budget.try_reserve_disk_quota(reserve_bytes) {
             Ok(g) => g,
             Err(err) => {
                 send_pre_accept_cancel(&mut coord_tx, hdr.transfer_id, wire_failure_code(err))
@@ -671,13 +711,19 @@ impl MultistreamReceiver {
         let dest_path = target.dest_path.clone();
         let auth_cb = authorize.clone();
         let attempt = hdr.attempt;
+        let publish_gate = self
+            .publish_gate
+            .clone()
+            .unwrap_or_else(|| Arc::new(PublishCommitGate::new()));
+        let gate_for_task = publish_gate.clone();
         let (prog_tx, mut prog_rx) = mpsc::channel::<u64>(4);
         let publish_task = tokio::task::spawn_blocking(move || {
             let mut last_sent = Instant::now();
             let mut final_reported = 0u64;
-            store.publish_verified(
+            store.publish_verified_with_gate(
                 &dest_path,
                 attempt,
+                Some(&gate_for_task),
                 || auth_cb(),
                 |bytes| {
                     if bytes > final_reported && last_sent.elapsed() >= progress_interval {
@@ -693,6 +739,14 @@ impl MultistreamReceiver {
         let publish_res = loop {
             tokio::select! {
                 biased;
+                sig = recv_ctrl(&mut ctrl_rx), if !local_cancelled => match sig {
+                    None | Some(ControlSignal::Cancel) => {
+                        if publish_gate.try_cancel() {
+                            local_cancelled = true;
+                        }
+                    }
+                    Some(ControlSignal::Pause | ControlSignal::Resume) => {}
+                },
                 maybe_bytes = prog_rx.recv(), if !prog_closed => {
                     match maybe_bytes {
                         Some(bytes) => {

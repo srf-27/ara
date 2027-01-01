@@ -23,6 +23,7 @@ pub enum UpdateUiState {
         version: String,
         notes: String,
         asset: ara_update::ReleaseAsset,
+        manifest: Box<ara_update::ReleaseManifest>,
     },
     Incompatible {
         version: String,
@@ -37,7 +38,12 @@ pub enum UpdateUiState {
     },
     Error {
         message: String,
-        retry_available: Option<(String, String, ara_update::ReleaseAsset)>,
+        retry_available: Option<(
+            String,
+            String,
+            ara_update::ReleaseAsset,
+            Box<ara_update::ReleaseManifest>,
+        )>,
     },
 }
 
@@ -132,8 +138,9 @@ impl AppBackend {
                 }) => (
                     UpdateUiState::Available {
                         version: latest.to_string(),
-                        notes: manifest.notes,
+                        notes: manifest.notes.clone(),
                         asset,
+                        manifest,
                     },
                     true,
                 ),
@@ -170,12 +177,13 @@ impl AppBackend {
             } => retry_available,
             _ => None,
         };
-        if let Some((version, notes, asset)) = retry {
+        if let Some((version, notes, asset, manifest)) = retry {
             if let Ok(mut g) = self.update_state.lock() {
                 *g = UpdateUiState::Available {
                     version,
                     notes,
                     asset,
+                    manifest,
                 };
             }
             self.apply_available_update(ctx, now);
@@ -189,6 +197,7 @@ impl AppBackend {
             version,
             notes,
             asset,
+            manifest,
         } = self.update_snapshot()
         else {
             return;
@@ -198,9 +207,6 @@ impl AppBackend {
             return;
         };
         let Ok(current_version) = SemVer::parse(env!("CARGO_PKG_VERSION")) else {
-            return;
-        };
-        let Ok(target_version) = SemVer::parse(&version) else {
             return;
         };
         let Ok(exe_path) = std::env::current_exe() else {
@@ -238,7 +244,7 @@ impl AppBackend {
         let prompt_flag = self.update_prompt_pending.clone();
         let relaunch_flag = self.exit_requested.clone();
         let wake = ctx.clone();
-        let retry_payload = (version.clone(), notes, asset.clone());
+        let retry_payload = (version.clone(), notes, asset.clone(), manifest.clone());
         std::thread::spawn(move || {
             let started = Instant::now();
             let mut last_emit = Instant::now() - Duration::from_millis(100);
@@ -306,62 +312,43 @@ impl AppBackend {
                             let _ = std::fs::remove_dir_all(&staging);
                             return Err(err);
                         }
-                        return Ok(());
+                        return Ok(None);
                     }
 
+                    let sibling_name = if cfg!(windows) {
+                        "ara-client.exe"
+                    } else {
+                        "ara-client"
+                    };
+                    let sibling_client = exe_path.with_file_name(sibling_name);
                     let staging = ara_update::create_private_staging_dir(&exe_path, "desktop")?;
-                    let res = rt.block_on(async {
-                        let staged = ara_update::download_and_stage_with_progress(
-                            &cfg,
-                            &asset,
-                            &staging,
-                            |done, total| {
-                                let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                                if done >= total || last_emit.elapsed() >= Duration::from_millis(60)
-                                {
-                                    last_emit = Instant::now();
-                                    set_phase(
-                                        UpdatePhase::Downloading,
-                                        done,
-                                        done as f64 / elapsed,
-                                    );
-                                }
-                            },
-                        )
-                        .await?;
-                        set_phase(UpdatePhase::Verifying, total_bytes, 0.0);
-                        ara_update::smoke_verify_binary(&staged, &target_version)?;
-                        set_phase(UpdatePhase::Installing, total_bytes, 0.0);
-                        let expected_sha = asset.binary_sha256.as_deref().unwrap_or(&asset.sha256);
-                        ara_update::install_binary_atomic_verified(
-                            &exe_path,
-                            &staged,
-                            Some(expected_sha),
-                        )?;
-                        // Keep a sibling `ara-client` binary aligned with desktop releases when present.
-                        let sibling_name = if cfg!(windows) {
-                            "ara-client.exe"
-                        } else {
-                            "ara-client"
-                        };
-                        let sibling_client = exe_path.with_file_name(sibling_name);
-                        if sibling_client.is_file() {
-                            let client_cfg = ara_update::UpdateConfig::for_production(
-                                Component::Client,
-                                current_version,
-                                pubkey,
-                                peer_protocols,
-                            );
-                            if let Err(err) =
-                                ara_update::check_and_apply(&client_cfg, &sibling_client).await
-                            {
-                                eprintln!("sibling ara-client update skipped: {err}");
+                    let res = rt.block_on(ara_update::apply_coordinated_desktop_update(
+                        &cfg,
+                        &manifest,
+                        &asset,
+                        &exe_path,
+                        Some(&sibling_client),
+                        &staging,
+                        |done, total| {
+                            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                            if done >= total || last_emit.elapsed() >= Duration::from_millis(60) {
+                                last_emit = Instant::now();
+                                set_phase(UpdatePhase::Downloading, done, done as f64 / elapsed);
                             }
-                        }
-                        Ok::<(), ara_update::UpdateError>(())
-                    });
+                        },
+                        |stage| match stage {
+                            "verifying" => set_phase(UpdatePhase::Verifying, total_bytes, 0.0),
+                            "installing" => set_phase(UpdatePhase::Installing, total_bytes, 0.0),
+                            _ => {}
+                        },
+                    ));
                     let _ = std::fs::remove_dir_all(&staging);
-                    res?;
+                    match res? {
+                        ara_update::CoordinatedApplyOutcome::Incompatible { version, reason } => {
+                            return Ok(Some((version.to_string(), reason)));
+                        }
+                        ara_update::CoordinatedApplyOutcome::Updated { .. } => {}
+                    }
                     crate::win_platform::release_single_instance_lock();
                     let args = std::env::args_os()
                         .skip(1)
@@ -369,11 +356,20 @@ impl AppBackend {
                         .chain(std::iter::once("--wait-relaunch".into()));
                     ara_update::spawn_relaunch(&exe_path, args)
                         .map_err(|e| ara_update::UpdateError::Io(e.to_string()))?;
-                    Ok(())
+                    Ok(None)
                 });
             match outcome {
-                Ok(()) => {
+                Ok(None) => {
                     relaunch_flag.store(true, Ordering::Release);
+                }
+                Ok(Some((incompat_ver, reason))) => {
+                    if let Ok(mut g) = state_arc.lock() {
+                        *g = UpdateUiState::Incompatible {
+                            version: incompat_ver,
+                            reason,
+                        };
+                    }
+                    prompt_flag.store(true, Ordering::Release);
                 }
                 Err(err) => {
                     if let Ok(mut g) = state_arc.lock() {

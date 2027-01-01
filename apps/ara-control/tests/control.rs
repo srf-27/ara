@@ -4367,3 +4367,368 @@ async fn sqlite_snapshot_pruning_keeps_latest_eight_and_preserves_rollback_guard
     assert_eq!(max_ver, 13);
     assert_eq!(min_ver, 6);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_sqlite_open_file_rejects_world_readable_parent_dir_without_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let existing = dir.path().join("existing-0755");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = SqliteStore::open_file(&existing.join("control.db"))
+        .await
+        .err()
+        .expect("0755 existing parent dir must be rejected");
+    assert_eq!(err.code, ErrorCode::Forbidden);
+    let mode = std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755, "open_file must not chmod pre-existing directory");
+
+    let created = dir.path().join("new-private");
+    let store = SqliteStore::open_file(&created.join("control.db"))
+        .await
+        .expect("new dir should be created with 0700");
+    let created_mode = std::fs::metadata(&created).unwrap().permissions().mode() & 0o777;
+    assert_eq!(created_mode, 0o700);
+    store.close().await;
+}
+
+#[tokio::test]
+async fn p1_bootstrap_passkey_reuse_quota_and_rollback_on_persist_failure() {
+    use ara_control::model::CreatePasskeyRequest;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("bootstrap.db");
+    let store = SqliteStore::open_file(&db_path).await.unwrap();
+    let authority = DeviceKey::from_seed(&[0x66; 32]);
+    let hmac = [0x67; 32];
+    let now = 1_700_000_000u64;
+
+    // 1. Persist failure rolls back DB row without consuming quota.
+    let fail = store
+        .create_bootstrap_passkey(
+            CreatePasskeyRequest {
+                label: "boot".to_owned(),
+                ttl_secs: Some(3600),
+                max_uses: Some(1),
+            },
+            "http://127.0.0.1:8080",
+            authority.peer_id(),
+            &hmac,
+            now,
+            |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "disk ro")),
+        )
+        .await;
+    assert!(fail.is_err());
+    assert!(store.list_passkeys(None, None).await.unwrap().is_empty());
+
+    // 2. Successful creation is recognized by has_valid_bootstrap_passkey for restart reuse.
+    let created = store
+        .create_bootstrap_passkey(
+            CreatePasskeyRequest {
+                label: "boot".to_owned(),
+                ttl_secs: Some(3600),
+                max_uses: Some(1),
+            },
+            "http://127.0.0.1:8080",
+            authority.peer_id(),
+            &hmac,
+            now,
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    let parsed = ara_proto::passkey::parse_passkey_input(&created.passkey_token).unwrap();
+    assert!(
+        store
+            .has_valid_bootstrap_passkey(
+                parsed.key_id,
+                &parsed.secret,
+                &hmac,
+                false,
+                Some(1),
+                now,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .has_valid_bootstrap_passkey(
+                parsed.key_id,
+                &parsed.secret,
+                &hmac,
+                false,
+                Some(1),
+                now + 3601,
+            )
+            .await
+            .unwrap()
+    );
+
+    // 3. 256 expired/exhausted passkeys do NOT block creating a new redeemable passkey.
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(&db_path),
+    )
+    .await
+    .unwrap();
+    for i in 0..256u32 {
+        let mut kid = [0u8; 8];
+        kid[..4].copy_from_slice(&i.to_be_bytes());
+        kid[7] = 0xee;
+        let mut mac = [0x11u8; 16];
+        mac[..4].copy_from_slice(&i.to_be_bytes());
+        let (exp, max_u, used) = if i % 2 == 0 {
+            (Some((now - 10) as i64), Some(1i64), 0i64)
+        } else {
+            (Some((now + 3600) as i64), Some(1i64), 1i64)
+        };
+        sqlx::query(
+            "INSERT INTO passkeys (key_id, kind, network_id, secret_mac, label, expires_at_unix_secs, max_uses, use_count, created_at_unix_secs)
+             VALUES (?, 'enrollment', NULL, ?, 'old', ?, ?, ?, ?)",
+        )
+        .bind(&kid[..])
+        .bind(&mac[..])
+        .bind(exp)
+        .bind(max_u)
+        .bind(used)
+        .bind((now - 100) as i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    pool.close().await;
+
+    let after_expired = store
+        .create_passkey(
+            None,
+            None,
+            CreatePasskeyRequest {
+                label: "fresh".to_owned(),
+                ttl_secs: Some(3600),
+                max_uses: Some(1),
+            },
+            "http://127.0.0.1:8080",
+            authority.peer_id(),
+            &hmac,
+            now,
+        )
+        .await;
+    assert!(after_expired.is_ok(), "expired/exhausted keys must not consume quota: {after_expired:?}");
+    store.close().await;
+}
+
+#[tokio::test]
+async fn p1_member_cap_oversized_acl_precommit_and_paginated_candidates_sql_acl() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("cap-page.db");
+    let sqlite = SqliteStore::open_file(&db_path).await.unwrap();
+    let harness = TestHarness::with_store_and_rate_limit(
+        sqlite,
+        RateLimitConfig {
+            api_per_second: NonZeroU32::new(10_000).unwrap(),
+            api_burst: NonZeroU32::new(10_000).unwrap(),
+            join_per_minute: NonZeroU32::new(10_000).unwrap(),
+            join_burst: NonZeroU32::new(10_000).unwrap(),
+        },
+    );
+    let (_, owner) = harness.register_seed(1, "owner").await;
+    let owner_auth = Some((owner.peer_id.as_str(), owner.auth_token.as_str()));
+
+    let (_, _, create_bytes) = harness
+        .call_json(
+            Method::POST,
+            "/v1/rooms",
+            owner_auth,
+            Some(&CreateRoomRequest {
+                room_name: "p1-page-room".to_owned(),
+                subnet_cidr: Some("100.64.0.0/20".to_owned()),
+                snapshot_ttl_secs: None,
+                offline_grace_secs: None,
+                room_code_ttl_secs: None,
+            }),
+        )
+        .await;
+    let room: CreateRoomResponse = decode_json(&create_bytes);
+    let net_id = parse_network_id(&room.network_id).unwrap();
+
+    // Register 5 peers, join them, upsert candidates, and deny 2 of them against owner.
+    let mut peers = Vec::new();
+    for s in 10..15u8 {
+        let (_, p) = harness.register_seed(s, &format!("p{s}")).await;
+        let (st, _, _) = harness
+            .call_json(
+                Method::POST,
+                "/v1/rooms/join",
+                Some((&p.peer_id, &p.auth_token)),
+                Some(&serde_json::json!({ "room_code": room.room_code })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st_c, _, _) = harness
+            .call_json(
+                Method::PUT,
+                &format!("/v1/rooms/{}/candidates", room.network_id),
+                Some((&p.peer_id, &p.auth_token)),
+                Some(&UpsertCandidatesRequest {
+                    generation: 1,
+                    ttl_secs: 600,
+                    candidates: vec![CandidateEndpoint {
+                        addr: format!("198.51.100.{s}:5000").parse().unwrap(),
+                        transport: NatTransport::Quic,
+                        priority: 100,
+                    }],
+                }),
+            )
+            .await;
+        assert_eq!(st_c, StatusCode::OK);
+        peers.push(p);
+    }
+    peers.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+    for denied in [&peers[0], &peers[2]] {
+        let (st_acl, _, _) = harness
+            .call_json(
+                Method::PUT,
+                &format!("/v1/rooms/{}/acl", room.network_id),
+                owner_auth,
+                Some(&AclRuleDto {
+                    src_peer_id: owner.peer_id.clone(),
+                    dst_peer_id: denied.peer_id.clone(),
+                    allow_network: false,
+                }),
+            )
+            .await;
+        assert_eq!(st_acl, StatusCode::NO_CONTENT);
+    }
+
+    // Paginate with limit=2: page 1 must return 2 allowed peers (no short page from denied peers!).
+    let req1 = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/v1/rooms/{}/candidates?limit=2", room.network_id))
+        .header("x-ara-peer-id", &owner.peer_id)
+        .header(header::AUTHORIZATION, format!("Bearer {}", owner.auth_token))
+        .header("x-ara-api-range", "1-2")
+        .body(Body::empty())
+        .unwrap();
+    let resp1 = harness.app.clone().oneshot(req1).await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let cursor1 = resp1
+        .headers()
+        .get("x-ara-next-cursor")
+        .map(|v| v.to_str().unwrap().to_owned())
+        .expect("page 1 should include x-ara-next-cursor");
+    let page1: Vec<CandidateLeaseDto> =
+        decode_json(&to_bytes(resp1.into_body(), 1024 * 1024).await.unwrap());
+    assert_eq!(page1.len(), 2);
+    assert!(!page1.iter().any(|c| c.peer_id == peers[0].peer_id || c.peer_id == peers[2].peer_id));
+
+    let req2 = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/v1/rooms/{}/candidates?after_peer_id={cursor1}&limit=2",
+            room.network_id
+        ))
+        .header("x-ara-peer-id", &owner.peer_id)
+        .header(header::AUTHORIZATION, format!("Bearer {}", owner.auth_token))
+        .header("x-ara-api-range", "1-2")
+        .body(Body::empty())
+        .unwrap();
+    let resp2 = harness.app.clone().oneshot(req2).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert!(resp2.headers().get("x-ara-next-cursor").is_none());
+    let page2: Vec<CandidateLeaseDto> =
+        decode_json(&to_bytes(resp2.into_body(), 1024 * 1024).await.unwrap());
+    assert_eq!(page2.len(), 1);
+
+    // Seed up to MAX_ROOM_MEMBERS (1024) via SQLite and verify the 1025th join is rejected.
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(&db_path),
+    )
+    .await
+    .unwrap();
+    let cur_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM room_members WHERE network_id = ? AND revoked_at_unix_secs IS NULL",
+    )
+    .bind(&net_id[..])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    for i in (cur_count as usize)..ara_proto::control::MAX_ROOM_MEMBERS {
+        let mut pid = [0u8; 32];
+        pid[..4].copy_from_slice(&(i as u32 + 1000).to_be_bytes());
+        let nonce = [0x22u8; 16];
+        let vip = [100, 64, ((i >> 8) as u8) + 1, (i & 0xff) as u8];
+        sqlx::query(
+            "INSERT INTO devices (peer_id, credential_nonce, display_name, registered_at_unix_secs) VALUES (?, ?, 'm', 1700000000)",
+        )
+        .bind(&pid[..])
+        .bind(&nonce[..])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO room_members (network_id, peer_id, virtual_ip, allow_files, joined_at_unix_secs) VALUES (?, ?, ?, 0, 1700000000)",
+        )
+        .bind(&net_id[..])
+        .bind(&pid[..])
+        .bind(&vip[..])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    pool.close().await;
+
+    let (_, extra) = harness.register_seed(250, "extra").await;
+    let join_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/rooms/join")
+        .header("x-ara-peer-id", &extra.peer_id)
+        .header(header::AUTHORIZATION, format!("Bearer {}", extra.auth_token))
+        .header("x-ara-api-range", "1-2")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({ "room_code": room.room_code })).unwrap(),
+        ))
+        .unwrap();
+    let join_resp = harness.app.clone().oneshot(join_req).await.unwrap();
+    assert_eq!(join_resp.status(), StatusCode::CONFLICT);
+}
+
+#[test]
+fn p1_oversized_acl_snapshot_rejected_precommit() {
+    use ara_control::model::{SnapshotMemberInput, mint_and_verify_snapshot};
+    let authority = DeviceKey::from_seed(&[0x88; 32]);
+    let net_id = [0x89u8; 16];
+    let mut members = Vec::new();
+    for i in 0..80u32 {
+        let mut seed = [0u8; 32];
+        seed[..4].copy_from_slice(&(i + 1).to_be_bytes());
+        let key = DeviceKey::from_seed(&seed);
+        members.push(SnapshotMemberInput {
+            peer_id: key.peer_id(),
+            virtual_ip: vec![100, 64, (i >> 8) as u8, (i & 0xff) as u8 + 1],
+            allow_files: false,
+            file_grant_expires_at_unix_secs: None,
+        });
+    }
+    // 80 * 79 / 2 = 3160 denied pairs (~200+ KiB) exceeds MAX_CONTROL_SNAPSHOT_WIRE_BYTES (124 KiB).
+    let mut denied = Vec::new();
+    for i in 0..members.len() {
+        for j in (i + 1)..members.len() {
+            denied.push((members[i].peer_id, members[j].peer_id));
+        }
+    }
+    let res = mint_and_verify_snapshot(
+        &authority,
+        net_id,
+        (0, 1),
+        1_700_000_000,
+        (300, 300),
+        "100.64.0.0/20",
+        &denied,
+        members,
+    );
+    assert!(res.is_err(), "oversized ACL snapshot must be rejected pre-commit");
+}

@@ -1594,6 +1594,9 @@ pub trait C7Backend: Send {
     fn can_accept_file(&self, _transfer_id: u64) -> Result<(), ErrorCode> {
         Ok(())
     }
+    fn can_confirm_published_receipt(&self, _principal: [u8; 32], _path: &Path) -> bool {
+        false
+    }
     fn send_file(&mut self, peer_id: [u8; 32], grant: RedeemedGrant) -> Result<u64, ErrorCode>;
     fn accept_file(&mut self, transfer_id: u64, grant: RedeemedGrant) -> Result<(), ErrorCode>;
     fn decline_file(&mut self, transfer_id: u64) -> Result<(), ErrorCode>;
@@ -2470,14 +2473,32 @@ impl<B: C7Backend> C7Service<B> {
                                 return err;
                             }
                             let res = purpose.and_then(|p| {
-                                self.grants.issue(
+                                match self.grants.issue(
                                     principal,
                                     session,
                                     p,
-                                    path,
+                                    path.clone(),
                                     Duration::from_secs(60),
                                     now,
-                                )
+                                ) {
+                                    Ok(issued) => Ok(issued),
+                                    Err(ErrorCode::Forbidden)
+                                        if p == FileGrantPurpose::ReceiveDestination
+                                            && std::fs::symlink_metadata(&path).is_ok()
+                                            && self
+                                                .backend
+                                                .can_confirm_published_receipt(principal, &path) =>
+                                    {
+                                        self.grants.issue_receive_receipt_confirm(
+                                            principal,
+                                            session,
+                                            path,
+                                            Duration::from_secs(60),
+                                            now,
+                                        )
+                                    }
+                                    Err(err) => Err(err),
+                                }
                             });
                             match res {
                                 Ok(issued) => {

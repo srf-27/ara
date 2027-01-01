@@ -388,7 +388,8 @@ async fn handle_v1_response<S: AsyncRead + AsyncWrite + Unpin>(
             slot.wake_saved();
         }
         (PendingKind::Write(WriteKind::TransferControl), Body::TransferId(_))
-        | (PendingKind::Write(_), Body::Success(())) => {
+        | (PendingKind::Write(_), Body::Success(()))
+        | (PendingKind::AcceptFile { .. }, Body::Success(())) => {
             enqueue_reply(reply_tx, id, None);
             if let Some(snap_id) = ids.take() {
                 let req = encode_c7_request(snap_id, Command::GetSnapshot(()))
@@ -398,7 +399,39 @@ async fn handle_v1_response<S: AsyncRead + AsyncWrite + Unpin>(
             }
             slot.wake_saved();
         }
-        (PendingKind::Write(_), Body::Error(code)) => {
+        (
+            PendingKind::AcceptFile {
+                transfer_id,
+                fallback_dest_path: Some(fallback_path),
+            },
+            Body::Error(code),
+        ) if code == ErrorCode::Forbidden as i32 => {
+            if let Some(grant_id) = ids.take() {
+                let f = encode_c7_v2_request(
+                    grant_id,
+                    ara_proto::ipc::v2::CommandV2::IssueFileGrant(
+                        ara_proto::ipc::v2::IssueFileGrant {
+                            purpose: ara_proto::ipc::v2::GrantPurpose::ReceiveDestination as i32,
+                            path: fallback_path,
+                        },
+                    ),
+                )
+                .map_err(|e| format!("encode fallback IssueFileGrant failed: {e}"))?;
+                send_frame(stream, &f).await?;
+                pending.insert(
+                    grant_id,
+                    PendingKind::IssueGrantForAccept {
+                        transfer_id,
+                        fallback_dest_path: None,
+                    },
+                );
+            } else {
+                enqueue_reply(reply_tx, id, Some(error_label(code)));
+            }
+            slot.wake_saved();
+        }
+        (PendingKind::Write(_), Body::Error(code))
+        | (PendingKind::AcceptFile { .. }, Body::Error(code)) => {
             enqueue_reply(reply_tx, id, Some(error_label(code)));
             slot.wake_saved();
         }
@@ -543,6 +576,37 @@ async fn handle_v2_response<S: AsyncRead + AsyncWrite + Unpin>(
             slot.wake_saved();
         }
         (PendingKind::GetNetStatus, BodyV2::Error(_)) => {}
+        (
+            PendingKind::IssueGrantForAccept {
+                transfer_id,
+                fallback_dest_path: Some(fallback_path),
+            },
+            BodyV2::Error(code),
+        ) if code == ErrorCode::Forbidden as i32 => {
+            if let Some(grant_id) = ids.take() {
+                let f = encode_c7_v2_request(
+                    grant_id,
+                    ara_proto::ipc::v2::CommandV2::IssueFileGrant(
+                        ara_proto::ipc::v2::IssueFileGrant {
+                            purpose: ara_proto::ipc::v2::GrantPurpose::ReceiveDestination as i32,
+                            path: fallback_path,
+                        },
+                    ),
+                )
+                .map_err(|e| format!("encode fallback IssueFileGrant failed: {e}"))?;
+                send_frame(stream, &f).await?;
+                pending.insert(
+                    grant_id,
+                    PendingKind::IssueGrantForAccept {
+                        transfer_id,
+                        fallback_dest_path: None,
+                    },
+                );
+            } else {
+                enqueue_reply(reply_tx, id, Some(error_label(code)));
+            }
+            slot.wake_saved();
+        }
         (PendingKind::OwnerAction, BodyV2::Error(code))
         | (PendingKind::PingPeer, BodyV2::Error(code))
         | (PendingKind::PolicyState, BodyV2::Error(code))
@@ -573,7 +637,13 @@ async fn handle_v2_response<S: AsyncRead + AsyncWrite + Unpin>(
             send_frame(stream, &f).await?;
             pending.insert(send_id, PendingKind::Write(WriteKind::TransferControl));
         }
-        (PendingKind::IssueGrantForAccept { transfer_id }, BodyV2::FileGrant(token)) => {
+        (
+            PendingKind::IssueGrantForAccept {
+                transfer_id,
+                fallback_dest_path,
+            },
+            BodyV2::FileGrant(token),
+        ) => {
             let Some(acc_id) = ids.take() else {
                 enqueue_reply(reply_tx, id, Some("请求编号耗尽，请重试".to_owned()));
                 slot.wake_saved();
@@ -588,7 +658,13 @@ async fn handle_v2_response<S: AsyncRead + AsyncWrite + Unpin>(
             )
             .map_err(|e| format!("encode AcceptFile failed: {e}"))?;
             send_frame(stream, &f).await?;
-            pending.insert(acc_id, PendingKind::Write(WriteKind::TransferControl));
+            pending.insert(
+                acc_id,
+                PendingKind::AcceptFile {
+                    transfer_id,
+                    fallback_dest_path,
+                },
+            );
         }
         _ => return Err(format!("mismatched C7 v2 response for id={id}")),
     }

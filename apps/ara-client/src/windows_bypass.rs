@@ -66,6 +66,13 @@ mod win {
         physical_local_v4: Ipv4Addr,
         udp_flows: Arc<StdMutex<HashMap<(u16, bool), DirectUdpEntry>>>,
         icmp_sem: Arc<Semaphore>,
+        shutdown: tokio_util::sync::CancellationToken,
+    }
+
+    impl Drop for DirectBypassProxy {
+        fn drop(&mut self) {
+            self.shutdown.cancel();
+        }
     }
 
     impl DirectBypassProxy {
@@ -75,7 +82,12 @@ mod win {
                 physical_local_v4,
                 udp_flows: Arc::new(StdMutex::new(HashMap::new())),
                 icmp_sem: Arc::new(Semaphore::new(MAX_DIRECT_ICMP_INFLIGHT)),
+                shutdown: tokio_util::sync::CancellationToken::new(),
             }
+        }
+
+        pub fn shutdown(&self) {
+            self.shutdown.cancel();
         }
 
         pub fn physical_if_index(&self) -> u32 {
@@ -229,6 +241,7 @@ mod win {
             }
             let if_index = self.physical_if_index;
             let flows = self.udp_flows.clone();
+            let shutdown = self.shutdown.clone();
             tokio::spawn(async move {
                 let sock =
                     match Socket::new(Domain::for_address(dst), Type::DGRAM, Some(Protocol::UDP)) {
@@ -283,10 +296,15 @@ mod win {
                 let _ = udp.send_to(&payload_vec, dst).await;
                 let mut buf = vec![0u8; MAX_EXIT_UDP_PAYLOAD + 64];
                 loop {
-                    let Some(b) = bridge.upgrade() else {
+                    if bridge.strong_count() == 0 {
                         break;
+                    }
+                    let recv = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        res = tokio::time::timeout(EXIT_UDP_IDLE_TTL, udp.recv_from(&mut buf)) => res,
                     };
-                    match tokio::time::timeout(EXIT_UDP_IDLE_TTL, udp.recv_from(&mut buf)).await {
+                    match recv {
                         Ok(Ok((n, from))) if n > 0 && n <= MAX_EXIT_UDP_PAYLOAD => {
                             if let Some(entry) = flows
                                 .lock()
@@ -295,13 +313,19 @@ mod win {
                             {
                                 entry.last_active = Instant::now();
                             }
+                            let Some(b) = bridge.upgrade() else {
+                                break;
+                            };
                             let _ = b.write_exit_udp_packet(from, src_port, &buf[..n]);
                         }
                         Ok(Ok(_)) => continue,
                         Ok(Err(_)) | Err(_) => break,
                     }
                 }
-                flows.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                let mut g = flows.lock().unwrap_or_else(|e| e.into_inner());
+                if g.get(&key).is_some_and(|e| Arc::ptr_eq(&e.socket, &udp)) {
+                    g.remove(&key);
+                }
             });
         }
 
@@ -355,6 +379,35 @@ mod win {
                     let _ = b.write_local_proxy_batch(&[Bytes::from(pkt)]);
                 }
             });
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[tokio::test]
+        async fn p1_direct_bypass_proxy_cancels_shutdown_on_drop_without_holding_bridge() {
+            let proxy = DirectBypassProxy::new(1, Ipv4Addr::LOCALHOST);
+            let token = proxy.shutdown.clone();
+            let flows = proxy.udp_flows.clone();
+            assert!(!token.is_cancelled());
+
+            let weak: Weak<OptionalTunBridge> = Weak::new();
+            assert_eq!(weak.strong_count(), 0);
+            proxy.send_udp(
+                41_234,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9),
+                b"ping",
+                weak.clone(),
+            );
+            // Allow spawned task to observe zero strong_count and clean up its flow entry.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(weak.strong_count(), 0);
+            assert!(flows.lock().unwrap().is_empty());
+
+            drop(proxy);
+            assert!(token.is_cancelled());
         }
     }
 }

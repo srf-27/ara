@@ -37,7 +37,7 @@
 - Windows 多网卡环境下，开启出口分流后，Ara 仍通过对端所在的直连 IPv4 网段发送 UDP 数据。多个网段重叠时优先选择前缀最长的网段，前缀等长时优先使用原来的上联网卡。
 - 文件传输仅接受具体文件（支持多选，拒绝文件夹传输与符号链接/重解析点）；按应用分流仍可选择 `.exe` 或游戏目录。
 
-Linux 需要 cgroup v2、ip、nft（兼容 `nftables <= 1.0.8` 及 `CONFIG_NFT_SOCKET=m`）和相应权限。仅跟踪同用户所选程序；启用 `PreferExit` / `StrictExit` 时，经 `postrouting` SNAT 改写 `ara0` 源地址并将选中程序的 TCP/UDP 经指定出口节点转发（要求内核具备 `nft_nat`）。内核允许 fanotify 执行权限事件时在程序启动前附着，否则每 500 毫秒扫描运行中的程序，附着前已建立的连接不受约束。请查看应用结果，在附着后重建连接。关闭规则或退出房间时撤销本次设置。
+Linux 需要 cgroup v2、ip、nft（兼容 `nftables <= 1.0.8` 及 `CONFIG_NFT_SOCKET=m`）和相应权限。仅跟踪同用户所选程序；Linux 支持 `LanOnly`（仅房间网段走 `ara0`，公网直连）与 `StrictExit`（经 `postrouting` SNAT 改写 `ara0` 源地址并将选中程序的 TCP/UDP 经指定出口节点转发，要求内核具备 `nft_nat`）；`PreferExit` 仅 Windows 支持，Linux 会显式拒绝。Linux 下 `--dns-via-exit` 仅在 `StrictExit` 模式中将选中程序的直连/公网 UDP/TCP 53 端口查询经出口转发（不修改 `/etc/resolv.conf`，回环 stub 仍走回环豁免，内网 DNS 地址由出口 SSRF 规则拦截）。同一网络命名空间内 Linux 按程序路由使用独占锁，防止多实例互删规则。内核允许 fanotify 执行权限事件时在程序启动前附着，否则每 500 毫秒扫描运行中的程序，附着前已建立的连接不受约束。请查看应用结果，在附着后重建连接。关闭规则或退出房间时撤销本次设置。
 
 ```bash
 # 查看实时房间、节点、虚拟 IP 与网络状态（默认脱敏房间码；--redacted 同步省略传输元数据）
@@ -110,7 +110,7 @@ export ARA_CONTROL_METRICS_TOKEN="<different-random-token>"
 若要在 Linux VPS 上兼作房间出口节点，可额外以无头模式运行 `ara-client daemon --allow-exit`（默认关闭，仅放行公网地址，始终拦截 RFC1918/环回/云元数据）。
 
 - 启动引导密钥默认 **24 小时有效、单次使用**（可用 `--bootstrap-passkey-ttl-secs` / `--bootstrap-passkey-permanent`、`--bootstrap-passkey-max-uses` / `--bootstrap-passkey-unlimited` 覆盖）。
-- `--bootstrap-passkey-file` 仅向属主只读文件写入纯单行 `arakey1_...` 字符串，且**永远不会将密钥写入日志**。
+- `--bootstrap-passkey-file` 仅向属主只读文件写入纯单行 `arakey1_...` 字符串，且**永远不会将密钥写入日志**；重启时若现有引导文件仍有效且策略一致则直接复用，不再重复生成密钥。若预先创建了 SQLite 数据库父目录，Unix 下必须由服务用户持有且权限为 `0700`（`ara-control` 不会修改已有父目录权限）。
 
 ### 3.2 按需签发新通行密钥
 
@@ -177,7 +177,7 @@ printf '%s\n' "$ARA_PASSKEY" | ara-client up --auth-key-stdin
 - **UI 绑定生命周期**：彻底退出桌面端即自动停止本机共享内核，隐藏至系统托盘或收起迷你条时继续运行。
 - **版本与更新提示**：设置页展示当前客户端版本号，遇到主版本升级时给出兼容性提示；「启动时自动检查更新」开关会持久化保存，关闭后桌面端启动及其拉起的 `ara-client daemon`（传 `--update-check-interval-secs 0`）均不再执行静默更新检查，但仍可手动点击检查。
 - **后台更新检查参数范围**：`--update-check-interval-secs 0` 分别关闭 `ara-client daemon` 或 `ara-control` 的后台定期更新检查（不包含手动 `ara-client update check`）。
-- **通知与接收队列**：托盘通知支持设置页调节提醒音量；文件接收采用 **180 秒确认窗口**与并发上限 **4** 的接收队列（独立于 300 秒已接受排队超时与 30 秒传输空闲超时），桌面端两处文件选择器均支持多选并与拖拽共用 64 项有界发送队列。
+- **通知与接收队列**：托盘通知支持设置页调节提醒音量；文件接收采用 **180 秒确认窗口**与收发各自独立并发上限 **4** 的接收队列（独立于 300 秒已接受排队超时与 30 秒传输空闲超时；发送端确认等待自动覆盖确认窗口与排队窗口之和，对端为 v0.2.12 时仍受其 195 秒等待限制），桌面端两处文件选择器均支持多选并与拖拽共用 64 项有界发送队列。
 - **Windows 虚拟网卡 (TUN) 与权限**：安装包交付固定版本与签名的官方 Wintun `0.14.1` `wintun.dll` 及许可证（`deploy/installer/fetch_wintun.ps1` 校验证书与 SHA-256），运行期仅从可执行文件同目录严格校验后加载。纯文件传输模式无需管理员权限；启用 L3 TUN 时按需引导管理员重启并展示实际状态与重试入口。
 
 ### 3.4 单机容器部署与防火墙端口

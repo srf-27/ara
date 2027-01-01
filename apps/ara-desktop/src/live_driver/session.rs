@@ -45,7 +45,7 @@ pub(super) enum IncomingResponse {
     V3(u64, BodyV3),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum PendingKind {
     Snapshot,
     PolicyState,
@@ -63,8 +63,17 @@ pub(super) enum PendingKind {
     OwnerAction,
     Ack(u64),
     Range(u64),
-    IssueGrantForSend { peer_id: [u8; 32] },
-    IssueGrantForAccept { transfer_id: u64 },
+    IssueGrantForSend {
+        peer_id: [u8; 32],
+    },
+    IssueGrantForAccept {
+        transfer_id: u64,
+        fallback_dest_path: Option<String>,
+    },
+    AcceptFile {
+        transfer_id: u64,
+        fallback_dest_path: Option<String>,
+    },
     SetPeerFileGrant,
     PingPeer,
     GetNetStatus,
@@ -449,6 +458,7 @@ async fn dispatch_command<S: AsyncWrite + Unpin>(
         LiveCommand::AcceptFile {
             transfer_id,
             dest_path,
+            fallback_dest_path,
         } => {
             let f = encode_c7_v2_request(
                 id,
@@ -459,9 +469,13 @@ async fn dispatch_command<S: AsyncWrite + Unpin>(
             )
             .map_err(|e| format!("encode IssueFileGrant failed: {e}"))?;
             send_frame(stream, &f).await?;
-            state
-                .pending
-                .insert(id, PendingKind::IssueGrantForAccept { transfer_id });
+            state.pending.insert(
+                id,
+                PendingKind::IssueGrantForAccept {
+                    transfer_id,
+                    fallback_dest_path,
+                },
+            );
         }
         LiveCommand::RotateRoomCode | LiveCommand::DeleteRoom | LiveCommand::KickMember(_) => {
             let request = match cmd {

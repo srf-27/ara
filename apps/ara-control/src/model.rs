@@ -625,6 +625,30 @@ pub fn mint_and_verify_snapshot(
     let encoded_frame = signed.encode_to_vec();
     SignedSnapshot::decode_frame(Bytes::from(encoded_frame.clone()))
         .map_err(ControlError::from_proto)?;
+    if encoded_frame.len() > ara_proto::control::MAX_CONTROL_SNAPSHOT_WIRE_BYTES {
+        return Err(ControlError::bad_request(
+            ErrorCode::InvalidLength,
+            "room snapshot exceeds transport limit",
+        ));
+    }
+    let envelope = SnapshotEnvelopeDto {
+        network_id: hex::encode(network_id),
+        version: target_version,
+        issued_at_unix_secs: now_unix_secs,
+        refresh_after_unix_secs,
+        expires_at_unix_secs,
+        authority_peer_id: hex::encode(authority_key.peer_id().0),
+        signed_snapshot_hex: hex::encode(&encoded_frame),
+    };
+    let env_len = serde_json::to_vec(&envelope)
+        .map_err(|_| ControlError::internal("failed to serialize snapshot envelope"))?
+        .len();
+    if env_len > ara_proto::control::MAX_CONTROL_JSON_RESPONSE_BYTES {
+        return Err(ControlError::bad_request(
+            ErrorCode::InvalidLength,
+            "room snapshot exceeds transport limit",
+        ));
+    }
 
     Ok(PublishedSnapshot {
         network_id,
