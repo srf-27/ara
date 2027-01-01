@@ -10,7 +10,6 @@
 *.key
 *.pem
 /tmp-bench-data/
-/AGENTS.md
 /bench/*/README.md
 deploy/control/.env
 deploy/control/secrets/
