@@ -244,10 +244,31 @@ pub async fn read_c7_request_buffered<R: AsyncRead + Unpin>(
     }
 }
 
-/// Cancel-safe buffered reader accepting canonical C7 v1 or v2 request frames on one stream.
+/// Cancel-safe buffered reader accepting canonical C7 v1, v2, or v3 request frames on one stream.
 pub async fn read_c7_frame_buffered<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut BytesMut,
+) -> io::Result<Option<C7IncomingFrame>> {
+    let mut unused_deadline = None;
+    read_c7_frame_buffered_inner(reader, buf, &mut unused_deadline, None).await
+}
+
+/// Cancel-safe buffered C7 reader that enforces `frame_timeout` only while a partial frame is
+/// buffered, keeping idle subscribed clients connected indefinitely across telemetry ticks.
+pub async fn read_c7_frame_buffered_with_deadline<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut BytesMut,
+    partial_deadline: &mut Option<tokio::time::Instant>,
+    frame_timeout: Duration,
+) -> io::Result<Option<C7IncomingFrame>> {
+    read_c7_frame_buffered_inner(reader, buf, partial_deadline, Some(frame_timeout)).await
+}
+
+async fn read_c7_frame_buffered_inner<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut BytesMut,
+    partial_deadline: &mut Option<tokio::time::Instant>,
+    frame_timeout: Option<Duration>,
 ) -> io::Result<Option<C7IncomingFrame>> {
     let mut chunk = [0u8; 4096];
     loop {
@@ -263,6 +284,11 @@ pub async fn read_c7_frame_buffered<R: AsyncRead + Unpin>(
             if buf.len() >= total {
                 buf.advance(4);
                 let frame = buf.split_to(size);
+                *partial_deadline = if buf.is_empty() {
+                    None
+                } else {
+                    frame_timeout.map(|t| tokio::time::Instant::now() + t)
+                };
                 let version = peek_version(&frame)
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
                 let decoded = match version {
@@ -295,7 +321,23 @@ pub async fn read_c7_frame_buffered<R: AsyncRead + Unpin>(
             4 - buf.len()
         };
         let to_read = needed.min(chunk.len());
-        let n = reader.read(&mut chunk[..to_read]).await?;
+        let n = match (buf.is_empty(), frame_timeout) {
+            (true, _) | (false, None) => {
+                if buf.is_empty() {
+                    *partial_deadline = None;
+                }
+                reader.read(&mut chunk[..to_read]).await?
+            }
+            (false, Some(timeout_dur)) => {
+                let deadline = *partial_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + timeout_dur);
+                tokio::time::timeout_at(deadline, reader.read(&mut chunk[..to_read]))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "C7 partial frame timeout")
+                    })??
+            }
+        };
         if n == 0 {
             if buf.is_empty() {
                 return Ok(None);
@@ -303,6 +345,9 @@ pub async fn read_c7_frame_buffered<R: AsyncRead + Unpin>(
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
         }
         buf.extend_from_slice(&chunk[..n]);
+        if partial_deadline.is_none() {
+            *partial_deadline = frame_timeout.map(|t| tokio::time::Instant::now() + t);
+        }
     }
 }
 
@@ -622,6 +667,48 @@ impl PolicyRevisionStore {
         Ok(())
     }
 
+    fn persist_snapshot(
+        &mut self,
+        revision: u64,
+        policies: Option<(Policy, Policy)>,
+    ) -> Result<(), ErrorCode> {
+        if let Some(dir) = &self.state_dir {
+            let buf = match &policies {
+                Some((preferred, effective)) => {
+                    let payload = PolicyState {
+                        revision,
+                        preferred: Some(preferred.clone()),
+                        effective: Some(effective.clone()),
+                    }
+                    .encode_to_vec();
+                    if payload.len() > MAX_POLICY_STATE_PAYLOAD {
+                        return Err(ErrorCode::InvalidLength);
+                    }
+                    let mut buf = Vec::with_capacity(16 + payload.len() + 32);
+                    buf.extend_from_slice(POLICY_STATE_MAGIC);
+                    buf.extend_from_slice(&revision.to_be_bytes());
+                    buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                    buf.extend_from_slice(&payload);
+                    let hash = blake3::hash(&buf);
+                    buf.extend_from_slice(hash.as_bytes());
+                    buf
+                }
+                None => {
+                    let mut buf = Vec::with_capacity(44);
+                    buf.extend_from_slice(POLICY_MAGIC);
+                    buf.extend_from_slice(&revision.to_be_bytes());
+                    let hash = blake3::hash(&buf);
+                    buf.extend_from_slice(hash.as_bytes());
+                    buf
+                }
+            };
+            atomic_write_verified(dir, POLICY_REV_FILE_NAME, &buf)?;
+        }
+        self.revision = revision;
+        self.policies = policies;
+        Ok(())
+    }
+
     pub fn save_with_policies(
         &mut self,
         next_revision: u64,
@@ -634,28 +721,7 @@ impl PolicyRevisionStore {
         if Mode::try_from(preferred.mode).is_err() || Mode::try_from(effective.mode).is_err() {
             return Err(ErrorCode::InvalidFrame);
         }
-        if let Some(dir) = &self.state_dir {
-            let payload = PolicyState {
-                revision: next_revision,
-                preferred: Some(preferred.clone()),
-                effective: Some(effective.clone()),
-            }
-            .encode_to_vec();
-            if payload.len() > MAX_POLICY_STATE_PAYLOAD {
-                return Err(ErrorCode::InvalidLength);
-            }
-            let mut buf = Vec::with_capacity(16 + payload.len() + 32);
-            buf.extend_from_slice(POLICY_STATE_MAGIC);
-            buf.extend_from_slice(&next_revision.to_be_bytes());
-            buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-            buf.extend_from_slice(&payload);
-            let hash = blake3::hash(&buf);
-            buf.extend_from_slice(hash.as_bytes());
-            atomic_write_verified(dir, POLICY_REV_FILE_NAME, &buf)?;
-        }
-        self.revision = next_revision;
-        self.policies = Some((preferred.clone(), effective.clone()));
-        Ok(())
+        self.persist_snapshot(next_revision, Some((preferred.clone(), effective.clone())))
     }
 }
 
@@ -925,6 +991,7 @@ struct WriteRecord {
     state: WriteState,
     origin_generation: u64,
     origin_session: Option<SessionId>,
+    order_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -945,6 +1012,7 @@ pub struct WriteDedupeTable {
     journal_dir: Option<PathBuf>,
     _lock: Option<File>,
     entries: HashMap<([u8; 32], u64), WriteRecord>,
+    next_order_seq: u64,
 }
 
 impl WriteDedupeTable {
@@ -954,6 +1022,7 @@ impl WriteDedupeTable {
             journal_dir: None,
             _lock: None,
             entries: HashMap::new(),
+            next_order_seq: 1,
         }
     }
 
@@ -963,6 +1032,7 @@ impl WriteDedupeTable {
         cleanup_stale_tmp(&journal_dir, WRITE_JOURNAL_NAME);
         let path = journal_dir.join(WRITE_JOURNAL_NAME);
         let mut entries = HashMap::new();
+        let mut next_order_seq = 1u64;
         let bytes_opt = match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(_) => return Err(ErrorCode::Unspecified),
@@ -1105,6 +1175,8 @@ impl WriteDedupeTable {
                 if entries.contains_key(&key) {
                     return Err(ErrorCode::InvalidFrame);
                 }
+                let order_seq = next_order_seq;
+                next_order_seq = next_order_seq.saturating_add(1);
                 entries.insert(
                     key,
                     WriteRecord {
@@ -1112,6 +1184,7 @@ impl WriteDedupeTable {
                         state,
                         origin_generation: 0,
                         origin_session: None,
+                        order_seq,
                     },
                 );
             }
@@ -1124,7 +1197,31 @@ impl WriteDedupeTable {
             journal_dir: Some(journal_dir),
             _lock: Some(lock),
             entries,
+            next_order_seq,
         })
+    }
+
+    fn alloc_order_seq(&mut self) -> u64 {
+        let seq = self.next_order_seq;
+        self.next_order_seq = self.next_order_seq.saturating_add(1);
+        seq
+    }
+
+    pub fn unknown_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|r| matches!(r.state, WriteState::Unknown))
+            .count()
+    }
+
+    pub fn unknown_keys(&self) -> Vec<([u8; 32], u64)> {
+        let mut keys: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|(&k, r)| matches!(r.state, WriteState::Unknown).then_some(k))
+            .collect();
+        keys.sort();
+        keys
     }
 
     pub fn len(&self) -> usize {
@@ -1160,7 +1257,10 @@ impl WriteDedupeTable {
         let mut buf = Vec::with_capacity(40 + self.entries.len() * 96);
         buf.extend_from_slice(WRITE_MAGIC);
         buf.extend_from_slice(&(self.entries.len() as u32).to_be_bytes());
-        for ((user, req_id), rec) in &self.entries {
+        // Preserve chronological order in C7W1 without changing the on-disk format.
+        let mut ordered: Vec<_> = self.entries.iter().collect();
+        ordered.sort_by_key(|((_, req_id), rec)| (rec.order_seq, *req_id));
+        for ((user, req_id), rec) in ordered {
             buf.extend_from_slice(user);
             buf.extend_from_slice(&req_id.to_be_bytes());
             buf.extend_from_slice(&rec.digest);
@@ -1235,13 +1335,14 @@ impl WriteDedupeTable {
                 .entries
                 .iter()
                 .filter(|(_, r)| matches!(r.state, WriteState::Completed(_)))
-                .min_by_key(|((_, rid), _)| *rid)
+                .min_by_key(|((_, rid), r)| (r.order_seq, *rid))
                 .map(|(k, _)| *k);
             let Some(victim_key) = oldest else {
                 return Err(ErrorCode::Busy);
             };
             evicted = self.entries.remove(&victim_key).map(|v| (victim_key, v));
         }
+        let order_seq = self.alloc_order_seq();
         self.entries.insert(
             key,
             WriteRecord {
@@ -1249,6 +1350,7 @@ impl WriteDedupeTable {
                 state: WriteState::Pending,
                 origin_generation: generation,
                 origin_session: Some(session),
+                order_seq,
             },
         );
         if let Err(err) = self.persist() {
@@ -1282,11 +1384,14 @@ impl WriteDedupeTable {
         outcome: CachedWriteOutcome,
     ) -> Result<Body, ErrorCode> {
         let key = (principal, request_id);
-        let Some(rec) = self.entries.get_mut(&key) else {
+        if !self.entries.contains_key(&key) {
             return Err(ErrorCode::NotFound);
-        };
+        }
+        let new_seq = self.alloc_order_seq();
+        let rec = self.entries.get_mut(&key).ok_or(ErrorCode::NotFound)?;
         let same_ctx = rec.origin_generation != 0 && rec.origin_session.is_some();
         rec.state = WriteState::Completed(outcome.clone());
+        rec.order_seq = new_seq;
         let body = outcome.to_body(same_ctx);
         if self.persist().is_err() {
             if let Some(rec) = self.entries.get_mut(&key) {
@@ -1302,6 +1407,70 @@ impl WriteDedupeTable {
             rec.state = WriteState::Unknown;
             let _ = self.persist();
         }
+    }
+
+    /// Reconcile an `Unknown` entry to a caller-proven outcome without re-executing the write.
+    /// Rolls back in-memory state if persisting the updated journal fails.
+    pub fn reconcile_unknown(
+        &mut self,
+        principal: [u8; 32],
+        request_id: u64,
+        outcome: CachedWriteOutcome,
+    ) -> Result<bool, ErrorCode> {
+        let key = (principal, request_id);
+        let Some(existing) = self.entries.get(&key) else {
+            return Ok(false);
+        };
+        if !matches!(existing.state, WriteState::Unknown) {
+            return Ok(false);
+        }
+        let new_seq = self.alloc_order_seq();
+        let rec = self.entries.get_mut(&key).ok_or(ErrorCode::NotFound)?;
+        let prev_state = std::mem::replace(&mut rec.state, WriteState::Completed(outcome));
+        let prev_seq = std::mem::replace(&mut rec.order_seq, new_seq);
+        if let Err(err) = self.persist() {
+            if let Some(rec) = self.entries.get_mut(&key) {
+                rec.state = prev_state;
+                rec.order_seq = prev_seq;
+            }
+            return Err(err);
+        }
+        Ok(true)
+    }
+
+    /// Retire one or all `Unknown` entries for `principal` (after operator review).
+    /// Rolls back in-memory state if persisting the updated journal fails.
+    pub fn retire_unknown(
+        &mut self,
+        principal: [u8; 32],
+        request_id: Option<u64>,
+    ) -> Result<usize, ErrorCode> {
+        let keys: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|(&k, r)| {
+                (k.0 == principal
+                    && matches!(r.state, WriteState::Unknown)
+                    && request_id.is_none_or(|id| k.1 == id))
+                .then_some(k)
+            })
+            .collect();
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut removed = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(rec) = self.entries.remove(&key) {
+                removed.push((key, rec));
+            }
+        }
+        if let Err(err) = self.persist() {
+            for (key, rec) in removed {
+                self.entries.insert(key, rec);
+            }
+            return Err(err);
+        }
+        Ok(removed.len())
     }
 
     pub fn query(&self, principal: [u8; 32], request_id: u64) -> OperationQueryResult {
@@ -1546,7 +1715,7 @@ impl SanitizedDiagnostics {
             use std::fmt::Write;
             let _ = writeln!(
                 &mut out,
-                "node_rtt_count={}\nnode_rtt_p50_ms={}\nnode_rtt_p95_ms={}\nnode_rtt_p99_ms={}\nprobe_sample_count={}\nprobe_timeout_count={}\nprobe_timeout_rate_ppm={}\nprobe_rtt_p50_ms={}\nprobe_rtt_p95_ms={}\nprobe_rtt_p99_ms={}\nprobe_jitter_ms={}\napp_tx_bps={}\napp_rx_bps={}\ntunnel_tx_bps={}\ntunnel_rx_bps={}\nwire_tx_bps={}\nwire_rx_bps={}\nnic_tx_bps={}\nnic_rx_bps={}\nretransmit_bytes={}\nredundancy_bytes={}\nfragment_overhead_bytes={}\nencapsulation_overhead_bytes={}\nrelay_egress_bytes={}\ntransport_loss_ppm={}\napp_undelivered_ppm={}\nexpired_drop_packets={}",
+                "node_rtt_count={}\nnode_rtt_p50_ms={}\nnode_rtt_p95_ms={}\nnode_rtt_p99_ms={}\nprobe_sample_count={}\nprobe_timeout_count={}\nprobe_timeout_rate_ppm={}\nprobe_rtt_p50_ms={}\nprobe_rtt_p95_ms={}\nprobe_rtt_p99_ms={}\nprobe_jitter_ms={}\napp_tx_bps={}\napp_rx_bps={}\ntunnel_tx_bps={}\ntunnel_rx_bps={}\nwire_tx_bps={}\nwire_rx_bps={}\nnic_tx_bps={}\nnic_rx_bps={}\ntransport_lost_bytes={}\nredundancy_bytes={}\nfragment_overhead_bytes={}\nencapsulation_overhead_bytes={}\nrelay_egress_bytes={}\ntransport_loss_ppm={}\napp_undelivered_ppm={}\nexpired_drop_packets={}",
                 m.node_rtt_count,
                 fmt_opt_u32(m.node_rtt_p50_ms),
                 fmt_opt_u32(m.node_rtt_p95_ms),
@@ -1603,6 +1772,12 @@ pub trait C7Backend: Send {
     fn pause_transfer(&mut self, transfer_id: u64) -> Result<(), ErrorCode>;
     fn resume_transfer(&mut self, transfer_id: u64) -> Result<(), ErrorCode>;
     fn cancel_transfer(&mut self, transfer_id: u64) -> Result<(), ErrorCode>;
+    fn preview_policy(&self, next: &Policy) -> Result<Policy, ErrorCode> {
+        if Mode::try_from(next.mode).is_err() {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        Ok(next.clone())
+    }
     fn apply_policy(&mut self, next: Policy) -> Result<Policy, ErrorCode>;
     fn live_effective_policy(&self) -> Option<&Policy> {
         None
@@ -1779,6 +1954,31 @@ impl<B: C7Backend> C7Service<B> {
         self.writes.len()
     }
 
+    pub fn unknown_write_count(&self) -> usize {
+        self.writes.unknown_count()
+    }
+
+    pub fn unknown_write_keys(&self) -> Vec<([u8; 32], u64)> {
+        self.writes.unknown_keys()
+    }
+
+    pub fn reconcile_unknown_write(
+        &mut self,
+        principal: [u8; 32],
+        request_id: u64,
+        outcome: CachedWriteOutcome,
+    ) -> Result<bool, ErrorCode> {
+        self.writes.reconcile_unknown(principal, request_id, outcome)
+    }
+
+    pub fn retire_unknown_writes(
+        &mut self,
+        principal: [u8; 32],
+        request_id: Option<u64>,
+    ) -> Result<usize, ErrorCode> {
+        self.writes.retire_unknown(principal, request_id)
+    }
+
     /// Authenticate, check cross-table replay watermarks, and durably register a `Pending` room
     /// write intent so callers can execute async control-plane I/O without holding the service lock.
     pub fn begin_room_write(
@@ -1902,11 +2102,34 @@ impl<B: C7Backend> C7Service<B> {
             );
             return Err(ErrorCode::InvalidLength);
         };
+        let preview_effective = match self.backend.preview_policy(&next) {
+            Ok(eff) => eff,
+            Err(err) => {
+                let _ = self
+                    .writes
+                    .finish(principal, request_id, CachedWriteOutcome::Error(err));
+                return Err(err);
+            }
+        };
+        let old_policies = self
+            .policy_store
+            .persisted_policies()
+            .map(|(p, e)| (p.clone(), e.clone()));
+        if let Err(err) =
+            self.policy_store
+                .save_with_policies(next_rev, &next, &preview_effective)
+        {
+            let _ = self
+                .writes
+                .finish(principal, request_id, CachedWriteOutcome::Error(err));
+            return Err(err);
+        }
         match self.backend.apply_policy(next.clone()) {
             Ok(effective) => {
-                if let Err(err) = self
-                    .policy_store
-                    .save_with_policies(next_rev, &next, &effective)
+                if effective != preview_effective
+                    && let Err(err) = self
+                        .policy_store
+                        .persist_snapshot(next_rev, Some((next.clone(), effective.clone())))
                 {
                     self.writes.mark_unknown(principal, request_id);
                     return Err(err);
@@ -1924,9 +2147,8 @@ impl<B: C7Backend> C7Service<B> {
                 Ok((next_rev, effective))
             }
             Err(err) => {
-                let _ = self
-                    .writes
-                    .finish(principal, request_id, CachedWriteOutcome::Error(err));
+                let _ = self.policy_store.persist_snapshot(current_rev, old_policies);
+                self.writes.mark_unknown(principal, request_id);
                 Err(err)
             }
         }
@@ -2917,6 +3139,7 @@ where
 {
     let mut conn = ConnectionState::new(generation);
     let mut req_buf = BytesMut::with_capacity(1024);
+    let mut partial_frame_deadline = None;
     let mut ticker = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(1),
         Duration::from_secs(1),
@@ -2935,7 +3158,12 @@ where
         };
         tokio::select! {
             biased;
-            req = read_c7_frame_buffered(&mut stream, &mut req_buf) => {
+            req = read_c7_frame_buffered_with_deadline(
+                &mut stream,
+                &mut req_buf,
+                &mut partial_frame_deadline,
+                C7_IO_TIMEOUT,
+            ) => {
                 let incoming = match req? {
                     Some(frame) => frame,
                     None => return Ok(()),

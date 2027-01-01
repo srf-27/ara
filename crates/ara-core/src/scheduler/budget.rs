@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 use ara_proto::ErrorCode;
 
@@ -106,11 +109,22 @@ impl ParentMemoryBudget {
         observed_rss_bytes >= RSS_SHED_THRESHOLD_BYTES
     }
 
-    pub fn reserve(
-        &mut self,
-        pool: MemoryPool,
-        bytes: usize,
-    ) -> Result<MemoryReservation, ErrorCode> {
+    pub fn available_for_pool(&self, pool: MemoryPool) -> usize {
+        let total_left = DAEMON_PARENT_BUDGET_BYTES.saturating_sub(self.total_used);
+        match pool.non_control_cap() {
+            None => total_left,
+            Some(cap) => {
+                let pool_left = cap.saturating_sub(self.used_by_pool[pool.index()]);
+                let non_control_used =
+                    self.total_used - self.used_by_pool[MemoryPool::Control.index()];
+                let non_control_left = (DAEMON_PARENT_BUDGET_BYTES - DAEMON_CONTROL_RESERVE_BYTES)
+                    .saturating_sub(non_control_used);
+                pool_left.min(non_control_left).min(total_left)
+            }
+        }
+    }
+
+    fn check_can_add(&self, pool: MemoryPool, bytes: usize) -> Result<(usize, usize), ErrorCode> {
         let idx = pool.index();
         let next_pool = self.used_by_pool[idx]
             .checked_add(bytes)
@@ -121,15 +135,30 @@ impl ParentMemoryBudget {
             None => next_total <= DAEMON_PARENT_BUDGET_BYTES,
             Some(cap) => {
                 next_pool <= cap
-                    && non_control_used + bytes
+                    && non_control_used.saturating_add(bytes)
                         <= DAEMON_PARENT_BUDGET_BYTES - DAEMON_CONTROL_RESERVE_BYTES
                     && next_total <= DAEMON_PARENT_BUDGET_BYTES
             }
         };
         if !limit_ok {
-            self.denied_by_pool[idx] = self.denied_by_pool[idx].saturating_add(1);
             return Err(ErrorCode::Busy);
         }
+        Ok((next_pool, next_total))
+    }
+
+    pub fn reserve(
+        &mut self,
+        pool: MemoryPool,
+        bytes: usize,
+    ) -> Result<MemoryReservation, ErrorCode> {
+        let idx = pool.index();
+        let (next_pool, next_total) = match self.check_can_add(pool, bytes) {
+            Ok(v) => v,
+            Err(err) => {
+                self.denied_by_pool[idx] = self.denied_by_pool[idx].saturating_add(1);
+                return Err(err);
+            }
+        };
         self.used_by_pool[idx] = next_pool;
         self.total_used = next_total;
         self.peak_bytes = self.peak_bytes.max(next_total);
@@ -138,6 +167,42 @@ impl ParentMemoryBudget {
             pool,
             bytes,
         })
+    }
+
+    pub fn grow(&mut self, res: &mut MemoryReservation, add: usize) -> Result<(), ErrorCode> {
+        if res.budget_id != self.budget_id {
+            return Err(ErrorCode::Forbidden);
+        }
+        if add == 0 {
+            return Ok(());
+        }
+        let idx = res.pool.index();
+        let (next_pool, next_total) = match self.check_can_add(res.pool, add) {
+            Ok(v) => v,
+            Err(err) => {
+                self.denied_by_pool[idx] = self.denied_by_pool[idx].saturating_add(1);
+                return Err(err);
+            }
+        };
+        self.used_by_pool[idx] = next_pool;
+        self.total_used = next_total;
+        self.peak_bytes = self.peak_bytes.max(next_total);
+        res.bytes = res.bytes.saturating_add(add);
+        Ok(())
+    }
+
+    pub fn shrink(&mut self, res: &mut MemoryReservation, sub: usize) -> bool {
+        if res.budget_id != self.budget_id {
+            return false;
+        }
+        let idx = res.pool.index();
+        if sub > res.bytes || self.used_by_pool[idx] < sub || self.total_used < sub {
+            return false;
+        }
+        self.used_by_pool[idx] -= sub;
+        self.total_used -= sub;
+        res.bytes -= sub;
+        true
     }
 
     pub fn release(&mut self, res: MemoryReservation) -> bool {
@@ -151,6 +216,73 @@ impl ParentMemoryBudget {
         self.used_by_pool[idx] -= res.bytes;
         self.total_used -= res.bytes;
         true
+    }
+}
+
+/// Thread-safe leaf-lock handle around a daemon-wide `ParentMemoryBudget`.
+#[derive(Clone, Debug, Default)]
+pub struct SharedMemoryBudget(Arc<Mutex<ParentMemoryBudget>>);
+
+impl SharedMemoryBudget {
+    pub fn new() -> Self {
+        Self(Arc::new(Mutex::new(ParentMemoryBudget::new())))
+    }
+
+    pub fn reserve(&self, pool: MemoryPool, bytes: usize) -> Result<MemoryReservation, ErrorCode> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserve(pool, bytes)
+    }
+
+    pub fn release(&self, res: MemoryReservation) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release(res)
+    }
+
+    pub fn grow(&self, res: &mut MemoryReservation, add: usize) -> Result<(), ErrorCode> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .grow(res, add)
+    }
+
+    pub fn shrink(&self, res: &mut MemoryReservation, sub: usize) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shrink(res, sub)
+    }
+
+    pub fn available_for_pool(&self, pool: MemoryPool) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .available_for_pool(pool)
+    }
+
+    pub fn total_used(&self) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).total_used()
+    }
+
+    pub fn pool_used(&self, pool: MemoryPool) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pool_used(pool)
+    }
+
+    pub fn peak_bytes(&self) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).peak_bytes()
+    }
+
+    pub fn denied_count(&self, pool: MemoryPool) -> u64 {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .denied_count(pool)
     }
 }
 

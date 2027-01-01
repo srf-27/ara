@@ -126,7 +126,7 @@ struct Cli {
     #[arg(long)]
     relay_id: Option<String>,
 
-    /// Optional dynamic `ara-relayd` public UDP endpoint (`host:port` / `ip:port`).
+    /// Optional dynamic `ara-relayd` public UDP endpoint (`ip:port` or `[ipv6]:port`).
     #[arg(long)]
     relay_udp_endpoint: Option<SocketAddr>,
 
@@ -150,7 +150,7 @@ struct Cli {
     #[arg(long)]
     peer_relay_region: Option<String>,
 
-    /// Optional peer `ara-relayd` public UDP endpoint.
+    /// Optional peer `ara-relayd` public UDP endpoint (`ip:port` or `[ipv6]:port`).
     #[arg(long)]
     peer_relay_udp_endpoint: Option<SocketAddr>,
 
@@ -216,7 +216,7 @@ enum DeviceOperatorAction {
         control_url: String,
         #[arg(long)]
         authority_peer_id: Option<String>,
-        /// Show only active devices with no passkey redemption provenance row (pre-0008 legacy).
+        /// Show only active devices with no passkey redemption provenance row (pre-0008 legacy or pre-fix untracked records).
         #[arg(long)]
         legacy_untracked: bool,
     },
@@ -576,7 +576,7 @@ async fn run_passkey_operator_cli(
             }) && count > 0
             {
                 eprintln!(
-                    "warning: {count} pre-0008 passkey redemption(s) lack provenance rows and were not auto-revoked; inspect with `ara-control device list --legacy-untracked` and revoke affected devices with `ara-control device revoke --peer-id <PEER_ID>`"
+                    "warning: {count} passkey redemption(s) lack provenance rows (pre-0008 legacy or pre-fix duplicate redemptions by already-registered devices) and were not auto-revoked; inspect with `ara-control device list` (and `--legacy-untracked` for devices with no passkey provenance at all), then revoke affected devices with `ara-control device revoke --peer-id <PEER_ID>`"
                 );
             }
         }
@@ -1486,10 +1486,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bound_addr = listener.local_addr()?;
     let public_url = match cli.public_url.as_deref().map(str::trim) {
         Some(u) if !u.is_empty() => {
-            if !ara_proto::passkey::valid_control_url(u) {
-                return Err("--public-url must be https:// or loopback http://".into());
-            }
-            Some(u.trim_end_matches('/').to_owned())
+            let parsed = ara_proto::passkey::parse_control_url(u).map_err(|_| {
+                "--public-url must be a valid https:// or loopback http:// URL"
+            })?;
+            Some(parsed.canonical_url)
         }
         _ if tls_enabled => {
             let host = if let Some(first_san) = cli.tls_sans.first().map(|s| s.trim())
@@ -1506,9 +1506,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 format!("https://{host}:{}", bound_addr.port())
             };
-            Some(formatted)
+            let parsed = ara_proto::passkey::parse_control_url(&formatted)
+                .map_err(|_| "derived TLS public URL is invalid")?;
+            Some(parsed.canonical_url)
         }
-        _ => Some(format!("http://{bound_addr}")),
+        _ => {
+            let formatted = format!("http://{bound_addr}");
+            let parsed = ara_proto::passkey::parse_control_url(&formatted)
+                .map_err(|_| "derived HTTP public URL must be loopback")?;
+            Some(parsed.canonical_url)
+        }
     };
     let mut cfg = ControlConfig::new(region.clone(), authority_key, hmac_secret);
     cfg.prometheus = prom_handle;
@@ -1576,7 +1583,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Ok(tok) = parsed
                         && tok.kind == ara_proto::passkey::PasskeyKind::Enrollment
                         && tok.authority_peer_id == state.authority_peer_id()
-                        && tok.control_url == normalized_url
+                        && ara_proto::passkey::parse_control_url(&tok.control_url)
+                            .ok()
+                            .map(|u| u.canonical_url)
+                            .as_deref()
+                            == Some(normalized_url)
                         && tok.expires_at_unix_secs.is_none() == cli.bootstrap_passkey_permanent
                         && tok.max_uses == max_uses
                         && state
@@ -1805,6 +1816,18 @@ fn cli_defaults_for_sqlite_and_room_idle_ttl() {
             .db_path,
         Some(PathBuf::from("control.db"))
     );
+    assert!(Cli::try_parse_from(["ara-control", "--relay-udp-endpoint", "1.2.3.4:51820"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["ara-control", "--relay-udp-endpoint", "[2001:db8::1]:51820"])
+            .is_ok()
+    );
+    assert!(
+        Cli::try_parse_from(["ara-control", "--relay-udp-endpoint", "relay.example.com:51820"])
+            .is_err()
+    );
+    use clap::CommandFactory;
+    let help = Cli::command().render_help().to_string();
+    assert!(!help.contains("host:port"));
 }
 
 #[test]

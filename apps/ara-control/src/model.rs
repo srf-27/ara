@@ -740,6 +740,8 @@ pub struct JoinRoomResponse {
     pub network_id: String,
     pub room_name: String,
     pub virtual_ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     pub snapshot: SnapshotEnvelopeDto,
 }
 
@@ -1140,6 +1142,8 @@ impl fmt::Debug for RelayRouteLeaseDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestTcpBridgeTicketRequest {
     pub target_peer_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_pair_id_hex: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

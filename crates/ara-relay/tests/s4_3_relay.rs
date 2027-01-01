@@ -1393,3 +1393,147 @@ fn perf07_slow_target_and_dual_hop_renewal_and_restart_preserve_healthy_forwardi
     // Simulated restart with fresh keys/boot state continues forwarding cleanly.
     run_dual_hop(9, t0 + Duration::from_secs(200));
 }
+
+#[test]
+fn r07_mixed_local_and_cross_region_share_global_byte_budget() {
+    let t0 = Instant::now();
+    let global_cap = NonZeroU32::new(2000).unwrap();
+    let r2_addr: SocketAddr = "203.0.113.20:4443".parse().unwrap();
+    let a_addr: SocketAddr = "198.51.100.10:5000".parse().unwrap();
+    let b_addr: SocketAddr = "198.51.100.11:5001".parse().unwrap();
+    let c_addr: SocketAddr = "198.51.100.12:5002".parse().unwrap();
+    let mut engine = RelayEngine::new(
+        [0x71; 32],
+        RelayEngineConfig {
+            max_allocations: 8,
+            max_allocations_per_ip: 8,
+            max_routes: 8,
+            control_ops_per_sec: NonZeroU32::new(100).unwrap(),
+            global_bytes_per_sec: global_cap,
+        },
+        t0,
+    )
+    .unwrap();
+    let alloc_a = verify_alloc(&mut engine, PeerId([1; 32]), a_addr, t0);
+    let alloc_b = verify_alloc(&mut engine, PeerId([2; 32]), b_addr, t0);
+    let alloc_c = verify_alloc(&mut engine, PeerId([3; 32]), c_addr, t0);
+    engine
+        .install_route(
+            ara_relay::allocation::RouteInstall {
+                source_allocation: alloc_a,
+                dest_allocation: alloc_b,
+                incoming_handle: 10,
+                incoming_key: [0x11; 32],
+                outgoing_handle: 20,
+                outgoing_key: [0x22; 32],
+                bytes_per_second: NonZeroU32::new(10_000).unwrap(),
+            },
+            t0,
+        )
+        .unwrap();
+    let mut bridge = StaticRegionBridge::new(
+        RegionId::new("r1").unwrap(),
+        vec![RegionPeer {
+            region: RegionId::new("r2").unwrap(),
+            addr: r2_addr,
+        }],
+        RegionBridgeConfig {
+            max_routes: 8,
+            global_bytes_per_sec: global_cap,
+        },
+        t0,
+    )
+    .unwrap();
+    bridge
+        .install_outbound(
+            &engine,
+            OutboundPeerRouteInstall {
+                source_allocation: alloc_c,
+                dest_region: RegionId::new("r2").unwrap(),
+                final_destination: None,
+                incoming_handle: 30,
+                incoming_key: [0x33; 32],
+                outgoing_handle: 40,
+                outgoing_key: [0x44; 32],
+                bytes_per_second: NonZeroU32::new(10_000).unwrap(),
+            },
+            t0,
+        )
+        .unwrap();
+
+    // Consume ~1500B via local route; cross-region packet of ~600B exceeds shared 2000B budget.
+    let mut local_pkt = build_frame(&[0x11; 32], 10, 1, &vec![0xaa; 1400]);
+    engine.forward(a_addr, &mut local_pkt, t0).unwrap();
+    let mut br_pkt = build_frame(&[0x33; 32], 30, 1, &vec![0xbb; 600]);
+    assert_eq!(
+        bridge.forward_with_meta_shared(&mut engine, c_addr, &mut br_pkt, t0),
+        Err(ErrorCode::Busy)
+    );
+    // Small cross-region packet fits in remaining shared budget (~572B).
+    let mut small_br = build_frame(&[0x33; 32], 30, 2, &vec![0xcc; 200]);
+    bridge
+        .forward_with_meta_shared(&mut engine, c_addr, &mut small_br, t0)
+        .unwrap();
+}
+
+#[test]
+fn r08_outbound_without_explicit_final_destination_isolates_per_route_target() {
+    let t0 = Instant::now();
+    let r2_addr: SocketAddr = "203.0.113.20:4443".parse().unwrap();
+    let a_addr: SocketAddr = "198.51.100.10:5000".parse().unwrap();
+    let b_addr: SocketAddr = "198.51.100.11:5001".parse().unwrap();
+    let mut engine = RelayEngine::new([0x81; 32], RelayEngineConfig::default(), t0).unwrap();
+    let alloc_a = verify_alloc(&mut engine, PeerId([1; 32]), a_addr, t0);
+    let alloc_b = verify_alloc(&mut engine, PeerId([2; 32]), b_addr, t0);
+    let mut bridge = StaticRegionBridge::new(
+        RegionId::new("r1").unwrap(),
+        vec![RegionPeer {
+            region: RegionId::new("r2").unwrap(),
+            addr: r2_addr,
+        }],
+        RegionBridgeConfig::default(),
+        t0,
+    )
+    .unwrap();
+    bridge
+        .install_outbound(
+            &engine,
+            OutboundPeerRouteInstall {
+                source_allocation: alloc_a,
+                dest_region: RegionId::new("r2").unwrap(),
+                final_destination: None,
+                incoming_handle: 11,
+                incoming_key: [1; 32],
+                outgoing_handle: 12,
+                outgoing_key: [2; 32],
+                bytes_per_second: NonZeroU32::new(100_000).unwrap(),
+            },
+            t0,
+        )
+        .unwrap();
+    bridge
+        .install_outbound(
+            &engine,
+            OutboundPeerRouteInstall {
+                source_allocation: alloc_b,
+                dest_region: RegionId::new("r2").unwrap(),
+                final_destination: None,
+                incoming_handle: 21,
+                incoming_key: [3; 32],
+                outgoing_handle: 22,
+                outgoing_key: [4; 32],
+                bytes_per_second: NonZeroU32::new(100_000).unwrap(),
+            },
+            t0,
+        )
+        .unwrap();
+    let mut p1 = build_frame(&[1; 32], 11, 1, b"one");
+    let mut p2 = build_frame(&[3; 32], 21, 1, b"two");
+    let (nh1, ft1) = bridge.forward_with_target(&engine, a_addr, &mut p1, t0).unwrap();
+    let (nh2, ft2) = bridge.forward_with_target(&engine, b_addr, &mut p2, t0).unwrap();
+    assert_eq!(nh1, r2_addr);
+    assert_eq!(nh2, r2_addr);
+    assert_ne!(ft1, r2_addr);
+    assert_ne!(ft2, r2_addr);
+    assert_ne!(ft1, ft2);
+}

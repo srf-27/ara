@@ -322,7 +322,7 @@ pub struct MetricsCollector {
     nic_tx_bps: Option<u64>,
     nic_rx_bps: Option<u64>,
 
-    retransmit_bytes: u64,
+    transport_lost_bytes: u64,
     redundancy_bytes: u64,
     fragment_overhead_bytes: u64,
     encapsulation_overhead_bytes: u64,
@@ -377,7 +377,7 @@ impl MetricsCollector {
             nic_rx_bytes: None,
             nic_tx_bps: None,
             nic_rx_bps: None,
-            retransmit_bytes: 0,
+            transport_lost_bytes: 0,
             redundancy_bytes: 0,
             fragment_overhead_bytes: 0,
             encapsulation_overhead_bytes: 0,
@@ -409,6 +409,14 @@ impl MetricsCollector {
         self.room_epoch = room_epoch;
         self.prev_wire = wire_baseline;
         self.prev_nic = nic_baseline;
+    }
+
+    /// Re-baseline NIC counters after a default-route interface switch without spiking rates
+    /// or clearing cumulative totals.
+    pub fn reset_nic_baseline(&mut self, nic_baseline: Option<NicCountersSnapshot>) {
+        self.prev_nic = nic_baseline;
+        self.nic_tx_bps = None;
+        self.nic_rx_bps = None;
     }
 
     pub fn record_probe_rtt(
@@ -572,7 +580,7 @@ impl MetricsCollector {
             let d_tx = counter_delta(sample.udp_tx_bytes, prev.udp_tx_bytes);
             let d_rx = counter_delta(sample.udp_rx_bytes, prev.udp_rx_bytes);
             let d_sent = counter_delta(sample.sent_packets, prev.sent_packets);
-            let d_lost = counter_delta(sample.lost_packets, prev.lost_packets).min(d_sent);
+            let d_lost = counter_delta(sample.lost_packets, prev.lost_packets);
             let d_lost_bytes = counter_delta(sample.lost_bytes, prev.lost_bytes);
 
             self.conn_prev.insert(
@@ -605,23 +613,23 @@ impl MetricsCollector {
                 }
             }
             self.transport_sent_packets = self.transport_sent_packets.saturating_add(d_sent);
-            self.transport_lost_packets = self.transport_lost_packets.saturating_add(d_lost);
-            self.retransmit_bytes = self.retransmit_bytes.saturating_add(d_lost_bytes);
+            self.transport_lost_packets = self
+                .transport_lost_packets
+                .saturating_add(d_lost)
+                .min(self.transport_sent_packets);
+            self.transport_lost_bytes = self.transport_lost_bytes.saturating_add(d_lost_bytes);
 
             if let (Some(pid), Some(path_id)) = (peer_opt, path_opt) {
                 let entry = self.peer_transport.entry((pid, path_id)).or_default();
                 entry.0 = entry.0.saturating_add(d_sent);
-                entry.1 = entry.1.saturating_add(d_lost);
+                entry.1 = entry.1.saturating_add(d_lost).min(entry.0);
             }
         }
 
         // Prune generation baselines for closed/removed sessions after capturing their last deltas.
-        // Keep a tiny bound if many short file generations occur.
-        if self.conn_prev.len() > 2048 {
-            let live_gens: std::collections::HashSet<u64> =
-                conns.iter().map(|c| c.3.conn_gen).collect();
-            self.conn_prev.retain(|g, _| live_gens.contains(g));
-        }
+        let live_gens: std::collections::HashSet<u64> =
+            conns.iter().map(|c| c.3.conn_gen).collect();
+        self.conn_prev.retain(|g, _| live_gens.contains(g));
 
         // Socket wire & relay counters delta.
         let prev_w = self.prev_wire.unwrap_or(wire);
@@ -705,12 +713,23 @@ impl MetricsCollector {
             .collect();
         node_rtts.sort_unstable();
 
-        // Evict stale probe entries and summarize per-peer + mesh-wide probe RTT windows.
+        // Evict stale probe entries and retired per-path transport stats.
         let cutoff = now_ms.saturating_sub(self.window_ms);
         self.probes.retain(|_, win| {
             win.evict(cutoff);
             !win.entries.is_empty()
         });
+        let mut active_paths: std::collections::HashSet<(PeerId, u64)> = live_primary
+            .iter()
+            .map(|p| (p.peer_id, p.path_id))
+            .collect();
+        for &(peer_opt, path_opt, _, _) in conns {
+            if let (Some(pid), Some(path_id)) = (peer_opt, path_opt) {
+                active_paths.insert((pid, path_id));
+            }
+        }
+        active_paths.extend(self.probes.keys().copied());
+        self.peer_transport.retain(|k, _| active_paths.contains(k));
 
         let mut all_probe_us: Vec<u64> = Vec::new();
         let mut total_probe_timeouts = 0u32;
@@ -852,7 +871,7 @@ impl MetricsCollector {
             nic_rx_bytes: self.nic_rx_bytes,
             nic_tx_bps: self.nic_tx_bps,
             nic_rx_bps: self.nic_rx_bps,
-            retransmit_bytes: self.retransmit_bytes,
+            retransmit_bytes: self.transport_lost_bytes,
             redundancy_bytes: self.redundancy_bytes,
             fragment_overhead_bytes: self.fragment_overhead_bytes,
             encapsulation_overhead_bytes: self.encapsulation_overhead_bytes,

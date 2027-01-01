@@ -10,7 +10,7 @@ pub use service::{
     RequestRangeAllocator, SanitizedDiagnostics, ServiceCapabilities, WriteDedupeTable,
     atomic_write_verified, encode_c7_request, encode_c7_response, encode_c7_v2_request,
     encode_c7_v2_response, encode_c7_v3_request, encode_c7_v3_response, ensure_private_dir,
-    read_c7_frame_buffered, read_c7_request, read_c7_request_buffered, read_c7_response,
+    read_c7_frame_buffered, read_c7_frame_buffered_with_deadline, read_c7_request, read_c7_request_buffered, read_c7_response,
     read_c7_v2_response, read_c7_v3_response, serve_c7_connection, write_c7_frame,
 };
 

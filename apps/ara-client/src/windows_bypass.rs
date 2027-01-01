@@ -25,7 +25,7 @@ pub use win::DirectBypassProxy;
 #[cfg(windows)]
 mod win {
     use std::{
-        collections::HashMap,
+        collections::{HashMap, HashSet},
         net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
         os::windows::io::AsRawSocket,
         sync::{Arc, Mutex as StdMutex, Weak},
@@ -58,13 +58,37 @@ mod win {
         last_active: Instant,
     }
 
+    #[derive(Default)]
+    struct DirectUdpInner {
+        flows: HashMap<(u16, bool), DirectUdpEntry>,
+        pending: HashSet<(u16, bool)>,
+    }
+
+    struct PendingDirectUdpGuard {
+        inner: Arc<StdMutex<DirectUdpInner>>,
+        key: (u16, bool),
+        armed: bool,
+    }
+
+    impl Drop for PendingDirectUdpGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pending
+                    .remove(&self.key);
+            }
+        }
+    }
+
     /// Binds bypassed TCP/UDP/ICMP flows directly to the physical NIC using `IP_UNICAST_IF`
     /// so unmatched apps (and `PreferExit` fallback traffic) never re-enter Wintun.
     /// UDP uses Full-Cone NAT keyed by `(src_port, is_ipv6)`.
     pub struct DirectBypassProxy {
         physical_if_index: u32,
         physical_local_v4: Ipv4Addr,
-        udp_flows: Arc<StdMutex<HashMap<(u16, bool), DirectUdpEntry>>>,
+        udp_inner: Arc<StdMutex<DirectUdpInner>>,
         icmp_sem: Arc<Semaphore>,
         shutdown: tokio_util::sync::CancellationToken,
     }
@@ -80,7 +104,7 @@ mod win {
             Self {
                 physical_if_index,
                 physical_local_v4,
-                udp_flows: Arc::new(StdMutex::new(HashMap::new())),
+                udp_inner: Arc::new(StdMutex::new(DirectUdpInner::default())),
                 icmp_sem: Arc::new(Semaphore::new(MAX_DIRECT_ICMP_INFLIGHT)),
                 shutdown: tokio_util::sync::CancellationToken::new(),
             }
@@ -222,12 +246,19 @@ mod win {
             let key = (src_port, dst.is_ipv6());
             let now = Instant::now();
             let existing = {
-                let mut g = self.udp_flows.lock().unwrap_or_else(|e| e.into_inner());
-                g.retain(|_, e| now.saturating_duration_since(e.last_active) < EXIT_UDP_IDLE_TTL);
-                if let Some(entry) = g.get_mut(&key) {
+                let mut g = self.udp_inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.flows
+                    .retain(|_, e| now.saturating_duration_since(e.last_active) < EXIT_UDP_IDLE_TTL);
+                if let Some(entry) = g.flows.get_mut(&key) {
                     entry.last_active = now;
                     Some(entry.socket.clone())
                 } else {
+                    if g.pending.contains(&key)
+                        || g.flows.len() + g.pending.len() >= MAX_DIRECT_UDP_FLOWS
+                    {
+                        return;
+                    }
+                    g.pending.insert(key);
                     None
                 }
             };
@@ -240,9 +271,15 @@ mod win {
                 return;
             }
             let if_index = self.physical_if_index;
-            let flows = self.udp_flows.clone();
+            let udp_inner = self.udp_inner.clone();
+            let pending_guard = PendingDirectUdpGuard {
+                inner: udp_inner.clone(),
+                key,
+                armed: true,
+            };
             let shutdown = self.shutdown.clone();
             tokio::spawn(async move {
+                let mut pending_guard = pending_guard;
                 let sock =
                     match Socket::new(Domain::for_address(dst), Type::DGRAM, Some(Protocol::UDP)) {
                         Ok(s) => s,
@@ -263,35 +300,23 @@ mod win {
                     return;
                 };
                 let udp = Arc::new(udp);
-                let inserted = {
-                    let mut g = flows.lock().unwrap_or_else(|e| e.into_inner());
+                {
+                    let mut g = udp_inner.lock().unwrap_or_else(|e| e.into_inner());
                     let ts = Instant::now();
-                    g.retain(|_, e| {
+                    g.flows.retain(|_, e| {
                         ts.saturating_duration_since(e.last_active) < EXIT_UDP_IDLE_TTL
                     });
-                    if g.contains_key(&key) || g.len() >= MAX_DIRECT_UDP_FLOWS {
-                        false
-                    } else {
-                        g.insert(
-                            key,
-                            DirectUdpEntry {
-                                socket: udp.clone(),
-                                last_active: ts,
-                            },
-                        );
-                        true
+                    pending_guard.armed = false;
+                    if !g.pending.remove(&key) || g.flows.contains_key(&key) {
+                        return;
                     }
-                };
-                if !inserted {
-                    let existing = flows
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&key)
-                        .map(|e| e.socket.clone());
-                    if let Some(existing) = existing {
-                        let _ = existing.send_to(&payload_vec, dst).await;
-                    }
-                    return;
+                    g.flows.insert(
+                        key,
+                        DirectUdpEntry {
+                            socket: udp.clone(),
+                            last_active: ts,
+                        },
+                    );
                 }
                 let _ = udp.send_to(&payload_vec, dst).await;
                 let mut buf = vec![0u8; MAX_EXIT_UDP_PAYLOAD + 64];
@@ -299,17 +324,34 @@ mod win {
                     if bridge.strong_count() == 0 {
                         break;
                     }
+                    let remaining = {
+                        let g = udp_inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(entry) = g.flows.get(&key) else {
+                            break;
+                        };
+                        if !Arc::ptr_eq(&entry.socket, &udp) {
+                            break;
+                        }
+                        EXIT_UDP_IDLE_TTL.saturating_sub(
+                            Instant::now().saturating_duration_since(entry.last_active),
+                        )
+                    };
+                    if remaining.is_zero() {
+                        break;
+                    }
                     let recv = tokio::select! {
                         biased;
                         _ = shutdown.cancelled() => break,
-                        res = tokio::time::timeout(EXIT_UDP_IDLE_TTL, udp.recv_from(&mut buf)) => res,
+                        res = tokio::time::timeout(remaining, udp.recv_from(&mut buf)) => res,
                     };
                     match recv {
                         Ok(Ok((n, from))) if n > 0 && n <= MAX_EXIT_UDP_PAYLOAD => {
-                            if let Some(entry) = flows
+                            if let Some(entry) = udp_inner
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
+                                .flows
                                 .get_mut(&key)
+                                && Arc::ptr_eq(&entry.socket, &udp)
                             {
                                 entry.last_active = Instant::now();
                             }
@@ -319,12 +361,17 @@ mod win {
                             let _ = b.write_exit_udp_packet(from, src_port, &buf[..n]);
                         }
                         Ok(Ok(_)) => continue,
-                        Ok(Err(_)) | Err(_) => break,
+                        Ok(Err(_)) => break,
+                        // Re-check bidirectional `last_active` at top of loop.
+                        Err(_) => continue,
                     }
                 }
-                let mut g = flows.lock().unwrap_or_else(|e| e.into_inner());
-                if g.get(&key).is_some_and(|e| Arc::ptr_eq(&e.socket, &udp)) {
-                    g.remove(&key);
+                let mut g = udp_inner.lock().unwrap_or_else(|e| e.into_inner());
+                if g.flows
+                    .get(&key)
+                    .is_some_and(|e| Arc::ptr_eq(&e.socket, &udp))
+                {
+                    g.flows.remove(&key);
                 }
             });
         }
@@ -390,7 +437,7 @@ mod win {
         async fn p1_direct_bypass_proxy_cancels_shutdown_on_drop_without_holding_bridge() {
             let proxy = DirectBypassProxy::new(1, Ipv4Addr::LOCALHOST);
             let token = proxy.shutdown.clone();
-            let flows = proxy.udp_flows.clone();
+            let inner = proxy.udp_inner.clone();
             assert!(!token.is_cancelled());
 
             let weak: Weak<OptionalTunBridge> = Weak::new();
@@ -404,10 +451,39 @@ mod win {
             // Allow spawned task to observe zero strong_count and clean up its flow entry.
             tokio::time::sleep(Duration::from_millis(80)).await;
             assert_eq!(weak.strong_count(), 0);
-            assert!(flows.lock().unwrap().is_empty());
+            assert!(inner.lock().unwrap().flows.is_empty());
+            assert!(inner.lock().unwrap().pending.is_empty());
 
             drop(proxy);
             assert!(token.is_cancelled());
+        }
+
+        #[tokio::test]
+        async fn p06_p07_direct_bypass_reserves_pending_and_preserves_replacement_socket() {
+            let proxy = DirectBypassProxy::new(1, Ipv4Addr::LOCALHOST);
+            let weak: Weak<OptionalTunBridge> = Weak::new();
+            let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9);
+            // P06: Pre-filling pending blocks spawning a duplicate/overflow socket.
+            {
+                let mut g = proxy.udp_inner.lock().unwrap();
+                g.pending.insert((42_001, false));
+            }
+            proxy.send_udp(42_001, dst, b"blocked", weak.clone());
+            assert!(proxy.udp_inner.lock().unwrap().flows.is_empty());
+            assert_eq!(proxy.udp_inner.lock().unwrap().pending.len(), 1);
+
+            // P07: Replacing a map entry prevents the old Arc<UdpSocket> identity from removing it.
+            let s1 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let s2 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            {
+                let mut g = proxy.udp_inner.lock().unwrap();
+                g.pending.clear();
+                g.flows.insert((42_002, false), DirectUdpEntry { socket: s2.clone(), last_active: Instant::now() });
+                if g.flows.get(&(42_002, false)).is_some_and(|e| Arc::ptr_eq(&e.socket, &s1)) {
+                    g.flows.remove(&(42_002, false));
+                }
+                assert!(g.flows.contains_key(&(42_002, false)));
+            }
         }
     }
 }

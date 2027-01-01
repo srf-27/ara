@@ -463,6 +463,8 @@ pub struct MetricsSnapshot {
     pub nic_rx_bps: Option<u64>,
 
     // Overhead breakdown.
+    /// Transport lost bytes reported by QUIC `path.lost_bytes`.
+    /// Retains the `retransmit_bytes` wire field name for v0.2.12 compatibility.
     #[prost(uint64, tag = "45")]
     pub retransmit_bytes: u64,
     #[prost(uint64, tag = "46")]

@@ -403,3 +403,47 @@ async fn sqlite_file_idempotency_persists_across_reopen() {
     let reopened = SqliteStore::open_file(&db_path).await.unwrap();
     reopened.health_check().await.unwrap();
 }
+
+#[tokio::test]
+async fn c03_upsert_candidates_digest_includes_normalized_ttl() {
+    let h = IdemHarness::new(Store::open_in_memory().await.unwrap());
+    let (st, _, obody) = h.register(10, "owner", Some("reg-ttl-1")).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let owner: RegisterDeviceResponse = decode(&obody);
+    let (_, _, cbody) = h
+        .call(
+            Method::POST,
+            "/v1/rooms",
+            Some((&owner.peer_id, &owner.auth_token)),
+            Some("room-ttl-1"),
+            Some(&CreateRoomRequest {
+                room_name: "ttl-room".to_owned(),
+                subnet_cidr: None,
+                snapshot_ttl_secs: None,
+                offline_grace_secs: None,
+                room_code_ttl_secs: None,
+            }),
+        )
+        .await;
+    let created: CreateRoomResponse = decode(&cbody);
+    let req30 = serde_json::json!({
+        "generation": 1,
+        "ttl_secs": 30,
+        "candidates": [{ "addr": "127.0.0.1:42000", "transport": "quic", "priority": 100 }]
+    });
+    let req90 = serde_json::json!({
+        "generation": 1,
+        "ttl_secs": 90,
+        "candidates": [{ "addr": "127.0.0.1:42000", "transport": "quic", "priority": 100 }]
+    });
+    let path = format!("/v1/rooms/{}/candidates", created.network_id);
+    let auth = Some((owner.peer_id.as_str(), owner.auth_token.as_str()));
+    let (st1, _, _) = h.call(Method::PUT, &path, auth, Some("cand-1"), Some(&req30)).await;
+    assert_eq!(st1, StatusCode::OK);
+    let (st2, hdr2, _) = h.call(Method::PUT, &path, auth, Some("cand-1"), Some(&req30)).await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(hdr2.get(HEADER_IDEMPOTENCY_REPLAYED).unwrap(), "true");
+    let (st3, _, body3) = h.call(Method::PUT, &path, auth, Some("cand-1"), Some(&req90)).await;
+    assert_eq!(st3, StatusCode::CONFLICT);
+    assert_eq!(decode::<serde_json::Value>(&body3)["error"], "Replay");
+}

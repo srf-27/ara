@@ -82,14 +82,14 @@ mod os {
     use std::{
         collections::HashMap,
         ffi::c_void,
-        net::{IpAddr, Ipv4Addr, Ipv6Addr},
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
         path::PathBuf,
         sync::{Mutex, OnceLock},
         time::{Duration, Instant},
     };
     use windows::{
         Win32::{
-            Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, NO_ERROR},
+            Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, NO_ERROR},
             NetworkManagement::IpHelper::{
                 GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6TABLE_OWNER_PID,
                 MIB_TCPTABLE_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
@@ -102,22 +102,24 @@ mod os {
                     TH32CS_SNAPPROCESS,
                 },
                 Threading::{
-                    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+                    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+                    QueryFullProcessImageNameW,
                 },
             },
         },
         core::PWSTR,
     };
 
-    const PORT_CACHE_TTL: Duration = Duration::from_secs(1);
-    const PID_CACHE_TTL: Duration = Duration::from_secs(5);
+    const PORT_CACHE_TTL: Duration = Duration::from_millis(250);
+    const PID_CACHE_TTL: Duration = Duration::from_secs(2);
+    const PPID_CACHE_TTL: Duration = Duration::from_millis(500);
     const MAX_CACHE_ENTRIES: usize = 4096;
     const MAX_PARENT_DEPTH: usize = 8;
 
     #[derive(Default)]
     struct ResolverCache {
-        ports: HashMap<(u8, IpAddr, u16), (Instant, u32, bool)>,
-        pids: HashMap<u32, (Instant, Option<PathBuf>, u32)>,
+        ports: HashMap<(u8, IpAddr, u16, Option<SocketAddr>), (Instant, u32, Option<u64>, bool)>,
+        pids: HashMap<u32, (Instant, Option<u64>, Option<PathBuf>)>,
         ppid_snapshot: Option<(Instant, HashMap<u32, u32>)>,
     }
 
@@ -141,61 +143,89 @@ mod os {
         }
 
         pub fn is_local_port_matched(&self, proto: u8, local_ip: IpAddr, local_port: u16) -> bool {
+            self.is_connection_matched(proto, local_ip, local_port, None)
+        }
+
+        pub fn is_connection_matched(
+            &self,
+            proto: u8,
+            local_ip: IpAddr,
+            local_port: u16,
+            remote: Option<SocketAddr>,
+        ) -> bool {
             if self.selected.is_empty() || local_port == 0 {
                 return false;
             }
             let now = Instant::now();
-            let cache_key = (proto, local_ip, local_port);
-            {
+            let cache_key = (proto, local_ip, local_port, remote);
+            let cached = {
                 let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(&(ts, _pid, matched)) = cache.ports.get(&cache_key)
-                    && now.saturating_duration_since(ts) < PORT_CACHE_TTL
-                {
+                cache
+                    .ports
+                    .get(&cache_key)
+                    .copied()
+                    .filter(|(ts, _, _, _)| now.saturating_duration_since(*ts) < PORT_CACHE_TTL)
+            };
+            if let Some((_, pid, cached_ct, matched)) = cached {
+                if let Some(ct) = cached_ct {
+                    if query_process_creation_time(pid) == Some(ct) {
+                        return matched;
+                    }
+                } else {
                     return matched;
                 }
             }
-            let Some(pid) = lookup_owner_pid(proto, local_ip, local_port) else {
+            let Some(pid) = lookup_owner_pid(proto, local_ip, local_port, remote) else {
                 return false;
             };
             if pid == 0 || pid == self.self_pid {
-                self.record_port_cache(cache_key, now, pid, false);
+                self.record_port_cache(cache_key, now, pid, None, false);
                 return false;
             }
-            let (exe_opt, ancestors) = self.resolve_pid_and_ancestors(pid, now);
+            let (exe_opt, ct, ancestors) = self.resolve_pid_and_ancestors(pid, now);
             let matched = matches_app_selection_opt(exe_opt.as_deref(), &ancestors, &self.selected);
-            self.record_port_cache(cache_key, now, pid, matched);
+            self.record_port_cache(cache_key, now, pid, ct, matched);
             matched
         }
 
-        fn record_port_cache(&self, key: (u8, IpAddr, u16), now: Instant, pid: u32, matched: bool) {
+        fn record_port_cache(
+            &self,
+            key: (u8, IpAddr, u16, Option<SocketAddr>),
+            now: Instant,
+            pid: u32,
+            creation_time: Option<u64>,
+            matched: bool,
+        ) {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if cache.ports.len() >= MAX_CACHE_ENTRIES {
-                cache
-                    .ports
-                    .retain(|_, (ts, _, _)| now.saturating_duration_since(*ts) < PORT_CACHE_TTL);
+                cache.ports.retain(|_, (ts, _, _, _)| {
+                    now.saturating_duration_since(*ts) < PORT_CACHE_TTL
+                });
                 if cache.ports.len() >= MAX_CACHE_ENTRIES {
                     cache.ports.clear();
                 }
             }
-            cache.ports.insert(key, (now, pid, matched));
+            cache.ports.insert(key, (now, pid, creation_time, matched));
         }
 
         fn resolve_pid_and_ancestors(
             &self,
             start_pid: u32,
             now: Instant,
-        ) -> (Option<PathBuf>, Vec<PathBuf>) {
+        ) -> (Option<PathBuf>, Option<u64>, Vec<PathBuf>) {
             let ppids = self.parent_map(now);
             let mut cur = start_pid;
             let mut first = None;
+            let mut first_ct = None;
             let mut ancestors = Vec::new();
             for depth in 0..=MAX_PARENT_DEPTH {
                 if cur == 0 || cur == 4 {
                     break;
                 }
-                let exe = self.cached_exe_path(cur, now);
+                let (exe, ct) = self.cached_exe_path(cur, now);
                 if depth == 0 {
                     first = exe;
+                    first_ct = ct;
                 } else if let Some(p) = exe {
                     ancestors.push(p);
                 }
@@ -207,19 +237,31 @@ mod os {
                 }
                 cur = parent;
             }
-            (first, ancestors)
+            (first, first_ct, ancestors)
         }
 
-        fn cached_exe_path(&self, pid: u32, now: Instant) -> Option<PathBuf> {
-            {
+        fn cached_exe_path(&self, pid: u32, now: Instant) -> (Option<PathBuf>, Option<u64>) {
+            let cached = {
                 let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((ts, path, _)) = cache.pids.get(&pid)
-                    && now.saturating_duration_since(*ts) < PID_CACHE_TTL
-                {
-                    return path.clone();
+                cache.pids.get(&pid).cloned()
+            };
+            if let Some((ts, cached_ct, path)) = cached {
+                let ttl = if cached_ct.is_some() {
+                    PID_CACHE_TTL
+                } else {
+                    PORT_CACHE_TTL
+                };
+                if now.saturating_duration_since(ts) < ttl {
+                    if let Some(ct) = cached_ct {
+                        if query_process_creation_time(pid) == Some(ct) {
+                            return (path, Some(ct));
+                        }
+                    } else {
+                        return (path, None);
+                    }
                 }
             }
-            let resolved = query_process_image(pid);
+            let (resolved, creation_time) = query_process_identity(pid);
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if cache.pids.len() >= MAX_CACHE_ENTRIES {
                 cache
@@ -229,15 +271,17 @@ mod os {
                     cache.pids.clear();
                 }
             }
-            cache.pids.insert(pid, (now, resolved.clone(), 0));
-            resolved
+            cache
+                .pids
+                .insert(pid, (now, creation_time, resolved.clone()));
+            (resolved, creation_time)
         }
 
         fn parent_map(&self, now: Instant) -> HashMap<u32, u32> {
             {
                 let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some((ts, map)) = &cache.ppid_snapshot
-                    && now.saturating_duration_since(*ts) < PORT_CACHE_TTL
+                    && now.saturating_duration_since(*ts) < PPID_CACHE_TTL
                 {
                     return map.clone();
                 }
@@ -338,7 +382,30 @@ mod os {
         None
     }
 
-    pub(super) fn query_process_image(pid: u32) -> Option<PathBuf> {
+    fn filetime_to_u64(ft: FILETIME) -> u64 {
+        (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
+    }
+
+    pub(super) fn query_process_creation_time(pid: u32) -> Option<u64> {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok = unsafe {
+            GetProcessTimes(
+                handle,
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        let _ = unsafe { CloseHandle(handle) };
+        ok.is_ok().then(|| filetime_to_u64(created))
+    }
+
+    pub(super) fn query_process_identity(pid: u32) -> (Option<PathBuf>, Option<u64>) {
         if let Ok(handle) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
             let mut buf = vec![0u16; 1024];
             let mut len = buf.len() as u32;
@@ -350,15 +417,33 @@ mod os {
                     &mut len,
                 )
             };
+            let mut created = FILETIME::default();
+            let mut exited = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            let times_ok = unsafe {
+                GetProcessTimes(
+                    handle,
+                    &mut created,
+                    &mut exited,
+                    &mut kernel,
+                    &mut user,
+                )
+            };
             let _ = unsafe { CloseHandle(handle) };
+            let ct = times_ok.is_ok().then(|| filetime_to_u64(created));
             if ok.is_ok() && len > 0 {
-                return Some(PathBuf::from(String::from_utf16_lossy(
-                    &buf[..len as usize],
-                )));
+                return (
+                    Some(PathBuf::from(String::from_utf16_lossy(
+                        &buf[..len as usize],
+                    ))),
+                    ct,
+                );
             }
+            return (query_process_image_nt(pid), ct);
         }
         // Fallback for anti-cheat / protected processes that refuse OpenProcess handles.
-        query_process_image_nt(pid)
+        (query_process_image_nt(pid), None)
     }
 
     fn snapshot_ppid_map() -> HashMap<u32, u32> {
@@ -382,14 +467,18 @@ mod os {
         map
     }
 
-    pub(super) fn lookup_owner_pid(proto: u8, local_ip: IpAddr, local_port: u16) -> Option<u32> {
+    pub(super) fn lookup_owner_pid(
+        proto: u8,
+        local_ip: IpAddr,
+        local_port: u16,
+        remote: Option<SocketAddr>,
+    ) -> Option<u32> {
         let port_net = local_port.to_be() as u32;
         match (proto, local_ip) {
             // Java/Go/.NET/Electron often send IPv4 over dual-stack `[::]` sockets stored in AF_INET6.
-            (6, IpAddr::V4(v4)) => {
-                lookup_tcp4(v4, port_net).or_else(|| lookup_tcp6(v4.to_ipv6_mapped(), port_net))
-            }
-            (6, IpAddr::V6(v6)) => lookup_tcp6(v6, port_net),
+            (6, IpAddr::V4(v4)) => lookup_tcp4(v4, port_net, remote)
+                .or_else(|| lookup_tcp6(v4.to_ipv6_mapped(), port_net, remote)),
+            (6, IpAddr::V6(v6)) => lookup_tcp6(v6, port_net, remote),
             (17, IpAddr::V4(v4)) => {
                 lookup_udp4(v4, port_net).or_else(|| lookup_udp6(v4.to_ipv6_mapped(), port_net))
             }
@@ -420,47 +509,82 @@ mod os {
         Some(buf)
     }
 
-    fn lookup_tcp4(local_ip: Ipv4Addr, port_net: u32) -> Option<u32> {
+    fn lookup_tcp4(
+        local_ip: Ipv4Addr,
+        port_net: u32,
+        remote: Option<SocketAddr>,
+    ) -> Option<u32> {
         let buf = fetch_table(true, u32::from(AF_INET.0))?;
         let table = unsafe { &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
         let rows = unsafe {
             std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize)
         };
         let target = u32::from_ne_bytes(local_ip.octets());
+        let remote_v4 = remote.and_then(|r| match r.ip() {
+            IpAddr::V4(v4) => Some((u32::from_ne_bytes(v4.octets()), r.port().to_be() as u32)),
+            IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(|v4| (u32::from_ne_bytes(v4.octets()), r.port().to_be() as u32)),
+        });
+        let mut local_exact = None;
         let mut fallback = None;
         for row in rows {
             if (row.dwLocalPort & 0xffff) == port_net {
-                if row.dwLocalAddr == target {
+                if let Some((rip, rport)) = remote_v4
+                    && row.dwLocalAddr == target
+                    && row.dwRemoteAddr == rip
+                    && (row.dwRemotePort & 0xffff) == rport
+                {
                     return Some(row.dwOwningPid);
                 }
-                if row.dwLocalAddr == 0 {
+                if row.dwLocalAddr == target && local_exact.is_none() {
+                    local_exact = Some(row.dwOwningPid);
+                } else if row.dwLocalAddr == 0 && fallback.is_none() {
                     fallback = Some(row.dwOwningPid);
                 }
             }
         }
-        fallback
+        local_exact.or(fallback)
     }
 
-    fn lookup_tcp6(local_ip: Ipv6Addr, port_net: u32) -> Option<u32> {
+    fn lookup_tcp6(
+        local_ip: Ipv6Addr,
+        port_net: u32,
+        remote: Option<SocketAddr>,
+    ) -> Option<u32> {
         let buf = fetch_table(true, u32::from(AF_INET6.0))?;
         let table = unsafe { &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID) };
         let rows = unsafe {
             std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize)
         };
         let target = local_ip.octets();
+        let remote_v6 = remote.map(|r| {
+            let octets = match r.ip() {
+                IpAddr::V6(v6) => v6.octets(),
+                IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+            };
+            (octets, r.port().to_be() as u32)
+        });
         let unspec = [0u8; 16];
+        let mut local_exact = None;
         let mut fallback = None;
         for row in rows {
             if (row.dwLocalPort & 0xffff) == port_net {
-                if row.ucLocalAddr == target {
+                if let Some((rip, rport)) = remote_v6
+                    && row.ucLocalAddr == target
+                    && row.ucRemoteAddr == rip
+                    && (row.dwRemotePort & 0xffff) == rport
+                {
                     return Some(row.dwOwningPid);
                 }
-                if row.ucLocalAddr == unspec {
+                if row.ucLocalAddr == target && local_exact.is_none() {
+                    local_exact = Some(row.dwOwningPid);
+                } else if row.ucLocalAddr == unspec && fallback.is_none() {
                     fallback = Some(row.dwOwningPid);
                 }
             }
         }
-        fallback
+        local_exact.or(fallback)
     }
 
     fn lookup_udp4(local_ip: Ipv4Addr, port_net: u32) -> Option<u32> {
@@ -604,7 +728,7 @@ mod tests {
         let tcp = TcpListener::bind("127.0.0.1:0").expect("bind loopback tcp");
         let tcp_port = tcp.local_addr().unwrap().port();
         assert_eq!(
-            os::lookup_owner_pid(6, IpAddr::V4(Ipv4Addr::LOCALHOST), tcp_port),
+            os::lookup_owner_pid(6, IpAddr::V4(Ipv4Addr::LOCALHOST), tcp_port, None),
             Some(self_pid),
             "TCP owner PID lookup must resolve current process"
         );
@@ -612,15 +736,17 @@ mod tests {
         let udp = UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp");
         let udp_port = udp.local_addr().unwrap().port();
         assert_eq!(
-            os::lookup_owner_pid(17, IpAddr::V4(Ipv4Addr::LOCALHOST), udp_port),
+            os::lookup_owner_pid(17, IpAddr::V4(Ipv4Addr::LOCALHOST), udp_port, None),
             Some(self_pid),
             "UDP owner PID lookup must resolve current process"
         );
 
         if let Ok(udp6) = UdpSocket::bind("[::]:0") {
             let v6_port = udp6.local_addr().unwrap().port();
-            let got = os::lookup_owner_pid(17, IpAddr::V4(Ipv4Addr::LOCALHOST), v6_port)
-                .or_else(|| os::lookup_owner_pid(17, IpAddr::V6(Ipv6Addr::LOCALHOST), v6_port));
+            let got = os::lookup_owner_pid(17, IpAddr::V4(Ipv4Addr::LOCALHOST), v6_port, None)
+                .or_else(|| {
+                    os::lookup_owner_pid(17, IpAddr::V6(Ipv6Addr::LOCALHOST), v6_port, None)
+                });
             assert_eq!(
                 got,
                 Some(self_pid),
@@ -630,7 +756,12 @@ mod tests {
 
         let current_exe = std::env::current_exe().expect("current_exe");
         let canonical_raw = std::fs::canonicalize(&current_exe).expect("canonicalize current_exe");
-        let via_win32 = os::query_process_image(self_pid).expect("query_process_image");
+        let (via_win32_opt, creation_time) = os::query_process_identity(self_pid);
+        let via_win32 = via_win32_opt.expect("query_process_identity image");
+        assert!(
+            creation_time.is_some_and(|ct| ct > 0),
+            "process creation time must be populated"
+        );
         let via_nt = os::query_process_image_nt(self_pid).expect("query_process_image_nt");
         assert!(
             matches_app_selection(&via_win32, &[], std::slice::from_ref(&current_exe)),
@@ -644,5 +775,32 @@ mod tests {
             matches_app_selection(&via_nt, &[], std::slice::from_ref(&canonical_raw)),
             "NT image path {via_nt:?} must match verbatim canonical path {canonical_raw:?}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn p12_windows_pid_resolver_tracks_creation_time_and_tcp_remote_tuple() {
+        use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind tcp listener");
+        let dst = listener.local_addr().unwrap();
+        let client = TcpStream::connect(dst).expect("connect loopback tcp");
+        let _accepted = listener.accept().expect("accept loopback tcp");
+        let local = client.local_addr().unwrap();
+        let current_exe = std::env::current_exe().expect("current_exe");
+        let (_, ct) = os::query_process_identity(std::process::id());
+        assert!(ct.is_some_and(|v| v > 0));
+        assert_eq!(
+            os::lookup_owner_pid(6, IpAddr::V4(Ipv4Addr::LOCALHOST), local.port(), Some(dst)),
+            Some(std::process::id())
+        );
+        // Self PID is excluded by WindowsPidResolver, so matching returns false without panicking.
+        let resolver = WindowsPidResolver::new(vec![current_exe]);
+        assert!(!resolver.is_connection_matched(
+            6,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            local.port(),
+            Some(dst),
+        ));
     }
 }

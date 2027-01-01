@@ -204,23 +204,68 @@ impl AnyStream {
     }
 }
 
+async fn connect_tcp_any(
+    raw_addrs: impl IntoIterator<Item = SocketAddr>,
+    total_budget: Duration,
+) -> Result<(TcpStream, SocketAddr), UpdateError> {
+    const MAX_CONNECT_ADDRS: usize = 16;
+    let mut addrs = Vec::new();
+    for a in raw_addrs {
+        if !addrs.contains(&a) {
+            addrs.push(a);
+            if addrs.len() >= MAX_CONNECT_ADDRS {
+                break;
+            }
+        }
+    }
+    if addrs.is_empty() {
+        return Err(UpdateError::Http("no IP resolved".to_owned()));
+    }
+    let deadline = tokio::time::Instant::now() + total_budget;
+    let min_slice = Duration::from_secs(1);
+    let mut last_err = None;
+    for (idx, addr) in addrs.iter().copied().enumerate() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            last_err = Some(format!("connect timed out before trying {addr}"));
+            break;
+        }
+        let rem_addrs = addrs.len() - idx;
+        let slice = if rem_addrs > 1 {
+            remaining
+                .checked_div(rem_addrs as u32)
+                .unwrap_or(remaining)
+                .max(min_slice)
+                .min(remaining)
+        } else {
+            remaining
+        };
+        match tokio::time::timeout(slice, TcpStream::connect(addr)).await {
+            Ok(Ok(tcp)) => return Ok((tcp, addr)),
+            Ok(Err(e)) => last_err = Some(format!("connect failed to {addr}: {e}")),
+            Err(_) => last_err = Some(format!("connect timed out to {addr}")),
+        }
+    }
+    Err(UpdateError::Http(
+        last_err.unwrap_or_else(|| "connect failed".to_owned()),
+    ))
+}
+
 async fn connect_url(url: &ParsedUrl) -> Result<AnyStream, UpdateError> {
     let addr_str = if url.host.contains(':') {
         format!("[{}]:{}", url.host, url.port)
     } else {
         format!("{}:{}", url.host, url.port)
     };
-    let sock_addr: SocketAddr = match addr_str.parse() {
-        Ok(a) => a,
-        Err(_) => tokio::net::lookup_host(&addr_str)
-            .await
-            .map_err(|e| UpdateError::Http(format!("DNS lookup failed for {}: {e}", url.host)))?
-            .next()
-            .ok_or_else(|| UpdateError::Http(format!("no IP resolved for {}", url.host)))?,
+    let (tcp, _sock_addr) = match addr_str.parse::<SocketAddr>() {
+        Ok(a) => connect_tcp_any([a], Duration::from_secs(10)).await?,
+        Err(_) => {
+            let resolved = tokio::net::lookup_host(&addr_str)
+                .await
+                .map_err(|e| UpdateError::Http(format!("DNS lookup failed for {}: {e}", url.host)))?;
+            connect_tcp_any(resolved, Duration::from_secs(10)).await?
+        }
     };
-    let tcp = TcpStream::connect(sock_addr)
-        .await
-        .map_err(|e| UpdateError::Http(format!("connect failed to {sock_addr}: {e}")))?;
     match url.scheme {
         Scheme::Http => Ok(AnyStream::Plain(tcp)),
         Scheme::Https => {
@@ -698,5 +743,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok.scheme, Scheme::Https);
+    }
+
+    #[tokio::test]
+    async fn c16_connect_tcp_any_fails_over_to_reachable_address() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = listener.local_addr().unwrap();
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let (_stream, connected) =
+            connect_tcp_any([closed_addr, live_addr], Duration::from_secs(3))
+                .await
+                .unwrap();
+        assert_eq!(connected, live_addr);
+        assert!(connect_tcp_any([closed_addr], Duration::from_secs(1))
+            .await
+            .is_err());
     }
 }

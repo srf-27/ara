@@ -12,10 +12,18 @@ use ara_identity::{RelaySigner, ReplayWindow};
 use ara_proto::{ErrorCode, RelayHeader};
 use std::{
     collections::{HashMap, HashSet},
-    net::SocketAddr,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     num::NonZeroU32,
     time::Instant,
 };
+
+fn synthetic_route_fair_target(outgoing_handle: u64) -> SocketAddr {
+    let hb = outgoing_handle.to_be_bytes();
+    let ip = Ipv6Addr::from([
+        0xfd, 0x00, 0x72, 0x74, 0, 0, 0, 0, hb[0], hb[1], hb[2], hb[3], hb[4], hb[5], hb[6], hb[7],
+    ]);
+    SocketAddr::new(IpAddr::V6(ip), 1)
+}
 
 pub const MAX_REGION_ID_LEN: usize = 64;
 pub const DEFAULT_MAX_CROSS_REGION_ROUTES: usize = 65_536;
@@ -454,35 +462,9 @@ impl StaticRegionBridge {
         frame: &mut [u8],
         now: Instant,
     ) -> Result<(SocketAddr, SocketAddr, u64, u64), ErrorCode> {
-        if !(RelayHeader::LEN + 1..=MAX_FRAME).contains(&frame.len()) {
-            return Err(ErrorCode::InvalidLength);
-        }
-        let len = frame.len() as u32;
-        let (head, payload) = frame.split_at_mut(RelayHeader::LEN);
-        let incoming = RelayHeader::decode(head)?;
-        let route = self
-            .routes
-            .get_mut(&incoming.route_handle)
-            .ok_or(ErrorCode::NotFound)?;
-        if from != route.source {
-            return Err(ErrorCode::Forbidden);
-        }
-        // Defense-in-depth: an inbound inter-region packet can never target a peer relay address.
-        if route.leg == CrossRegionLeg::PeerRelayToClient
-            && self.peer_addrs.contains(&route.destination)
-        {
-            return Err(ErrorCode::Forbidden);
-        }
-        let alloc_live =
-            engine
-                .allocation_info(route.local_allocation)
-                .is_some_and(|(addr, exp)| {
-                    now < exp
-                        && match route.leg {
-                            CrossRegionLeg::ClientToPeerRelay => addr == route.source,
-                            CrossRegionLeg::PeerRelayToClient => addr == route.destination,
-                        }
-                });
+        let (route, head, payload, incoming, len) =
+            Self::validate_forward_inputs(&mut self.routes, &self.peer_addrs, from, frame)?;
+        let alloc_live = Self::is_alloc_live(engine, route, now);
         if !alloc_live || now >= route.expires_at || route.outgoing_counter == u32::MAX {
             return Err(ErrorCode::Expired);
         }
@@ -490,21 +472,99 @@ impl StaticRegionBridge {
         if !ByteBudget::take_pair(&mut route.budget, &mut self.global_budget, len, now) {
             return Err(ErrorCode::Busy);
         }
+        Ok(Self::finish_forward(route, head, payload, incoming.route_handle))
+    }
+
+    /// Same as `forward_with_meta`, additionally debiting `engine`'s node-wide global budget so
+    /// mixed local and cross-region forwarding cannot exceed the node's configured byte ceiling.
+    pub fn forward_with_meta_shared(
+        &mut self,
+        engine: &mut RelayEngine,
+        from: SocketAddr,
+        frame: &mut [u8],
+        now: Instant,
+    ) -> Result<(SocketAddr, SocketAddr, u64, u64), ErrorCode> {
+        let (route, head, payload, incoming, len) =
+            Self::validate_forward_inputs(&mut self.routes, &self.peer_addrs, from, frame)?;
+        let alloc_live = Self::is_alloc_live(engine, route, now);
+        if !alloc_live || now >= route.expires_at || route.outgoing_counter == u32::MAX {
+            return Err(ErrorCode::Expired);
+        }
+        route.incoming.verify(&incoming, payload)?;
+        if !engine.take_with_global_budget(&mut route.budget, &mut self.global_budget, len, now) {
+            return Err(ErrorCode::Busy);
+        }
+        Ok(Self::finish_forward(route, head, payload, incoming.route_handle))
+    }
+
+    fn validate_forward_inputs<'a, 'b>(
+        routes: &'b mut HashMap<u64, CrossRegionRoute>,
+        peer_addrs: &HashSet<SocketAddr>,
+        from: SocketAddr,
+        frame: &'a mut [u8],
+    ) -> Result<
+        (
+            &'b mut CrossRegionRoute,
+            &'a mut [u8],
+            &'a mut [u8],
+            RelayHeader,
+            u32,
+        ),
+        ErrorCode,
+    > {
+        if !(RelayHeader::LEN + 1..=MAX_FRAME).contains(&frame.len()) {
+            return Err(ErrorCode::InvalidLength);
+        }
+        let len = frame.len() as u32;
+        let (head, payload) = frame.split_at_mut(RelayHeader::LEN);
+        let incoming = RelayHeader::decode(head)?;
+        let route = routes
+            .get_mut(&incoming.route_handle)
+            .ok_or(ErrorCode::NotFound)?;
+        if from != route.source {
+            return Err(ErrorCode::Forbidden);
+        }
+        // Defense-in-depth: an inbound inter-region packet can never target a peer relay address.
+        if route.leg == CrossRegionLeg::PeerRelayToClient && peer_addrs.contains(&route.destination)
+        {
+            return Err(ErrorCode::Forbidden);
+        }
+        Ok((route, head, payload, incoming, len))
+    }
+
+    fn is_alloc_live(engine: &RelayEngine, route: &CrossRegionRoute, now: Instant) -> bool {
+        engine
+            .allocation_info(route.local_allocation)
+            .is_some_and(|(addr, exp)| {
+                now < exp
+                    && match route.leg {
+                        CrossRegionLeg::ClientToPeerRelay => addr == route.source,
+                        CrossRegionLeg::PeerRelayToClient => addr == route.destination,
+                    }
+            })
+    }
+
+    fn finish_forward(
+        route: &mut CrossRegionRoute,
+        head: &mut [u8],
+        payload: &[u8],
+        incoming_handle: u64,
+    ) -> (SocketAddr, SocketAddr, u64, u64) {
         let outgoing = route.outgoing.sign(route.outgoing_counter, payload);
         route.outgoing_counter += 1;
         head.copy_from_slice(&outgoing.encode());
         let final_target = match route.leg {
-            CrossRegionLeg::ClientToPeerRelay => {
-                route.final_destination.unwrap_or(route.destination)
-            }
+            CrossRegionLeg::ClientToPeerRelay => route
+                .final_destination
+                .unwrap_or_else(|| synthetic_route_fair_target(route.outgoing_handle)),
             CrossRegionLeg::PeerRelayToClient => route.destination,
         };
-        Ok((
+        (
             route.destination,
             final_target,
-            incoming.route_handle,
+            incoming_handle,
             route.generation,
-        ))
+        )
     }
 
     /// Evict expired or orphaned cross-region routes and free their handles.

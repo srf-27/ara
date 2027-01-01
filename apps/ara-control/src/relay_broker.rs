@@ -4,9 +4,9 @@
 use std::{
     collections::{HashMap, VecDeque},
     fmt,
-    net::SocketAddr,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::{
-        Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -97,6 +97,7 @@ impl Drop for RelayNodeConfig {
 struct AllocEntry {
     allocation_id: u64,
     relay_idx: usize,
+    alloc_gen: u64,
     expires_at_unix_secs: u64,
 }
 
@@ -132,17 +133,20 @@ struct RouteEntry {
     expires_at_unix_secs: u64,
 }
 
-#[derive(Default)]
+type RouteKey = ([u8; 16], PeerId, PeerId);
+
 struct BrokerInner {
     allocations: HashMap<([u8; 16], PeerId), AllocEntry>,
-    routes: HashMap<([u8; 16], PeerId, PeerId), RouteEntry>,
-    last_nonce: u64,
+    routes: HashMap<RouteKey, RouteEntry>,
+    next_alloc_gen: u64,
+    last_node_nonces: [u64; 2],
     relay_boot_ids: [Option<[u8; CTRL_BOOT_ID_LEN]>; 2],
 }
 
 pub struct RelayBroker {
     nodes: Vec<RelayNodeConfig>,
     inner: Mutex<BrokerInner>,
+    pair_locks: Mutex<HashMap<RouteKey, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl RelayBroker {
@@ -185,9 +189,21 @@ impl RelayBroker {
                 ));
             }
         }
+        let init_nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros()
+            .max(1) as u64;
         Ok(Self {
             nodes,
-            inner: Mutex::new(BrokerInner::default()),
+            inner: Mutex::new(BrokerInner {
+                allocations: HashMap::new(),
+                routes: HashMap::new(),
+                next_alloc_gen: 1,
+                last_node_nonces: [init_nonce, init_nonce],
+                relay_boot_ids: [None, None],
+            }),
+            pair_locks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -233,14 +249,24 @@ impl RelayBroker {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn next_nonce(&self) -> u64 {
-        let now_micros = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64;
+    fn pair_lock(&self, key: RouteKey) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.pair_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 256 {
+            guard.retain(|_, w| w.strong_count() > 0);
+        }
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let mutex = Arc::new(tokio::sync::Mutex::new(()));
+        guard.insert(key, Arc::downgrade(&mutex));
+        mutex
+    }
+
+    fn next_nonce(&self, node_idx: usize) -> u64 {
         let mut guard = self.lock();
-        let next = guard.last_nonce.max(now_micros).saturating_add(1).max(1);
-        guard.last_nonce = next;
+        let slot = &mut guard.last_node_nonces[node_idx];
+        let next = slot.saturating_add(1).max(1);
+        *slot = next;
         next
     }
 
@@ -368,6 +394,59 @@ impl RelayBroker {
         require_proof: bool,
         now: u64,
     ) -> Result<u64, ControlError> {
+        self.upsert_allocation_on_inner(
+            node_idx,
+            network_id,
+            peer_id,
+            allocation_id,
+            ttl_secs,
+            proof,
+            require_proof,
+            now,
+        )
+        .map(|(exp, _)| exp)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub async fn upsert_allocation_on_synced(
+        &self,
+        node_idx: usize,
+        network_id: [u8; 16],
+        peer_id: PeerId,
+        allocation_id: u64,
+        ttl_secs: u64,
+        proof: Option<AllocationProof>,
+        require_proof: bool,
+        now: u64,
+    ) -> Result<u64, ControlError> {
+        let (exp, displaced) = self.upsert_allocation_on_inner(
+            node_idx,
+            network_id,
+            peer_id,
+            allocation_id,
+            ttl_secs,
+            proof,
+            require_proof,
+            now,
+        )?;
+        for entry in displaced {
+            self.revoke_route_handles(&entry).await;
+        }
+        Ok(exp)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn upsert_allocation_on_inner(
+        &self,
+        node_idx: usize,
+        network_id: [u8; 16],
+        peer_id: PeerId,
+        allocation_id: u64,
+        ttl_secs: u64,
+        proof: Option<AllocationProof>,
+        require_proof: bool,
+        now: u64,
+    ) -> Result<(u64, Vec<RouteEntry>), ControlError> {
         if allocation_id == 0 {
             return Err(ControlError::bad_request(
                 ErrorCode::InvalidFrame,
@@ -422,32 +501,48 @@ impl RelayBroker {
                 ));
             }
         }
-        let effective_expires_at = match guard.allocations.get(&(network_id, peer_id)) {
-            // Re-upserting the same UDP-confirmed allocation_id with a cached proof does not
-            // extend its real expiry on `ara-relayd`, so never hallucinate a longer lease.
+        let (effective_expires_at, alloc_gen) = match guard.allocations.get(&(network_id, peer_id)) {
             Some(existing)
-                if proof.is_some()
-                    && existing.allocation_id == allocation_id
-                    && existing.relay_idx == node_idx =>
+                if existing.allocation_id == allocation_id && existing.relay_idx == node_idx =>
             {
-                expires_at.min(existing.expires_at_unix_secs)
+                // Re-upserting the same UDP-confirmed allocation_id with a cached proof does not
+                // extend its real expiry on `ara-relayd`, so never hallucinate a longer lease.
+                let exp = if proof.is_some() {
+                    expires_at.min(existing.expires_at_unix_secs)
+                } else {
+                    expires_at
+                };
+                (exp, existing.alloc_gen)
             }
-            _ => expires_at,
+            _ => {
+                let g = guard.next_alloc_gen.max(1);
+                guard.next_alloc_gen = g.saturating_add(1).max(1);
+                (expires_at, g)
+            }
         };
         let prev = guard.allocations.insert(
             (network_id, peer_id),
             AllocEntry {
                 allocation_id,
                 relay_idx: node_idx,
+                alloc_gen,
                 expires_at_unix_secs: effective_expires_at,
             },
         );
-        if prev.is_some_and(|p| p.allocation_id != allocation_id || p.relay_idx != node_idx) {
-            guard
+        let displaced = if prev.is_some_and(|p| p.allocation_id != allocation_id || p.relay_idx != node_idx) {
+            let keys: Vec<RouteKey> = guard
                 .routes
-                .retain(|(nid, a, b), _| !(*nid == network_id && (*a == peer_id || *b == peer_id)));
-        }
-        Ok(effective_expires_at)
+                .keys()
+                .copied()
+                .filter(|(nid, a, b)| *nid == network_id && (*a == peer_id || *b == peer_id))
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| guard.routes.remove(&k))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok((effective_expires_at, displaced))
     }
 
     pub async fn revoke_peer_routes(&self, network_id: [u8; 16], peer_id: PeerId) {
@@ -509,7 +604,10 @@ impl RelayBroker {
 
     pub async fn revoke_pair_route(&self, network_id: [u8; 16], a: PeerId, b: PeerId) {
         let (low, high) = if a.0 <= b.0 { (a, b) } else { (b, a) };
-        let entry = self.lock().routes.remove(&(network_id, low, high));
+        let key = (network_id, low, high);
+        let pair_mutex = self.pair_lock(key);
+        let _pair_guard = pair_mutex.lock().await;
+        let entry = self.lock().routes.remove(&key);
         if let Some(entry) = entry {
             self.revoke_route_handles(&entry).await;
         }
@@ -574,6 +672,8 @@ impl RelayBroker {
             (target, caller)
         };
         let key = (network_id, low_peer, high_peer);
+        let pair_mutex = self.pair_lock(key);
+        let _pair_guard = pair_mutex.lock().await;
 
         let (low_alloc, high_alloc, renewable_existing) = {
             let mut guard = self.lock();
@@ -661,8 +761,37 @@ impl RelayBroker {
             if renewed {
                 existing.expires_at_unix_secs = now.saturating_add(ttl_secs);
                 let dto = self.dto_for(&existing, caller);
-                self.lock().routes.insert(key, existing);
-                return Ok(dto);
+                let committed = {
+                    let mut guard = self.lock();
+                    let allocs_match = guard.allocations.get(&(network_id, low_peer)).is_some_and(|a| {
+                        a.allocation_id == low_alloc.allocation_id
+                            && a.relay_idx == low_alloc.relay_idx
+                            && a.alloc_gen == low_alloc.alloc_gen
+                            && a.expires_at_unix_secs > now
+                    }) && guard.allocations.get(&(network_id, high_peer)).is_some_and(|a| {
+                        a.allocation_id == high_alloc.allocation_id
+                            && a.relay_idx == high_alloc.relay_idx
+                            && a.alloc_gen == high_alloc.alloc_gen
+                            && a.expires_at_unix_secs > now
+                    });
+                    let route_match = guard
+                        .routes
+                        .get(&key)
+                        .is_some_and(|r| r.route_id == existing.route_id);
+                    if allocs_match && route_match {
+                        guard.routes.insert(key, existing.clone());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if committed {
+                    return Ok(dto);
+                }
+                self.revoke_route_handles(&existing).await;
+                return Err(ControlError::not_found(
+                    "relay allocation changed during route renewal",
+                ));
             }
             stale_failed_renew = Some(existing);
         }
@@ -684,11 +813,14 @@ impl RelayBroker {
             let mut rev_k = random_bytes::<32>()?;
             let low_region = self.nodes[low_alloc.relay_idx].region.clone();
             let high_region = self.nodes[high_alloc.relay_idx].region.clone();
+            let high_fair_target = fair_target_for_peer(high_peer, high_alloc.allocation_id);
+            let low_fair_target = fair_target_for_peer(low_peer, low_alloc.allocation_id);
             let mut res = self
                 .install_outbound_region(
                     low_alloc.relay_idx,
                     low_alloc.allocation_id,
                     &high_region,
+                    high_fair_target,
                     low_tx_h,
                     &low_tx_k,
                     fwd_h,
@@ -719,6 +851,7 @@ impl RelayBroker {
                         high_alloc.relay_idx,
                         high_alloc.allocation_id,
                         &low_region,
+                        low_fair_target,
                         high_tx_h,
                         &high_tx_k,
                         rev_h,
@@ -840,7 +973,35 @@ impl RelayBroker {
         high_tx_k.zeroize();
         low_rx_k.zeroize();
         let dto = self.dto_for(&entry, caller);
-        self.lock().routes.insert(key, entry);
+        let committed = {
+            let mut guard = self.lock();
+            let allocs_match = guard.allocations.get(&(network_id, low_peer)).is_some_and(|a| {
+                a.allocation_id == low_alloc.allocation_id
+                    && a.relay_idx == low_alloc.relay_idx
+                    && a.alloc_gen == low_alloc.alloc_gen
+                    && a.expires_at_unix_secs > now
+            }) && guard.allocations.get(&(network_id, high_peer)).is_some_and(|a| {
+                a.allocation_id == high_alloc.allocation_id
+                    && a.relay_idx == high_alloc.relay_idx
+                    && a.alloc_gen == high_alloc.alloc_gen
+                    && a.expires_at_unix_secs > now
+            });
+            if allocs_match {
+                guard.routes.insert(key, entry.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if !committed {
+            self.revoke_route_handles(&entry).await;
+            if let Some(old) = stale_failed_renew {
+                self.revoke_route_handles(&old).await;
+            }
+            return Err(ControlError::not_found(
+                "relay allocation changed during route installation",
+            ));
+        }
         // Revoke stale broken handles only AFTER the replacement route is installed.
         if let Some(old) = stale_failed_renew {
             self.revoke_route_handles(&old).await;
@@ -906,18 +1067,30 @@ impl RelayBroker {
         node_idx: usize,
         src_alloc: u64,
         dest_region: &str,
+        final_destination: SocketAddr,
         in_handle: u64,
         in_key: &[u8; 32],
         out_handle: u64,
         out_key: &[u8; 32],
     ) -> Result<(), ControlError> {
         let rb = dest_region.as_bytes();
-        let mut body = Vec::with_capacity(1 + 8 + 1 + rb.len() + 1 + 8 + 32 + 8 + 32 + 4);
+        let mut body = Vec::with_capacity(1 + 8 + 1 + rb.len() + 1 + 1 + 16 + 2 + 8 + 32 + 8 + 32 + 4);
         body.push(CMD_INSTALL_OUTBOUND_REGION);
         body.extend_from_slice(&src_alloc.to_be_bytes());
         body.push(rb.len() as u8);
         body.extend_from_slice(rb);
-        body.push(0); // has_final = None
+        body.push(1);
+        match final_destination.ip() {
+            IpAddr::V4(v4) => {
+                body.push(4);
+                body.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                body.push(6);
+                body.extend_from_slice(&v6.octets());
+            }
+        }
+        body.extend_from_slice(&final_destination.port().to_be_bytes());
         body.extend_from_slice(&in_handle.to_be_bytes());
         body.extend_from_slice(in_key);
         body.extend_from_slice(&out_handle.to_be_bytes());
@@ -1027,8 +1200,6 @@ impl RelayBroker {
 
     async fn control_reply(&self, node_idx: usize, body: &[u8]) -> Result<Vec<u8>, ControlError> {
         let node = &self.nodes[node_idx];
-        let nonce = self.next_nonce();
-        let nonce_bytes = nonce.to_be_bytes();
         let mut stream = timeout(IO_TIMEOUT, TcpStream::connect(node.control_addr))
             .await
             .map_err(|_| ControlError::busy(StatusCode::BAD_GATEWAY, "relay control timeout"))?
@@ -1041,6 +1212,10 @@ impl RelayBroker {
             .await
             .map_err(|_| ControlError::busy(StatusCode::BAD_GATEWAY, "relay boot_id timeout"))?
             .map_err(|_| ControlError::busy(StatusCode::BAD_GATEWAY, "relay boot_id failed"))?;
+
+        // Allocate per-node nonce right before MAC/write so connect latency never reorders nonces.
+        let nonce = self.next_nonce(node_idx);
+        let nonce_bytes = nonce.to_be_bytes();
 
         let mac = hmac_sha256_128(
             &node.admin_key,
@@ -1114,6 +1289,13 @@ impl RelayBroker {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TcpPairState {
+    PendingPeer { issued_to: PeerId },
+    Paired,
+    Consumed,
+}
+
 #[derive(Clone)]
 struct TcpPairEntry {
     pair_id: [u8; 16],
@@ -1122,6 +1304,7 @@ struct TcpPairEntry {
     low_ticket: [u8; ara_relay::tcp_bridge::BRIDGE_TICKET_LEN],
     high_ticket: [u8; ara_relay::tcp_bridge::BRIDGE_TICKET_LEN],
     expires_at_unix_secs: u64,
+    state: TcpPairState,
 }
 
 type TcpPairKey = ([u8; 16], PeerId, PeerId);
@@ -1328,6 +1511,41 @@ impl TcpBridgeBroker {
         guard.pairs.remove(&(network_id, low_peer, high_peer));
     }
 
+    pub fn revoke_peer(&self, network_id: [u8; 16], peer_id: PeerId) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .pairs
+            .retain(|(nid, a, b), _| !(*nid == network_id && (*a == peer_id || *b == peer_id)));
+    }
+
+    pub fn revoke_device(&self, peer_id: PeerId) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .pairs
+            .retain(|(_, a, b), _| *a != peer_id && *b != peer_id);
+    }
+
+    pub fn revoke_room(&self, network_id: [u8; 16]) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pairs.retain(|(nid, _, _), _| *nid != network_id);
+    }
+
+    pub fn mark_pair_consumed(
+        &self,
+        network_id: [u8; 16],
+        a: PeerId,
+        b: PeerId,
+        pair_id: [u8; 16],
+    ) {
+        let (low_peer, high_peer) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.pairs.get_mut(&(network_id, low_peer, high_peer))
+            && entry.pair_id == pair_id
+        {
+            entry.state = TcpPairState::Consumed;
+        }
+    }
+
     pub async fn ensure_pair_synced(
         &self,
         network_id: [u8; 16],
@@ -1335,8 +1553,20 @@ impl TcpBridgeBroker {
         target: PeerId,
         now: u64,
     ) -> Result<TcpBridgeTicketDto, ControlError> {
+        self.ensure_pair_synced_with_replace(network_id, caller, target, None, now)
+            .await
+    }
+
+    pub async fn ensure_pair_synced_with_replace(
+        &self,
+        network_id: [u8; 16],
+        caller: PeerId,
+        target: PeerId,
+        replace_pair_id: Option<[u8; 16]>,
+        now: u64,
+    ) -> Result<TcpBridgeTicketDto, ControlError> {
         self.ensure_fresh_boot_id().await?;
-        self.ensure_pair(network_id, caller, target, now)
+        self.ensure_pair_with_replace(network_id, caller, target, replace_pair_id, now)
     }
 
     pub fn ensure_pair(
@@ -1344,6 +1574,17 @@ impl TcpBridgeBroker {
         network_id: [u8; 16],
         caller: PeerId,
         target: PeerId,
+        now: u64,
+    ) -> Result<TcpBridgeTicketDto, ControlError> {
+        self.ensure_pair_with_replace(network_id, caller, target, None, now)
+    }
+
+    pub fn ensure_pair_with_replace(
+        &self,
+        network_id: [u8; 16],
+        caller: PeerId,
+        target: PeerId,
+        replace_pair_id: Option<[u8; 16]>,
         now: u64,
     ) -> Result<TcpBridgeTicketDto, ControlError> {
         if caller == target {
@@ -1369,9 +1610,14 @@ impl TcpBridgeBroker {
             }
         };
         guard.pairs.retain(|_, v| v.expires_at_unix_secs > now);
-        if let Some(existing) = guard.pairs.get(&key)
+        if let Some(existing) = guard.pairs.get_mut(&key)
             && existing.expires_at_unix_secs > now.saturating_add(5)
+            && replace_pair_id != Some(existing.pair_id)
+            && let TcpPairState::PendingPeer { issued_to } = existing.state
         {
+            if caller != issued_to {
+                existing.state = TcpPairState::Paired;
+            }
             return Ok(self.dto_for(existing, caller));
         }
         let pair_id = random_bytes::<16>()?;
@@ -1403,6 +1649,7 @@ impl TcpBridgeBroker {
             low_ticket,
             high_ticket,
             expires_at_unix_secs: expires_at,
+            state: TcpPairState::PendingPeer { issued_to: caller },
         };
         let dto = self.dto_for(&entry, caller);
         guard.pairs.insert(key, entry);
@@ -1433,9 +1680,18 @@ impl TcpBridgeBroker {
         guard.pairs.retain(|_, v| v.expires_at_unix_secs > now);
         guard
             .pairs
-            .iter()
+            .iter_mut()
             .filter(|((nid, a, b), _)| *nid == network_id && (*a == peer_id || *b == peer_id))
-            .map(|(_, entry)| self.dto_for(entry, peer_id))
+            .filter_map(|(_, entry)| match entry.state {
+                TcpPairState::Consumed => None,
+                TcpPairState::PendingPeer { issued_to } => {
+                    if peer_id != issued_to {
+                        entry.state = TcpPairState::Paired;
+                    }
+                    Some(self.dto_for(entry, peer_id))
+                }
+                TcpPairState::Paired => Some(self.dto_for(entry, peer_id)),
+            })
             .collect()
     }
 
@@ -1453,6 +1709,21 @@ impl TcpBridgeBroker {
             expires_at_unix_secs: entry.expires_at_unix_secs,
         }
     }
+}
+
+fn fair_target_for_peer(peer_id: PeerId, alloc_id: u64) -> SocketAddr {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"Ara-Relay-FairTarget-v1\0");
+    hasher.update(&peer_id.0);
+    hasher.update(&alloc_id.to_be_bytes());
+    let h = hasher.finalize();
+    let hb = h.as_bytes();
+    let mut v6 = [0u8; 16];
+    v6[0] = 0xfd;
+    v6[1] = 0x00;
+    v6[2..16].copy_from_slice(&hb[..14]);
+    let port = u16::from_be_bytes([hb[14], hb[15]]).max(1);
+    SocketAddr::new(IpAddr::V6(Ipv6Addr::from(v6)), port)
 }
 
 fn random_handle() -> Result<u64, ControlError> {
@@ -1712,5 +1983,275 @@ mod tests {
                 CMD_REVOKE_ROUTE,
             ]
         );
+    }
+
+    async fn spawn_capture_relay_ctrl(
+        admin_key: [u8; 32],
+        boot_id: [u8; CTRL_BOOT_ID_LEN],
+        delay: Duration,
+    ) -> (SocketAddr, Arc<Mutex<Vec<(u64, Vec<u8>)>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let log: Arc<Mutex<Vec<(u64, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_srv = log.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let log_c = log_srv.clone();
+                tokio::spawn(async move {
+                    if stream.write_all(&boot_id).await.is_err() {
+                        return;
+                    }
+                    let mut prefix = [0u8; 4];
+                    if stream.read_exact(&mut prefix).await.is_err() {
+                        return;
+                    }
+                    let frame_len = u32::from_be_bytes(prefix) as usize;
+                    let mut frame = vec![0u8; frame_len];
+                    if stream.read_exact(&mut frame).await.is_err() {
+                        return;
+                    }
+                    let req_boot = &frame[..CTRL_BOOT_ID_LEN];
+                    let rest = &frame[CTRL_BOOT_ID_LEN..];
+                    let req_nonce = &rest[..CTRL_NONCE_LEN];
+                    let mac_off = rest.len() - CTRL_MAC_LEN;
+                    let body = &rest[CTRL_NONCE_LEN..mac_off];
+                    let req_mac = &rest[mac_off..];
+                    verify_hmac_sha256_128(
+                        &admin_key,
+                        &[CTRL_REQ_DOMAIN, req_boot, req_nonce, body],
+                        req_mac,
+                    )
+                    .unwrap();
+                    let nonce = u64::from_be_bytes(req_nonce.try_into().unwrap());
+                    log_c.lock().unwrap().push((nonce, body.to_vec()));
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let resp_payload = [0u8];
+                    let resp_mac = hmac_sha256_128(
+                        &admin_key,
+                        &[CTRL_RESP_DOMAIN, req_boot, req_nonce, &resp_payload],
+                    );
+                    let resp_len = (CTRL_BOOT_ID_LEN + CTRL_NONCE_LEN + 1 + CTRL_MAC_LEN) as u32;
+                    let mut out = Vec::with_capacity(4 + resp_len as usize);
+                    out.extend_from_slice(&resp_len.to_be_bytes());
+                    out.extend_from_slice(req_boot);
+                    out.extend_from_slice(req_nonce);
+                    out.extend_from_slice(&resp_payload);
+                    out.extend_from_slice(&resp_mac);
+                    let _ = stream.write_all(&out).await;
+                });
+            }
+        });
+        (addr, log)
+    }
+
+    #[tokio::test]
+    async fn r01_concurrent_ensure_route_serializes_and_returns_identical_handles() {
+        let admin_key = [0x61; 32];
+        let (ctrl_addr, log) =
+            spawn_capture_relay_ctrl(admin_key, [0x62; 16], Duration::from_millis(60)).await;
+        let broker = Arc::new(
+            RelayBroker::new(RelayControlConfig {
+                relay_id: "r1".to_owned(),
+                relay_udp_endpoint: "127.0.0.1:41100".parse().unwrap(),
+                control_addr: ctrl_addr,
+                admin_key,
+            })
+            .unwrap(),
+        );
+        let net = [0x11; 16];
+        let a = PeerId([1; 32]);
+        let b = PeerId([2; 32]);
+        let t0 = 50_000u64;
+        broker.upsert_allocation(net, a, 10, 120, None, false, t0).unwrap();
+        broker.upsert_allocation(net, b, 20, 120, None, false, t0).unwrap();
+        let (r1, r2) = tokio::join!(
+            broker.ensure_route(net, a, b, t0),
+            broker.ensure_route(net, b, a, t0),
+        );
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        assert_eq!(r1.route_id, r2.route_id);
+        let r1_again = broker.ensure_route(net, a, b, t0).await.unwrap();
+        let r2_again = broker.ensure_route(net, b, a, t0).await.unwrap();
+        assert_eq!(r1.tx_handle, r1_again.tx_handle);
+        assert_eq!(r1.rx_handle, r1_again.rx_handle);
+        assert_eq!(r2.tx_handle, r2_again.tx_handle);
+        assert_eq!(r2.rx_handle, r2_again.rx_handle);
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, body)| body[0] == CMD_INSTALL_ROUTE_BOUND)
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn r02_allocation_migration_during_install_aborts_and_revokes_stale_handles() {
+        let admin_key = [0x63; 32];
+        let (ctrl_addr, log) =
+            spawn_capture_relay_ctrl(admin_key, [0x64; 16], Duration::from_millis(80)).await;
+        let broker = Arc::new(
+            RelayBroker::new(RelayControlConfig {
+                relay_id: "r1".to_owned(),
+                relay_udp_endpoint: "127.0.0.1:41101".parse().unwrap(),
+                control_addr: ctrl_addr,
+                admin_key,
+            })
+            .unwrap(),
+        );
+        let net = [0x12; 16];
+        let a = PeerId([1; 32]);
+        let b = PeerId([2; 32]);
+        let t0 = 60_000u64;
+        broker.upsert_allocation(net, a, 100, 120, None, false, t0).unwrap();
+        broker.upsert_allocation(net, b, 200, 120, None, false, t0).unwrap();
+        let b_clone = broker.clone();
+        let task = tokio::spawn(async move { b_clone.ensure_route(net, a, b, t0).await });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        // Migrate peer A while install is in flight.
+        broker
+            .upsert_allocation_on_synced(0, net, a, 101, 120, None, false, t0)
+            .await
+            .unwrap();
+        assert!(task.await.unwrap().is_err());
+        let cmds: Vec<u8> = log.lock().unwrap().iter().map(|(_, body)| body[0]).collect();
+        assert_eq!(cmds.iter().filter(|&&c| c == CMD_INSTALL_ROUTE_BOUND).count(), 2);
+        assert_eq!(cmds.iter().filter(|&&c| c == CMD_REVOKE_ROUTE).count(), 2);
+        assert!(broker.list_routes_for_peer(net, a, t0).is_empty());
+
+        // Displaced route handles are revoked by upsert_allocation_on_synced.
+        let r = broker.ensure_route(net, a, b, t0).await.unwrap();
+        let rev_before = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, body)| body[0] == CMD_REVOKE_ROUTE)
+            .count();
+        broker
+            .upsert_allocation_on_synced(0, net, a, 102, 120, None, false, t0)
+            .await
+            .unwrap();
+        let rev_after = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, body)| body[0] == CMD_REVOKE_ROUTE)
+            .count();
+        assert_eq!(rev_after - rev_before, 2);
+        assert!(broker.list_routes_for_peer(net, a, t0).is_empty());
+        let _ = r;
+    }
+
+    #[tokio::test]
+    async fn r03_per_node_contiguous_nonces_and_r08_outbound_final_targets() {
+        let admin_key = [0x65; 32];
+        let (addr1, log1) = spawn_capture_relay_ctrl(admin_key, [0x66; 16], Duration::ZERO).await;
+        let (addr2, log2) = spawn_capture_relay_ctrl(admin_key, [0x67; 16], Duration::ZERO).await;
+        let broker = Arc::new(
+            RelayBroker::new_with_peer(
+                RelayNodeConfig {
+                    relay_id: "r1".to_owned(),
+                    region: "reg-1".to_owned(),
+                    relay_udp_endpoint: "127.0.0.1:41200".parse().unwrap(),
+                    control_addr: addr1,
+                    admin_key,
+                },
+                Some(RelayNodeConfig {
+                    relay_id: "r2".to_owned(),
+                    region: "reg-2".to_owned(),
+                    relay_udp_endpoint: "127.0.0.1:41201".parse().unwrap(),
+                    control_addr: addr2,
+                    admin_key,
+                }),
+            )
+            .unwrap(),
+        );
+        // Burst 6 commands per node concurrently; per-node nonces must be strictly contiguous +1.
+        let mut futs = Vec::new();
+        for _ in 0..6 {
+            let b1 = broker.clone();
+            let b2 = broker.clone();
+            futs.push(tokio::spawn(async move {
+                b1.send_control_cmd(0, &[CMD_REVOKE_ROUTE, 0, 0, 0, 0, 0, 0, 0, 1])
+                    .await
+                    .unwrap();
+            }));
+            futs.push(tokio::spawn(async move {
+                b2.send_control_cmd(1, &[CMD_REVOKE_ROUTE, 0, 0, 0, 0, 0, 0, 0, 2])
+                    .await
+                    .unwrap();
+            }));
+        }
+        for f in futs {
+            f.await.unwrap();
+        }
+        for log in [&log1, &log2] {
+            let mut nonces: Vec<u64> = log.lock().unwrap().iter().map(|(n, _)| *n).collect();
+            nonces.sort_unstable();
+            assert_eq!(nonces.len(), 6);
+            for w in nonces.windows(2) {
+                assert_eq!(w[1], w[0] + 1);
+            }
+        }
+
+        // R08: cross-region outbound commands must encode has_final = 1 and distinct targets.
+        let net = [0x13; 16];
+        let p_a = PeerId([1; 32]);
+        let p_b = PeerId([2; 32]);
+        let p_c = PeerId([3; 32]);
+        let t0 = 70_000u64;
+        broker.upsert_allocation_on(0, net, p_a, 1, 120, None, false, t0).unwrap();
+        broker.upsert_allocation_on(1, net, p_b, 2, 120, None, false, t0).unwrap();
+        broker.upsert_allocation_on(1, net, p_c, 3, 120, None, false, t0).unwrap();
+        broker.ensure_route(net, p_a, p_b, t0).await.unwrap();
+        broker.ensure_route(net, p_a, p_c, t0).await.unwrap();
+        let out_targets: Vec<Vec<u8>> = log1
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, body)| body[0] == CMD_INSTALL_OUTBOUND_REGION)
+            .map(|(_, body)| {
+                let rlen = body[9] as usize;
+                let flag = body[10 + rlen];
+                assert_eq!(flag, 1, "outbound region must carry final_destination");
+                body[11 + rlen..11 + rlen + 1 + 16 + 2].to_vec()
+            })
+            .collect();
+        assert_eq!(out_targets.len(), 2);
+        assert_ne!(out_targets[0], out_targets[1]);
+    }
+
+    #[test]
+    fn r04_tcp_bridge_broker_rotates_ticket_after_paired_or_explicit_replace() {
+        let broker = TcpBridgeBroker::new("127.0.0.1:4443".parse().unwrap(), [0x44; 32], 55).unwrap();
+        let net = [0x14; 16];
+        let a = PeerId([1; 32]);
+        let b = PeerId([2; 32]);
+        let t0 = 80_000u64;
+        let p1 = broker.ensure_pair(net, a, b, t0).unwrap();
+        // Same initiator retrying before peer fetches gets PendingPeer p1.
+        let p1_retry = broker.ensure_pair(net, a, b, t0 + 1).unwrap();
+        assert_eq!(p1_retry.pair_id_hex, p1.pair_id_hex);
+        // Peer B fetches via list_pairs_for_peer -> transitions to Paired.
+        let list_b = broker.list_pairs_for_peer(net, b, t0 + 1);
+        assert_eq!(list_b.len(), 1);
+        assert_eq!(list_b[0].pair_id_hex, p1.pair_id_hex);
+        // Reconnect by A rotates to fresh p2.
+        let p2 = broker.ensure_pair(net, a, b, t0 + 2).unwrap();
+        assert_ne!(p2.pair_id_hex, p1.pair_id_hex);
+        // Explicit replace mints p3 even while PendingPeer.
+        let p2_id: [u8; 16] = hex::decode(&p2.pair_id_hex).unwrap().try_into().unwrap();
+        let p3 = broker
+            .ensure_pair_with_replace(net, a, b, Some(p2_id), t0 + 2)
+            .unwrap();
+        assert_ne!(p3.pair_id_hex, p2.pair_id_hex);
+        // Consumed ticket is hidden from list_pairs_for_peer.
+        let p3_id: [u8; 16] = hex::decode(&p3.pair_id_hex).unwrap().try_into().unwrap();
+        broker.mark_pair_consumed(net, a, b, p3_id);
+        assert!(broker.list_pairs_for_peer(net, b, t0 + 2).is_empty());
     }
 }

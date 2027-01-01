@@ -82,8 +82,8 @@ pub fn quality_monitor_ui(ui: &mut Ui, backend: &AppBackend) {
                         ui.end_row();
 
                         ui.weak(lang.tr(
-                            "开销 (重传/冗余/分片/封装/中继)",
-                            "Overhead (retx/red/frag/enc/relay)",
+                            "开销 (丢包字节/冗余/分片/封装/中继)",
+                            "Overhead (lost/red/frag/enc/relay)",
                         ));
                         ui.monospace(format!(
                             "{} / {} / {} / {} / {}",
@@ -265,6 +265,11 @@ pub fn settings_form_ui(ui: &mut Ui, backend: &mut AppBackend) {
                         ui.weak(lang.tr("加入房间后可开启", "Join a room to enable"));
                     } else if !lan_supported {
                         ui.weak(lang.tr("需升级守护进程 (IPC v3)", "Requires daemon IPC v3"));
+                    } else {
+                        ui.weak(lang.tr(
+                            "仅对当前房间生效，切房/退房后自动关闭（端口与 mDNS 偏好会保存）",
+                            "Per-room only; resets off on room leave/switch (ports & mDNS prefs persist)",
+                        ));
                     }
                 });
                 ui.end_row();

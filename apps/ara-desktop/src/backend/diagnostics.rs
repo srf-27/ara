@@ -187,7 +187,7 @@ impl AppBackend {
                  隧道速率 (TX/RX): {} / {}\n\
                  线路速率 (TX/RX): {} / {}\n\
                  网卡速率 (TX/RX): {} / {}\n\
-                 开销 (重传/冗余/分片/封装/中继): {} / {} / {} / {} / {} B\n\
+                 开销 (丢包字节/冗余/分片/封装/中继): {} / {} / {} / {} / {} B\n\
                  丢包 (传输/应用未交付/过期丢弃): {} / {} / {}\n",
                 opt_ms(m.node_rtt_p50_ms),
                 opt_ms(m.node_rtt_p95_ms),
@@ -295,23 +295,85 @@ pub(super) fn parse_host_port(url: &str) -> Result<String, &'static str> {
     Ok(format!("{host}:{port}"))
 }
 
+fn probe_addrs_tcp(raw_addrs: &[std::net::SocketAddr]) -> ControlProbeState {
+    const MAX_CONNECT_ADDRS: usize = 16;
+    let mut addrs = Vec::new();
+    for &a in raw_addrs {
+        if !addrs.contains(&a) {
+            addrs.push(a);
+            if addrs.len() >= MAX_CONNECT_ADDRS {
+                break;
+            }
+        }
+    }
+    if addrs.is_empty() {
+        return ControlProbeState::Unreachable("未解析到可用 IP".to_owned());
+    }
+    let deadline = std::time::Instant::now() + Duration::from_millis(3000);
+    let min_slice = Duration::from_millis(500);
+    let max_slice = Duration::from_millis(1500);
+    let mut last_err = None;
+    for (idx, addr) in addrs.iter().copied().enumerate() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let rem_addrs = addrs.len() - idx;
+        let slice = if rem_addrs > 1 {
+            remaining
+                .checked_div(rem_addrs as u32)
+                .unwrap_or(remaining)
+                .clamp(min_slice, max_slice)
+                .min(remaining)
+        } else {
+            remaining.min(max_slice)
+        };
+        let t0 = std::time::Instant::now();
+        match TcpStream::connect_timeout(&addr, slice) {
+            Ok(_) => {
+                return ControlProbeState::Reachable {
+                    rtt_ms: t0.elapsed().as_millis(),
+                    addr: addr.to_string(),
+                };
+            }
+            Err(e) => last_err = Some(format!("{addr} ({e})")),
+        }
+    }
+    ControlProbeState::Unreachable(last_err.unwrap_or_else(|| "连接超时".to_owned()))
+}
+
 fn probe_control_plane_tcp(url: &str) -> ControlProbeState {
     let host_port = match parse_host_port(url) {
         Ok(hp) => hp,
         Err(msg) => return ControlProbeState::Unreachable(msg.to_owned()),
     };
-    let Ok(mut addrs) = host_port.to_socket_addrs() else {
+    let Ok(addrs) = host_port.to_socket_addrs() else {
         return ControlProbeState::Unreachable(format!("DNS 解析失败：{host_port}"));
     };
-    let Some(addr) = addrs.next() else {
-        return ControlProbeState::Unreachable("未解析到可用 IP".to_owned());
-    };
-    let t0 = std::time::Instant::now();
-    match TcpStream::connect_timeout(&addr, Duration::from_millis(1500)) {
-        Ok(_) => ControlProbeState::Reachable {
-            rtt_ms: t0.elapsed().as_millis(),
-            addr: addr.to_string(),
-        },
-        Err(e) => ControlProbeState::Unreachable(format!("{addr} ({e})")),
+    let list: Vec<std::net::SocketAddr> = addrs.collect();
+    probe_addrs_tcp(&list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn c16_probe_addrs_tcp_fails_over_to_reachable_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = listener.local_addr().unwrap();
+        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        match probe_addrs_tcp(&[closed_addr, live_addr]) {
+            ControlProbeState::Reachable { addr, .. } => assert_eq!(addr, live_addr.to_string()),
+            other => panic!("expected Reachable, got {other:?}"),
+        }
+        assert!(matches!(
+            probe_addrs_tcp(&[closed_addr]),
+            ControlProbeState::Unreachable(_)
+        ));
     }
 }

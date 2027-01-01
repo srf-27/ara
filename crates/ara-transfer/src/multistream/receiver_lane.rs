@@ -31,6 +31,8 @@ pub(super) struct SharedPageState {
     pub(super) persisted_transferred: u64,
     pub(super) progress_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
     pub(super) progress_base: u64,
+    pub(super) wire_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
+    pub(super) wire_base: u64,
 }
 
 pub(super) async fn checkpoint_if_dirty(
@@ -66,6 +68,12 @@ pub(super) async fn checkpoint_if_dirty(
     if let Some(counter) = &st.progress_bytes {
         counter.store(
             st.progress_base.saturating_add(st.persisted_transferred),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+    if let Some(wc) = &st.wire_bytes {
+        wc.store(
+            st.wire_base.saturating_add(st.persisted_transferred),
             std::sync::atomic::Ordering::Release,
         );
     }
@@ -427,6 +435,18 @@ pub(super) async fn receive_lane_worker(
                 if let Some(counter) = &st.progress_bytes {
                     counter.store(
                         st.progress_base.saturating_add(st.persisted_transferred),
+                        std::sync::atomic::Ordering::Release,
+                    );
+                }
+                if let Some(wc) = &st.wire_bytes {
+                    wc.store(
+                        st.wire_base.saturating_add(st.persisted_transferred),
+                        std::sync::atomic::Ordering::Release,
+                    );
+                }
+                if let Some(wc) = &st.wire_bytes {
+                    wc.store(
+                        st.wire_base.saturating_add(st.persisted_transferred),
                         std::sync::atomic::Ordering::Release,
                     );
                 }

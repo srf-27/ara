@@ -50,6 +50,7 @@ pub struct ReceiverTaskStore {
     binding: TaskBindingRecord,
     staging_path: PathBuf,
     staging: Option<File>,
+    fresh_staging: bool,
 }
 
 /// Read the persisted `highest_attempt` for an existing task store without modifying or locking it.
@@ -163,6 +164,7 @@ impl ReceiverTaskStore {
                     binding,
                     staging_path,
                     staging: Some(staging),
+                    fresh_staging: true,
                 });
             }
             let has_receipt = receipt_path.try_exists().map_err(Self::map_io_err)?;
@@ -205,6 +207,7 @@ impl ReceiverTaskStore {
                 binding,
                 staging_path,
                 staging,
+                fresh_staging: false,
             })
         } else {
             let has_init_marker = init_marker_path.try_exists().map_err(Self::map_io_err)?;
@@ -271,6 +274,7 @@ impl ReceiverTaskStore {
                 binding,
                 staging_path,
                 staging: Some(staging),
+                fresh_staging: true,
             })
         }
     }
@@ -362,6 +366,7 @@ impl ReceiverTaskStore {
             None,
         )?;
         self.staging = Some(staging);
+        self.fresh_staging = true;
         Ok(())
     }
 
@@ -732,9 +737,14 @@ impl ReceiverTaskStore {
         )?;
         bitmap.commit_seq = prior_commit;
 
+        // First-time transfers preallocate zero-filled staging pages; skip hashing empty pages.
+        if self.fresh_staging && prior.is_none() {
+            self.save_page_bitmap(&mut bitmap)?;
+            return Ok((bitmap, Vec::new()));
+        }
+
         let base_chunk = page_index * CHUNKS_PER_PAGE;
         let mut buf: Option<Vec<u8>> = None;
-        let mut verified_bytes = 0u64;
         let mut dirty = prior.is_none()
             || prior
                 .as_ref()
@@ -758,10 +768,10 @@ impl ReceiverTaskStore {
                     .map_err(Self::map_io_err)?;
                 let digest = Sha256::digest(&buf[..clen]);
                 let expected_hash = &hashes[i * 32..(i + 1) * 32];
+                // Emit strictly monotonic scanned byte offset even on mismatch so slow disks stay alive.
+                on_progress(end);
                 if digest[..] == expected_hash[..] {
                     bitmap.set(i, true)?;
-                    verified_bytes = verified_bytes.saturating_add(clen as u64);
-                    on_progress(verified_bytes);
                     if !was_set {
                         dirty = true;
                     }

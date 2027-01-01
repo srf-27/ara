@@ -85,7 +85,23 @@ fn run_command_checked(bin: &str, args: &[String], stdin_data: Option<&str>) -> 
     ))
 }
 
-fn find_matching_pids(app_paths: &[PathBuf], self_exe: Option<&Path>) -> Vec<u32> {
+fn resolve_target_uid(explicit: Option<u32>) -> u32 {
+    if let Some(uid) = explicit {
+        return uid;
+    }
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 {
+        std::env::var("SUDO_UID")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&u| u > 0)
+            .unwrap_or(0)
+    } else {
+        euid
+    }
+}
+
+fn find_matching_pids(app_paths: &[PathBuf], self_exe: Option<&Path>, target_uid: u32) -> Vec<u32> {
     let self_pid = std::process::id();
     let Ok(entries) = fs::read_dir("/proc") else {
         return Vec::new();
@@ -102,7 +118,7 @@ fn find_matching_pids(app_paths: &[PathBuf], self_exe: Option<&Path>) -> Vec<u32
         if pid == 0 || pid == self_pid {
             continue;
         }
-        if !own_process(pid) {
+        if !matches_target_uid(pid, target_uid) {
             continue;
         }
         let exe_link = entry.path().join("exe");
@@ -137,23 +153,61 @@ fn current_cgroup(pid: u32) -> io::Result<PathBuf> {
     Ok(Path::new(CGROUP_V2_ROOT).join(rel))
 }
 
-fn own_process(pid: u32) -> bool {
+fn matches_target_uid(pid: u32, target_uid: u32) -> bool {
     if pid == 0 || pid == std::process::id() {
         return false;
     }
-    let euid = unsafe { libc::geteuid() };
-    // Root / CAP_NET_ADMIN daemon may attach desktop user processes; unprivileged stays self-only.
-    fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| euid == 0 || m.uid() == euid)
+    fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| m.uid() == target_uid)
+}
+
+fn read_cgroup_pids(dir: &Path) -> Vec<u32> {
+    let Ok(text) = fs::read_to_string(dir.join("cgroup.procs")) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .filter(|&pid| pid != 0 && pid != std::process::id())
+        .collect()
+}
+
+fn read_proc_ppids() -> HashMap<u32, u32> {
+    let mut out = HashMap::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if let Some(after) = stat.rsplit_once(')').map(|(_, rest)| rest)
+            && let Some(ppid) = after
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u32>().ok())
+        {
+            out.insert(pid, ppid);
+        }
+    }
+    out
 }
 
 struct ProcessGroup {
     dir: PathBuf,
+    target_uid: u32,
+    fallback_cgroup: PathBuf,
     origins: Mutex<HashMap<u32, PathBuf>>,
 }
 
 impl ProcessGroup {
     fn attach(&self, pid: u32) -> io::Result<()> {
-        if !own_process(pid) {
+        if !matches_target_uid(pid, self.target_uid) {
             return Err(ErrorKind::PermissionDenied.into());
         }
         let mut origins = self.origins.lock().unwrap_or_else(|e| e.into_inner());
@@ -170,10 +224,10 @@ impl ProcessGroup {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|pid, _| current_cgroup(*pid).as_ref().ok() == Some(&self.dir));
-        for pid in find_matching_pids(&spec.app_paths, spec.self_exe.as_deref()) {
+        for pid in find_matching_pids(&spec.app_paths, spec.self_exe.as_deref(), self.target_uid) {
             if let Err(err) = self.attach(pid)
                 && err.kind() != ErrorKind::NotFound
-                && own_process(pid)
+                && matches_target_uid(pid, self.target_uid)
             {
                 return Err(err);
             }
@@ -233,14 +287,14 @@ fn route_exec(fd: &OwnedFd, group: &ProcessGroup) -> io::Result<()> {
     }
     let exe = unsafe { OwnedFd::from_raw_fd(event.fd) };
     let pid = event.pid as u32;
-    let allow = !own_process(pid) || group.attach(pid).is_ok();
+    if matches_target_uid(pid, group.target_uid)
+        && let Err(err) = group.attach(pid)
+    {
+        tracing::warn!(%err, pid, "fanotify attach failed; allowing exec to avoid breaking app launch");
+    }
     let reply = Response {
         fd: exe.as_raw_fd(),
-        response: if allow {
-            libc::FAN_ALLOW
-        } else {
-            libc::FAN_DENY
-        },
+        response: libc::FAN_ALLOW,
     };
     if unsafe {
         libc::write(
@@ -427,9 +481,14 @@ impl LinuxAppRouter {
             )
         })?;
 
+        let target_uid = resolve_target_uid(spec.target_uid);
+        let fallback_cgroup = current_cgroup(std::process::id())
+            .unwrap_or_else(|_| PathBuf::from(CGROUP_V2_ROOT));
         let mut router = Self {
             group: Arc::new(ProcessGroup {
                 dir: cgroup_dir,
+                target_uid,
+                fallback_cgroup,
                 origins: Mutex::default(),
             }),
             monitor: None,
@@ -508,20 +567,41 @@ impl Drop for LinuxAppRouter {
         if self.nft_installed {
             let _ = run_command_checked(self.nft_path, &self.plan.teardown_nft_command.args, None);
         }
-        for (pid, original) in self
-            .group
+        for _ in 0..3 {
+            let pids = read_cgroup_pids(&self.group.dir);
+            if pids.is_empty() {
+                break;
+            }
+            let origins = self
+                .group
+                .origins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let ppids = read_proc_ppids();
+            for pid in pids {
+                if !matches_target_uid(pid, self.group.target_uid) {
+                    continue;
+                }
+                let mut dest = super::resolve_restore_cgroup(
+                    pid,
+                    &origins,
+                    &ppids,
+                    &self.group.fallback_cgroup,
+                );
+                if dest == self.group.dir {
+                    dest = PathBuf::from(CGROUP_V2_ROOT);
+                }
+                if let Err(err) = fs::write(dest.join("cgroup.procs"), format!("{pid}\n")) {
+                    tracing::warn!(%err, pid, "failed to restore app cgroup");
+                }
+            }
+        }
+        self.group
             .origins
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .drain()
-        {
-            if current_cgroup(pid).as_ref().ok() == Some(&self.group.dir)
-                && own_process(pid)
-                && let Err(err) = fs::write(original.join("cgroup.procs"), format!("{pid}\n"))
-            {
-                tracing::warn!(%err,pid,"failed to restore app cgroup");
-            }
-        }
+            .clear();
         if let Err(err) = fs::remove_dir(&self.group.dir) {
             tracing::warn!(%err,"could not remove app routing cgroup");
         }
@@ -546,14 +626,18 @@ mod tests {
 
     #[test]
     fn monitor_stops_and_never_attaches_itself() {
+        let target_uid = resolve_target_uid(None);
         let group = Arc::new(ProcessGroup {
             dir: "/unavailable".into(),
+            target_uid,
+            fallback_cgroup: PathBuf::from(CGROUP_V2_ROOT),
             origins: Mutex::default(),
         });
         assert!(group.attach(std::process::id()).is_err());
         let exe = std::env::current_exe().unwrap();
         assert!(
-            !find_matching_pids(std::slice::from_ref(&exe), None).contains(&std::process::id())
+            !find_matching_pids(std::slice::from_ref(&exe), None, target_uid)
+                .contains(&std::process::id())
         );
         let spec = AppRoutingSpec {
             target: super::super::AppRoutingTarget {
@@ -566,6 +650,7 @@ mod tests {
             dns_via_exit: false,
             lan_routes: Vec::new(),
             self_exe: None,
+            target_uid: None,
         };
         let (tx, rx) = UnixStream::pair().unwrap();
         drop(tx);

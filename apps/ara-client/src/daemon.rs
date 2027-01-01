@@ -24,13 +24,14 @@ use std::{
 use ara_core::{
     fragment::{ReassemblyTable, SequenceWindow, encode_overlay},
     redundancy::{
-        ClockMapping, CopyRequest, REDUNDANCY_MAX_FLOWS_PER_PEER, REDUNDANCY_MAX_PAYLOAD_BYTES,
-        REDUNDANCY_OBSERVATION_WINDOW, ReceiverArrivalLog, RedundancyBudgetGate,
-        RedundancyController, RedundancyGoal, SinglePathP1Gate, SlidingMinRtt,
+        ClockMapping, CopyRequest, REDUNDANCY_MAX_FLOWS_PER_PEER, REDUNDANCY_MAX_GLOBAL_FLOWS,
+        REDUNDANCY_MAX_PAYLOAD_BYTES, REDUNDANCY_OBSERVATION_WINDOW, ReceiverArrivalLog,
+        RedundancyBudgetGate, RedundancyController, RedundancyGoal, SINGLE_PATH_P1_MIN_LOSS_PCT,
+        SinglePathP1Gate, SlidingMinRtt,
     },
     scheduler::{
         P1_MAX_LOCAL_DWELL, PeerDrrScheduler, ROUND_MAX_ATTEMPTS, ROUND_MAX_BYTES,
-        ROUND_MAX_DURATION, ScheduledItem, SendAttemptOutcome,
+        ROUND_MAX_DURATION, ScheduledItem, SendAttemptOutcome, SharedMemoryBudget,
     },
     session_v2::{SoftSwitchEvaluator, WindowMetric},
 };
@@ -83,7 +84,7 @@ use crate::{
         SanitizedDiagnostics, ServiceCapabilities, WriteDedupeTable, encode_c7_response,
         encode_c7_v2_response, encode_c7_v3_response,
         grants::current_user_id_hash,
-        read_c7_frame_buffered,
+        read_c7_frame_buffered_with_deadline,
         service::{C7_IO_TIMEOUT, ensure_private_dir},
         write_c7_frame,
     },
@@ -181,11 +182,63 @@ pub struct DaemonTransfer {
     pub grant: Option<RedeemedGrant>,
     pub publish_gate: Option<Arc<PublishCommitGate>>,
     pub incoming_offer: Option<IncomingOfferMeta>,
+    wire_transferred: u64,
+    has_wire_counter: bool,
 }
 
 pub type RepairHook = Box<dyn FnMut() -> Result<(), ErrorCode> + Send>;
 pub type PolicyApplyHook = Arc<dyn Fn(&Policy) -> Policy + Send + Sync>;
 pub type RuntimeV3StatusHook = Arc<dyn Fn(&mut IdentityInfoV3) + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RedundancyEffectiveState {
+    pub dual_path: bool,
+    pub single_path: bool,
+}
+
+/// Separate actual dual-path vs single-path P1 redundancy activation so callers never conflate them.
+pub fn compute_redundancy_effective_state(
+    preferred: &Policy,
+    tun_active: bool,
+    has_standby_path: bool,
+    redundancy_breaker_tripped: bool,
+    single_path_loss_triggered: bool,
+) -> RedundancyEffectiveState {
+    let mode = Mode::try_from(preferred.mode).unwrap_or(Mode::Auto);
+    let enabled = tun_active && preferred.redundancy && mode != Mode::Throughput;
+    let dual_path = enabled && has_standby_path && !redundancy_breaker_tripped;
+    let single_path = enabled && !has_standby_path && mode == Mode::LowLatency && single_path_loss_triggered;
+    RedundancyEffectiveState {
+        dual_path,
+        single_path,
+    }
+}
+
+/// Compute the honest effective policy actually enforced by the live TUN data plane.
+pub fn compute_effective_policy_detailed(
+    preferred: &Policy,
+    tun_active: bool,
+    has_standby_path: bool,
+    redundancy_breaker_tripped: bool,
+    single_path_loss_triggered: bool,
+) -> Policy {
+    let mode = Mode::try_from(preferred.mode).unwrap_or(Mode::Auto);
+    let tcp_split = tun_active && preferred.tcp_split && mode != Mode::LowLatency;
+    let red = compute_redundancy_effective_state(
+        preferred,
+        tun_active,
+        has_standby_path,
+        redundancy_breaker_tripped,
+        single_path_loss_triggered,
+    );
+    Policy {
+        mode: mode as i32,
+        tcp_split,
+        redundancy: red.dual_path || red.single_path,
+        file_bytes_per_sec: preferred.file_bytes_per_sec,
+        disable_offload: tun_active && preferred.disable_offload,
+    }
+}
 
 /// Compute the honest effective policy actually enforced by the live TUN data plane.
 pub fn compute_effective_policy(
@@ -194,20 +247,13 @@ pub fn compute_effective_policy(
     has_standby_path: bool,
     redundancy_breaker_tripped: bool,
 ) -> Policy {
-    let mode = Mode::try_from(preferred.mode).unwrap_or(Mode::Auto);
-    let tcp_split = tun_active && preferred.tcp_split && mode != Mode::LowLatency;
-    let redundancy = tun_active
-        && preferred.redundancy
-        && mode != Mode::Throughput
-        && has_standby_path
-        && !redundancy_breaker_tripped;
-    Policy {
-        mode: mode as i32,
-        tcp_split,
-        redundancy,
-        file_bytes_per_sec: preferred.file_bytes_per_sec,
-        disable_offload: tun_active && preferred.disable_offload,
-    }
+    compute_effective_policy_detailed(
+        preferred,
+        tun_active,
+        has_standby_path,
+        redundancy_breaker_tripped,
+        false,
+    )
 }
 
 fn redundancy_goal_for_policy(policy: &Policy) -> RedundancyGoal {
@@ -250,6 +296,7 @@ pub struct DaemonBackend {
     prev_transfer_persisted: BTreeMap<u64, (bool, u64)>,
     policy_rate_limit: Arc<AtomicU64>,
     policy_hook: Option<PolicyApplyHook>,
+    policy_preview_hook: Option<PolicyApplyHook>,
     repair_hook: Option<RepairHook>,
     lan_discovery_flag: Option<Arc<AtomicBool>>,
     runtime_v3_status_hook: Option<RuntimeV3StatusHook>,
@@ -287,6 +334,7 @@ impl DaemonBackend {
             prev_transfer_persisted: BTreeMap::new(),
             policy_rate_limit: Arc::new(AtomicU64::new(initial_rate)),
             policy_hook: None,
+            policy_preview_hook: None,
             repair_hook: None,
             lan_discovery_flag: None,
             runtime_v3_status_hook: None,
@@ -301,6 +349,10 @@ impl DaemonBackend {
             self.effective_policy = effective;
             self.bump_seq();
         }
+    }
+
+    pub fn attach_policy_preview_hook(&mut self, hook: PolicyApplyHook) {
+        self.policy_preview_hook = Some(hook);
     }
 
     pub fn sync_effective_policy(&mut self, effective: Policy) {
@@ -473,25 +525,49 @@ impl DaemonBackend {
         true
     }
 
-    /// Update transfer progress while `Active`, skipping no-op `sequence` bumps.
+    /// Update transfer progress while `Active` (or `persisted` while `Paused`), skipping no-op `sequence` bumps.
     pub fn update_transfer_bytes_only(
         &mut self,
         transfer_id: u64,
         persisted: u64,
         bytes_per_sec: u64,
     ) {
+        self.update_transfer_progress_counters(transfer_id, persisted, None, bytes_per_sec);
+    }
+
+    /// Update transfer `persisted` progress and optional wire-only byte counter.
+    pub fn update_transfer_progress_counters(
+        &mut self,
+        transfer_id: u64,
+        persisted: u64,
+        wire_bytes: Option<u64>,
+        bytes_per_sec: u64,
+    ) {
         let Some(entry) = self.transfers.get_mut(&transfer_id) else {
             return;
         };
-        if TransferState::try_from(entry.status.state) != Ok(TransferState::Active) {
-            return;
-        }
+        let state = TransferState::try_from(entry.status.state);
+        let effective_bps = match state {
+            Ok(TransferState::Active) => bytes_per_sec,
+            Ok(TransferState::Paused) => 0,
+            _ => return,
+        };
         let clamped = persisted.min(entry.status.size);
-        if entry.status.persisted == clamped && entry.status.bytes_per_sec == bytes_per_sec {
+        let mut wire_changed = false;
+        if let Some(wb) = wire_bytes {
+            let clamped_w = wb.min(entry.status.size);
+            if !entry.has_wire_counter || clamped_w > entry.wire_transferred {
+                entry.has_wire_counter = true;
+                entry.wire_transferred = entry.wire_transferred.max(clamped_w);
+                wire_changed = true;
+            }
+        }
+        if entry.status.persisted == clamped && entry.status.bytes_per_sec == effective_bps {
+            let _ = wire_changed;
             return;
         }
         entry.status.persisted = clamped;
-        entry.status.bytes_per_sec = bytes_per_sec;
+        entry.status.bytes_per_sec = effective_bps;
         self.bump_seq();
     }
 
@@ -754,7 +830,11 @@ impl DaemonBackend {
         let mut rx_delta = 0u64;
         for (&tid, entry) in &self.transfers {
             let incoming = entry.status.incoming;
-            let cur = entry.status.persisted;
+            let cur = if entry.has_wire_counter {
+                entry.wire_transferred
+            } else {
+                entry.status.persisted
+            };
             let (_, prev) = self
                 .prev_transfer_persisted
                 .insert(tid, (incoming, cur))
@@ -818,6 +898,8 @@ impl DaemonBackend {
                 grant,
                 publish_gate: None,
                 incoming_offer: None,
+                wire_transferred: 0,
+                has_wire_counter: false,
             },
         );
         self.bump_seq();
@@ -1022,6 +1104,8 @@ impl C7Backend for DaemonBackend {
                 grant: Some(grant),
                 publish_gate: None,
                 incoming_offer: None,
+                wire_transferred: 0,
+                has_wire_counter: false,
             },
         );
         self.bump_seq();
@@ -1220,6 +1304,14 @@ impl C7Backend for DaemonBackend {
         Some(&self.effective_policy)
     }
 
+    fn preview_policy(&self, next: &Policy) -> Result<Policy, ErrorCode> {
+        Mode::try_from(next.mode).map_err(|_| ErrorCode::InvalidFrame)?;
+        Ok(match &self.policy_preview_hook {
+            Some(hook) => hook(next),
+            None => next.clone(),
+        })
+    }
+
     fn apply_policy(&mut self, next: Policy) -> Result<Policy, ErrorCode> {
         Mode::try_from(next.mode).map_err(|_| ErrorCode::InvalidFrame)?;
         self.policy_rate_limit
@@ -1302,6 +1394,12 @@ pub fn open_daemon_service(state_dir: &Path) -> Result<(SharedDaemonService, [u8
     let policy_store = PolicyRevisionStore::open(state_dir.to_path_buf())?;
     let range_allocator = RequestRangeAllocator::open(state_dir.to_path_buf())?;
     let writes = WriteDedupeTable::open(state_dir.to_path_buf(), MAX_WRITE_ENTRIES)?;
+    if writes.unknown_count() > 0 {
+        tracing::warn!(
+            unknown_writes = writes.unknown_count(),
+            "C7 write journal contains unresolved Unknown entries from a prior run"
+        );
+    }
     let grants = FileGrantStore::default();
     let (preferred, effective) = policy_store
         .persisted_policies()
@@ -1387,6 +1485,7 @@ where
 {
     let mut conn = ConnectionState::new(generation);
     let mut req_buf = BytesMut::with_capacity(1024);
+    let mut partial_frame_deadline = None;
     let mut ticker = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(1),
         Duration::from_secs(1),
@@ -1405,7 +1504,12 @@ where
         };
         tokio::select! {
             biased;
-            req = read_c7_frame_buffered(&mut stream, &mut req_buf) => {
+            req = read_c7_frame_buffered_with_deadline(
+                &mut stream,
+                &mut req_buf,
+                &mut partial_frame_deadline,
+                C7_IO_TIMEOUT,
+            ) => {
                 let incoming = match req? {
                     Some(frame) => frame,
                     None => return Ok(()),
@@ -2296,6 +2400,7 @@ struct ActiveMeshSession {
     session: Arc<BoundQuinnSession>,
     last_rtt_ms: Option<u32>,
     jitter_ms: u32,
+    role_tx: watch::Sender<bool>,
 }
 
 struct DialGuard {
@@ -2779,10 +2884,63 @@ struct LocalSplitProxy {
     tuples: HashSet<(SocketAddr, SocketAddr)>,
 }
 
+fn next_redundant_flow_seq(
+    red_seq_by_flow: &mut HashMap<(PeerId, FlowId), (u64, Instant)>,
+    peer_id: PeerId,
+    flow_id: FlowId,
+    now: Instant,
+) -> u64 {
+    let key = (peer_id, flow_id);
+    if !red_seq_by_flow.contains_key(&key) {
+        let peer_count = red_seq_by_flow
+            .keys()
+            .filter(|(p, _)| *p == peer_id)
+            .count();
+        if peer_count >= REDUNDANCY_MAX_FLOWS_PER_PEER
+            || red_seq_by_flow.len() >= REDUNDANCY_MAX_GLOBAL_FLOWS
+        {
+            red_seq_by_flow
+                .retain(|_, (_, ts)| now.saturating_duration_since(*ts) < DEDUP_IDLE_EVICT);
+        }
+        if red_seq_by_flow
+            .keys()
+            .filter(|(p, _)| *p == peer_id)
+            .count()
+            >= REDUNDANCY_MAX_FLOWS_PER_PEER
+            && let Some(oldest_key) = red_seq_by_flow
+                .iter()
+                .filter(|((p, _), _)| *p == peer_id)
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(&k, _)| k)
+        {
+            red_seq_by_flow.remove(&oldest_key);
+        }
+        if red_seq_by_flow.len() >= REDUNDANCY_MAX_GLOBAL_FLOWS
+            && let Some(oldest_key) = red_seq_by_flow
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(&k, _)| k)
+        {
+            red_seq_by_flow.remove(&oldest_key);
+        }
+    }
+    let (rseq, rts) = red_seq_by_flow.entry(key).or_insert((0, now));
+    *rseq = rseq.wrapping_add(1).max(1);
+    *rts = now;
+    *rseq
+}
+
 impl LocalSplitProxy {
-    fn new(scope: FlowScope, local_ip: IpAddr, max_flows: usize, now: Instant) -> Self {
+    fn new(
+        scope: FlowScope,
+        local_ip: IpAddr,
+        max_flows: usize,
+        budget: SharedMemoryBudget,
+        now: Instant,
+    ) -> Self {
         let mut ingress =
             ProductionTcpSplitIngress::new(scope, LocalAnySplitAccess { local_ip }, now)
+                .with_shared_budget(budget)
                 .with_max_flows_per_peer(max_flows);
         ingress.set_force_raw(false);
         ingress.policy_mut().record_window(SplitPolicyWindow {
@@ -2894,7 +3052,15 @@ impl LocalSplitProxy {
                 }
             }
             if st.up_tx.is_none() && st.remote_eof_applied {
-                dead.push(flow_id);
+                if self.ingress.is_flow_closed(flow_id) {
+                    dead.push(flow_id);
+                } else {
+                    let since = *st.closed_wait_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) >= Duration::from_secs(10) {
+                        self.ingress.abort_flow(flow_id, ErrorCode::Expired, now);
+                        dead.push(flow_id);
+                    }
+                }
             }
         }
         for fid in dead {
@@ -2973,6 +3139,16 @@ pub(crate) enum SplitFlowEvent {
     },
 }
 
+fn resolve_capable_exit_peer(
+    exit_peer_id: Option<PeerId>,
+    denied: &HashSet<PeerId>,
+    peer_exit_capable: &HashMap<PeerId, u64>,
+) -> Option<PeerId> {
+    exit_peer_id
+        .filter(|p| !denied.contains(p))
+        .filter(|p| peer_exit_capable.contains_key(p))
+}
+
 struct SplitFlowState {
     peer_id: PeerId,
     tuple: (SocketAddr, SocketAddr),
@@ -2981,6 +3157,7 @@ struct SplitFlowState {
     remote_eof: bool,
     remote_eof_applied: bool,
     open_accepted: bool,
+    closed_wait_since: Option<Instant>,
 }
 
 fn split_header_tuple(hdr: &SplitOpenHeader) -> (SocketAddr, SocketAddr) {
@@ -3191,30 +3368,47 @@ fn spawn_session_datagram_loop(
     dedup_dg: PeerDedupWindows,
     arrival_logs_dg: PeerArrivalLogs,
     metrics_dg: Arc<StdMutex<MetricsCollector>>,
-    monitor_direct: bool,
+    mut role_rx: watch::Receiver<bool>,
+    relay_addr_dg: Arc<StdMutex<Option<SocketAddr>>>,
     next_dial_dg: Arc<StdMutex<HashMap<PeerId, Instant>>>,
     direct_backoff_dg: Arc<StdMutex<HashMap<PeerId, Instant>>>,
     failover_notify_dg: Arc<tokio::sync::Notify>,
     epoch_base_dg: Instant,
+    parent_budget_dg: SharedMemoryBudget,
 ) {
     tokio::spawn(async move {
-        let probe_period = if monitor_direct {
-            Duration::from_millis(250)
-        } else {
-            Duration::from_millis(1_000)
+        let compute_monitor = |is_primary: bool, relay_slot: &Arc<StdMutex<Option<SocketAddr>>>| {
+            let md = path_kind == PathKind::Direct
+                && is_primary
+                && relay_slot.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            let ml = md
+                || matches!(
+                    path_kind,
+                    PathKind::UdpRelay | PathKind::RelayPair | PathKind::TcpRelay
+                );
+            (md, ml)
         };
-        let mut ping_timer = tokio::time::interval(probe_period);
-        ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let make_ping_timer = |fast: bool| {
+            let mut t = tokio::time::interval(if fast {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_millis(1_000)
+            });
+            t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            t
+        };
+        let (mut monitor_direct, mut monitor_liveness) =
+            compute_monitor(*role_rx.borrow(), &relay_addr_dg);
+        let mut role_open = true;
+        let mut ping_timer = make_ping_timer(monitor_direct);
         let mut missed = 0u8;
         let mut nonce = 1u64;
         let mut inflight_probes: HashMap<u64, Instant> = HashMap::new();
-        let monitor_liveness = monitor_direct
-            || matches!(
-                path_kind,
-                PathKind::UdpRelay | PathKind::RelayPair | PathKind::TcpRelay
-            );
-        let mut reassembly = ReassemblyTable::default();
-        let mut exit_reasm = ReassemblyTable::default();
+        let mut reassembly = ReassemblyTable::with_shared_budget(parent_budget_dg.clone());
+        let mut exit_reasm = ReassemblyTable::with_shared_budget(parent_budget_dg);
+        let mut last_reasm_expired = 0u64;
+        let mut last_exit_reasm_expired = 0u64;
+        let mut pending_arrivals: Vec<(FlowId, u64)> = Vec::with_capacity(32);
         let mut reasm_net = [0u8; 16];
         reasm_net[..8].copy_from_slice(&room_epoch.to_be_bytes());
         {
@@ -3364,23 +3558,7 @@ fn spawn_session_datagram_loop(
                                     decode_tun_redundant_datagram(&dgram)
                             {
                                 // Record arrival BEFORE deduplication so feedback reflects per-path receipt.
-                                {
-                                    let mut logs =
-                                        arrival_logs_dg.lock().unwrap_or_else(|e| e.into_inner());
-                                    let log = logs.entry(peer_id).or_insert_with(|| {
-                                        ReceiverArrivalLog::with_tracking_start(
-                                            REDUNDANCY_CLOCK_EPOCH,
-                                            0,
-                                        )
-                                    });
-                                    let _ = log.record_arrival(
-                                        flow_id,
-                                        seq,
-                                        PathId(path_id),
-                                        now_unix_ns,
-                                        now,
-                                    );
-                                }
+                                pending_arrivals.push((flow_id, seq));
                                 if accept_redundant_tun_packet_at(
                                     &dedup_dg, peer_id, flow_id, seq, now,
                                 ) {
@@ -3457,6 +3635,22 @@ fn spawn_session_datagram_loop(
                                 }
                             }
                         }
+                        if !pending_arrivals.is_empty() {
+                            let mut logs =
+                                arrival_logs_dg.lock().unwrap_or_else(|e| e.into_inner());
+                            let log = logs.entry(peer_id).or_insert_with(|| {
+                                ReceiverArrivalLog::with_tracking_start(REDUNDANCY_CLOCK_EPOCH, 0)
+                            });
+                            for (flow_id, seq) in pending_arrivals.drain(..) {
+                                let _ = log.record_arrival(
+                                    flow_id,
+                                    seq,
+                                    PathId(path_id),
+                                    now_unix_ns,
+                                    now,
+                                );
+                            }
+                        }
                         flush_rx_batch(&mut tun_batch, undelivered, dedup_cnt, &probe_rtts);
                         if conn_err {
                             break;
@@ -3464,8 +3658,37 @@ fn spawn_session_datagram_loop(
                     }
                     Err(_) => break,
                 },
+                role_res = role_rx.changed(), if role_open => {
+                    if role_res.is_err() {
+                        role_open = false;
+                        continue;
+                    }
+                    let (next_md, next_ml) = compute_monitor(*role_rx.borrow(), &relay_addr_dg);
+                    if next_md != monitor_direct || next_ml != monitor_liveness {
+                        monitor_direct = next_md;
+                        monitor_liveness = next_ml;
+                        missed = 0;
+                        ping_timer = make_ping_timer(monitor_direct);
+                    }
+                }
                 _ = ping_timer.tick() => {
+                    let (next_md, next_ml) = compute_monitor(*role_rx.borrow(), &relay_addr_dg);
+                    if next_md != monitor_direct || next_ml != monitor_liveness {
+                        monitor_direct = next_md;
+                        monitor_liveness = next_ml;
+                        missed = 0;
+                        ping_timer = make_ping_timer(monitor_direct);
+                    }
                     let now = Instant::now();
+                    reassembly.expire(now);
+                    exit_reasm.expire(now);
+                    let cur_re = reassembly.expired_frames();
+                    let cur_ee = exit_reasm.expired_frames();
+                    let expired_delta = cur_re
+                        .saturating_sub(last_reasm_expired)
+                        .saturating_add(cur_ee.saturating_sub(last_exit_reasm_expired));
+                    last_reasm_expired = cur_re;
+                    last_exit_reasm_expired = cur_ee;
                     let now_ms = now.saturating_duration_since(epoch_base_dg).as_millis() as u64;
                     let srtt = sess_dg.stats_snapshot().rtt;
                     let probe_timeout = if monitor_direct {
@@ -3483,10 +3706,13 @@ fn spawn_session_datagram_loop(
                         }
                         !expired
                     });
-                    if timed_out > 0 {
+                    if timed_out > 0 || expired_delta > 0 {
                         let mut m = metrics_dg.lock().unwrap_or_else(|e| e.into_inner());
                         for _ in 0..timed_out {
                             m.record_probe_timeout(peer_id, path_id, path_kind, now_ms);
+                        }
+                        if expired_delta > 0 {
+                            m.record_rx_reassembly_drops(expired_delta);
                         }
                     }
                     let mut send_failed = false;
@@ -3573,11 +3799,11 @@ pub struct PeerMesh {
     control_bind_if: Arc<AtomicU32>,
     local_addr: SocketAddr,
     self_peer_id: PeerId,
-    control_addr: SocketAddr,
+    control_addr: Arc<StdMutex<Option<SocketAddr>>>,
     control_tls: bool,
     control_loopback: bool,
     public_addr: Option<SocketAddr>,
-    relay_addr: StdMutex<Option<SocketAddr>>,
+    relay_addr: Arc<StdMutex<Option<SocketAddr>>>,
     tcp_bridge_addr: StdMutex<Option<SocketAddr>>,
     reflexive_addr: StdMutex<Option<SocketAddr>>,
     relay_lease_until: AtomicU64,
@@ -3612,6 +3838,7 @@ pub struct PeerMesh {
     preferred_policy: StdMutex<Policy>,
     policy_tx: watch::Sender<Policy>,
     redundancy_breaker_tripped: Arc<AtomicBool>,
+    single_path_redundancy_active: Arc<AtomicBool>,
     session_hook: StdMutex<Option<SessionAttachedHook>>,
     dial_sem: Arc<Semaphore>,
     accept_sem: Arc<Semaphore>,
@@ -3626,7 +3853,8 @@ pub struct PeerMesh {
     next_conn_gen: AtomicU64,
     metrics: Arc<StdMutex<MetricsCollector>>,
     metrics_epoch_base: Instant,
-    nic_name: Option<String>,
+    nic_state: StdMutex<(Option<String>, Instant)>,
+    parent_budget: SharedMemoryBudget,
 }
 
 impl PeerMesh {
@@ -3656,9 +3884,10 @@ impl PeerMesh {
         let control_tls = control.endpoint_is_tls();
         let control_loopback = control.endpoint_is_loopback();
         let udp_socket = if !control_tls && control_loopback {
-            let bind_ip = match control_addr.ip() {
-                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            let bind_ip = match control_addr.map(|a| a.ip()) {
+                Some(IpAddr::V4(_)) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                Some(IpAddr::V6(_)) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+                None => IpAddr::V4(Ipv4Addr::LOCALHOST),
             };
             RelayMuxUdpSocket::bind(SocketAddr::new(bind_ip, listen_port))?
         } else {
@@ -3701,11 +3930,11 @@ impl PeerMesh {
             control_bind_if: control.bind_if_index_handle(),
             local_addr,
             self_peer_id: control.self_peer_id(),
-            control_addr,
+            control_addr: control.resolved_control_addr_handle(),
             control_tls,
             control_loopback,
             public_addr,
-            relay_addr: StdMutex::new(relay_addr),
+            relay_addr: Arc::new(StdMutex::new(relay_addr)),
             tcp_bridge_addr: StdMutex::new(None),
             reflexive_addr: StdMutex::new(None),
             relay_lease_until: AtomicU64::new(0),
@@ -3722,7 +3951,9 @@ impl PeerMesh {
             )),
             exit_config: Arc::new(StdMutex::new(crate::exit_nat::ExitConfig::default())),
             exit_udp_nat: Arc::new(crate::exit_nat::ExitUdpNat::new()),
-            client_exit_udp: Arc::new(crate::exit_nat::ClientExitUdpTable::new()),
+            client_exit_udp: Arc::new(crate::exit_nat::ClientExitUdpTable::with_local_peer(
+                control.self_peer_id(),
+            )),
             peer_exit_capable: Arc::new(StdMutex::new(HashMap::new())),
             app_route_lock: StdMutex::new(()),
             app_route_policy: StdMutex::new(crate::windows_bypass::AppRoutePolicyConfig::default()),
@@ -3744,6 +3975,7 @@ impl PeerMesh {
             preferred_policy: StdMutex::new(init_policy),
             policy_tx,
             redundancy_breaker_tripped: Arc::new(AtomicBool::new(false)),
+            single_path_redundancy_active: Arc::new(AtomicBool::new(false)),
             session_hook: StdMutex::new(None),
             dial_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_MESH_DIALS)),
             accept_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_MESH_HANDSHAKES)),
@@ -3758,8 +3990,55 @@ impl PeerMesh {
             next_conn_gen: AtomicU64::new(1),
             metrics: Arc::new(StdMutex::new(MetricsCollector::default())),
             metrics_epoch_base: Instant::now(),
-            nic_name: detect_default_nic_name(),
+            nic_state: StdMutex::new((detect_default_nic_name(), Instant::now())),
+            parent_budget: SharedMemoryBudget::new(),
         }))
+    }
+
+    pub fn parent_budget(&self) -> SharedMemoryBudget {
+        self.parent_budget.clone()
+    }
+
+    fn sample_nic_counters(&self, force_refresh: bool) -> (Option<crate::metrics_collector::NicCountersSnapshot>, bool) {
+        let now = Instant::now();
+        let (name, changed) = {
+            let mut st = self.nic_state.lock().unwrap_or_else(|e| e.into_inner());
+            if force_refresh || now.saturating_duration_since(st.1) >= Duration::from_secs(5) {
+                let next = detect_default_nic_name();
+                let changed = next != st.0;
+                st.0 = next;
+                st.1 = now;
+                (st.0.clone(), changed)
+            } else {
+                (st.0.clone(), false)
+            }
+        };
+        (name.as_deref().and_then(read_nic_counters), changed)
+    }
+
+    pub fn redundancy_effective_state(&self) -> RedundancyEffectiveState {
+        let preferred = self
+            .preferred_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let tun_active = self
+            .tun_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+            || self
+                .tun_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active;
+        compute_redundancy_effective_state(
+            &preferred,
+            tun_active,
+            self.has_any_standby_session(),
+            self.redundancy_breaker_tripped.load(Ordering::Acquire),
+            self.single_path_redundancy_active.load(Ordering::Acquire),
+        )
     }
 
     fn alloc_conn_gen(&self) -> u64 {
@@ -3807,6 +4086,14 @@ impl PeerMesh {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        self.effective_policy_for(&preferred)
+    }
+
+    pub fn preview_policy(&self, preferred: &Policy) -> Policy {
+        self.effective_policy_for(preferred)
+    }
+
+    fn effective_policy_for(&self, preferred: &Policy) -> Policy {
         let active_offload_disabled = self
             .tun_bridge
             .lock()
@@ -3821,8 +4108,14 @@ impl PeerMesh {
                 .active;
         let has_standby_path = self.has_any_standby_session();
         let breaker_tripped = self.redundancy_breaker_tripped.load(Ordering::Acquire);
-        let mut eff =
-            compute_effective_policy(&preferred, tun_active, has_standby_path, breaker_tripped);
+        let single_path_loss = self.single_path_redundancy_active.load(Ordering::Acquire);
+        let mut eff = compute_effective_policy_detailed(
+            preferred,
+            tun_active,
+            has_standby_path,
+            breaker_tripped,
+            single_path_loss,
+        );
         if let Some(disabled) = active_offload_disabled {
             eff.disable_offload = disabled;
         }
@@ -3915,6 +4208,8 @@ impl PeerMesh {
         let mut new_primary = standby.remove(&peer_id).unwrap();
         old_primary.quality_promoted = false;
         new_primary.quality_promoted = new_primary.path_kind != PathKind::Direct;
+        let _ = old_primary.role_tx.send_replace(false);
+        let _ = new_primary.role_tx.send_replace(true);
         guard.insert(peer_id, new_primary);
         standby.insert(peer_id, old_primary);
         true
@@ -4040,9 +4335,15 @@ impl PeerMesh {
         }
     }
 
+    fn resolved_control_addr(&self) -> Option<SocketAddr> {
+        *self.control_addr.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn publish_probe_targets(&self) -> Vec<SocketAddr> {
         let mut probe_targets = Vec::with_capacity(2);
-        probe_targets.push(self.control_addr);
+        if let Some(ctrl) = self.resolved_control_addr() {
+            probe_targets.push(ctrl);
+        }
         if let Some(relay) = self.relay_addr() {
             probe_targets.push(relay);
         }
@@ -4174,7 +4475,10 @@ impl PeerMesh {
             },
             None => None,
         };
-        let mut exclude_addrs = vec![self.control_addr.ip()];
+        let mut exclude_addrs = Vec::new();
+        if let Some(ctrl) = self.resolved_control_addr() {
+            exclude_addrs.push(ctrl.ip());
+        }
         if let Some(relay) = *self.relay_addr.lock().unwrap_or_else(|e| e.into_inner()) {
             exclude_addrs.push(relay.ip());
         }
@@ -4206,7 +4510,13 @@ impl PeerMesh {
             if self.interrupted_tun_epoch.load(Ordering::Acquire) == ctx.epoch {
                 return;
             }
-            if slot.as_ref().is_some_and(|(cur, _)| cur == &tun_key) {
+            // Do not skip re-check if control/relay DNS rotated into the currently active TUN subnet.
+            let active_conflict = subnet_cidr.is_some_and(|net| {
+                cfg.exclude_addrs
+                    .iter()
+                    .any(|ip| !ip.is_loopback() && net.contains(ip))
+            });
+            if !active_conflict && slot.as_ref().is_some_and(|(cur, _)| cur == &tun_key) {
                 return;
             }
             slot.take()
@@ -4276,6 +4586,8 @@ impl PeerMesh {
             let mut denied_rx = self.denied_peers_tx.subscribe();
             let mut denied_set = denied_rx.borrow().clone();
             let breaker_flag = self.redundancy_breaker_tripped.clone();
+            let single_path_flag = self.single_path_redundancy_active.clone();
+            let mesh_budget = self.parent_budget.clone();
             let metrics_tun = self.metrics.clone();
             let init_policy = policy_rx.borrow().clone();
             let init_net = *active_network_id.lock().unwrap_or_else(|e| e.into_inner());
@@ -4299,7 +4611,8 @@ impl PeerMesh {
                         allow_split: allow_split.clone(),
                     },
                     start_inst,
-                );
+                )
+                .with_shared_budget(mesh_budget.clone());
                 ingress.set_force_raw(!split_enabled);
                 if cur_mode == Mode::Throughput && split_enabled {
                     ingress.policy_mut().record_window(SplitPolicyWindow {
@@ -4325,6 +4638,7 @@ impl PeerMesh {
                 let mut frag_seq_by_peer: HashMap<PeerId, u64> = HashMap::new();
                 let mut red_seq_by_flow: HashMap<(PeerId, FlowId), (u64, Instant)> = HashMap::new();
                 let mut red_controllers: HashMap<PeerId, RedundancyController> = HashMap::new();
+                let mut red_sent_peers_in_window: HashSet<PeerId> = HashSet::new();
                 let mut red_budget = RedundancyBudgetGate::default();
                 let mut min_rtt_by_path: HashMap<(PeerId, u64), SlidingMinRtt> = HashMap::new();
                 let mut single_path_p1_gate = SinglePathP1Gate::default();
@@ -4745,6 +5059,15 @@ impl PeerMesh {
                                     }
                                 }
                                 if let Some(sess) = primary_sess_map.get(&pid).cloned() {
+                                    if let Some(ctrl) = red_controllers.get_mut(&pid) {
+                                        ctrl.note_verify_sent(
+                                            fid,
+                                            first_seq,
+                                            items.len(),
+                                            sample_time,
+                                            Duration::from_millis(1_200),
+                                        );
+                                    }
                                     let fb_tx = feedback_tx.clone();
                                     tokio::spawn(async move {
                                         let req = ControlRecord::VerifyRequest {
@@ -4808,6 +5131,7 @@ impl PeerMesh {
                         }
                         pending_verify.retain(|_, q| !q.is_empty());
 
+                        let mut any_single_path_loss = false;
                         for (pid, path_id, conn_gen, p_kind, snap, p_space, _) in primary_snaps {
                             active_pids.insert(pid);
                             if let Some(prev_key) =
@@ -4880,8 +5204,16 @@ impl PeerMesh {
                                     joint_congestion,
                                     relay_overload,
                                 );
-                                while ctrl.settle_group(sample_time).is_some() {}
-                                ctrl.settle_empty_group();
+                                let mut settled_any = false;
+                                while ctrl.settle_group(sample_time).is_some() {
+                                    settled_any = true;
+                                }
+                                if !settled_any
+                                    && !ctrl.has_pending_groups()
+                                    && !red_sent_peers_in_window.contains(&pid)
+                                {
+                                    ctrl.settle_empty_group();
+                                }
                                 if ctrl.breaker().is_some() {
                                     let triggers_cleared = p_q
                                         < ara_core::redundancy::BREAKER_QUEUE_HIGH
@@ -4898,14 +5230,24 @@ impl PeerMesh {
                                         s_dl == 0 && (dl > 0 || s_snap.rtt <= snap.rtt),
                                     );
                                 }
+                            } else if cur_mode == Mode::LowLatency
+                                && cur_policy.redundancy
+                                && recent_loss_pct_by_peer.get(&pid).copied().unwrap_or(0)
+                                    >= SINGLE_PATH_P1_MIN_LOSS_PCT
+                            {
+                                any_single_path_loss = true;
                             }
                             if ctrl.breaker().is_some() {
                                 any_breaker = true;
                             }
                         }
                         breaker_flag.store(any_breaker, Ordering::Release);
+                        single_path_flag.store(any_single_path_loss, Ordering::Release);
                         ingress.retain_peer_policies(&active_pids);
                         single_path_p1_gate.retain_peers(|p| active_pids.contains(p));
+                        red_controllers.retain(|p, _| active_pids.contains(p));
+                        red_seq_by_flow.retain(|(p, _), _| active_pids.contains(p));
+                        red_sent_peers_in_window.clear();
                         recent_loss_pct_by_peer.retain(|p, _| active_pids.contains(p));
                         last_split_path_by_peer.retain(|p, _| active_pids.contains(p));
                     }
@@ -5033,10 +5375,11 @@ impl PeerMesh {
                                     let matched = if dst_sa.port() == 53 {
                                         app_rt.policy.dns_via_exit
                                     } else {
-                                        pid_res.is_local_port_matched(
+                                        pid_res.is_connection_matched(
                                             proto,
                                             meta.src_ip,
                                             src_sa.port(),
+                                            (proto == 6).then_some(dst_sa),
                                         )
                                     };
                                     #[cfg(not(windows))]
@@ -5044,18 +5387,26 @@ impl PeerMesh {
                                     #[cfg(windows)]
                                     let mut send_via_bypass = !matched;
                                     if matched {
-                                        let exit_peer_opt = app_rt
-                                            .policy
-                                            .exit_peer_id
-                                            .filter(|p| !denied_set.contains(p))
-                                            .filter(|p| {
-                                                app_rt.policy.mode
-                                                    != ara_platform::app_routing::AppRouteMode::PreferExit
-                                                    || peer_exit_capable
-                                                        .lock()
-                                                        .unwrap_or_else(|e| e.into_inner())
-                                                        .contains_key(p)
-                                            });
+                                        let exit_peer_opt = {
+                                            let caps = peer_exit_capable
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            resolve_capable_exit_peer(
+                                                app_rt.policy.exit_peer_id,
+                                                &denied_set,
+                                                &caps,
+                                            )
+                                        };
+                                        if exit_peer_opt.is_none()
+                                            && app_rt.policy.mode
+                                                == ara_platform::app_routing::AppRouteMode::StrictExit
+                                        {
+                                            note_drop(
+                                                "strict_exit_peer_unavailable",
+                                                raw.len(),
+                                                None,
+                                            );
+                                        }
                                         let exit_sess = exit_peer_opt.and_then(|p| {
                                             sessions
                                                 .lock()
@@ -5075,6 +5426,7 @@ impl PeerMesh {
                                                         },
                                                         local_ip,
                                                         256,
+                                                        mesh_budget.clone(),
                                                         now,
                                                     )
                                                 });
@@ -5136,6 +5488,7 @@ impl PeerMesh {
                                                     },
                                                     local_ip,
                                                     SPLIT_MAX_GLOBAL_FLOWS,
+                                                    mesh_budget.clone(),
                                                     now,
                                                 )
                                             });
@@ -5175,13 +5528,16 @@ impl PeerMesh {
                             // C. ProductionTcpSplitIngress: intercept new SYNs (when split enabled) & active split tuples.
                             let mut consumed_by_split = false;
                             if let Some((src_sa, dst_sa, is_first_syn)) = meta.tcp_tuple {
+                                let split_scope = FlowScope {
+                                    network_id: cur_net,
+                                    peer_id: target_peer,
+                                    generation: cur_epoch,
+                                };
                                 let is_active_split = split_tuples.contains(&(src_sa, dst_sa));
-                                if is_active_split || (split_enabled && is_first_syn) {
-                                    ingress.set_active_scope(FlowScope {
-                                        network_id: cur_net,
-                                        peer_id: target_peer,
-                                        generation: cur_epoch,
-                                    });
+                                let has_managed = is_active_split
+                                    || ingress.has_managed_tuple(split_scope, src_sa, dst_sa);
+                                if has_managed || (split_enabled && is_first_syn) {
+                                    ingress.set_active_scope(split_scope);
                                     let ip_pkt = IpPacket {
                                         flow_id: meta.flow_id,
                                         class: meta.class,
@@ -5196,9 +5552,9 @@ impl PeerMesh {
                                         }
                                         TcpDisposition::Bypass => {}
                                         TcpDisposition::Rejected(_) => {
-                                            if is_active_split {
-                                                consumed_by_split = true;
-                                            }
+                                            note_drop("split_rejected", raw.len(), None);
+                                            dropped_in_loop = dropped_in_loop.saturating_add(1);
+                                            consumed_by_split = true;
                                         }
                                     }
                                 }
@@ -5281,6 +5637,7 @@ impl PeerMesh {
                                     remote_eof: false,
                                     remote_eof_applied: false,
                                     open_accepted: false,
+                                    closed_wait_since: None,
                                 },
                             );
                             spawn_split_flow_task(sess, open.header, up_rx, split_evt_tx.clone());
@@ -5350,7 +5707,15 @@ impl PeerMesh {
                             }
                         }
                         if st.up_tx.is_none() && st.remote_eof_applied {
-                            dead_split_flows.push(flow_id);
+                            if ingress.is_flow_closed(flow_id) {
+                                dead_split_flows.push(flow_id);
+                            } else {
+                                let since = *st.closed_wait_since.get_or_insert(now);
+                                if now.saturating_duration_since(since) >= Duration::from_secs(10) {
+                                    ingress.abort_flow(flow_id, ErrorCode::Expired, now);
+                                    dead_split_flows.push(flow_id);
+                                }
+                            }
                         }
                     }
                     for fid in dead_split_flows {
@@ -5415,6 +5780,7 @@ impl PeerMesh {
                                                 remote_eof: false,
                                                 remote_eof_applied: false,
                                                 open_accepted: false,
+                                                closed_wait_since: None,
                                             },
                                         );
                                         spawn_split_flow_task(
@@ -5452,6 +5818,7 @@ impl PeerMesh {
                                                 remote_eof: false,
                                                 remote_eof_applied: false,
                                                 open_accepted: false,
+                                                closed_wait_since: None,
                                             },
                                         );
                                         bp.spawn_tcp_bypass(
@@ -5573,38 +5940,12 @@ impl PeerMesh {
                                         if sess.datagram_send_buffer_space() < wire_bytes {
                                             return SendAttemptOutcome::Yield;
                                         }
-                                        let peer_flow_count = red_seq_by_flow
-                                            .keys()
-                                            .filter(|(p, _)| *p == target_peer)
-                                            .count();
-                                        if !red_seq_by_flow.contains_key(&(target_peer, item.flow_id))
-                                            && peer_flow_count >= REDUNDANCY_MAX_FLOWS_PER_PEER
-                                        {
-                                            red_seq_by_flow.retain(|(p, _), (_, ts)| {
-                                                *p != target_peer
-                                                    || now.saturating_duration_since(*ts)
-                                                        < DEDUP_IDLE_EVICT
-                                            });
-                                            if red_seq_by_flow
-                                                .keys()
-                                                .filter(|(p, _)| *p == target_peer)
-                                                .count()
-                                                >= REDUNDANCY_MAX_FLOWS_PER_PEER
-                                                && let Some(oldest_key) = red_seq_by_flow
-                                                    .iter()
-                                                    .filter(|((p, _), _)| *p == target_peer)
-                                                    .min_by_key(|(_, (_, ts))| *ts)
-                                                    .map(|(&k, _)| k)
-                                            {
-                                                red_seq_by_flow.remove(&oldest_key);
-                                            }
-                                        }
-                                        let (rseq, rts) = red_seq_by_flow
-                                            .entry((target_peer, item.flow_id))
-                                            .or_insert((0, now));
-                                        *rseq = rseq.wrapping_add(1).max(1);
-                                        *rts = now;
-                                        let sent_seq = *rseq;
+                                        let sent_seq = next_redundant_flow_seq(
+                                            &mut red_seq_by_flow,
+                                            target_peer,
+                                            item.flow_id,
+                                            now,
+                                        );
                                         if let Ok(frame) = encode_tun_redundant_datagram(
                                             item.flow_id,
                                             sent_seq,
@@ -5621,6 +5962,8 @@ impl PeerMesh {
                                                         dup_wire = wire_bytes;
                                                         round_red_sent =
                                                             round_red_sent.saturating_add(1);
+                                                        red_sent_peers_in_window
+                                                            .insert(target_peer);
                                                         red_budget.commit_admitted(
                                                             target_peer,
                                                             item.flow_id,
@@ -5636,7 +5979,7 @@ impl PeerMesh {
                                                                     PathId(*s_path_id),
                                                                     now,
                                                                     planned_unix_ns,
-                                                                    Duration::from_millis(200),
+                                                                    Duration::from_secs(2),
                                                                     clk,
                                                                 )
                                                                 .is_ok()
@@ -5707,7 +6050,7 @@ impl PeerMesh {
                                     .unwrap_or(0);
                                 let wire_bytes = TUN_REDUNDANT_HDR_LEN + raw.len();
                                 if max_dgram >= wire_bytes
-                                    && single_path_p1_gate.allow(
+                                    && single_path_p1_gate.check_allow(
                                         target_peer,
                                         loss_pct,
                                         raw.len(),
@@ -5715,32 +6058,65 @@ impl PeerMesh {
                                         now,
                                     )
                                 {
-                                    let (rseq, rts) = red_seq_by_flow
-                                        .entry((target_peer, item.flow_id))
-                                        .or_insert((0, now));
-                                    *rseq = rseq.wrapping_add(1).max(1);
-                                    *rts = now;
+                                    if sess.datagram_send_buffer_space() < wire_bytes {
+                                        return SendAttemptOutcome::Yield;
+                                    }
+                                    let sent_seq = next_redundant_flow_seq(
+                                        &mut red_seq_by_flow,
+                                        target_peer,
+                                        item.flow_id,
+                                        now,
+                                    );
                                     if let Ok(frame) = encode_tun_redundant_datagram(
                                         item.flow_id,
-                                        *rseq,
+                                        sent_seq,
                                         &raw,
                                         max_dgram,
-                                    ) && sess.try_send_datagram(frame.clone()).is_ok()
-                                    {
-                                        let _ = sess.try_send_datagram(frame);
-                                        round_red_sent = round_red_sent.saturating_add(1);
-                                        round_app_tx_bytes =
-                                            round_app_tx_bytes.saturating_add(raw.len());
-                                        round_app_tx_packets =
-                                            round_app_tx_packets.saturating_add(1);
-                                        round_encap_bytes =
-                                            round_encap_bytes.saturating_add(TUN_REDUNDANT_HDR_LEN);
-                                        round_dup_bytes =
-                                            round_dup_bytes.saturating_add(wire_bytes);
-                                        drr_payloads.remove(&(target_peer, item.sequence));
-                                        return SendAttemptOutcome::Sent {
-                                            actual_bytes: wire_bytes * 2,
-                                        };
+                                    ) {
+                                        match sess.try_send_datagram(frame.clone()) {
+                                            Ok(()) => {
+                                                let second_ok =
+                                                    sess.try_send_datagram(frame).is_ok();
+                                                let dup_wire = if second_ok {
+                                                    single_path_p1_gate.record_sent(
+                                                        target_peer,
+                                                        wire_bytes,
+                                                        now,
+                                                    );
+                                                    round_red_sent =
+                                                        round_red_sent.saturating_add(1);
+                                                    wire_bytes
+                                                } else {
+                                                    0
+                                                };
+                                                round_app_tx_bytes =
+                                                    round_app_tx_bytes.saturating_add(raw.len());
+                                                round_app_tx_packets =
+                                                    round_app_tx_packets.saturating_add(1);
+                                                round_encap_bytes = round_encap_bytes
+                                                    .saturating_add(TUN_REDUNDANT_HDR_LEN);
+                                                round_dup_bytes =
+                                                    round_dup_bytes.saturating_add(dup_wire);
+                                                drr_payloads.remove(&(target_peer, item.sequence));
+                                                return SendAttemptOutcome::Sent {
+                                                    actual_bytes: wire_bytes + dup_wire,
+                                                };
+                                            }
+                                            Err(ErrorCode::Busy) => {
+                                                return SendAttemptOutcome::Yield;
+                                            }
+                                            Err(err) => {
+                                                let reason = match err {
+                                                    ErrorCode::InvalidLength => "oversized",
+                                                    _ => "unsupported",
+                                                };
+                                                note_drop(reason, raw.len(), Some(max_dgram));
+                                                round_undelivered =
+                                                    round_undelivered.saturating_add(1);
+                                                drr_payloads.remove(&(target_peer, item.sequence));
+                                                return SendAttemptOutcome::Failed;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -6198,7 +6574,10 @@ impl PeerMesh {
     }
 
     fn collect_underlay_bypass_ips(&self) -> Vec<IpAddr> {
-        let mut out = vec![self.control_addr.ip()];
+        let mut out = Vec::new();
+        if let Some(ctrl) = self.resolved_control_addr() {
+            out.push(ctrl.ip());
+        }
         if let Some(relay) = *self.relay_addr.lock().unwrap_or_else(|e| e.into_inner()) {
             out.push(relay.ip());
         }
@@ -6452,6 +6831,7 @@ impl PeerMesh {
         };
         let new_session = Arc::new(bound);
         let new_conn_gen = self.alloc_conn_gen();
+        let (role_tx, role_rx) = watch::channel(false);
         enum InsertOutcome {
             Accepted {
                 is_primary: bool,
@@ -6506,6 +6886,7 @@ impl PeerMesh {
                                         session: new_session.clone(),
                                         last_rtt_ms: None,
                                         jitter_ms: 0,
+                                        role_tx: role_tx.clone(),
                                     },
                                 )
                                 .map(|p| (p.room_epoch, p.conn_gen, p.session));
@@ -6545,6 +6926,7 @@ impl PeerMesh {
                                         session: new_session.clone(),
                                         last_rtt_ms: None,
                                         jitter_ms: 0,
+                                        role_tx: role_tx.clone(),
                                     },
                                 )
                                 .map(|p| (p.room_epoch, p.conn_gen, p.session));
@@ -6567,6 +6949,7 @@ impl PeerMesh {
                                 session: new_session.clone(),
                                 last_rtt_ms: None,
                                 jitter_ms: 0,
+                                role_tx: role_tx.clone(),
                             },
                         );
                         let displaced = match prev_primary {
@@ -6576,6 +6959,7 @@ impl PeerMesh {
                                     && old.path_kind != path_kind =>
                             {
                                 // Preserve the displaced lower-priority session (e.g. UdpRelay) as a live standby path.
+                                let _ = old.role_tx.send_replace(false);
                                 standby
                                     .insert(peer_id, old)
                                     .map(|p| (p.room_epoch, p.conn_gen, p.session))
@@ -6601,6 +6985,7 @@ impl PeerMesh {
                                 session: new_session.clone(),
                                 last_rtt_ms: None,
                                 jitter_ms: 0,
+                                role_tx: role_tx.clone(),
                             },
                         )
                         .map(|p| (p.room_epoch, p.conn_gen, p.session));
@@ -6624,6 +7009,7 @@ impl PeerMesh {
                             session: new_session.clone(),
                             last_rtt_ms: None,
                             jitter_ms: 0,
+                            role_tx: role_tx.clone(),
                         },
                     )
                     .map(|p| (p.room_epoch, p.conn_gen, p.session));
@@ -6667,8 +7053,7 @@ impl PeerMesh {
                         old.close(ErrorCode::NotFound);
                     }
                 }
-                let monitor_direct =
-                    is_primary && path_kind == PathKind::Direct && self.relay_addr().is_some();
+                let _ = role_tx.send_replace(is_primary);
                 spawn_session_datagram_loop(
                     peer_id,
                     room_epoch,
@@ -6689,11 +7074,13 @@ impl PeerMesh {
                     self.dedup_windows.clone(),
                     self.arrival_logs.clone(),
                     self.metrics.clone(),
-                    monitor_direct,
+                    role_rx,
+                    self.relay_addr.clone(),
                     self.next_dial_after.clone(),
                     self.direct_backoff_until.clone(),
                     self.failover_notify.clone(),
                     self.metrics_epoch_base,
+                    self.parent_budget.clone(),
                 );
                 let hook = self
                     .session_hook
@@ -6725,7 +7112,7 @@ impl PeerMesh {
 
     fn reset_metrics_for_room(&self, room_epoch: u64) {
         let wire = self.udp_socket.traffic_counters_snapshot();
-        let nic = self.nic_name.as_deref().and_then(read_nic_counters);
+        let (nic, _) = self.sample_nic_counters(true);
         self.metrics
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -6851,13 +7238,15 @@ impl PeerMesh {
             }
         }
         let wire = self.udp_socket.traffic_counters_snapshot();
-        let nic = self.nic_name.as_deref().and_then(read_nic_counters);
+        let (nic, nic_changed) = self.sample_nic_counters(false);
         let now_ms = Instant::now()
             .saturating_duration_since(self.metrics_epoch_base)
             .as_millis() as u64;
         let mut metrics = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
         if metrics.room_epoch() != room_epoch {
             metrics.reset_for_room_epoch(room_epoch, Some(wire), nic);
+        } else if nic_changed {
+            metrics.reset_nic_baseline(nic);
         }
         if file_tx_delta > 0 || file_rx_delta > 0 {
             metrics.record_file_payload_delta(file_tx_delta, file_rx_delta);
@@ -6956,6 +7345,7 @@ impl PeerMesh {
             }
         };
 
+        let mut live_path_keys: HashSet<(PeerId, u64)> = HashSet::new();
         {
             // Strict lock order: `sessions` -> `standby_sessions`.
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -7014,6 +7404,7 @@ impl PeerMesh {
             }
             for peer_id in promote_standby {
                 if let Some(promoted) = standby.remove(&peer_id) {
+                    let _ = promoted.role_tx.send_replace(true);
                     guard.insert(peer_id, promoted);
                 }
             }
@@ -7062,7 +7453,26 @@ impl PeerMesh {
                     ));
                 }
             }
+            for (&pid, entry) in guard.iter() {
+                live_path_keys.insert((pid, entry.path_id));
+            }
+            for (&pid, entry) in standby.iter() {
+                live_path_keys.insert((pid, entry.path_id));
+            }
         }
+        {
+            let draining = self
+                .draining_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (pid, _, _, sess, _) in draining.iter() {
+                live_path_keys.insert((*pid, sess.peer().context().path_id.0));
+            }
+        }
+        self.last_soft_switch_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| live_path_keys.contains(k));
         if !soft_switch_pairs.is_empty() {
             let now_ms = Instant::now()
                 .saturating_duration_since(self.metrics_epoch_base)
@@ -7084,10 +7494,11 @@ impl PeerMesh {
                         WindowMetric::Realtime { miss_ppm, p99_us }
                     } else {
                         let ds = snap.sent_packets.saturating_sub(prev_s);
-                        let dl = snap.lost_packets.saturating_sub(prev_l).min(ds);
+                        let dl = snap.lost_packets.saturating_sub(prev_l);
+                        let denom = ds.max(dl);
                         let miss_ppm = dl
                             .saturating_mul(1_000_000)
-                            .checked_div(ds)
+                            .checked_div(denom)
                             .unwrap_or(0)
                             .min(1_000_000) as u32;
                         let p99_us = snap.rtt.as_micros().min(u128::from(u64::MAX)) as u64;
@@ -7286,8 +7697,17 @@ fn spawn_mesh_dial(
     tokio::spawn(async move {
         let _permit = permit;
         let _guard = guard;
+        if control.active_room_epoch() != Some(ctx.epoch) || !mesh.is_peer_allowed(&remote) {
+            return;
+        }
         let ok = async {
             let session = mesh.endpoint.connect(addr, handshake_timeout).await?;
+            if control.active_room_epoch() != Some(ctx.epoch) || !mesh.is_peer_allowed(&remote) {
+                session
+                    .connection()
+                    .close((ErrorCode::Forbidden as u32).into(), b"stale room epoch");
+                return Err(ErrorCode::Forbidden);
+            }
             let bound = mesh
                 .bind_outgoing(session, &control, &ctx, remote, handshake_timeout)
                 .await?;
@@ -7445,6 +7865,201 @@ fn spawn_relay_route_request(
     });
 }
 
+struct TcpConnectGuard {
+    connecting: Arc<StdMutex<HashSet<PeerId>>>,
+    peer_id: PeerId,
+}
+
+impl Drop for TcpConnectGuard {
+    fn drop(&mut self) {
+        self.connecting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.peer_id);
+    }
+}
+
+fn record_failed_tcp_pair(failed: &Arc<StdMutex<HashMap<[u8; 16], Instant>>>, pair_id: [u8; 16]) {
+    let now = Instant::now();
+    let mut guard = failed.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, t| now.saturating_duration_since(*t) < Duration::from_secs(60));
+    if guard.len() >= 512 {
+        if let Some(oldest) = guard.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k) {
+            guard.remove(&oldest);
+        }
+    }
+    guard.insert(pair_id, now);
+}
+
+fn record_tcp_backoff(
+    backoff: &Arc<StdMutex<HashMap<PeerId, Instant>>>,
+    peer_id: PeerId,
+    delay: Duration,
+) {
+    backoff
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(peer_id, Instant::now() + delay);
+}
+
+async fn install_tcp_route_checked(
+    mesh: &Arc<PeerMesh>,
+    control: &Arc<ControlBridge>,
+    ctx: &ActiveRoomMeshContext,
+    remote: PeerId,
+    tk: &crate::control_client::TcpBridgeTicketInfo,
+) -> Result<Option<SocketAddr>, crate::relay_socket::TcpBridgeConnectError> {
+    if control.active_room_epoch() != Some(ctx.epoch) || !mesh.is_peer_allowed(&remote) {
+        return Ok(None);
+    }
+    let synth = mesh
+        .udp_socket()
+        .install_tcp_bridge_route(remote, tk.bridge_addr, tk.pair_id, &tk.ticket)
+        .await?;
+    if control.active_room_epoch() != Some(ctx.epoch) || !mesh.is_peer_allowed(&remote) {
+        mesh.udp_socket()
+            .remove_tcp_bridge_route_if_synth(remote, synth);
+        return Ok(None);
+    }
+    Ok(Some(synth))
+}
+
+fn spawn_tcp_bridge_connect_task(
+    mesh: Arc<PeerMesh>,
+    control: Arc<ControlBridge>,
+    ctx: ActiveRoomMeshContext,
+    remote: PeerId,
+    initial_ticket: Option<crate::control_client::TcpBridgeTicketInfo>,
+    tcp_connecting: Arc<StdMutex<HashSet<PeerId>>>,
+    tcp_connect_sem: Arc<Semaphore>,
+    failed_tcp_pairs: Arc<StdMutex<HashMap<[u8; 16], Instant>>>,
+    tcp_backoff_until: Arc<StdMutex<HashMap<PeerId, Instant>>>,
+    dial_when_ok: bool,
+) -> bool {
+    let Ok(permit) = tcp_connect_sem.try_acquire_owned() else {
+        return false;
+    };
+    if !tcp_connecting
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(remote)
+    {
+        return false;
+    }
+    let guard = TcpConnectGuard {
+        connecting: tcp_connecting,
+        peer_id: remote,
+    };
+    tokio::spawn(async move {
+        let _permit = permit;
+        let _guard = guard;
+        let mut synth_ok = None;
+        match initial_ticket {
+            Some(tk) => {
+                match install_tcp_route_checked(&mesh, &control, &ctx, remote, &tk).await {
+                    Ok(opt) => synth_ok = opt,
+                    Err(err) => match err {
+                        crate::relay_socket::TcpBridgeConnectError::Conflict
+                        | crate::relay_socket::TcpBridgeConnectError::Expired => {
+                            record_failed_tcp_pair(&failed_tcp_pairs, tk.pair_id);
+                            mesh.failover_notify.notify_one();
+                        }
+                        crate::relay_socket::TcpBridgeConnectError::Capacity => {
+                            record_tcp_backoff(&tcp_backoff_until, remote, Duration::from_secs(10));
+                        }
+                        crate::relay_socket::TcpBridgeConnectError::Unreachable
+                        | crate::relay_socket::TcpBridgeConnectError::InvalidTicket
+                        | crate::relay_socket::TcpBridgeConnectError::Rejected(_) => {
+                            record_tcp_backoff(&tcp_backoff_until, remote, Duration::from_secs(5));
+                        }
+                    },
+                }
+            }
+            None => {
+                let first_tk = match control.request_tcp_bridge_ticket(ctx.network_id, remote).await {
+                    Ok(tk) => tk,
+                    Err(_) => {
+                        record_tcp_backoff(&tcp_backoff_until, remote, Duration::from_secs(5));
+                        return;
+                    }
+                };
+                match install_tcp_route_checked(&mesh, &control, &ctx, remote, &first_tk).await {
+                    Ok(opt) => synth_ok = opt,
+                    Err(err) => match err {
+                        crate::relay_socket::TcpBridgeConnectError::Conflict
+                        | crate::relay_socket::TcpBridgeConnectError::Expired => {
+                            record_failed_tcp_pair(&failed_tcp_pairs, first_tk.pair_id);
+                            if control.active_room_epoch() != Some(ctx.epoch)
+                                || !mesh.is_peer_allowed(&remote)
+                            {
+                                return;
+                            }
+                            if let Ok(tk2) = control
+                                .request_tcp_bridge_ticket_replacing(
+                                    ctx.network_id,
+                                    remote,
+                                    Some(first_tk.pair_id),
+                                )
+                                .await
+                            {
+                                match install_tcp_route_checked(&mesh, &control, &ctx, remote, &tk2)
+                                    .await
+                                {
+                                    Ok(opt) => synth_ok = opt,
+                                    Err(e2) => match e2 {
+                                        crate::relay_socket::TcpBridgeConnectError::Conflict
+                                        | crate::relay_socket::TcpBridgeConnectError::Expired => {
+                                            record_failed_tcp_pair(&failed_tcp_pairs, tk2.pair_id);
+                                            record_tcp_backoff(
+                                                &tcp_backoff_until,
+                                                remote,
+                                                Duration::from_secs(5),
+                                            );
+                                        }
+                                        crate::relay_socket::TcpBridgeConnectError::Capacity => {
+                                            record_tcp_backoff(
+                                                &tcp_backoff_until,
+                                                remote,
+                                                Duration::from_secs(10),
+                                            );
+                                        }
+                                        crate::relay_socket::TcpBridgeConnectError::Unreachable
+                                        | crate::relay_socket::TcpBridgeConnectError::InvalidTicket
+                                        | crate::relay_socket::TcpBridgeConnectError::Rejected(_) => {
+                                            record_tcp_backoff(
+                                                &tcp_backoff_until,
+                                                remote,
+                                                Duration::from_secs(5),
+                                            );
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                        crate::relay_socket::TcpBridgeConnectError::Capacity => {
+                            record_tcp_backoff(&tcp_backoff_until, remote, Duration::from_secs(10));
+                        }
+                        crate::relay_socket::TcpBridgeConnectError::Unreachable
+                        | crate::relay_socket::TcpBridgeConnectError::InvalidTicket
+                        | crate::relay_socket::TcpBridgeConnectError::Rejected(_) => {
+                            record_tcp_backoff(&tcp_backoff_until, remote, Duration::from_secs(5));
+                        }
+                    },
+                }
+            }
+        }
+        if let Some(synth) = synth_ok
+            && dial_when_ok
+            && control.active_room_epoch() == Some(ctx.epoch)
+            && mesh.is_peer_allowed(&remote)
+            && !mesh.has_live_session(&remote, ctx.epoch)
+        {
+            spawn_mesh_dial(mesh, control, ctx, remote, synth, MESH_HANDSHAKE_TIMEOUT);
+        }
+    });
+    true
+}
+
 struct AtomicFlagGuard(Arc<AtomicBool>);
 
 impl Drop for AtomicFlagGuard {
@@ -7553,6 +8168,13 @@ pub async fn run_control_sync_loop(
     let mut last_tcp_poll: Option<Instant> = None;
     let mut last_tcp_attempt: HashMap<PeerId, Instant> = HashMap::new();
     let tcp_connecting: Arc<StdMutex<HashSet<PeerId>>> = Arc::new(StdMutex::new(HashSet::new()));
+    let punch_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_MESH_DIALS));
+    let stagger_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_MESH_DIALS));
+    let tcp_connect_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_MESH_DIALS));
+    let failed_tcp_pairs: Arc<StdMutex<HashMap<[u8; 16], Instant>>> =
+        Arc::new(StdMutex::new(HashMap::new()));
+    let tcp_backoff_until: Arc<StdMutex<HashMap<PeerId, Instant>>> =
+        Arc::new(StdMutex::new(HashMap::new()));
     let mut first_direct_attempt: HashMap<PeerId, Instant> = HashMap::new();
     let mut direct_attempt_idx: HashMap<PeerId, usize> = HashMap::new();
     let mut last_relay_attempt: HashMap<PeerId, Instant> = HashMap::new();
@@ -7589,7 +8211,10 @@ pub async fn run_control_sync_loop(
         let repair = mesh.repair_epoch.swap(0, Ordering::AcqRel);
         if last_roam_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
             last_roam_check = Some(Instant::now());
-            let mut probe_targets = vec![mesh.control_addr];
+            let mut probe_targets = Vec::with_capacity(2);
+            if let Some(ctrl) = mesh.resolved_control_addr() {
+                probe_targets.push(ctrl);
+            }
             if let Some(ra) = mesh.relay_addr() {
                 probe_targets.push(ra);
             }
@@ -7934,6 +8559,14 @@ pub async fn run_control_sync_loop(
         last_standby_dial.retain(|p, _| allowed_set.contains(p));
         last_tcp_attempt.retain(|p, _| allowed_set.contains(p));
         last_direct_upgrade_probe.retain(|p, _| allowed_set.contains(p));
+        failed_tcp_pairs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, t| now_inst.saturating_duration_since(*t) < Duration::from_secs(60));
+        tcp_backoff_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|p, until| allowed_set.contains(p) && now_inst < *until);
 
         if alloc_rotated_for_routes {
             relay_route_shared
@@ -8086,45 +8719,32 @@ pub async fn run_control_sync_loop(
                     {
                         continue;
                     }
-                    let inserted = tcp_connecting
+                    if failed_tcp_pairs
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(tk.peer_id);
-                    if !inserted {
-                        continue;
-                    }
-                    let m_tcp = mesh.clone();
-                    let c_tcp = control.clone();
-                    let ctx_tcp = ctx.clone();
-                    let conn_guard = tcp_connecting.clone();
-                    tokio::spawn(async move {
-                        let res = m_tcp
-                            .udp_socket()
-                            .install_tcp_bridge_route(
-                                tk.peer_id,
-                                tk.bridge_addr,
-                                tk.pair_id,
-                                &tk.ticket,
-                            )
-                            .await;
-                        conn_guard
+                        .contains_key(&tk.pair_id)
+                        || tcp_backoff_until
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .remove(&tk.peer_id);
-                        if let Ok(synth) = res
-                            && m_tcp.self_peer_id.0 < tk.peer_id.0
-                            && !m_tcp.has_live_session(&tk.peer_id, ctx_tcp.epoch)
-                        {
-                            spawn_mesh_dial(
-                                m_tcp,
-                                c_tcp,
-                                ctx_tcp,
-                                tk.peer_id,
-                                synth,
-                                MESH_HANDSHAKE_TIMEOUT,
-                            );
-                        }
-                    });
+                            .get(&tk.peer_id)
+                            .is_some_and(|until| now_inst < *until)
+                        || mesh.session_count() >= MAX_MESH_SESSIONS
+                    {
+                        continue;
+                    }
+                    let dial_when_ok = mesh.self_peer_id.0 < tk.peer_id.0;
+                    spawn_tcp_bridge_connect_task(
+                        mesh.clone(),
+                        control.clone(),
+                        ctx.clone(),
+                        tk.peer_id,
+                        Some(tk),
+                        tcp_connecting.clone(),
+                        tcp_connect_sem.clone(),
+                        failed_tcp_pairs.clone(),
+                        tcp_backoff_until.clone(),
+                        dial_when_ok,
+                    );
                 }
             }
         }
@@ -8140,8 +8760,13 @@ pub async fn run_control_sync_loop(
             rr_cursor: dial_rr_cursor,
             last_direct_upgrade_probe: &last_direct_upgrade_probe,
         };
-        let (wanted_dials, upgrade_probes, direct_backed_off_peers) =
+        let (mut wanted_dials, mut upgrade_probes, direct_backed_off_peers) =
             select_mesh_dials_and_upgrades(&mesh, &allowed_peers, &dctx);
+        let dial_room = MAX_MESH_SESSIONS
+            .saturating_sub(mesh.session_count())
+            .min(MAX_INFLIGHT_MESH_DIALS);
+        wanted_dials.truncate(dial_room);
+        upgrade_probes.truncate(MAX_INFLIGHT_MESH_DIALS);
         if !allowed_peers.is_empty() {
             dial_rr_cursor = dial_rr_cursor.wrapping_add(1);
         }
@@ -8177,14 +8802,25 @@ pub async fn run_control_sync_loop(
                             addrs.iter().copied().take(4).collect();
                         let mut token = [0u8; 8];
                         token.copy_from_slice(&mesh.self_peer_id.0[..8]);
-                        tokio::spawn(async move {
-                            for _ in 0..4 {
-                                for &t in &punch_targets {
-                                    let _ = udp.send_hole_punch(t, token).await;
+                        if let Ok(punch_permit) = punch_sem.clone().try_acquire_owned() {
+                            let m_punch = mesh.clone();
+                            let c_punch = control.clone();
+                            let punch_epoch = ctx.epoch;
+                            tokio::spawn(async move {
+                                let _permit = punch_permit;
+                                for _ in 0..4 {
+                                    if c_punch.active_room_epoch() != Some(punch_epoch)
+                                        || !m_punch.is_peer_allowed(&remote)
+                                    {
+                                        break;
+                                    }
+                                    for &t in &punch_targets {
+                                        let _ = udp.send_hole_punch(t, token).await;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(15)).await;
                                 }
-                                tokio::time::sleep(Duration::from_millis(15)).await;
-                            }
-                        });
+                            });
+                        }
                         // Happy Eyeballs staggered direct dial.
                         let idx = direct_attempt_idx.entry(remote).or_insert(0);
                         let addr = addrs[*idx % addrs.len()];
@@ -8197,14 +8833,20 @@ pub async fn run_control_sync_loop(
                             addr,
                             DIRECT_DIAL_TIMEOUT,
                         );
-                        if addrs.len() > 1 {
+                        if addrs.len() > 1
+                            && let Ok(stagger_permit) = stagger_sem.clone().try_acquire_owned()
+                        {
                             let second = addrs[(*idx) % addrs.len()];
                             let m2 = mesh.clone();
                             let c2 = control.clone();
                             let ctx2 = ctx.clone();
                             tokio::spawn(async move {
+                                let _permit = stagger_permit;
                                 tokio::time::sleep(Duration::from_millis(60)).await;
-                                if !m2.has_live_session(&remote, ctx2.epoch) {
+                                if c2.active_room_epoch() == Some(ctx2.epoch)
+                                    && m2.is_peer_allowed(&remote)
+                                    && !m2.has_live_session(&remote, ctx2.epoch)
+                                {
                                     spawn_mesh_dial(
                                         m2,
                                         c2,
@@ -8319,54 +8961,30 @@ pub async fn run_control_sync_loop(
                     let tcp_cooldown_ok = last_tcp_attempt
                         .get(&remote)
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
-                    if tcp_due && tcp_cooldown_ok && mesh.self_peer_id.0 < remote.0 {
-                        let inserted = tcp_connecting
+                    if tcp_due
+                        && tcp_cooldown_ok
+                        && mesh.self_peer_id.0 < remote.0
+                        && mesh.session_count() < MAX_MESH_SESSIONS
+                        && !tcp_backoff_until
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .insert(remote);
-                        if !inserted {
-                            continue;
+                            .get(&remote)
+                            .is_some_and(|until| now_inst < *until)
+                    {
+                        if spawn_tcp_bridge_connect_task(
+                            mesh.clone(),
+                            control.clone(),
+                            ctx.clone(),
+                            remote,
+                            None,
+                            tcp_connecting.clone(),
+                            tcp_connect_sem.clone(),
+                            failed_tcp_pairs.clone(),
+                            tcp_backoff_until.clone(),
+                            true,
+                        ) {
+                            last_tcp_attempt.insert(remote, now_inst);
                         }
-                        last_tcp_attempt.insert(remote, now_inst);
-                        let m_tcp = mesh.clone();
-                        let c_tcp = control.clone();
-                        let ctx_tcp = ctx.clone();
-                        let conn_guard = tcp_connecting.clone();
-                        tokio::spawn(async move {
-                            let res = match c_tcp
-                                .request_tcp_bridge_ticket(ctx_tcp.network_id, remote)
-                                .await
-                            {
-                                Ok(tk) => {
-                                    m_tcp
-                                        .udp_socket()
-                                        .install_tcp_bridge_route(
-                                            remote,
-                                            tk.bridge_addr,
-                                            tk.pair_id,
-                                            &tk.ticket,
-                                        )
-                                        .await
-                                }
-                                Err(e) => Err(e),
-                            };
-                            conn_guard
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .remove(&remote);
-                            if let Ok(synth) = res
-                                && !m_tcp.has_live_session(&remote, ctx_tcp.epoch)
-                            {
-                                spawn_mesh_dial(
-                                    m_tcp,
-                                    c_tcp,
-                                    ctx_tcp,
-                                    remote,
-                                    synth,
-                                    MESH_HANDSHAKE_TIMEOUT,
-                                );
-                            }
-                        });
                     }
                 }
             }
@@ -8673,6 +9291,9 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
                         }
                     }));
                     let m_pol = m.clone();
+                    let m_prev = m.clone();
+                    svc.backend_mut()
+                        .attach_policy_preview_hook(Arc::new(move |next| m_prev.preview_policy(next)));
                     svc.backend_mut()
                         .attach_policy_hook(Arc::new(move |next| m_pol.apply_policy(next)));
                 }
@@ -8957,6 +9578,9 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
                         }
                     }));
                     let m_pol = m.clone();
+                    let m_prev = m.clone();
+                    svc.backend_mut()
+                        .attach_policy_preview_hook(Arc::new(move |next| m_prev.preview_policy(next)));
                     svc.backend_mut()
                         .attach_policy_hook(Arc::new(move |next| m_pol.apply_policy(next)));
                 }
@@ -10016,11 +10640,13 @@ mod tests {
             Arc::new(StdMutex::new(HashMap::new())),
             Arc::new(StdMutex::new(HashMap::new())),
             Arc::new(StdMutex::new(MetricsCollector::default())),
-            true,
+            watch::channel(true).1,
+            Arc::new(StdMutex::new(Some("127.0.0.1:4443".parse().unwrap()))),
             next_dial,
             backoff.clone(),
             notify.clone(),
             Instant::now(),
+            SharedMemoryBudget::new(),
         );
         // Peer B floods reverse data B->A while never answering 0x50 pings (unidirectional blackhole).
         let spam_b = sess_b.clone();
@@ -10064,11 +10690,13 @@ mod tests {
             Arc::new(StdMutex::new(HashMap::new())),
             Arc::new(StdMutex::new(HashMap::new())),
             Arc::new(StdMutex::new(MetricsCollector::default())),
-            true,
+            watch::channel(true).1,
+            Arc::new(StdMutex::new(Some("127.0.0.1:4443".parse().unwrap()))),
             Arc::new(StdMutex::new(HashMap::new())),
             Arc::new(StdMutex::new(HashMap::new())),
             ok_notify,
             Instant::now(),
+            SharedMemoryBudget::new(),
         );
         let echo_b = ok_b.clone();
         let echo_task = tokio::spawn(async move {
@@ -10150,6 +10778,7 @@ mod tests {
                 session: direct_a,
                 last_rtt_ms: None,
                 jitter_ms: 0,
+                role_tx: watch::channel(true).0,
             },
         );
         mesh.standby_sessions.lock().unwrap().insert(
@@ -10163,6 +10792,7 @@ mod tests {
                 session: relay_a,
                 last_rtt_ms: None,
                 jitter_ms: 0,
+                role_tx: watch::channel(false).0,
             },
         );
 
@@ -10344,6 +10974,7 @@ mod tests {
                         session: live_a.clone(),
                         last_rtt_ms: None,
                         jitter_ms: 0,
+                        role_tx: watch::channel(true).0,
                     },
                 );
             }
@@ -10489,6 +11120,7 @@ mod tests {
                     session: sa,
                     last_rtt_ms: None,
                     jitter_ms: 0,
+                    role_tx: watch::channel(true).0,
                 },
             );
             mesh.standby_sessions.lock().unwrap().insert(
@@ -10502,6 +11134,7 @@ mod tests {
                     session: ra,
                     last_rtt_ms: None,
                     jitter_ms: 0,
+                    role_tx: watch::channel(false).0,
                 },
             );
             let _ = mesh.udp_socket().install_relay_route_with_hops(
@@ -11130,5 +11763,374 @@ mod tests {
         assert_eq!(extra, vec!["--control-url=https://ctrl.example.com"]);
         assert!(!extra.iter().any(|a| a.contains("allow-exit") || a.contains("exit-allow-local-port")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn r09_standby_direct_session_updates_role_channel_on_promotion_and_demotion() {
+        let auth = ara_identity::DeviceKey::from_seed(&[0xe1; 32]);
+        let auth_copy = ara_identity::DeviceKey::from_seed(&[0xe1; 32]);
+        let key_a = ara_identity::DeviceKey::from_seed(&[0xe2; 32]);
+        let key_b = ara_identity::DeviceKey::from_seed(&[0xe3; 32]);
+        let peer_b = key_b.peer_id();
+        let net = [0x91; 16];
+        let mut cfg = ara_control::ControlConfig::new("r1", auth, [0xe4; 32]);
+        cfg.isolated_development = true;
+        let app = ara_control::build_router(ara_control::ControlState::new(
+            ara_control::Store::open_in_memory().await.unwrap(),
+            cfg,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        let ep = ControlEndpoint::parse(&format!("http://{addr}")).unwrap();
+        let dir = std::env::temp_dir().join(format!("ara-r09-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ctrl, _) = ControlBridge::connect_with_passkey(&dir, ep, "a", None, None)
+            .await
+            .unwrap();
+        let mesh = PeerMesh::bind_for_control(&ctrl).unwrap();
+
+        let now = unix_now_secs();
+        let snap = ara_proto::control::NetworkSnapshot {
+            network_id: net.to_vec().into(),
+            version: 1,
+            expires_at_unix_secs: now + 600,
+            members: vec![
+                ara_proto::control::Member {
+                    peer_id: key_a.peer_id().0.to_vec().into(),
+                    virtual_ip: vec![100, 64, 0, 1].into(),
+                    allow_files: false,
+                },
+                ara_proto::control::Member {
+                    peer_id: peer_b.0.to_vec().into(),
+                    virtual_ip: vec![100, 64, 0, 2].into(),
+                    allow_files: false,
+                },
+            ],
+            subnet_cidr: None,
+            denied_pairs: Vec::new(),
+        };
+        let signed = auth_copy.sign_snapshot(&snap).unwrap();
+        let mut ta = ara_identity::SnapshotVerifier::new(auth_copy.peer_id(), net, 0).unwrap();
+        ta.apply(&signed, now).unwrap();
+        let mut tb = ara_identity::SnapshotVerifier::new(auth_copy.peer_id(), net, 0).unwrap();
+        tb.apply(&signed, now).unwrap();
+        let ta = Arc::new(RwLock::new(ta));
+        let tb = Arc::new(RwLock::new(tb));
+        let (relay_a, _rb) =
+            make_loopback_bound_pair_with_verifiers(&key_a, &key_b, net, &ta, &tb).await;
+        let (direct_a, _db) =
+            make_loopback_bound_pair_with_verifiers(&key_a, &key_b, net, &ta, &tb).await;
+
+        let (role_tx_r, role_rx_r) = watch::channel(true);
+        let (role_tx_d, role_rx_d) = watch::channel(false);
+        mesh.active_epoch.store(1, Ordering::Release);
+        mesh.set_allowlist(&[peer_b]);
+        mesh.sessions.lock().unwrap().insert(
+            peer_b,
+            ActiveMeshSession {
+                conn_gen: 1,
+                room_epoch: 1,
+                path_id: 1,
+                path_kind: PathKind::UdpRelay,
+                quality_promoted: true,
+                session: relay_a.clone(),
+                last_rtt_ms: None,
+                jitter_ms: 0,
+                role_tx: role_tx_r,
+            },
+        );
+        mesh.standby_sessions.lock().unwrap().insert(
+            peer_b,
+            ActiveMeshSession {
+                conn_gen: 2,
+                room_epoch: 1,
+                path_id: 2,
+                path_kind: PathKind::Direct,
+                quality_promoted: false,
+                session: direct_a,
+                last_rtt_ms: None,
+                jitter_ms: 0,
+                role_tx: role_tx_d,
+            },
+        );
+
+        let rt = |miss_ppm, p99_us| WindowMetric::Realtime { miss_ppm, p99_us };
+        for _ in 0..5 {
+            let _ = mesh.evaluate_soft_switch_pair(peer_b, 1, rt(0, 80_000), rt(0, 20_000));
+        }
+        let mut swapped = false;
+        for _ in 0..5 {
+            if mesh.evaluate_soft_switch_pair(peer_b, 1, rt(0, 80_000), rt(0, 20_000)) {
+                swapped = true;
+                break;
+            }
+        }
+        assert!(swapped);
+        assert!(*role_rx_d.borrow());
+        assert!(!*role_rx_r.borrow());
+
+        let mut back = false;
+        for _ in 0..10 {
+            if mesh.evaluate_soft_switch_pair(peer_b, 1, rt(0, 120_000), rt(0, 10_000)) {
+                back = true;
+                break;
+            }
+        }
+        assert!(back);
+        assert!(!*role_rx_d.borrow());
+        assert!(*role_rx_r.borrow());
+
+        relay_a.close(ErrorCode::Expired);
+        let ctx = ActiveRoomMeshContext {
+            epoch: 1,
+            network_id: net,
+            room_name: "r09".to_owned(),
+            peers: vec![peer_b],
+            denied_peers: HashSet::new(),
+            verifier: ta,
+            subnet_cidr: None,
+            member_vips: Vec::new(),
+        };
+        let _ = mesh.reconcile_and_sample_telemetry(&ctx, now);
+        assert!(*role_rx_d.borrow());
+
+        mesh.shutdown();
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn r10_r11_stale_epoch_tcp_bridge_route_cleaned_up_and_dial_batch_bounded() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let auth = ara_identity::DeviceKey::from_seed(&[0xf1; 32]);
+        let mut cfg = ara_control::ControlConfig::new("r1", auth, [0xf2; 32]);
+        cfg.isolated_development = true;
+        let app = ara_control::build_router(ara_control::ControlState::new(
+            ara_control::Store::open_in_memory().await.unwrap(),
+            cfg,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        let ep = ControlEndpoint::parse(&format!("http://{addr}")).unwrap();
+        let dir = std::env::temp_dir().join(format!("ara-r11-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ctrl, _) = ControlBridge::connect_with_passkey(&dir, ep, "a", None, None)
+            .await
+            .unwrap();
+        let ctrl = Arc::new(ctrl);
+        let mesh = PeerMesh::bind_for_control(&ctrl).unwrap();
+        let joined = ctrl.create_room(ctrl.begin_room_op(), "r11").await.unwrap();
+        ctrl.install_room(&joined).unwrap();
+        let ctx = ctrl.active_room_mesh_context().unwrap();
+        let remote = PeerId([0x77; 32]);
+        mesh.set_allowlist(&[remote]);
+
+        let bridge_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bridge_addr = bridge_l.local_addr().unwrap();
+        let bridge_srv = tokio::spawn(async move {
+            let (mut s, _) = bridge_l.accept().await.unwrap();
+            let mut buf = [0u8; 51];
+            let _ = s.read_exact(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = s.write_all(&[ara_relay::tcp_bridge::STATUS_OK]).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+        let tk = crate::control_client::TcpBridgeTicketInfo {
+            pair_id: [0x33; 16],
+            peer_id: remote,
+            bridge_addr,
+            ticket: [0x01; 51],
+            expires_at_unix_secs: unix_now_secs() + 30,
+        };
+        let c_flip = ctrl.clone();
+        let flipper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let j2 = c_flip
+                .create_room(c_flip.begin_room_op(), "r11-new")
+                .await
+                .unwrap();
+            c_flip.install_room(&j2).unwrap();
+        });
+        let res = install_tcp_route_checked(&mesh, &ctrl, &ctx, remote, &tk)
+            .await
+            .unwrap();
+        assert_eq!(res, None);
+        assert!(!mesh.udp_socket().has_live_tcp_bridge_route(remote));
+        let _ = flipper.await;
+        let _ = bridge_srv.await;
+
+        let failed = Arc::new(StdMutex::new(HashMap::new()));
+        record_failed_tcp_pair(&failed, [0x99; 16]);
+        assert!(failed.lock().unwrap().contains_key(&[0x99; 16]));
+        mesh.shutdown();
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn n04_n05_n06_n12_redundancy_flow_cap_single_path_accounting_and_soft_switch_pruning() {
+        let peer_a = PeerId([0x41; 32]);
+        let t0 = Instant::now();
+
+        // N04: Shared bounded flow seq allocator enforces REDUNDANCY_MAX_FLOWS_PER_PEER.
+        let mut seqs: HashMap<(PeerId, FlowId), (u64, Instant)> = HashMap::new();
+        for fid in 1..=(REDUNDANCY_MAX_FLOWS_PER_PEER + 10) as u32 {
+            let seq = next_redundant_flow_seq(
+                &mut seqs,
+                peer_a,
+                FlowId(fid),
+                t0 + Duration::from_millis(u64::from(fid)),
+            );
+            assert_eq!(seq, 1);
+        }
+        assert_eq!(seqs.len(), REDUNDANCY_MAX_FLOWS_PER_PEER);
+        assert!(!seqs.contains_key(&(peer_a, FlowId(1))));
+
+        // N05: SinglePathP1Gate::check_allow does not charge until record_sent commits.
+        let mut gate = SinglePathP1Gate::default();
+        for _ in 0..100 {
+            assert!(gate.check_allow(peer_a, 5, 100, 120, t0));
+        }
+        for _ in 0..60 {
+            assert!(gate.check_allow(peer_a, 5, 100, 120, t0));
+            gate.record_sent(peer_a, 120, t0);
+        }
+        assert!(!gate.check_allow(peer_a, 5, 100, 120, t0));
+
+        // N06: Separate dual-path vs single-path effective redundancy state.
+        let low = Policy {
+            mode: Mode::LowLatency as i32,
+            ..default_policy()
+        };
+        let auto_pol = default_policy();
+        let off = compute_redundancy_effective_state(&low, true, false, false, false);
+        assert_eq!(off, RedundancyEffectiveState { dual_path: false, single_path: false });
+        assert!(!compute_effective_policy_detailed(&low, true, false, false, false).redundancy);
+        let sp_on = compute_redundancy_effective_state(&low, true, false, false, true);
+        assert_eq!(sp_on, RedundancyEffectiveState { dual_path: false, single_path: true });
+        assert!(compute_effective_policy_detailed(&low, true, false, false, true).redundancy);
+        let auto_no_standby = compute_redundancy_effective_state(&auto_pol, true, false, false, true);
+        assert_eq!(auto_no_standby, RedundancyEffectiveState { dual_path: false, single_path: false });
+
+        // N12: reconcile_and_sample_telemetry prunes retired path_ids even for an online peer.
+        let auth = ara_identity::DeviceKey::from_seed(&[0xf5; 32]);
+        let mut cfg = ara_control::ControlConfig::new("n12", auth, [0xf6; 32]);
+        cfg.isolated_development = true;
+        let app = ara_control::build_router(ara_control::ControlState::new(
+            ara_control::Store::open_in_memory().await.unwrap(),
+            cfg,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        let ep = ControlEndpoint::parse(&format!("http://{addr}")).unwrap();
+        let dir = std::env::temp_dir().join(format!("ara-n12-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ctrl, _) = ControlBridge::connect_with_passkey(&dir, ep, "a", None, None)
+            .await
+            .unwrap();
+        let mesh = PeerMesh::bind_for_control(&ctrl).unwrap();
+        let joined = ctrl.create_room(ctrl.begin_room_op(), "n12").await.unwrap();
+        ctrl.install_room(&joined).unwrap();
+        let key_a = ara_identity::DeviceKey::from_seed(&[0xd1; 32]);
+        let key_b = ara_identity::DeviceKey::from_seed(&[0xd2; 32]);
+        let peer_b = key_b.peer_id();
+        let net = [0xd3; 16];
+        let snap_auth = ara_identity::DeviceKey::generate().unwrap();
+        let now = unix_now_secs();
+        let snap = ara_proto::control::NetworkSnapshot {
+            network_id: net.to_vec().into(),
+            version: 1,
+            expires_at_unix_secs: now + 60,
+            members: [key_a.peer_id(), key_b.peer_id()]
+                .iter()
+                .enumerate()
+                .map(|(i, id)| ara_proto::control::Member {
+                    peer_id: id.0.to_vec().into(),
+                    virtual_ip: vec![10, 42, 0, i as u8 + 1].into(),
+                    allow_files: true,
+                })
+                .collect(),
+            subnet_cidr: None,
+            denied_pairs: Vec::new(),
+        };
+        let signed = snap_auth.sign_snapshot(&snap).unwrap();
+        let mut ta = ara_identity::SnapshotVerifier::new(snap_auth.peer_id(), net, 0).unwrap();
+        ta.apply(&signed, now).unwrap();
+        let mut tb = ara_identity::SnapshotVerifier::new(snap_auth.peer_id(), net, 0).unwrap();
+        tb.apply(&signed, now).unwrap();
+        let ta = Arc::new(RwLock::new(ta));
+        let tb = Arc::new(RwLock::new(tb));
+        let (sa, _sb) =
+            make_loopback_bound_pair_with_verifiers(&key_a, &key_b, net, &ta, &tb).await;
+        let mut ctx = ctrl.active_room_mesh_context().unwrap();
+        ctx.network_id = net;
+        ctx.verifier = ta;
+        ctx.peers.push(peer_b);
+        mesh.sessions.lock().unwrap().insert(
+            peer_b,
+            ActiveMeshSession {
+                conn_gen: 1,
+                room_epoch: ctx.epoch,
+                path_id: 2,
+                path_kind: PathKind::Direct,
+                quality_promoted: false,
+                session: sa,
+                last_rtt_ms: None,
+                jitter_ms: 0,
+                role_tx: watch::channel(true).0,
+            },
+        );
+        {
+            let mut stats = mesh.last_soft_switch_stats.lock().unwrap();
+            stats.insert((peer_b, 1), (10, 0)); // retired path on still-online peer
+            stats.insert((peer_b, 2), (20, 1)); // live path
+        }
+        let _ = mesh.reconcile_and_sample_telemetry(&ctx, unix_now_secs());
+        let stats = mesh.last_soft_switch_stats.lock().unwrap();
+        assert!(!stats.contains_key(&(peer_b, 1)));
+        assert!(stats.contains_key(&(peer_b, 2)));
+        drop(stats);
+        mesh.shutdown();
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p14_resolve_capable_exit_peer_requires_0x5a_for_both_prefer_and_strict_exit() {
+        let p = PeerId([0xaa; 32]);
+        let denied_empty = HashSet::new();
+        let denied_with_p = HashSet::from([p]);
+        let caps_empty = HashMap::new();
+        let caps_with_p = HashMap::from([(p, 1u64)]);
+
+        assert_eq!(resolve_capable_exit_peer(None, &denied_empty, &caps_with_p), None);
+        assert_eq!(resolve_capable_exit_peer(Some(p), &denied_empty, &caps_empty), None);
+        assert_eq!(resolve_capable_exit_peer(Some(p), &denied_with_p, &caps_with_p), None);
+        assert_eq!(resolve_capable_exit_peer(Some(p), &denied_empty, &caps_with_p), Some(p));
     }
 }

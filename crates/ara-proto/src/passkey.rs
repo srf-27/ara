@@ -109,27 +109,125 @@ pub fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-pub fn valid_control_url(url: &str) -> bool {
-    if url.is_empty()
-        || url.len() > MAX_PASSKEY_URL_LEN
-        || url
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedControlUrl {
+    pub is_tls: bool,
+    pub host: String,
+    pub port: u16,
+    pub base_path: String,
+    pub addr: Option<std::net::SocketAddr>,
+    pub host_header: String,
+    pub canonical_url: String,
+}
+
+/// Strictly parse and canonicalize a control-plane URL (`https://` or loopback `http://`).
+/// Shared single source of truth across `ara-proto`, `ara-control`, and `ara-client`.
+pub fn parse_control_url(raw: &str) -> Result<ParsedControlUrl, ErrorCode> {
+    use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_PASSKEY_URL_LEN
+        || trimmed
             .bytes()
             .any(|b| b.is_ascii_whitespace() || b < 0x21 || b == 0x7f)
     {
-        return false;
+        return Err(ErrorCode::InvalidFrame);
     }
-    if let Some(rest) = url.strip_prefix("https://") {
-        let authority = rest.split('/').next().unwrap_or("");
-        return !authority.is_empty() && !authority.contains(['?', '#', '@']);
+    let (is_tls, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r, 443u16)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r, 80u16)
+    } else {
+        return Err(ErrorCode::InvalidFrame);
+    };
+    let (authority, raw_path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains(['?', '#', '@']) {
+        return Err(ErrorCode::InvalidFrame);
     }
-    if let Some(rest) = url.strip_prefix("http://") {
-        let authority = rest.strip_suffix('/').unwrap_or(rest);
-        if authority.contains(['/', '?', '#', '@']) {
-            return false;
+    let base_path = raw_path.trim_end_matches('/').to_owned();
+    if !base_path.is_empty() && base_path.contains(['?', '#']) {
+        return Err(ErrorCode::InvalidFrame);
+    }
+    let (host, port, host_header) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((ip_part, tail)) = bracketed.split_once(']') else {
+            return Err(ErrorCode::InvalidFrame);
+        };
+        let ipv6: Ipv6Addr = ip_part.parse().map_err(|_| ErrorCode::InvalidFrame)?;
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(p) = tail.strip_prefix(':') {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ErrorCode::InvalidFrame);
+            }
+            p.parse::<u16>().map_err(|_| ErrorCode::InvalidFrame)?
+        } else {
+            return Err(ErrorCode::InvalidFrame);
+        };
+        let canonical_ip = ipv6.to_string();
+        let hdr = if port == default_port {
+            format!("[{canonical_ip}]")
+        } else {
+            format!("[{canonical_ip}]:{port}")
+        };
+        (canonical_ip, port, hdr)
+    } else {
+        let (h, p_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if h.is_empty() || h.contains([':', '[', ']']) {
+            return Err(ErrorCode::InvalidFrame);
         }
-        return authority.starts_with("127.0.0.1:") || authority.starts_with("[::1]:");
+        let port = match p_opt {
+            None => default_port,
+            Some(p) => {
+                if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(ErrorCode::InvalidFrame);
+                }
+                p.parse::<u16>().map_err(|_| ErrorCode::InvalidFrame)?
+            }
+        };
+        let hdr = if port == default_port {
+            h.to_owned()
+        } else {
+            format!("{h}:{port}")
+        };
+        (h.to_owned(), port, hdr)
+    };
+    if host.is_empty() || port == 0 {
+        return Err(ErrorCode::InvalidFrame);
     }
-    false
+    let addr = host
+        .parse::<IpAddr>()
+        .ok()
+        .map(|ip| SocketAddr::new(ip, port));
+    if !is_tls {
+        let Some(sock) = addr else {
+            return Err(ErrorCode::Forbidden);
+        };
+        if !sock.ip().is_loopback() || !base_path.is_empty() {
+            return Err(ErrorCode::Forbidden);
+        }
+    }
+    let scheme = if is_tls { "https" } else { "http" };
+    let canonical_url = format!("{scheme}://{host_header}{base_path}");
+    Ok(ParsedControlUrl {
+        is_tls,
+        host,
+        port,
+        base_path,
+        addr,
+        host_header,
+        canonical_url,
+    })
+}
+
+pub fn valid_control_url(url: &str) -> bool {
+    parse_control_url(url).is_ok()
 }
 
 /// RFC 4648 base64url encoder without padding.
@@ -523,5 +621,39 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn c09_parse_control_url_strictly_validates_and_canonicalizes() {
+        for bad in [
+            "",
+            "ftp://ctrl.example.com",
+            "https://:8443",
+            "https://host:0",
+            "https://host:abc",
+            "https://host:99999",
+            "https://[::1",
+            "https://[::1]:bad",
+            "https://foo:bar:8443",
+            "https://user:pass@ctrl.example.com",
+            "https://ctrl.example.com/api?x=1",
+            "https://ctrl.example.com/api#frag",
+            "http://example.com:8080",
+            "http://127.0.0.1:8080/sub",
+            "http://127.0.0.1:bad",
+        ] {
+            assert!(!valid_control_url(bad), "expected reject for {bad:?}");
+        }
+        let tls = parse_control_url("https://ctrl.example.com:443/api/").unwrap();
+        assert_eq!(tls.canonical_url, "https://ctrl.example.com/api");
+        assert_eq!(tls.addr, None);
+        assert!(tls.is_tls);
+        let v6 = parse_control_url("https://[2001:0db8::1]:8443/").unwrap();
+        assert_eq!(v6.canonical_url, "https://[2001:db8::1]:8443");
+        let lo = parse_control_url("http://127.0.0.2:80/").unwrap();
+        assert_eq!(lo.canonical_url, "http://127.0.0.2");
+        assert!(lo.addr.unwrap().ip().is_loopback());
+        let lo_def = parse_control_url("http://127.0.0.1").unwrap();
+        assert_eq!(lo_def.port, 80);
     }
 }

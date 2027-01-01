@@ -236,6 +236,20 @@ impl AttemptPauseState {
 
 pub const MAX_REMOTE_PAUSE: Duration = Duration::from_secs(600);
 
+pub(super) fn effective_idle_timeout(
+    base_idle: Duration,
+    rate_limit_bps: Option<&std::sync::Arc<std::sync::atomic::AtomicU64>>,
+) -> Duration {
+    let speed = rate_limit_bps.map_or(0, |r| r.load(std::sync::atomic::Ordering::Relaxed));
+    if speed == 0 {
+        return base_idle;
+    }
+    let allowance_secs = u64::from(ara_proto::file::BLOCK_SIZE)
+        .saturating_mul(2)
+        .div_ceil(speed);
+    base_idle.max(Duration::from_secs(allowance_secs).min(Duration::from_secs(300)))
+}
+
 pub(super) async fn sleep_until_opt(deadline: Option<Instant>) {
     match deadline {
         Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
@@ -269,6 +283,10 @@ impl ProgressWatchdog {
         if self.paused_at.is_some() {
             self.paused_at = Some(now);
         }
+    }
+
+    pub fn set_idle_timeout(&mut self, idle_timeout: Duration) {
+        self.idle_timeout = idle_timeout;
     }
 
     pub fn set_task_paused(&mut self, paused: bool, now: Instant) {

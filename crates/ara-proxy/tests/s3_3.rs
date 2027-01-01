@@ -1031,3 +1031,163 @@ fn perf06_per_peer_split_policy_isolates_clean_peer_from_degraded_peer_and_prese
         TcpDisposition::Consumed
     );
 }
+
+#[test]
+fn n10_split_shares_parent_memory_budget_and_releases_on_drop() {
+    let shared = ara_core::scheduler::SharedMemoryBudget::new();
+    let t0 = Instant::now();
+    let peer = PeerId([0xaa; 32]);
+    let scope = FlowScope {
+        network_id: [1; 16],
+        peer_id: peer,
+        generation: 1,
+    };
+    {
+        let mut ingress = ProductionTcpSplitIngress::new(
+            scope,
+            TestPolicy {
+                deny_dst: None,
+                allow_split: true,
+            },
+            t0,
+        )
+        .with_shared_budget(shared.clone());
+        for sec in 1..=3u64 {
+            ingress.record_peer_window(
+                peer,
+                SplitPolicyWindow {
+                    window_sec: sec,
+                    sent_packets: 100,
+                    lost_packets: 10,
+                    avg_rtt: Some(Duration::from_millis(40)),
+                    tcp_degraded: false,
+                },
+            );
+        }
+        assert_eq!(
+            ingress.ingest(
+                &tcp_pkt([100, 64, 0, 1], 45001, [100, 64, 0, 2], 443, true, false),
+                t0
+            ),
+            TcpDisposition::Consumed
+        );
+        assert!(shared.pool_used(ara_core::scheduler::MemoryPool::Split) > 0);
+        assert_eq!(shared.total_used(), shared.pool_used(ara_core::scheduler::MemoryPool::Split));
+    }
+    assert_eq!(shared.pool_used(ara_core::scheduler::MemoryPool::Split), 0);
+    assert_eq!(shared.total_used(), 0);
+}
+
+#[test]
+fn p01_p02_p03_rejected_never_bypasses_closing_waits_for_final_ack_and_multi_peer_shards() {
+    use etherparse::PacketBuilder;
+    let build_tcp = |src: [u8; 4], sport: u16, dst: [u8; 4], dport: u16, seq: u32, ack: u32, syn: bool, fin: bool, is_ack: bool| {
+        let mut b = PacketBuilder::ipv4(src, dst, 64).tcp(sport, dport, seq, 65535);
+        if syn { b = b.syn(); }
+        if fin { b = b.fin(); }
+        if is_ack { b = b.ack(ack); }
+        let mut out = Vec::new();
+        b.write(&mut out, &[]).unwrap();
+        IpPacket {
+            flow_id: FlowId(1),
+            class: TrafficClass::Interactive,
+            payload: Bytes::from(out),
+        }
+    };
+
+    let t0 = Instant::now();
+    let scope = FlowScope {
+        network_id: [1; 16],
+        peer_id: PeerId([0x11; 32]),
+        generation: 1,
+    };
+    let mut ingress = ProductionTcpSplitIngress::new(
+        scope,
+        TestPolicy {
+            deny_dst: Some("100.64.0.99:443".parse().unwrap()),
+            allow_split: true,
+        },
+        t0,
+    );
+
+    // P01: Denied SYN registers a managed tombstone; follow-up non-SYN never bypasses.
+    let src_sa: SocketAddr = "100.64.0.1:41000".parse().unwrap();
+    let denied_dst: SocketAddr = "100.64.0.99:443".parse().unwrap();
+    assert_eq!(
+        ingress.ingest(&build_tcp([100, 64, 0, 1], 41000, [100, 64, 0, 99], 443, 1, 0, true, false, false), t0),
+        TcpDisposition::Rejected(ErrorCode::Forbidden)
+    );
+    assert!(ingress.has_managed_tuple(scope, src_sa, denied_dst));
+    assert_eq!(
+        ingress.ingest(&build_tcp([100, 64, 0, 1], 41000, [100, 64, 0, 99], 443, 2, 1, false, false, true), t0),
+        TcpDisposition::Rejected(ErrorCode::Forbidden)
+    );
+
+    // P03: 24 distinct peers each get a shard without hitting the old 16-shard cap.
+    let mut multi = ProductionTcpSplitIngress::new(
+        scope,
+        TestPolicy {
+            deny_dst: None,
+            allow_split: true,
+        },
+        t0,
+    );
+    for p in 1..=24u8 {
+        let p_id = PeerId([p; 32]);
+        multi.set_active_scope(FlowScope {
+            network_id: [1; 16],
+            peer_id: p_id,
+            generation: 1,
+        });
+        for sec in 1..=3u64 {
+            multi.record_peer_window(
+                p_id,
+                SplitPolicyWindow {
+                    window_sec: sec,
+                    sent_packets: 100,
+                    lost_packets: 10,
+                    avg_rtt: Some(Duration::from_millis(40)),
+                    tcp_degraded: false,
+                },
+            );
+        }
+        assert_eq!(
+            multi.ingest(&tcp_pkt([100, 64, 0, 1], 42000 + u16::from(p), [100, 64, 0, 2], 443, true, false), t0),
+            TcpDisposition::Consumed
+        );
+    }
+    assert_eq!(multi.shard_count(), 24);
+    assert_eq!(multi.live_split_flows(), 24);
+
+    // P02: Closing flow stays !is_flow_closed until peer's final ACK finishes smoltcp teardown.
+    let peer_scope = FlowScope {
+        network_id: [1; 16],
+        peer_id: PeerId([1; 32]),
+        generation: 1,
+    };
+    multi.set_active_scope(peer_scope);
+    let open = multi.pop_pending_open().unwrap();
+    let fid = open.header.flow_id;
+    multi.notify_open_result(fid, SplitOpenReply::Ok, t0);
+    let syn_ack = multi.poll(t0).unwrap();
+    let sa_tcp = etherparse::Ipv4Slice::from_slice(&syn_ack.payload).unwrap();
+    let sa_hdr = etherparse::TcpSlice::from_slice(sa_tcp.payload().payload).unwrap();
+    let srv_seq = sa_hdr.sequence_number();
+    let cli_seq = sa_hdr.acknowledgment_number();
+    assert_eq!(
+        multi.ingest(&build_tcp([100, 64, 0, 1], 42001, [100, 64, 0, 2], 443, cli_seq, srv_seq.wrapping_add(1), false, false, true), t0),
+        TcpDisposition::Consumed
+    );
+    assert_eq!(
+        multi.ingest(&build_tcp([100, 64, 0, 1], 42001, [100, 64, 0, 2], 443, cli_seq, srv_seq.wrapping_add(1), false, true, true), t0),
+        TcpDisposition::Consumed
+    );
+    multi.close_local_write(fid, t0).unwrap();
+    assert!(!multi.is_flow_closed(fid));
+    assert_eq!(
+        multi.ingest(&build_tcp([100, 64, 0, 1], 42001, [100, 64, 0, 2], 443, cli_seq.wrapping_add(1), srv_seq.wrapping_add(2), false, false, true), t0),
+        TcpDisposition::Consumed
+    );
+    let _ = multi.poll(t0);
+    assert!(multi.is_flow_closed(fid));
+}

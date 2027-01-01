@@ -50,6 +50,7 @@ pub struct MultistreamReceiver {
     budget: Arc<DeviceTransferBudget>,
     config: MultistreamConfig,
     progress_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
+    wire_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
     remote_pause_hook: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     remote_cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     publish_gate: Option<Arc<PublishCommitGate>>,
@@ -62,6 +63,7 @@ impl MultistreamReceiver {
             budget,
             config,
             progress_bytes: None,
+            wire_bytes: None,
             remote_pause_hook: None,
             remote_cancel_flag: None,
             publish_gate: None,
@@ -71,6 +73,11 @@ impl MultistreamReceiver {
 
     pub fn with_progress_counter(mut self, counter: Arc<std::sync::atomic::AtomicU64>) -> Self {
         self.progress_bytes = Some(counter);
+        self
+    }
+
+    pub fn with_wire_bytes_counter(mut self, counter: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        self.wire_bytes = Some(counter);
         self
     }
 
@@ -304,6 +311,7 @@ impl MultistreamReceiver {
                             hdr.transfer_id,
                             &mut pause_state,
                             &paused_tx,
+                            self.remote_pause_hook.as_ref(),
                             &mut watchdog,
                             &mut coord_tx,
                         )
@@ -358,7 +366,6 @@ impl MultistreamReceiver {
             let mut store_local = store_take;
             let progress_interval = self.config.progress_interval;
             let page_hashes = page.hashes.clone();
-            let progress_base = reused_total;
             let (prog_tx, mut prog_rx) = mpsc::channel::<u64>(4);
             let verify_task = tokio::task::spawn_blocking(move || {
                 let mut last_sent = Instant::now();
@@ -370,7 +377,7 @@ impl MultistreamReceiver {
                         if bytes > reported_bytes && last_sent.elapsed() >= progress_interval {
                             reported_bytes = bytes;
                             last_sent = Instant::now();
-                            let _ = prog_tx.try_send(progress_base.saturating_add(bytes));
+                            let _ = prog_tx.try_send(bytes);
                         }
                     },
                 );
@@ -458,6 +465,8 @@ impl MultistreamReceiver {
                     st.persisted_transferred = 0;
                     st.progress_bytes = self.progress_bytes.clone();
                     st.progress_base = reused_total.saturating_add(transferred_total);
+                    st.wire_bytes = self.wire_bytes.clone();
+                    st.wire_base = transferred_total;
                     existing.clone()
                 }
                 None => {
@@ -476,6 +485,8 @@ impl MultistreamReceiver {
                         persisted_transferred: 0,
                         progress_bytes: self.progress_bytes.clone(),
                         progress_base: reused_total.saturating_add(transferred_total),
+                        wire_bytes: self.wire_bytes.clone(),
+                        wire_base: transferred_total,
                     }));
                     shared_opt = Some(arc.clone());
                     arc
@@ -521,6 +532,7 @@ impl MultistreamReceiver {
                             hdr.transfer_id,
                             &mut pause_state,
                             &paused_tx,
+                            self.remote_pause_hook.as_ref(),
                             &mut watchdog,
                             &mut coord_tx,
                         )
@@ -621,6 +633,7 @@ impl MultistreamReceiver {
                         hdr.transfer_id,
                         &mut pause_state,
                         &paused_tx,
+                        self.remote_pause_hook.as_ref(),
                         &mut watchdog,
                         &mut coord_tx,
                     )

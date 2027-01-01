@@ -326,7 +326,6 @@ impl AppBackend {
             }
         }
         self.lan_cfg_dirty = false;
-        self.prefs.lan_discovery_enabled = self.lan_discovery_enabled;
         self.prefs.extra_lan_ports = self.extra_lan_ports_input.clone();
         self.prefs.allow_mdns = self.allow_mdns;
         self.prefs.save();
@@ -556,8 +555,6 @@ impl AppBackend {
             self.notify("请先加入房间再开启局域网发现", now);
             return;
         }
-        self.prefs.lan_discovery_enabled = enabled;
-        self.prefs.save();
         #[cfg(feature = "test-harness")]
         if self.demo_mode {
             self.lan_discovery_enabled = enabled;

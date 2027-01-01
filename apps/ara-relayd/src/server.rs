@@ -514,6 +514,7 @@ impl BoundDynamicRelay {
                         &mut self.engine,
                         self.bridge.as_mut(),
                         &egress,
+                        self.config.max_routes,
                         &req.body,
                         now,
                     );
@@ -589,7 +590,7 @@ impl BoundDynamicRelay {
                             && bridge.has_handle(incoming_handle)
                         {
                             if let Ok((next_hop, final_target, h, route_gen)) =
-                                bridge.forward_with_meta(&self.engine, from, packet, now)
+                                bridge.forward_with_meta_shared(&mut self.engine, from, packet, now)
                                 && route_gen < BRIDGE_GEN_BIT
                             {
                                 // Fast path: send in-place with zero heap allocation when target queue is empty.
@@ -954,10 +955,34 @@ fn parse_auth_expiry(auth_ttl_ms: u64, now: Instant) -> Result<Option<Instant>, 
         .ok_or(ErrorCode::InvalidFrame)
 }
 
-fn handle_control_cmd(
+fn ensure_combined_route_capacity(
     engine: &mut RelayEngine,
     bridge: Option<&mut StaticRegionBridge>,
+    max_routes: usize,
+    now: Instant,
+) -> Result<(), ErrorCode> {
+    let total = engine.route_count() + bridge.as_deref().map_or(0, |b| b.route_count());
+    if total < max_routes {
+        return Ok(());
+    }
+    engine.sweep_expired(now);
+    let bridge_count = if let Some(b) = bridge {
+        b.sweep_expired(engine, now);
+        b.route_count()
+    } else {
+        0
+    };
+    if engine.route_count() + bridge_count >= max_routes {
+        return Err(ErrorCode::Busy);
+    }
+    Ok(())
+}
+
+fn handle_control_cmd(
+    engine: &mut RelayEngine,
+    mut bridge: Option<&mut StaticRegionBridge>,
     egress: &EgressScheduler,
+    max_routes: usize,
     body: &[u8],
     now: Instant,
 ) -> (u8, Vec<u8>) {
@@ -978,6 +1003,7 @@ fn handle_control_cmd(
                 c.end()?;
                 check_handle_free(engine, bridge.as_deref(), in_handle)?;
                 check_handle_free(engine, bridge.as_deref(), out_handle)?;
+                ensure_combined_route_capacity(engine, bridge.as_deref_mut(), max_routes, now)?;
                 let auth_exp = parse_auth_expiry(auth_ttl_ms, now)?;
                 let lease = engine.install_route_bound_with_expiry(
                     RouteInstall {
@@ -1015,6 +1041,7 @@ fn handle_control_cmd(
                 c.end()?;
                 check_handle_free(engine, bridge.as_deref(), in_handle)?;
                 check_handle_free(engine, bridge.as_deref(), out_handle)?;
+                ensure_combined_route_capacity(engine, bridge.as_deref_mut(), max_routes, now)?;
                 let auth_exp = parse_auth_expiry(auth_ttl_ms, now)?;
                 let lease = engine.install_route_with_expiry(
                     RouteInstall {
@@ -1152,9 +1179,13 @@ fn handle_control_cmd(
                 let out_key = c.key32()?;
                 let bps = NonZeroU32::new(c.u32()?).ok_or(ErrorCode::InvalidFrame)?;
                 c.end()?;
-                let b = bridge.ok_or(ErrorCode::Forbidden)?;
+                let Some(b) = bridge.as_deref_mut() else {
+                    return Err(ErrorCode::Forbidden);
+                };
                 check_handle_free(engine, Some(&*b), in_handle)?;
                 check_handle_free(engine, Some(&*b), out_handle)?;
+                ensure_combined_route_capacity(engine, bridge.as_deref_mut(), max_routes, now)?;
+                let b = bridge.ok_or(ErrorCode::Forbidden)?;
                 let lease = b.install_outbound(
                     engine,
                     OutboundPeerRouteInstall {
@@ -1187,9 +1218,13 @@ fn handle_control_cmd(
                 let out_key = c.key32()?;
                 let bps = NonZeroU32::new(c.u32()?).ok_or(ErrorCode::InvalidFrame)?;
                 c.end()?;
-                let b = bridge.ok_or(ErrorCode::Forbidden)?;
+                let Some(b) = bridge.as_deref_mut() else {
+                    return Err(ErrorCode::Forbidden);
+                };
                 check_handle_free(engine, Some(&*b), in_handle)?;
                 check_handle_free(engine, Some(&*b), out_handle)?;
+                ensure_combined_route_capacity(engine, bridge.as_deref_mut(), max_routes, now)?;
+                let b = bridge.ok_or(ErrorCode::Forbidden)?;
                 let lease = b.install_inbound(
                     engine,
                     InboundPeerRouteInstall {
@@ -1248,5 +1283,91 @@ fn handle_control_cmd(
     match res {
         Ok(bytes) => (0, bytes),
         Err(err) => (err as u8, Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r07_combined_route_capacity_bounds_local_and_bridge_routes() {
+        let now = Instant::now();
+        let a_addr: SocketAddr = "198.51.100.1:5000".parse().unwrap();
+        let b_addr: SocketAddr = "198.51.100.2:5001".parse().unwrap();
+        let r2_addr: SocketAddr = "203.0.113.2:4443".parse().unwrap();
+        let mut engine = RelayEngine::new(
+            [0x51; 32],
+            RelayEngineConfig {
+                max_allocations: 8,
+                max_allocations_per_ip: 8,
+                max_routes: 8,
+                control_ops_per_sec: NonZeroU32::new(100).unwrap(),
+                global_bytes_per_sec: NonZeroU32::new(100_000).unwrap(),
+            },
+            now,
+        )
+        .unwrap();
+        let ch_a = engine.issue_challenge(PeerId([1; 32]), a_addr, now).unwrap();
+        let alloc_a = engine
+            .confirm_allocation(PeerId([1; 32]), a_addr, &ch_a, now)
+            .unwrap()
+            .allocation_id;
+        let ch_b = engine.issue_challenge(PeerId([2; 32]), b_addr, now).unwrap();
+        let alloc_b = engine
+            .confirm_allocation(PeerId([2; 32]), b_addr, &ch_b, now)
+            .unwrap()
+            .allocation_id;
+        engine
+            .install_route(
+                RouteInstall {
+                    source_allocation: alloc_a,
+                    dest_allocation: alloc_b,
+                    incoming_handle: 1,
+                    incoming_key: [1; 32],
+                    outgoing_handle: 2,
+                    outgoing_key: [2; 32],
+                    bytes_per_second: NonZeroU32::new(10_000).unwrap(),
+                },
+                now,
+            )
+            .unwrap();
+        let mut bridge = StaticRegionBridge::new(
+            RegionId::new("r1").unwrap(),
+            vec![RegionPeer {
+                region: RegionId::new("r2").unwrap(),
+                addr: r2_addr,
+            }],
+            RegionBridgeConfig {
+                max_routes: 8,
+                global_bytes_per_sec: NonZeroU32::new(100_000).unwrap(),
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            ensure_combined_route_capacity(&mut engine, Some(&mut bridge), 2, now),
+            Ok(())
+        );
+        bridge
+            .install_outbound(
+                &engine,
+                OutboundPeerRouteInstall {
+                    source_allocation: alloc_a,
+                    dest_region: RegionId::new("r2").unwrap(),
+                    final_destination: None,
+                    incoming_handle: 3,
+                    incoming_key: [3; 32],
+                    outgoing_handle: 4,
+                    outgoing_key: [4; 32],
+                    bytes_per_second: NonZeroU32::new(10_000).unwrap(),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            ensure_combined_route_capacity(&mut engine, Some(&mut bridge), 2, now),
+            Err(ErrorCode::Busy)
+        );
     }
 }

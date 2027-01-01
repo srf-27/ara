@@ -258,12 +258,46 @@ impl ControlState {
             .store
             .remove_expired_rooms(self.now().saturating_sub(ttl))
             .await?;
-        if let Some(broker) = &self.inner.relay_broker {
-            for id in &removed {
-                broker.revoke_room_routes(*id).await;
-            }
+        for id in &removed {
+            self.revoke_room_brokers(*id).await;
         }
         Ok(removed.len())
+    }
+
+    async fn revoke_pair_brokers(&self, network_id: [u8; 16], a: PeerId, b: PeerId) {
+        if let Some(broker) = &self.inner.relay_broker {
+            broker.revoke_pair_route(network_id, a, b).await;
+        }
+        if let Some(tcp_broker) = &self.inner.tcp_bridge_broker {
+            tcp_broker.revoke_pair(network_id, a, b);
+        }
+    }
+
+    async fn revoke_peer_brokers(&self, network_id: [u8; 16], peer_id: PeerId) {
+        if let Some(broker) = &self.inner.relay_broker {
+            broker.revoke_peer_routes(network_id, peer_id).await;
+        }
+        if let Some(tcp_broker) = &self.inner.tcp_bridge_broker {
+            tcp_broker.revoke_peer(network_id, peer_id);
+        }
+    }
+
+    async fn revoke_device_brokers(&self, peer_id: PeerId) {
+        if let Some(broker) = &self.inner.relay_broker {
+            broker.revoke_device_routes(peer_id).await;
+        }
+        if let Some(tcp_broker) = &self.inner.tcp_bridge_broker {
+            tcp_broker.revoke_device(peer_id);
+        }
+    }
+
+    async fn revoke_room_brokers(&self, network_id: [u8; 16]) {
+        if let Some(broker) = &self.inner.relay_broker {
+            broker.revoke_room_routes(network_id).await;
+        }
+        if let Some(tcp_broker) = &self.inner.tcp_bridge_broker {
+            tcp_broker.revoke_room(network_id);
+        }
     }
 
     pub fn store(&self) -> &Store {
@@ -1110,6 +1144,7 @@ async fn publish_snapshot(
     let idem_key = extract_idempotency_key(&credentials.headers)?;
     let caller = authenticate_caller(&state, &credentials).await?;
     let network_id = parse_network_id(&network_id_hex)?;
+    ensure_acl_capable_client(&state, &credentials.headers, network_id).await?;
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let now = state.now();
     let outcome = state
@@ -1216,13 +1251,14 @@ async fn set_acl_rule(
             parse_peer_id(&rule.src_peer_id),
             parse_peer_id(&rule.dst_peer_id),
         )
+        && (!outcome.replayed
+            || state
+                .inner
+                .store
+                .is_pair_network_denied(network_id, src, dst)
+                .await?)
     {
-        if let Some(broker) = &state.inner.relay_broker {
-            broker.revoke_pair_route(network_id, src, dst).await;
-        }
-        if let Some(tcp_broker) = &state.inner.tcp_bridge_broker {
-            tcp_broker.revoke_pair(network_id, src, dst);
-        }
+        state.revoke_pair_brokers(network_id, src, dst).await;
     }
     Ok(with_replay_header(
         replay_status(StatusCode::NO_CONTENT, outcome.status_code).into_response(),
@@ -1301,9 +1337,7 @@ async fn revoke_member(
     if !outcome.replayed {
         counter!("ara_control_snapshots_published_total").increment(1);
     }
-    if let Some(broker) = &state.inner.relay_broker {
-        broker.revoke_peer_routes(network_id, target).await;
-    }
+    state.revoke_peer_brokers(network_id, target).await;
     Ok(with_replay_header(
         (
             replay_status(StatusCode::OK, outcome.status_code),
@@ -1427,9 +1461,7 @@ async fn revoke_device(
     if bumped > 0 {
         counter!("ara_control_snapshots_published_total").increment(bumped);
     }
-    if let Some(broker) = &state.inner.relay_broker {
-        broker.revoke_device_routes(target).await;
-    }
+    state.revoke_device_brokers(target).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1455,9 +1487,7 @@ async fn leave_room(
         .store
         .leave_room(caller, network_id, &state.inner.authority_key, now)
         .await?;
-    if let Some(broker) = &state.inner.relay_broker {
-        broker.revoke_peer_routes(network_id, caller).await;
-    }
+    state.revoke_peer_brokers(network_id, caller).await;
     match resp {
         Some(dto) => {
             counter!("ara_control_snapshots_published_total").increment(1);
@@ -1475,9 +1505,7 @@ async fn delete_room(
     let caller = authenticate_caller(&state, &credentials).await?;
     let network_id = parse_network_id(&network_id_hex)?;
     state.inner.store.delete_room(caller, network_id).await?;
-    if let Some(broker) = &state.inner.relay_broker {
-        broker.revoke_room_routes(network_id).await;
-    }
+    state.revoke_room_brokers(network_id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1692,17 +1720,15 @@ async fn revoke_enrollment_passkey(
     if outcome.snapshots_bumped > 0 {
         counter!("ara_control_snapshots_published_total").increment(outcome.snapshots_bumped);
     }
-    if let Some(broker) = &state.inner.relay_broker {
-        for peer_id in &outcome.revoked_peers {
-            broker.revoke_device_routes(*peer_id).await;
-        }
+    for peer_id in &outcome.revoked_peers {
+        state.revoke_device_brokers(*peer_id).await;
     }
     let mut resp = StatusCode::NO_CONTENT.into_response();
     if outcome.untracked_redemptions > 0 {
         warn!(
             key_id = %key_id_hex,
             untracked_redemptions = outcome.untracked_redemptions,
-            "revoked passkey has untracked pre-0008 redemptions; inspect via `ara-control device list --legacy-untracked` and revoke affected devices via `ara-control device revoke`"
+            "revoked passkey has untracked redemptions lacking provenance rows (pre-0008 legacy or pre-fix duplicate redemptions); inspect via `ara-control device list` (and `--legacy-untracked`) and revoke affected devices via `ara-control device revoke`"
         );
         if let Ok(val) = HeaderValue::from_str(&outcome.untracked_redemptions.to_string()) {
             resp.headers_mut()
@@ -1845,16 +1871,18 @@ async fn upsert_relay_allocation(
     {
         expiry
     } else {
-        broker.upsert_allocation_on(
-            node_idx,
-            network_id,
-            caller,
-            req.allocation_id,
-            req.ttl_secs,
-            proof,
-            !state.inner.isolated_development,
-            state.now(),
-        )?
+        broker
+            .upsert_allocation_on_synced(
+                node_idx,
+                network_id,
+                caller,
+                req.allocation_id,
+                req.ttl_secs,
+                proof,
+                !state.inner.isolated_development,
+                state.now(),
+            )
+            .await?
     };
     Ok(Json(serde_json::json!({
         "relay_id": relay_id,
@@ -1975,6 +2003,13 @@ async fn request_tcp_bridge_ticket(
             "target peer is not an active member",
         ));
     }
+    let replace_pair_id = match req.replace_pair_id_hex.as_deref() {
+        Some(raw) => Some(crate::model::parse_hex_fixed::<16>(
+            raw,
+            ControlError::bad_request(ErrorCode::InvalidFrame, "invalid replace_pair_id_hex"),
+        )?),
+        None => None,
+    };
     let broker = state
         .inner
         .tcp_bridge_broker
@@ -1982,7 +2017,7 @@ async fn request_tcp_bridge_ticket(
         .ok_or_else(|| ControlError::not_found("tcp bridge broker not configured"))?;
     Ok(Json(
         broker
-            .ensure_pair_synced(network_id, caller, target, state.now())
+            .ensure_pair_synced_with_replace(network_id, caller, target, replace_pair_id, state.now())
             .await?,
     ))
 }

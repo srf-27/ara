@@ -9,6 +9,7 @@ pub use multistream::{
     MultistreamConfig, MultistreamHandle, MultistreamReceiver, MultistreamSender,
     MultistreamSource, MultistreamTarget, MultistreamTransport, PROGRESS_REPORT_INTERVAL,
     ProgressFeedbackValidator, ProgressWatchdog, ReceiveOutcome, prehash_file_and_chunks,
+    prehash_file_and_chunks_cancelable,
 };
 mod receiver;
 pub use receiver::receive_to_staging;

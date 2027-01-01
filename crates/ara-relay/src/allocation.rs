@@ -215,6 +215,18 @@ impl RelayEngine {
         self.stats
     }
 
+    /// Atomically consume `bytes` from a route budget, a bridge sub-budget, and this engine's
+    /// node-wide global budget so local and cross-region forwarding share one aggregate ceiling.
+    pub(crate) fn take_with_global_budget(
+        &mut self,
+        route_budget: &mut ByteBudget,
+        sub_global: &mut ByteBudget,
+        bytes: u32,
+        now: Instant,
+    ) -> bool {
+        ByteBudget::take_triple(route_budget, sub_global, &mut self.global_budget, bytes, now)
+    }
+
     /// Look up the verified socket address and expiry of a live or recorded allocation.
     pub fn allocation_info(&self, allocation_id: u64) -> Option<(SocketAddr, Instant)> {
         self.allocations

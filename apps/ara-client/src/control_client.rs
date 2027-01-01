@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File},
     io::{self, Read},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, RwLock,
@@ -71,6 +71,14 @@ const SNAPSHOT_FLOORS_MAGIC: &[u8; 4] = b"ASF1";
 const MAX_SNAPSHOT_FLOORS: usize = 256;
 const MAX_SNAPSHOT_FLOORS_FILE_LEN: usize = 4 + 4 + MAX_SNAPSHOT_FLOORS * (32 + 16 + 8) + 32;
 
+const SNAPSHOT_FLOORS_ARCHIVE_FILE_NAME: &str = "snapshot-floors-archive.bin";
+const SNAPSHOT_FLOORS_ARCHIVE_MAGIC: &[u8; 4] = b"AFA1";
+const MAX_ARCHIVED_SNAPSHOT_FLOORS: usize = 65_536;
+const MAX_ARCHIVED_SNAPSHOT_FLOORS_FILE_LEN: usize =
+    4 + 4 + MAX_ARCHIVED_SNAPSHOT_FLOORS * (32 + 16 + 8) + 32;
+
+const MAX_CONNECT_ADDRS: usize = 16;
+
 const CONTROL_POP_DOMAIN: &[u8] = b"Ara-Control-Pop-v1\0";
 const CONTROL_NETCHECK_DOMAIN: &[u8] = b"Ara-Control-Netcheck-v1\0";
 
@@ -115,86 +123,15 @@ pub struct ControlEndpoint {
 
 impl ControlEndpoint {
     pub fn parse(raw: &str) -> Result<Self, ErrorCode> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > MAX_CONTROL_URL_LEN
-            || trimmed
-                .bytes()
-                .any(|b| b.is_ascii_whitespace() || b < 0x21 || b == 0x7f)
-        {
-            return Err(ErrorCode::InvalidFrame);
-        }
-        let (is_tls, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
-            (true, r, 443u16)
-        } else if let Some(r) = trimmed.strip_prefix("http://") {
-            (false, r, 80u16)
-        } else {
-            return Err(ErrorCode::InvalidFrame);
-        };
-        let (authority, raw_path) = match rest.find('/') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, ""),
-        };
-        if authority.is_empty() || authority.contains(['?', '#', '@']) {
-            return Err(ErrorCode::InvalidFrame);
-        }
-        let base_path = raw_path.trim_end_matches('/').to_owned();
-        if !base_path.is_empty() && base_path.contains(['?', '#']) {
-            return Err(ErrorCode::InvalidFrame);
-        }
-        let (host, port, host_header) = if let Some(bracketed) = authority.strip_prefix('[') {
-            let Some((ip_part, tail)) = bracketed.split_once(']') else {
-                return Err(ErrorCode::InvalidFrame);
-            };
-            let port = if tail.is_empty() {
-                default_port
-            } else if let Some(p) = tail.strip_prefix(':') {
-                p.parse::<u16>().map_err(|_| ErrorCode::InvalidFrame)?
-            } else {
-                return Err(ErrorCode::InvalidFrame);
-            };
-            let hdr = if port == default_port {
-                format!("[{ip_part}]")
-            } else {
-                format!("[{ip_part}]:{port}")
-            };
-            (ip_part.to_owned(), port, hdr)
-        } else if let Some((h, p)) = authority.rsplit_once(':') {
-            let port = p.parse::<u16>().map_err(|_| ErrorCode::InvalidFrame)?;
-            let hdr = if port == default_port {
-                h.to_owned()
-            } else {
-                format!("{h}:{port}")
-            };
-            (h.to_owned(), port, hdr)
-        } else {
-            (authority.to_owned(), default_port, authority.to_owned())
-        };
-        if host.is_empty() || port == 0 {
-            return Err(ErrorCode::InvalidFrame);
-        }
-        let addr = host
-            .parse::<IpAddr>()
-            .ok()
-            .map(|ip| SocketAddr::new(ip, port));
-        if !is_tls {
-            let Some(sock) = addr else {
-                return Err(ErrorCode::Forbidden);
-            };
-            if !sock.ip().is_loopback() || !base_path.is_empty() {
-                return Err(ErrorCode::Forbidden);
-            }
-        }
-        let scheme = if is_tls { "https" } else { "http" };
-        let canonical_url = format!("{scheme}://{host_header}{base_path}");
+        let p = ara_proto::passkey::parse_control_url(raw)?;
         Ok(Self {
-            is_tls,
-            host,
-            port,
-            base_path,
-            addr,
-            host_header,
-            canonical_url,
+            is_tls: p.is_tls,
+            host: p.host,
+            port: p.port,
+            base_path: p.base_path,
+            addr: p.addr,
+            host_header: p.host_header,
+            canonical_url: p.canonical_url,
         })
     }
 
@@ -207,9 +144,8 @@ impl ControlEndpoint {
             || self.host.eq_ignore_ascii_case("localhost")
     }
 
-    pub fn addr(&self) -> SocketAddr {
+    pub fn addr(&self) -> Option<SocketAddr> {
         self.addr
-            .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.port))
     }
 
     pub fn host(&self) -> &str {
@@ -290,57 +226,99 @@ impl Drop for CachedControlSession {
     }
 }
 
+type FloorKey = ([u8; 32], [u8; 16]);
+
+fn decode_floor_file(
+    path: &Path,
+    magic: &[u8; 4],
+    max_entries: usize,
+    max_file_len: usize,
+) -> Result<BTreeMap<FloorKey, u64>, ErrorCode> {
+    let mut map = BTreeMap::new();
+    if let Some(bytes) = read_private_file_bounded(path, max_file_len)? {
+        if bytes.len() < 4 + 4 + 32 || &bytes[..4] != magic {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let body_end = bytes.len() - 32;
+        let expected = blake3::hash(&bytes[..body_end]);
+        if expected.as_bytes() != &bytes[body_end..] {
+            return Err(ErrorCode::Crypto);
+        }
+        let count = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        if count > max_entries || 8 + count * 56 != body_end {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        let mut off = 8;
+        for _ in 0..count {
+            let auth: [u8; 32] = bytes[off..off + 32]
+                .try_into()
+                .map_err(|_| ErrorCode::InvalidFrame)?;
+            let nid: [u8; 16] = bytes[off + 32..off + 48]
+                .try_into()
+                .map_err(|_| ErrorCode::InvalidFrame)?;
+            let ver = u64::from_be_bytes(
+                bytes[off + 48..off + 56]
+                    .try_into()
+                    .map_err(|_| ErrorCode::InvalidFrame)?,
+            );
+            map.insert((auth, nid), ver);
+            off += 56;
+        }
+    }
+    Ok(map)
+}
+
+fn encode_floor_file(magic: &[u8; 4], map: &BTreeMap<FloorKey, u64>) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(8 + map.len() * 56 + 32);
+    buf.extend_from_slice(magic);
+    buf.extend_from_slice(&(map.len() as u32).to_be_bytes());
+    for ((auth, nid), ver) in map {
+        buf.extend_from_slice(auth);
+        buf.extend_from_slice(nid);
+        buf.extend_from_slice(&ver.to_be_bytes());
+    }
+    let hash = blake3::hash(&buf);
+    buf.extend_from_slice(hash.as_bytes());
+    buf
+}
+
 /// Durable anti-rollback floor map `(authority_peer_id, network_id) -> highest verified version`.
+/// Two-tier hot (`ASF1`, <=256) + sealed archive (`AFA1`, <=65,536) preserves every floor
+/// monotonically across rotations without ever evicting anti-rollback state.
 struct SnapshotFloorStore {
     state_dir: PathBuf,
-    floors: BTreeMap<([u8; 32], [u8; 16]), u64>,
+    hot: BTreeMap<FloorKey, u64>,
+    archived: BTreeMap<FloorKey, u64>,
 }
 
 impl SnapshotFloorStore {
     fn load(state_dir: &Path) -> Result<Self, ErrorCode> {
-        let mut floors = BTreeMap::new();
-        let path = state_dir.join(SNAPSHOT_FLOORS_FILE_NAME);
-        if let Some(bytes) = read_private_file_bounded(&path, MAX_SNAPSHOT_FLOORS_FILE_LEN)? {
-            if bytes.len() < 4 + 4 + 32 || &bytes[..4] != SNAPSHOT_FLOORS_MAGIC {
-                return Err(ErrorCode::InvalidFrame);
-            }
-            let body_end = bytes.len() - 32;
-            let expected = blake3::hash(&bytes[..body_end]);
-            if expected.as_bytes() != &bytes[body_end..] {
-                return Err(ErrorCode::Crypto);
-            }
-            let count = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-            if count > MAX_SNAPSHOT_FLOORS || 8 + count * 56 != body_end {
-                return Err(ErrorCode::InvalidFrame);
-            }
-            let mut off = 8;
-            for _ in 0..count {
-                let auth: [u8; 32] = bytes[off..off + 32]
-                    .try_into()
-                    .map_err(|_| ErrorCode::InvalidFrame)?;
-                let nid: [u8; 16] = bytes[off + 32..off + 48]
-                    .try_into()
-                    .map_err(|_| ErrorCode::InvalidFrame)?;
-                let ver = u64::from_be_bytes(
-                    bytes[off + 48..off + 56]
-                        .try_into()
-                        .map_err(|_| ErrorCode::InvalidFrame)?,
-                );
-                floors.insert((auth, nid), ver);
-                off += 56;
-            }
-        }
+        let archived = decode_floor_file(
+            &state_dir.join(SNAPSHOT_FLOORS_ARCHIVE_FILE_NAME),
+            SNAPSHOT_FLOORS_ARCHIVE_MAGIC,
+            MAX_ARCHIVED_SNAPSHOT_FLOORS,
+            MAX_ARCHIVED_SNAPSHOT_FLOORS_FILE_LEN,
+        )?;
+        let hot = decode_floor_file(
+            &state_dir.join(SNAPSHOT_FLOORS_FILE_NAME),
+            SNAPSHOT_FLOORS_MAGIC,
+            MAX_SNAPSHOT_FLOORS,
+            MAX_SNAPSHOT_FLOORS_FILE_LEN,
+        )?;
         Ok(Self {
             state_dir: state_dir.to_path_buf(),
-            floors,
+            hot,
+            archived,
         })
     }
 
     fn get(&self, authority: PeerId, network_id: [u8; 16]) -> u64 {
-        self.floors
-            .get(&(authority.0, network_id))
+        let key = (authority.0, network_id);
+        self.hot
+            .get(&key)
             .copied()
             .unwrap_or(0)
+            .max(self.archived.get(&key).copied().unwrap_or(0))
     }
 
     fn advance(
@@ -350,27 +328,41 @@ impl SnapshotFloorStore {
         version: u64,
     ) -> Result<(), ErrorCode> {
         let key = (authority.0, network_id);
-        let cur = self.floors.get(&key).copied().unwrap_or(0);
-        if version <= cur {
+        if version <= self.get(authority, network_id) {
             return Ok(());
         }
-        if !self.floors.contains_key(&key) && self.floors.len() >= MAX_SNAPSHOT_FLOORS {
+        if self.hot.contains_key(&key) || self.hot.len() < MAX_SNAPSHOT_FLOORS {
+            let mut next_hot = self.hot.clone();
+            next_hot.insert(key, version);
+            let buf = encode_floor_file(SNAPSHOT_FLOORS_MAGIC, &next_hot);
+            atomic_write_verified(&self.state_dir, SNAPSHOT_FLOORS_FILE_NAME, &buf)?;
+            self.hot = next_hot;
+            return Ok(());
+        }
+        // Hot file full: merge all hot floors into archive FIRST (crash-safe max on reload).
+        let mut next_archived = self.archived.clone();
+        for (&k, &v) in &self.hot {
+            next_archived
+                .entry(k)
+                .and_modify(|cur| *cur = (*cur).max(v))
+                .or_insert(v);
+        }
+        if !next_archived.contains_key(&key) && next_archived.len() >= MAX_ARCHIVED_SNAPSHOT_FLOORS
+        {
             return Err(ErrorCode::Busy);
         }
-        let mut next = self.floors.clone();
-        next.insert(key, version);
-        let mut buf = Vec::with_capacity(8 + next.len() * 56 + 32);
-        buf.extend_from_slice(SNAPSHOT_FLOORS_MAGIC);
-        buf.extend_from_slice(&(next.len() as u32).to_be_bytes());
-        for ((auth, nid), ver) in &next {
-            buf.extend_from_slice(auth);
-            buf.extend_from_slice(nid);
-            buf.extend_from_slice(&ver.to_be_bytes());
-        }
-        let hash = blake3::hash(&buf);
-        buf.extend_from_slice(hash.as_bytes());
-        atomic_write_verified(&self.state_dir, SNAPSHOT_FLOORS_FILE_NAME, &buf)?;
-        self.floors = next;
+        let archive_buf = encode_floor_file(SNAPSHOT_FLOORS_ARCHIVE_MAGIC, &next_archived);
+        atomic_write_verified(
+            &self.state_dir,
+            SNAPSHOT_FLOORS_ARCHIVE_FILE_NAME,
+            &archive_buf,
+        )?;
+        let mut next_hot = BTreeMap::new();
+        next_hot.insert(key, version);
+        let hot_buf = encode_floor_file(SNAPSHOT_FLOORS_MAGIC, &next_hot);
+        atomic_write_verified(&self.state_dir, SNAPSHOT_FLOORS_FILE_NAME, &hot_buf)?;
+        self.archived = next_archived;
+        self.hot = next_hot;
         Ok(())
     }
 }
@@ -450,28 +442,83 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn decode_chunked_bounded(raw: &[u8], max_len: usize) -> Result<Vec<u8>, ErrorCode> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
+async fn read_line_crlf_bounded(
+    stream: &mut ControlStream,
+    buf: &mut Vec<u8>,
+    max_len: usize,
+) -> Result<Vec<u8>, ErrorCode> {
+    let mut tmp = [0u8; 1024];
     loop {
-        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+        if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+            if pos > max_len {
+                return Err(ErrorCode::InvalidLength);
+            }
+            let line = buf.drain(..pos).collect();
+            buf.drain(..2);
+            return Ok(line);
+        }
+        if buf.len() > max_len + 1 {
+            return Err(ErrorCode::InvalidLength);
+        }
+        let n = stream
+            .read(&mut tmp)
+            .await
+            .map_err(|_| ErrorCode::Unspecified)?;
+        if n == 0 {
             return Err(ErrorCode::InvalidFrame);
-        };
-        let line = std::str::from_utf8(&raw[pos..pos + rel_end])
-            .map_err(|_| ErrorCode::InvalidFrame)?
-            .trim();
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+/// Incrementally decode an HTTP/1.1 `Transfer-Encoding: chunked` body (RFC 9112 §7.1),
+/// consuming trailers through the terminating empty CRLF line so keep-alive stays synced.
+async fn read_chunked_body_from_stream(
+    stream: &mut ControlStream,
+    buf: &mut Vec<u8>,
+    max_decoded_len: usize,
+) -> Result<Vec<u8>, ErrorCode> {
+    const MAX_CHUNK_LINE_BYTES: usize = 1024;
+    const MAX_TRAILER_BYTES: usize = 8192;
+    const MAX_WIRE_OVERHEAD: usize = 64 * 1024;
+
+    let mut out = Vec::new();
+    let mut overhead = 0usize;
+    let mut tmp = [0u8; 4096];
+
+    loop {
+        let line_bytes = read_line_crlf_bounded(stream, buf, MAX_CHUNK_LINE_BYTES).await?;
+        overhead = overhead
+            .checked_add(line_bytes.len() + 2)
+            .ok_or(ErrorCode::InvalidLength)?;
+        if overhead > MAX_WIRE_OVERHEAD {
+            return Err(ErrorCode::InvalidLength);
+        }
+        let line = std::str::from_utf8(&line_bytes).map_err(|_| ErrorCode::InvalidFrame)?;
         let size_hex = line.split(';').next().unwrap_or("").trim();
         if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ErrorCode::InvalidFrame);
         }
         let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| ErrorCode::InvalidFrame)?;
-        pos += rel_end + 2;
         if chunk_len == 0 {
-            if raw.len() < pos + 2 || &raw[pos..pos + 2] != b"\r\n" {
-                // Allow optional trailers terminated by CRLFCRLF within bounded buffer.
-                if raw[pos..].windows(4).any(|w| w == b"\r\n\r\n") {
-                    return Ok(out);
+            let mut trailer_bytes = 0usize;
+            loop {
+                let tline = read_line_crlf_bounded(stream, buf, MAX_TRAILER_BYTES).await?;
+                if tline.is_empty() {
+                    break;
                 }
+                trailer_bytes = trailer_bytes
+                    .checked_add(tline.len() + 2)
+                    .ok_or(ErrorCode::InvalidLength)?;
+                if trailer_bytes > MAX_TRAILER_BYTES || !tline.contains(&b':') {
+                    return Err(if trailer_bytes > MAX_TRAILER_BYTES {
+                        ErrorCode::InvalidLength
+                    } else {
+                        ErrorCode::InvalidFrame
+                    });
+                }
+            }
+            if !buf.is_empty() {
                 return Err(ErrorCode::InvalidFrame);
             }
             return Ok(out);
@@ -480,18 +527,46 @@ fn decode_chunked_bounded(raw: &[u8], max_len: usize) -> Result<Vec<u8>, ErrorCo
             .len()
             .checked_add(chunk_len)
             .ok_or(ErrorCode::InvalidLength)?;
-        if next_total > max_len {
+        if next_total > max_decoded_len {
             return Err(ErrorCode::InvalidLength);
         }
-        if raw.len() < pos + chunk_len + 2 {
+        let mut remaining = chunk_len;
+        if !buf.is_empty() {
+            let take = buf.len().min(remaining);
+            out.extend_from_slice(&buf[..take]);
+            buf.drain(..take);
+            remaining -= take;
+        }
+        while remaining > 0 {
+            let want = remaining.min(tmp.len());
+            let n = stream
+                .read(&mut tmp[..want])
+                .await
+                .map_err(|_| ErrorCode::Unspecified)?;
+            if n == 0 {
+                return Err(ErrorCode::InvalidFrame);
+            }
+            out.extend_from_slice(&tmp[..n]);
+            remaining -= n;
+        }
+        while buf.len() < 2 {
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|_| ErrorCode::Unspecified)?;
+            if n == 0 {
+                return Err(ErrorCode::InvalidFrame);
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        if &buf[..2] != b"\r\n" {
             return Err(ErrorCode::InvalidFrame);
         }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len;
-        if &raw[pos..pos + 2] != b"\r\n" {
-            return Err(ErrorCode::InvalidFrame);
+        buf.drain(..2);
+        overhead = overhead.checked_add(2).ok_or(ErrorCode::InvalidLength)?;
+        if overhead > MAX_WIRE_OVERHEAD {
+            return Err(ErrorCode::InvalidLength);
         }
-        pos += 2;
     }
 }
 
@@ -631,55 +706,122 @@ impl ControlStream {
     }
 }
 
+fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => addr,
+        },
+        SocketAddr::V4(_) => addr,
+    }
+}
+
+async fn connect_addrs_with_budget(
+    raw_addrs: impl IntoIterator<Item = SocketAddr>,
+    deadline: tokio::time::Instant,
+    bind_if_index: u32,
+) -> Result<(TcpStream, SocketAddr), ErrorCode> {
+    let mut addrs: Vec<SocketAddr> = Vec::new();
+    for a in raw_addrs {
+        let norm = normalize_socket_addr(a);
+        if !addrs.contains(&norm) {
+            addrs.push(norm);
+            if addrs.len() >= MAX_CONNECT_ADDRS {
+                break;
+            }
+        }
+    }
+    if addrs.is_empty() {
+        return Err(ErrorCode::NotFound);
+    }
+    let min_slice = Duration::from_millis(500);
+    let mut saw_timeout = false;
+    for (idx, target_addr) in addrs.iter().copied().enumerate() {
+        let now = tokio::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            saw_timeout = true;
+            break;
+        }
+        let rem_addrs = addrs.len() - idx;
+        let attempt_budget = if rem_addrs > 1 {
+            remaining
+                .checked_div(rem_addrs as u32)
+                .unwrap_or(remaining)
+                .max(min_slice)
+                .min(remaining)
+        } else {
+            remaining
+        };
+        let attempt = timeout(attempt_budget, async {
+            #[cfg(windows)]
+            if bind_if_index > 0 && !target_addr.ip().is_loopback() {
+                use std::os::windows::io::AsRawSocket;
+                let sock = if target_addr.is_ipv6() {
+                    tokio::net::TcpSocket::new_v6()?
+                } else {
+                    tokio::net::TcpSocket::new_v4()?
+                };
+                ara_platform::app_routing::windows_routes::bind_socket_to_interface(
+                    sock.as_raw_socket(),
+                    target_addr.is_ipv6(),
+                    bind_if_index,
+                )?;
+                return sock.connect(target_addr).await;
+            }
+            let _ = bind_if_index;
+            TcpStream::connect(target_addr).await
+        })
+        .await;
+        match attempt {
+            Ok(Ok(tcp)) => {
+                let peer = normalize_socket_addr(tcp.peer_addr().unwrap_or(target_addr));
+                return Ok((tcp, peer));
+            }
+            Ok(Err(_)) => continue,
+            Err(_) => {
+                saw_timeout = true;
+                continue;
+            }
+        }
+    }
+    Err(if saw_timeout {
+        ErrorCode::Busy
+    } else {
+        ErrorCode::NotFound
+    })
+}
+
 async fn connect_endpoint(
     endpoint: &ControlEndpoint,
     pinned_authority: Option<PeerId>,
     bind_if_index: u32,
-) -> Result<ControlStream, ErrorCode> {
-    let target_addr = if let Some(addr) = endpoint.addr {
-        addr
+) -> Result<(ControlStream, SocketAddr), ErrorCode> {
+    let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+    let (tcp, peer_addr) = if let Some(addr) = endpoint.addr {
+        connect_addrs_with_budget([addr], deadline, bind_if_index).await?
     } else {
         let addr_str = format!("{}:{}", endpoint.host, endpoint.port);
-        timeout(CONNECT_TIMEOUT, tokio::net::lookup_host(addr_str))
+        let resolved = tokio::time::timeout_at(deadline, tokio::net::lookup_host(addr_str))
             .await
             .map_err(|_| ErrorCode::Busy)?
-            .map_err(|_| ErrorCode::NotFound)?
-            .next()
-            .ok_or(ErrorCode::NotFound)?
+            .map_err(|_| ErrorCode::NotFound)?;
+        connect_addrs_with_budget(resolved, deadline, bind_if_index).await?
     };
-    let tcp = timeout(CONNECT_TIMEOUT, async {
-        #[cfg(windows)]
-        if bind_if_index > 0 && !target_addr.ip().is_loopback() {
-            use std::os::windows::io::AsRawSocket;
-            let sock = if target_addr.is_ipv6() {
-                tokio::net::TcpSocket::new_v6()?
-            } else {
-                tokio::net::TcpSocket::new_v4()?
-            };
-            ara_platform::app_routing::windows_routes::bind_socket_to_interface(
-                sock.as_raw_socket(),
-                target_addr.is_ipv6(),
-                bind_if_index,
-            )?;
-            return sock.connect(target_addr).await;
-        }
-        let _ = bind_if_index;
-        TcpStream::connect(target_addr).await
-    })
-    .await
-    .map_err(|_| ErrorCode::Busy)?
-    .map_err(|_| ErrorCode::NotFound)?;
     if !endpoint.is_tls {
-        return Ok(ControlStream::Plain(tcp));
+        return Ok((ControlStream::Plain(tcp), peer_addr));
     }
     let connector = cached_tls_connector(pinned_authority)?;
     let server_name =
         ServerName::try_from(endpoint.host.clone()).map_err(|_| ErrorCode::InvalidFrame)?;
-    let tls = timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
+    let remaining = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .max(Duration::from_millis(500));
+    let tls = timeout(remaining, connector.connect(server_name, tcp))
         .await
         .map_err(|_| ErrorCode::Busy)?
         .map_err(|_| ErrorCode::Unauthenticated)?;
-    Ok(ControlStream::Tls(Box::new(tls)))
+    Ok((ControlStream::Tls(Box::new(tls)), peer_addr))
 }
 
 async fn read_to_eof_bounded(
@@ -771,10 +913,7 @@ async fn read_http_response_from_stream(
                 if vtrim.is_empty() || !vtrim.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(ErrorCode::InvalidFrame);
                 }
-                let parsed: usize = vtrim.parse().map_err(|_| ErrorCode::InvalidFrame)?;
-                if parsed > MAX_HTTP_BODY_BYTES {
-                    return Err(ErrorCode::InvalidLength);
-                }
+                let parsed: usize = vtrim.parse().map_err(|_| ErrorCode::InvalidLength)?;
                 if let Some(prev) = content_length
                     && prev != parsed
                 {
@@ -819,10 +958,20 @@ async fn read_http_response_from_stream(
     }
 
     let mut body_buf = raw.split_off(header_end + 4);
-    // A 204 or 304 ends at the header boundary even when the server keeps the socket open.
-    if matches!(status, 204 | 304) {
+    // Per RFC 9110 §8.6 / RFC 9112 §6.3 Rule 1, 204 and 304 have zero wire body;
+    // 304 may legally carry a non-zero Content-Length describing the cached representation.
+    if status == 204 {
         if chunked || content_length.is_some_and(|len| len != 0) || !body_buf.is_empty() {
             return Err(ErrorCode::InvalidFrame);
+        }
+        content_length = Some(0);
+    } else if status == 304 {
+        if !body_buf.is_empty() {
+            return Err(ErrorCode::InvalidFrame);
+        }
+        if chunked {
+            chunked = false;
+            server_close = true;
         }
         content_length = Some(0);
     }
@@ -830,6 +979,9 @@ async fn read_http_response_from_stream(
         return Err(ErrorCode::InvalidLength);
     }
     let (body, reusable) = if let Some(expected_len) = content_length {
+        if expected_len > MAX_HTTP_BODY_BYTES {
+            return Err(ErrorCode::InvalidLength);
+        }
         while body_buf.len() < expected_len {
             let n = stream
                 .read(&mut tmp)
@@ -846,11 +998,10 @@ async fn read_http_response_from_stream(
         }
         (body_buf, !close_on_eof && !server_close)
     } else if chunked {
-        read_to_eof_bounded(&mut *stream, &mut body_buf, MAX_HTTP_BODY_BYTES + 8192).await?;
-        (
-            decode_chunked_bounded(&body_buf, MAX_HTTP_BODY_BYTES)?,
-            false,
-        )
+        let decoded =
+            read_chunked_body_from_stream(&mut *stream, &mut body_buf, MAX_HTTP_BODY_BYTES)
+                .await?;
+        (decoded, !close_on_eof && !server_close)
     } else {
         read_to_eof_bounded(&mut *stream, &mut body_buf, MAX_HTTP_BODY_BYTES).await?;
         (body_buf, false)
@@ -936,7 +1087,7 @@ async fn http_request(
     auth: Option<(&str, &str)>,
     json_body: Option<&[u8]>,
 ) -> Result<HttpResponse, ErrorCode> {
-    http_request_with_headers(
+    Ok(http_request_with_headers(
         endpoint,
         pinned_authority,
         method,
@@ -945,7 +1096,8 @@ async fn http_request(
         &[],
         json_body,
     )
-    .await
+    .await?
+    .0)
 }
 
 async fn http_request_with_headers(
@@ -956,7 +1108,7 @@ async fn http_request_with_headers(
     auth: Option<(&str, &str)>,
     extra_headers: &[(&str, &str)],
     json_body: Option<&[u8]>,
-) -> Result<HttpResponse, ErrorCode> {
+) -> Result<(HttpResponse, SocketAddr), ErrorCode> {
     let req = build_http_request_bytes(
         endpoint,
         method,
@@ -967,7 +1119,7 @@ async fn http_request_with_headers(
         false,
     )?;
     let run = async {
-        let mut stream = connect_endpoint(endpoint, pinned_authority, 0).await?;
+        let (mut stream, peer_addr) = connect_endpoint(endpoint, pinned_authority, 0).await?;
         stream
             .write_all(req.as_bytes())
             .await
@@ -980,7 +1132,7 @@ async fn http_request_with_headers(
         }
         stream.flush().await.map_err(|_| ErrorCode::Unspecified)?;
         let (resp, _) = read_http_response_from_stream(&mut stream, true).await?;
-        Ok(resp)
+        Ok((resp, peer_addr))
     };
     timeout(IO_TIMEOUT, run)
         .await
@@ -1185,6 +1337,8 @@ struct JoinRoomReq<'a> {
 struct JoinRoomResp {
     network_id: String,
     room_name: String,
+    #[serde(default)]
+    role: Option<String>,
     snapshot: SnapshotEnvelopeDto,
 }
 
@@ -1300,6 +1454,7 @@ pub struct ControlBridge {
     authority_peer_id: PeerId,
     auth_token_hex: String,
     room_op_epoch: AtomicU64,
+    installed_room_epoch: AtomicU64,
     candidate_gen: AtomicU64,
     room_notify: Arc<Notify>,
     active_room: Mutex<Option<ActiveRoom>>,
@@ -1308,6 +1463,7 @@ pub struct ControlBridge {
     snapshot_floors: Mutex<SnapshotFloorStore>,
     keepalive: tokio::sync::Mutex<Option<(u32, ControlStream)>>,
     bind_if_index: Arc<std::sync::atomic::AtomicU32>,
+    resolved_addr: Arc<Mutex<Option<SocketAddr>>>,
     control_api_range: Option<ProtocolRange>,
     control_version: Option<String>,
 }
@@ -1321,6 +1477,10 @@ impl Drop for ControlBridge {
 impl ControlBridge {
     pub fn bind_if_index_handle(&self) -> Arc<std::sync::atomic::AtomicU32> {
         self.bind_if_index.clone()
+    }
+
+    pub fn resolved_control_addr_handle(&self) -> Arc<Mutex<Option<SocketAddr>>> {
+        self.resolved_addr.clone()
     }
 
     /// Send an HTTP/1.1 request reusing a single keep-alive TLS/TCP socket when allowed.
@@ -1381,7 +1541,11 @@ impl ControlBridge {
             let mut stream = match cached.take() {
                 Some(s) => s,
                 None => {
-                    connect_endpoint(&self.endpoint, Some(self.authority_peer_id), cur_if).await?
+                    let (s, peer_addr) =
+                        connect_endpoint(&self.endpoint, Some(self.authority_peer_id), cur_if)
+                            .await?;
+                    *self.resolved_addr.lock().unwrap_or_else(|e| e.into_inner()) = Some(peer_addr);
+                    s
                 }
             };
             let exchange = timeout(IO_TIMEOUT, async {
@@ -1526,7 +1690,9 @@ impl ControlBridge {
             .as_deref()
             .map(|tok| (self_peer_hex.as_str(), tok));
 
-        let (auth_token, authority_peer_id, initial_room) = if let Some(tok) = passkey {
+        let (auth_token, authority_peer_id, initial_room, initial_peer_addr) = if let Some(tok) =
+            passkey
+        {
             let secret_hex = tok.secret_hex();
             let payload = serde_json::to_vec(&RedeemPasskeyReq {
                 peer_id: &self_peer_hex,
@@ -1536,7 +1702,7 @@ impl ControlBridge {
             .map_err(|_| ErrorCode::InvalidFrame)?;
             let (pop_ts, pop_sig) =
                 build_pop_headers(&device_key, "POST", "/v1/passkeys/redeem", &payload)?;
-            let resp = http_request_with_headers(
+            let (resp, peer_addr) = http_request_with_headers(
                 &endpoint,
                 effective_pin,
                 "POST",
@@ -1557,7 +1723,7 @@ impl ControlBridge {
             let token_hex = body.auth_token.ok_or(ErrorCode::Unauthenticated)?;
             let auth_token = parse_hex_fixed::<16>(&token_hex)?;
             let authority_peer_id = PeerId(parse_hex_fixed::<32>(&body.authority_peer_id)?);
-            (auth_token, authority_peer_id, body.room)
+            (auth_token, authority_peer_id, body.room, peer_addr)
         } else {
             let payload = serde_json::to_vec(&RegisterDeviceReq {
                 peer_id: &self_peer_hex,
@@ -1567,7 +1733,7 @@ impl ControlBridge {
             .map_err(|_| ErrorCode::InvalidFrame)?;
             let (pop_ts, pop_sig) =
                 build_pop_headers(&device_key, "POST", "/v1/devices", &payload)?;
-            let resp = http_request_with_headers(
+            let (resp, peer_addr) = http_request_with_headers(
                 &endpoint,
                 effective_pin,
                 "POST",
@@ -1587,7 +1753,7 @@ impl ControlBridge {
             }
             let auth_token = parse_hex_fixed::<16>(&body.auth_token)?;
             let authority_peer_id = PeerId(parse_hex_fixed::<32>(&body.authority_peer_id)?);
-            (auth_token, authority_peer_id, None)
+            (auth_token, authority_peer_id, None, peer_addr)
         };
         if authority_peer_id == self_peer_id {
             return Err(ErrorCode::Forbidden);
@@ -1623,6 +1789,7 @@ impl ControlBridge {
             authority_peer_id,
             auth_token_hex: hex::encode(auth_token),
             room_op_epoch: AtomicU64::new(0),
+            installed_room_epoch: AtomicU64::new(0),
             candidate_gen,
             room_notify: Arc::new(Notify::new()),
             active_room: Mutex::new(None),
@@ -1631,16 +1798,20 @@ impl ControlBridge {
             snapshot_floors: Mutex::new(snapshot_floors),
             keepalive: tokio::sync::Mutex::new(None),
             bind_if_index: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            resolved_addr: Arc::new(Mutex::new(Some(normalize_socket_addr(initial_peer_addr)))),
             control_api_range,
             control_version,
         };
         let verified_room = if let Some(room) = initial_room {
             let epoch = bridge.begin_room_op();
+            let owner = bridge
+                .resolve_joined_owner(&room.network_id, room.role.as_deref())
+                .await;
             Some(bridge.verify_envelope(
                 epoch,
                 &room.network_id,
                 room.room_name,
-                false,
+                owner,
                 None,
                 &room.snapshot,
             )?)
@@ -1694,8 +1865,11 @@ impl ControlBridge {
         self.device_key.clone()
     }
 
-    pub fn endpoint_addr(&self) -> SocketAddr {
-        self.endpoint.addr()
+    pub fn endpoint_addr(&self) -> Option<SocketAddr> {
+        self.resolved_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .or(self.endpoint.addr)
     }
 
     pub fn room_changed_notify(&self) -> Arc<Notify> {
@@ -1957,6 +2131,31 @@ impl ControlBridge {
         )
     }
 
+    async fn resolve_joined_owner(&self, network_id: &str, role: Option<&str>) -> bool {
+        if let Some(r) = role {
+            return r == "owner";
+        }
+        #[derive(serde::Deserialize)]
+        struct RoomRole {
+            network_id: String,
+            role: String,
+        }
+        let auth = Some((self.self_peer_hex.as_str(), self.auth_token_hex.as_str()));
+        let Ok(resp) = self
+            .send_pooled("GET", "/v1/rooms", auth, &[], None)
+            .await
+        else {
+            return false;
+        };
+        if resp.status != 200 {
+            return false;
+        }
+        serde_json::from_slice::<Vec<RoomRole>>(&resp.body)
+            .ok()
+            .and_then(|rooms| rooms.into_iter().find(|r| r.network_id == network_id))
+            .is_some_and(|r| r.role == "owner")
+    }
+
     pub async fn join_room(&self, epoch: u64, code: &str) -> Result<VerifiedRoomJoin, ErrorCode> {
         if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
             return Err(ErrorCode::InvalidFrame);
@@ -1978,11 +2177,14 @@ impl ControlBridge {
         }
         let body: JoinRoomResp =
             serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
+        let owner = self
+            .resolve_joined_owner(&body.network_id, body.role.as_deref())
+            .await;
         self.verify_envelope(
             epoch,
             &body.network_id,
             body.room_name,
-            false,
+            owner,
             None,
             &body.snapshot,
         )
@@ -2119,9 +2321,10 @@ impl ControlBridge {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        let installed = self.installed_room_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         *guard = Some(ActiveRoom {
             owner: joined.owner,
-            epoch: joined.epoch,
+            epoch: installed,
             network_id: joined.network_id,
             room_name: joined.room_name.clone(),
             room_code: joined.room_code.clone(),
@@ -2308,9 +2511,6 @@ impl ControlBridge {
     ) -> Result<(), ErrorCode> {
         let (verifier, before_version) = {
             let guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
-            if self.room_op_epoch.load(Ordering::Acquire) != expected_epoch {
-                return Err(ErrorCode::Busy);
-            }
             let Some(room) = guard.as_ref() else {
                 return Err(ErrorCode::NotFound);
             };
@@ -2377,9 +2577,9 @@ impl ControlBridge {
             Err(e) => return Err(e),
         }
         let mut guard = self.active_room.lock().unwrap_or_else(|e| e.into_inner());
-        if self.room_op_epoch.load(Ordering::Acquire) == expected_epoch
-            && let Some(room) = guard.as_mut()
+        if let Some(room) = guard.as_mut()
             && room.epoch == expected_epoch
+            && room.network_id == expected_network_id
         {
             let mut vguard = verifier.write().unwrap_or_else(|e| e.into_inner());
             match vguard.apply(&signed, now) {
@@ -2713,11 +2913,14 @@ impl ControlBridge {
         let body: RedeemPasskeyResp =
             serde_json::from_slice(&resp.body).map_err(|_| ErrorCode::InvalidFrame)?;
         if let Some(room) = body.room {
+            let owner = self
+                .resolve_joined_owner(&room.network_id, room.role.as_deref())
+                .await;
             Ok(Some(self.verify_envelope(
                 epoch,
                 &room.network_id,
                 room.room_name,
-                false,
+                owner,
                 None,
                 &room.snapshot,
             )?))
@@ -2827,12 +3030,23 @@ impl ControlBridge {
         network_id: [u8; 16],
         target: PeerId,
     ) -> Result<TcpBridgeTicketInfo, ErrorCode> {
+        self.request_tcp_bridge_ticket_replacing(network_id, target, None)
+            .await
+    }
+
+    pub async fn request_tcp_bridge_ticket_replacing(
+        &self,
+        network_id: [u8; 16],
+        target: PeerId,
+        replace_pair_id: Option<[u8; 16]>,
+    ) -> Result<TcpBridgeTicketInfo, ErrorCode> {
         let path = format!("/v1/rooms/{}/tcp-bridge-tickets", hex::encode(network_id));
         let target_hex = hex::encode(target.0);
-        let payload = serde_json::to_vec(&RequestRelayRouteReq {
-            target_peer_id: &target_hex,
-        })
-        .map_err(|_| ErrorCode::InvalidFrame)?;
+        let mut body = serde_json::json!({ "target_peer_id": target_hex });
+        if let Some(pid) = replace_pair_id {
+            body["replace_pair_id_hex"] = serde_json::Value::String(hex::encode(pid));
+        }
+        let payload = serde_json::to_vec(&body).map_err(|_| ErrorCode::InvalidFrame)?;
         let resp = self
             .send_pooled(
                 "POST",
@@ -3262,6 +3476,7 @@ mod tests {
         for (wire, expected) in [
             ("HTTP/1.1 204 No Content\r\n\r\n", 204),
             ("HTTP/1.1 304 Not Modified\r\n\r\n", 304),
+            ("HTTP/1.1 304 Not Modified\r\nContent-Length: 4096\r\n\r\n", 304),
             ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", 200),
         ] {
             server.write_all(wire.as_bytes()).await.unwrap();
@@ -3275,6 +3490,21 @@ mod tests {
             assert_eq!(resp.status, expected);
             assert_eq!(resp.body.is_empty(), matches!(expected, 204 | 304));
             assert!(reusable);
+        }
+        // C14: 204 with non-zero Content-Length and 304 with trailing body bytes must fail.
+        for bad in [
+            "HTTP/1.1 204 No Content\r\nContent-Length: 4\r\n\r\nabcd",
+            "HTTP/1.1 304 Not Modified\r\nContent-Length: 4\r\n\r\nabcd",
+        ] {
+            server.write_all(bad.as_bytes()).await.unwrap();
+            let err = timeout(
+                std::time::Duration::from_secs(1),
+                read_http_response_from_stream(&mut stream, false),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(err, ErrorCode::InvalidFrame);
         }
     }
 
@@ -3328,6 +3558,7 @@ mod tests {
             authority_peer_id: auth_key.peer_id(),
             auth_token_hex: hex::encode([0x77u8; 16]),
             room_op_epoch: AtomicU64::new(0),
+            installed_room_epoch: AtomicU64::new(0),
             candidate_gen: AtomicU64::new(1),
             room_notify: Arc::new(Notify::new()),
             active_room: Mutex::new(None),
@@ -3336,6 +3567,7 @@ mod tests {
             snapshot_floors: Mutex::new(SnapshotFloorStore::load(state_dir).unwrap()),
             keepalive: tokio::sync::Mutex::new(None),
             bind_if_index: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            resolved_addr: Arc::new(Mutex::new(Some(addr))),
             control_api_range: None,
             control_version: None,
         }
@@ -3575,5 +3807,387 @@ mod tests {
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn sign_test_snapshot(
+        authority: &DeviceKey,
+        net_id: [u8; 16],
+        self_pid: PeerId,
+        version: u64,
+        allow_files: bool,
+    ) -> serde_json::Value {
+        let snap = ara_proto::control::NetworkSnapshot {
+            network_id: net_id.to_vec().into(),
+            version,
+            expires_at_unix_secs: unix_now_secs().unwrap() + 600,
+            members: vec![ara_proto::control::Member {
+                peer_id: self_pid.0.to_vec().into(),
+                virtual_ip: vec![100, 64, 0, 1].into(),
+                allow_files,
+            }],
+            subnet_cidr: Some("100.64.0.0/24".to_owned()),
+            denied_pairs: Vec::new(),
+        };
+        let signed = authority.sign_snapshot(&snap).unwrap();
+        serde_json::json!({
+            "network_id": hex::encode(net_id),
+            "authority_peer_id": hex::encode(authority.peer_id().0),
+            "signed_snapshot_hex": hex::encode(prost::Message::encode_to_vec(&signed))
+        })
+    }
+
+    #[tokio::test]
+    async fn c11_join_room_recovers_owner_from_role_or_v0212_rooms_list() {
+        let authority = DeviceKey::from_seed(&[0xC1; 32]);
+        let auth_clone = DeviceKey::from_seed(&[0xC1; 32]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!("ara-ctrl-c11-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bridge = make_test_bridge(addr, &dir, &authority);
+        let net_id = [0x11u8; 16];
+        let mode = Arc::new(Mutex::new("with_role"));
+        let self_pid = bridge.self_peer_id;
+        let server = tokio::spawn({
+            let mode = mode.clone();
+            async move {
+                loop {
+                    let Ok((mut s, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let cur = *mode.lock().unwrap();
+                    let (status, body) = if req.starts_with("POST /v1/rooms/join ") {
+                        let mut obj = serde_json::json!({
+                            "network_id": hex::encode(net_id),
+                            "room_name": "C11",
+                            "virtual_ip": "100.64.0.1",
+                            "snapshot": sign_test_snapshot(&auth_clone, net_id, self_pid, 1, false),
+                        });
+                        if cur == "with_role" {
+                            obj["role"] = serde_json::json!("owner");
+                        }
+                        ("200 OK", obj.to_string())
+                    } else if cur == "legacy_rooms_ok" {
+                        (
+                            "200 OK",
+                            serde_json::json!([{
+                                "network_id": hex::encode(net_id),
+                                "room_name": "C11",
+                                "role": "owner",
+                                "virtual_ip": "100.64.0.1",
+                                "snapshot_version": 1
+                            }])
+                            .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(body.as_bytes()).await;
+                }
+            }
+        });
+
+        let j1 = bridge.join_room(bridge.begin_room_op(), "123456").await.unwrap();
+        assert!(j1.owner);
+        bridge.install_room(&j1).unwrap();
+        assert!(bridge.is_room_owner());
+
+        *mode.lock().unwrap() = "legacy_rooms_ok";
+        let j2 = bridge.join_room(bridge.begin_room_op(), "123456").await.unwrap();
+        assert!(j2.owner);
+
+        *mode.lock().unwrap() = "legacy_rooms_404";
+        let j3 = bridge.join_room(bridge.begin_room_op(), "123456").await.unwrap();
+        assert!(!j3.owner);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c12_snapshot_floor_store_rotates_to_archive_and_fails_closed_on_corruption() {
+        let dir = std::env::temp_dir().join(format!("ara-ctrl-c12-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let auth = PeerId([0xC2; 32]);
+        let mut store = SnapshotFloorStore::load(&dir).unwrap();
+        for i in 0..300u16 {
+            let mut nid = [0u8; 16];
+            nid[..2].copy_from_slice(&i.to_be_bytes());
+            store.advance(auth, nid, 10 + u64::from(i)).unwrap();
+        }
+        assert!(dir.join(SNAPSHOT_FLOORS_ARCHIVE_FILE_NAME).exists());
+
+        let reloaded = SnapshotFloorStore::load(&dir).unwrap();
+        let nid0 = [0u8; 16];
+        assert_eq!(reloaded.get(auth, nid0), 10);
+        let auth_key = DeviceKey::from_seed(&[0xC2; 32]);
+        let snap9 = auth_key
+            .sign_snapshot(&ara_proto::control::NetworkSnapshot {
+                network_id: nid0.to_vec().into(),
+                version: 9,
+                expires_at_unix_secs: unix_now_secs().unwrap() + 600,
+                members: Vec::new(),
+                subnet_cidr: Some("100.64.0.0/24".to_owned()),
+                denied_pairs: Vec::new(),
+            })
+            .unwrap();
+        let mut verifier =
+            SnapshotVerifier::new(auth_key.peer_id(), nid0, reloaded.get(auth, nid0).saturating_sub(1))
+                .unwrap();
+        assert_eq!(
+            verifier.apply(&snap9, unix_now_secs().unwrap()).unwrap_err(),
+            ErrorCode::Rollback
+        );
+
+        let arch_path = dir.join(SNAPSHOT_FLOORS_ARCHIVE_FILE_NAME);
+        let mut raw = fs::read(&arch_path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        fs::write(&arch_path, raw).unwrap();
+        assert_eq!(SnapshotFloorStore::load(&dir).err(), Some(ErrorCode::Crypto));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn c13_failed_room_ops_do_not_break_file_grants_but_install_invalidates_stale_epoch() {
+        let authority = DeviceKey::from_seed(&[0xC3; 32]);
+        let auth_clone = DeviceKey::from_seed(&[0xC3; 32]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!("ara-ctrl-c13-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bridge = make_test_bridge(addr, &dir, &authority);
+        let net_id = [0x13u8; 16];
+        let self_pid = bridge.self_peer_id;
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let (status, body) = if req.starts_with("POST /v1/rooms/join ") {
+                    ("404 Not Found", "{}".to_owned())
+                } else if req.contains("/leave ") {
+                    ("500 Internal Server Error", "{}".to_owned())
+                } else if req.starts_with("PUT /v1/rooms/") && req.contains("/file-grants ") {
+                    (
+                        "200 OK",
+                        sign_test_snapshot(&auth_clone, net_id, self_pid, 2, true).to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_owned())
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(body.as_bytes()).await;
+            }
+        });
+
+        let make_join = |epoch: u64, version: u64| {
+            let signed = authority
+                .sign_snapshot(&ara_proto::control::NetworkSnapshot {
+                    network_id: net_id.to_vec().into(),
+                    version,
+                    expires_at_unix_secs: unix_now_secs().unwrap() + 600,
+                    members: vec![ara_proto::control::Member {
+                        peer_id: self_pid.0.to_vec().into(),
+                        virtual_ip: vec![100, 64, 0, 1].into(),
+                        allow_files: false,
+                    }],
+                    subnet_cidr: Some("100.64.0.0/24".to_owned()),
+                    denied_pairs: Vec::new(),
+                })
+                .unwrap();
+            VerifiedRoomJoin {
+                epoch,
+                network_id: net_id,
+                room_name: "C13".to_owned(),
+                room_code: None,
+                peers: Vec::new(),
+                signed_bytes: prost::Message::encode_to_vec(&signed),
+                owner: true,
+            }
+        };
+        bridge.install_room(&make_join(bridge.begin_room_op(), 1)).unwrap();
+        let ctx1 = bridge.active_room_mesh_context().unwrap();
+
+        assert!(bridge.join_room(bridge.begin_room_op(), "000000").await.is_err());
+        assert!(bridge.leave_room(bridge.begin_room_op()).await.is_err());
+        bridge
+            .set_file_grant_for_room(ctx1.epoch, ctx1.network_id, self_pid, true, None)
+            .await
+            .unwrap();
+
+        bridge.install_room(&make_join(bridge.begin_room_op(), 3)).unwrap();
+        let ctx2 = bridge.active_room_mesh_context().unwrap();
+        assert!(ctx2.epoch > ctx1.epoch);
+        assert_eq!(
+            bridge
+                .set_file_grant_for_room(ctx1.epoch, ctx1.network_id, self_pid, false, None)
+                .await
+                .unwrap_err(),
+            ErrorCode::Busy
+        );
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn c15_chunked_streaming_extensions_trailers_trickle_and_bounds() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut stream = ControlStream::Plain(client);
+        let (mut server, _) = listener.accept().await.unwrap();
+
+        // 1. Chunk extensions + trailers + follow-up Content-Length response on same keep-alive socket.
+        let wire1 = concat!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "5;ext=1\r\nhello\r\n",
+            "6;foo=bar\r\n world\r\n",
+            "0\r\nX-Checksum: ok\r\n\r\n",
+        );
+        server.write_all(wire1.as_bytes()).await.unwrap();
+        let (r1, reuse1) = read_http_response_from_stream(&mut stream, false)
+            .await
+            .unwrap();
+        assert_eq!(r1.body, b"hello world");
+        assert!(reuse1);
+        server
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+            .await
+            .unwrap();
+        let (r2, reuse2) = read_http_response_from_stream(&mut stream, false)
+            .await
+            .unwrap();
+        assert_eq!(r2.body, b"{}");
+        assert!(reuse2);
+
+        // 2. 1-byte trickle decodes cleanly.
+        let trickle = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+        let trickle_writer = tokio::spawn(async move {
+            for b in trickle {
+                server.write_all(std::slice::from_ref(b)).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            server
+        });
+        let (r3, reuse3) = read_http_response_from_stream(&mut stream, false)
+            .await
+            .unwrap();
+        assert_eq!(r3.body, b"abc");
+        assert!(reuse3);
+        let mut server = trickle_writer.await.unwrap();
+
+        // 3. Oversized chunk line and oversized trailer return InvalidLength.
+        let bad_chunk_line = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;{}\r\nhello\r\n0\r\n\r\n",
+            "x".repeat(1100)
+        );
+        server.write_all(bad_chunk_line.as_bytes()).await.unwrap();
+        assert_eq!(
+            read_http_response_from_stream(&mut stream, false)
+                .await
+                .unwrap_err(),
+            ErrorCode::InvalidLength
+        );
+
+        let c2 = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut s2_client = ControlStream::Plain(c2);
+        let (mut s2_srv, _) = listener.accept().await.unwrap();
+        let bad_trailer = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Big: {}\r\n\r\n",
+            "y".repeat(8200)
+        );
+        s2_srv.write_all(bad_trailer.as_bytes()).await.unwrap();
+        assert_eq!(
+            read_http_response_from_stream(&mut s2_client, false)
+                .await
+                .unwrap_err(),
+            ErrorCode::InvalidLength
+        );
+
+        // 4. Truncated chunked EOF returns InvalidFrame.
+        let c3 = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut s3_client = ControlStream::Plain(c3);
+        let (mut s3_srv, _) = listener.accept().await.unwrap();
+        s3_srv
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe")
+            .await
+            .unwrap();
+        drop(s3_srv);
+        assert_eq!(
+            read_http_response_from_stream(&mut s3_client, false)
+                .await
+                .unwrap_err(),
+            ErrorCode::InvalidFrame
+        );
+        drop(server);
+        drop(s2_srv);
+    }
+
+    #[tokio::test]
+    async fn c16_c17_connect_failover_no_fake_addr_and_ipv4_unmap() {
+        let closed_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_l.local_addr().unwrap();
+        drop(closed_l);
+        let live_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_l.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { live_l.accept().await });
+        let (_stream, peer) = connect_addrs_with_budget(
+            [closed_addr, live_addr],
+            tokio::time::Instant::now() + Duration::from_secs(3),
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(peer, live_addr);
+        let _ = accept_task.await;
+
+        assert_eq!(
+            ControlEndpoint::parse("https://ctrl.example.com:8443")
+                .unwrap()
+                .addr(),
+            None
+        );
+
+        let norm = normalize_socket_addr("[::ffff:10.10.0.5]:443".parse().unwrap());
+        assert_eq!(norm, "10.10.0.5:443".parse::<SocketAddr>().unwrap());
+        assert!(
+            crate::peer_tun::detect_subnet_conflict(
+                "10.10.0.0/24".parse().unwrap(),
+                &[],
+                &[norm.ip()],
+            )
+            .is_some()
+        );
     }
 }

@@ -1,4 +1,6 @@
-use super::state::{MAX_LANE_PIPELINE_DEPTH, ProgressWatchdog, sleep_until_opt};
+use super::state::{
+    MAX_LANE_PIPELINE_DEPTH, ProgressWatchdog, effective_idle_timeout, sleep_until_opt,
+};
 pub(super) use crate::receiver::validate_offer;
 use crate::{
     budget::DeviceTransferBudget,
@@ -78,12 +80,54 @@ pub fn prehash_file_and_chunks(file: &mut std::fs::File) -> Result<PrehashedFile
     Ok((size, full.finalize().into(), hashes))
 }
 
+/// Single-pass pre-hash reserving manifest budget before allocation and checking `is_cancelled`
+/// before every chunk read. Rewinds `file` back to offset 0 before returning.
+pub fn prehash_file_and_chunks_cancelable(
+    file: &mut std::fs::File,
+    budget: &Arc<DeviceTransferBudget>,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<(PrehashedFile, crate::budget::MemoryReservationGuard), ErrorCode> {
+    use std::io::{Read as _, Seek as _};
+    let meta = file.metadata().map_err(|_| ErrorCode::Unspecified)?;
+    if !meta.is_file() {
+        return Err(ErrorCode::Forbidden);
+    }
+    let size = meta.len();
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| ErrorCode::Unspecified)?;
+    let chunks = total_chunks(size);
+    let hash_bytes = chunks.checked_mul(32).ok_or(ErrorCode::InvalidLength)?;
+    let hash_guard = budget.try_reserve_manifest(hash_bytes)?;
+    let mut hashes = Vec::new();
+    hashes
+        .try_reserve_exact(chunks as usize)
+        .map_err(|_| ErrorCode::Busy)?;
+    let mut full = Sha256::new();
+    let mut buf = vec![0u8; size.min(u64::from(CHUNK_SIZE)) as usize];
+    let mut remaining = size;
+    while remaining > 0 {
+        if is_cancelled() {
+            return Err(ErrorCode::Unspecified);
+        }
+        let n = remaining.min(u64::from(CHUNK_SIZE)) as usize;
+        file.read_exact(&mut buf[..n])
+            .map_err(|_| ErrorCode::Unspecified)?;
+        full.update(&buf[..n]);
+        hashes.push(Sha256::digest(&buf[..n]).into());
+        remaining -= n as u64;
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| ErrorCode::Unspecified)?;
+    Ok(((size, full.finalize().into(), hashes), hash_guard))
+}
+
 pub(super) async fn prehash_source(
     path: &Path,
     expected_size: u64,
     expected_sha256: &[u8],
     expected_source_id: Option<crate::storage::FileIdentity>,
     precomputed: Option<Arc<Vec<[u8; 32]>>>,
+    precomputed_guard: Option<crate::budget::MemoryReservationGuard>,
     budget: &Arc<DeviceTransferBudget>,
     authorize: &(impl Fn() -> Result<(), ErrorCode> + Sync + ?Sized),
 ) -> Result<
@@ -110,7 +154,10 @@ pub(super) async fn prehash_source(
     }
     let chunks = total_chunks(expected_size);
     let hash_bytes = chunks.checked_mul(32).ok_or(ErrorCode::InvalidLength)?;
-    let hash_guard = budget.try_reserve_manifest(hash_bytes)?;
+    let hash_guard = match precomputed_guard {
+        Some(g) if precomputed.as_ref().is_some_and(|h| h.len() as u64 == chunks) => g,
+        _ => budget.try_reserve_manifest(hash_bytes)?,
+    };
     if let Some(hashes) = precomputed
         && hashes.len() as u64 == chunks
     {
@@ -225,6 +272,7 @@ async fn handle_lane_frame(
     credit: &mut SenderLaneCredit,
     watchdog: &mut ProgressWatchdog,
     done_tx: &mpsc::Sender<(u8, u64, Result<u64, ErrorCode>)>,
+    block_progress_notify: &Arc<tokio::sync::Notify>,
     remote_cancel_flag: Option<&Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<(), ErrorCode> {
     let msg = frame?.ok_or(ErrorCode::NotFound)?;
@@ -259,6 +307,7 @@ async fn handle_lane_frame(
             // Only a strict credit increase resets the idle watchdog.
             if limit > prev_h {
                 watchdog.record_progress(Instant::now());
+                block_progress_notify.notify_one();
             }
         }
         Some(File::Cancel(code)) => {
@@ -288,6 +337,7 @@ pub(super) async fn send_lane_worker(
     hard_deadline: Option<Instant>,
     mut paused_rx: watch::Receiver<bool>,
     rate_limit_bytes_per_sec: Option<Arc<std::sync::atomic::AtomicU64>>,
+    block_progress_notify: Arc<tokio::sync::Notify>,
     remote_cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<(), ErrorCode> {
     let hdr = DataStreamHeader {
@@ -345,6 +395,10 @@ pub(super) async fn send_lane_worker(
                         }
                     } else {
                         tx.flush().await.map_err(|_| ErrorCode::NotFound)?;
+                        watchdog.set_idle_timeout(effective_idle_timeout(
+                            idle_timeout,
+                            rate_limit_bytes_per_sec.as_ref(),
+                        ));
                         watchdog.set_task_paused(*paused_rx.borrow_and_update(), Instant::now());
                         let deadline = watchdog.next_deadline();
                         tokio::select! {
@@ -385,6 +439,7 @@ pub(super) async fn send_lane_worker(
                                     &mut credit,
                                     &mut watchdog,
                                     &done_tx,
+                                    &block_progress_notify,
                                     remote_cancel_flag.as_ref(),
                                 )
                                 .await?;
@@ -396,6 +451,10 @@ pub(super) async fn send_lane_worker(
             }
         } else {
             tx.flush().await.map_err(|_| ErrorCode::NotFound)?;
+            watchdog.set_idle_timeout(effective_idle_timeout(
+                idle_timeout,
+                rate_limit_bytes_per_sec.as_ref(),
+            ));
             watchdog.set_task_paused(*paused_rx.borrow_and_update(), Instant::now());
             let deadline = watchdog.next_deadline();
             tokio::select! {
@@ -429,6 +488,7 @@ pub(super) async fn send_lane_worker(
                         &mut credit,
                         &mut watchdog,
                         &done_tx,
+                        &block_progress_notify,
                         remote_cancel_flag.as_ref(),
                     )
                     .await?;
@@ -489,6 +549,10 @@ pub(super) async fn send_lane_worker(
                 || *paused_rx.borrow_and_update()
             {
                 authorize()?;
+                watchdog.set_idle_timeout(effective_idle_timeout(
+                    idle_timeout,
+                    rate_limit_bytes_per_sec.as_ref(),
+                ));
                 watchdog.set_task_paused(*paused_rx.borrow_and_update(), Instant::now());
                 let deadline = watchdog.next_deadline();
                 tokio::select! {
@@ -519,6 +583,7 @@ pub(super) async fn send_lane_worker(
                             &mut credit,
                             &mut watchdog,
                             &done_tx,
+                            &block_progress_notify,
                             remote_cancel_flag.as_ref(),
                         )
                         .await?;
@@ -542,9 +607,16 @@ pub(super) async fn send_lane_worker(
                 }
             }
             write_file_frame_no_flush(&mut tx, &block).await?;
+            if rate_limit_bytes_per_sec
+                .as_ref()
+                .is_some_and(|r| r.load(std::sync::atomic::Ordering::Relaxed) > 0)
+            {
+                tx.flush().await.map_err(|_| ErrorCode::NotFound)?;
+            }
             lane_sent = required_high_water;
             offset += blen;
             watchdog.record_progress(Instant::now());
+            block_progress_notify.notify_one();
         }
 
         pending_acks.push_back((next_chunk, clen));

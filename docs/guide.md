@@ -33,11 +33,11 @@
 
 将 ARA_AUTHORITY_PEER_ID 设为可信控制面启动日志中的 authority_peer_id，PEER_ID_OR_VIP 设为目标设备编号或虚拟地址。按应用分流支持 **免付费签名证书的 Windows 方案**：
 - `LanOnly`（推荐）：仅降低 `ara0` IPv4 接口跃点，不劫持默认路由，不修改 DNS，游戏直接填虚拟 IP 即可联机。
-- `PreferExit` / `StrictExit`：安装 `0.0.0.0/1` + `128.0.0.0/1` split-default 路由，按进程树（支持 `.exe` 与游戏目录）将选中程序 TCP/UDP 转发至已开启 `--allow-exit`（默认关闭）且经 `0x5A` 能力帧确认的出口节点，其余流量通过绑定物理网卡（`IP_UNICAST_IF` / `IPV6_UNICAST_IF`）的用户态代理直出，不向物理网卡残留 `/32` 旁路路由；支持 `0x59` Exit UDP 分片与 Full-Cone NAT，IPv4 ICMP Echo 直出放行；启用 `dns_via_exit` 时按目的端口 `53`（与 PID 无关）经出口转发 DNS，并在退出或 TUN 读取中断时自动撤销路由与 DNS 设置。手动禁用 Windows 虚拟网卡后，本次连接保持用户态模式。要恢复分流，请在桌面端重试 TUN、修复网络或重新入房。
+- `PreferExit` / `StrictExit`：安装 `0.0.0.0/1` + `128.0.0.0/1` split-default 路由（仅覆盖 IPv4 默认路由与 IPv4 DNS，不接管或拦截 IPv6；如需严格隔离 IPv6 请在系统侧关闭 IPv6），按进程树（支持 `.exe` 与游戏目录）将选中程序 TCP/UDP 转发至已开启 `--allow-exit`（默认关闭）且经 `0x5A` 能力帧确认的出口节点，其余流量通过绑定物理网卡（`IP_UNICAST_IF` / `IPV6_UNICAST_IF`）的用户态代理直出，不向物理网卡残留 `/32` 旁路路由；支持 `0x59` Exit UDP 分片与 Full-Cone NAT，IPv4 ICMP Echo 直出放行；启用 `dns_via_exit` 时按目的端口 `53`（与 PID 无关）经出口转发 DNS，并在退出或 TUN 读取中断时自动撤销路由与 DNS 设置。手动禁用 Windows 虚拟网卡后，本次连接保持用户态模式。要恢复分流，请在桌面端重试 TUN、修复网络或重新入房。
 - Windows 多网卡环境下，开启出口分流后，Ara 仍通过对端所在的直连 IPv4 网段发送 UDP 数据。多个网段重叠时优先选择前缀最长的网段，前缀等长时优先使用原来的上联网卡。
 - 文件传输仅接受具体文件（支持多选，拒绝文件夹传输与符号链接/重解析点）；按应用分流仍可选择 `.exe` 或游戏目录。
 
-Linux 需要 cgroup v2、ip、nft（兼容 `nftables <= 1.0.8` 及 `CONFIG_NFT_SOCKET=m`）和相应权限。仅跟踪同用户所选程序；Linux 支持 `LanOnly`（仅房间网段走 `ara0`，公网直连）与 `StrictExit`（经 `postrouting` SNAT 改写 `ara0` 源地址并将选中程序的 TCP/UDP 经指定出口节点转发，要求内核具备 `nft_nat`）；`PreferExit` 仅 Windows 支持，Linux 会显式拒绝。Linux 下 `--dns-via-exit` 仅在 `StrictExit` 模式中将选中程序的直连/公网 UDP/TCP 53 端口查询经出口转发（不修改 `/etc/resolv.conf`，回环 stub 仍走回环豁免，内网 DNS 地址由出口 SSRF 规则拦截）。同一网络命名空间内 Linux 按程序路由使用独占锁，防止多实例互删规则。内核允许 fanotify 执行权限事件时在程序启动前附着，否则每 500 毫秒扫描运行中的程序，附着前已建立的连接不受约束。请查看应用结果，在附着后重建连接。关闭规则或退出房间时撤销本次设置。
+Linux 需要 cgroup v2、ip、nft（兼容 `nftables <= 1.0.8` 及 `CONFIG_NFT_SOCKET=m`）和相应权限。仅跟踪目标用户所选程序（root/`sudo` 守护进程严格绑定 `SUDO_UID` 或显式目标 UID，不会跨用户匹配其他账户进程）；退出清理会遍历受管 cgroup 中仍存活的子进程并按父进程记录恢复原 cgroup；Linux 支持 `LanOnly`（仅房间网段走 `ara0`，公网直连）与 `StrictExit`（经 `postrouting` SNAT 改写 `ara0` 源地址并将选中程序的 TCP/UDP 经指定出口节点转发，要求内核具备 `nft_nat`）；`PreferExit` 仅 Windows 支持，Linux 会显式拒绝。Linux 下 `--dns-via-exit` 仅在 `StrictExit` 模式中将选中程序的直连/公网 UDP/TCP 53 端口查询经出口转发（不修改 `/etc/resolv.conf`，回环 stub 仍走回环豁免，内网 DNS 地址由出口 SSRF 规则拦截）。同一网络命名空间内 Linux 按程序路由使用独占锁，防止多实例互删规则。内核允许 fanotify 执行权限事件时在程序启动前附着（若附着失败仅告警并放行，避免阻塞程序启动），否则每 500 毫秒扫描运行中的程序，附着前已建立的连接不受约束。请查看应用结果，在附着后重建连接。关闭规则或退出房间时撤销本次设置。
 
 ```bash
 # 查看实时房间、节点、虚拟 IP 与网络状态（默认脱敏房间码；--redacted 同步省略传输元数据）
@@ -63,7 +63,7 @@ ara-client file-grant --all-current-members --allow --ttl-secs 3600
 ara-client file-grant --self --allow --membership-lifetime
 ara-client file-grant --peer "$PEER_ID_OR_VIP" --revoke
 
-# 受控每房间 IPv4 UDP 局域网发现（默认关闭；退房/切换房间自动关闭；需守护进程 IPC v3）
+# 受控每房间 IPv4 UDP 局域网发现（默认关闭；退房/切换房间自动关闭；桌面端仅保存端口/mDNS 过滤偏好，不自动跨房间开启；需守护进程 IPC v3）
 # 仅放行 Minecraft Java (224.0.2.60:4445) 与游戏广播 UDP 端口，限 20 pkt/s/src 及 64 KiB/s
 ara-client lan-discovery --enable
 ara-client lan-discovery --disable
@@ -127,7 +127,7 @@ export ARA_CONTROL_METRICS_TOKEN="<different-random-token>"
   --once
 ./ara-control passkey list --control-url https://127.0.0.1:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID"
 # ./ara-control passkey revoke --control-url https://127.0.0.1:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID" --key-id "$KEY_ID"
-# 核对并撤销设备（0008 之前未追踪兑换记录可加 --legacy-untracked）
+# 核对并撤销设备（未追踪兑换记录含 0008 前旧库及修复前已注册设备重复兑换；--legacy-untracked 筛选无任何密钥来源记录的设备）
 ./ara-control device list --control-url https://127.0.0.1:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID"
 ./ara-control device list --legacy-untracked --control-url https://127.0.0.1:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID"
 # ./ara-control device revoke --control-url https://127.0.0.1:8443 --authority-peer-id "$ARA_AUTHORITY_PEER_ID" --peer-id "$PEER_ID"

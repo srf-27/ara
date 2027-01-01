@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ara_core::scheduler::{MemoryPool, MemoryReservation, ParentMemoryBudget};
+use ara_core::scheduler::{MemoryPool, MemoryReservation, SharedMemoryBudget};
 use ara_proto::{
     ErrorCode, FlowId, IpPacket, PeerId, TrafficClass,
     mux::{SplitEndpoint, SplitOpenHeader, SplitOpenReply, StreamHeader},
@@ -34,6 +34,7 @@ pub const SPLIT_MAX_GLOBAL_FLOWS: usize = 1024;
 pub const SPLIT_PER_FLOW_DIR_RING_BYTES: usize = 48 * 1024;
 pub const SHARD_TARGET_FLOWS: usize = 64;
 pub const SHARD_MAX_FLOWS: usize = 128;
+pub const SPLIT_MAX_SHARDS: usize = 256;
 pub const MAX_IP_FRAG_TRACK: usize = 64;
 pub const IP_FRAG_TTL: Duration = Duration::from_millis(500);
 pub const TOMBSTONE_TTL: Duration = Duration::from_secs(120);
@@ -492,7 +493,7 @@ pub struct ProductionTcpSplitIngress<A> {
     access: A,
     policy: SplitPolicyEngine,
     peer_policies: HashMap<PeerId, SplitPolicyEngine>,
-    budget: ParentMemoryBudget,
+    budget: SharedMemoryBudget,
     ring_bytes_per_dir: usize,
     max_flows_per_peer: usize,
     next_flow_id: u32,
@@ -506,6 +507,16 @@ pub struct ProductionTcpSplitIngress<A> {
     shards: Vec<SplitShard>,
     pending_opens: VecDeque<PendingSplitOpen>,
     pending_tx: VecDeque<IpPacket>,
+}
+
+impl<A> Drop for ProductionTcpSplitIngress<A> {
+    fn drop(&mut self) {
+        for (_, mut rec) in self.flows.drain() {
+            if let Some(res) = rec.reservation.take() {
+                let _ = self.budget.release(res);
+            }
+        }
+    }
 }
 
 impl<A: SplitAccessPolicy> ProductionTcpSplitIngress<A> {
@@ -529,7 +540,7 @@ impl<A: SplitAccessPolicy> ProductionTcpSplitIngress<A> {
             access,
             policy: SplitPolicyEngine::default(),
             peer_policies: HashMap::new(),
-            budget: ParentMemoryBudget::new(),
+            budget: SharedMemoryBudget::new(),
             ring_bytes_per_dir,
             max_flows_per_peer: SPLIT_MAX_FLOWS_PER_PEER,
             next_flow_id: 1,
@@ -546,9 +557,41 @@ impl<A: SplitAccessPolicy> ProductionTcpSplitIngress<A> {
         }
     }
 
+    pub fn with_shared_budget(mut self, budget: SharedMemoryBudget) -> Self {
+        assert!(
+            self.flows.is_empty(),
+            "cannot swap shared budget after flows exist"
+        );
+        self.budget = budget;
+        self
+    }
+
     pub fn with_max_flows_per_peer(mut self, max_flows: usize) -> Self {
         self.max_flows_per_peer = max_flows.clamp(1, SPLIT_MAX_GLOBAL_FLOWS);
         self
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    pub fn has_managed_tuple(&self, scope: FlowScope, src: SocketAddr, dst: SocketAddr) -> bool {
+        let (fwd, _) = FlowTupleKey::canonical_pair(scope, src, dst);
+        self.index
+            .get(&fwd)
+            .and_then(|id| self.flows.get(id))
+            .is_some_and(|rec| !matches!(rec.kind, FlowKind::Raw))
+    }
+
+    pub fn is_flow_closed(&self, flow_id: FlowId) -> bool {
+        match self.flows.get(&flow_id).map(|r| r.kind) {
+            None | Some(FlowKind::Closed(_)) | Some(FlowKind::Rejected(_)) => true,
+            Some(FlowKind::Raw) => false,
+            Some(FlowKind::Split { shard, handle, .. }) => self.shards.get(shard).is_none_or(|sh| {
+                let sock = sh.sockets.get::<Socket>(handle);
+                sock.state() == State::Closed && !sock.can_recv()
+            }),
+        }
     }
 
     pub fn set_active_scope(&mut self, scope: FlowScope) {
@@ -725,8 +768,7 @@ impl<A: SplitAccessPolicy> ProductionTcpSplitIngress<A> {
                 return Ok(idx);
             }
         }
-        let max_shards = SPLIT_MAX_GLOBAL_FLOWS.div_ceil(SHARD_TARGET_FLOWS);
-        if self.shards.len() < max_shards {
+        if self.shards.len() < SPLIT_MAX_SHARDS {
             self.shards.push(SplitShard::new(scope, tick));
             return Ok(self.shards.len() - 1);
         }

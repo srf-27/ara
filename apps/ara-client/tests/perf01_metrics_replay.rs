@@ -597,3 +597,102 @@ async fn perf01_original_packet_counting_drop_reconciliation_and_v3_fields() {
     let (_, decoded) = EnvelopeV3::decode_response(&encoded).unwrap();
     assert_eq!(decoded, BodyV3::MetricsSnapshot(Box::new(snap)));
 }
+
+#[test]
+fn n11_n13_n14_n15_metrics_prunes_retired_paths_preserves_delayed_loss_and_resets_nic_baseline() {
+    let mut mc = MetricsCollector::new(60_000);
+    mc.reset_for_room_epoch(
+        9,
+        Some(WireCountersSnapshot::default()),
+        Some(NicCountersSnapshot {
+            tx_bytes: 5_000,
+            rx_bytes: 6_000,
+        }),
+    );
+
+    let p1 = peer(1);
+    let sample = |conn_gen: u64, sent: u64, lost: u64, lost_bytes: u64| {
+        (
+            Some(p1),
+            Some(10),
+            ConnRole::Primary,
+            ConnCounterSample {
+                conn_gen,
+                role: Some(ConnRole::Primary),
+                udp_tx_bytes: sent * 100,
+                udp_rx_bytes: 0,
+                sent_packets: sent,
+                lost_packets: lost,
+                lost_bytes,
+                rtt_ms: Some(20),
+            },
+        )
+    };
+    let live = [LivePrimaryPeer {
+        peer_id: p1,
+        path_id: 10,
+        path: PathKind::Direct,
+        current_rtt_ms: Some(20),
+    }];
+    let _ = mc.snapshot(
+        1_000,
+        &live,
+        &[sample(1, 100, 0, 0)],
+        WireCountersSnapshot::default(),
+        None,
+    );
+
+    // N13 + N14: Delayed loss report on an idle tick (d_sent=0, d_lost=5) is preserved.
+    let snap2 = mc.snapshot(
+        2_000,
+        &live,
+        &[sample(1, 100, 5, 500)],
+        WireCountersSnapshot::default(),
+        None,
+    );
+    assert_eq!(snap2.transport_lost_packets, 5);
+    assert_eq!(snap2.retransmit_bytes, 500);
+    let pm2 = snap2
+        .peers
+        .iter()
+        .find(|p| p.peer_id.as_ref() == p1.0)
+        .unwrap();
+    assert_eq!(pm2.transport_loss_ppm, Some(50_000));
+
+    // N11: Retired (peer, path_id) transport history is evicted once path leaves live set.
+    let snap3 = mc.snapshot(120_000, &[], &[], WireCountersSnapshot::default(), None);
+    assert!(snap3.peers.is_empty());
+    let snap4 = mc.snapshot(
+        121_000,
+        &live,
+        &[sample(2, 20, 0, 0)],
+        WireCountersSnapshot::default(),
+        None,
+    );
+    let pm4 = snap4
+        .peers
+        .iter()
+        .find(|p| p.peer_id.as_ref() == p1.0)
+        .unwrap();
+    assert_eq!(pm4.transport_loss_ppm, Some(0));
+
+    // N15: Switching NIC re-baselines without spiking rate or losing cumulative bytes.
+    mc.reset_nic_baseline(Some(NicCountersSnapshot {
+        tx_bytes: 100,
+        rx_bytes: 200,
+    }));
+    let snap5 = mc.snapshot(
+        122_000,
+        &live,
+        &[sample(2, 20, 0, 0)],
+        WireCountersSnapshot::default(),
+        Some(NicCountersSnapshot {
+            tx_bytes: 150,
+            rx_bytes: 260,
+        }),
+    );
+    assert_eq!(snap5.nic_tx_bytes, Some(50));
+    assert_eq!(snap5.nic_rx_bytes, Some(60));
+    assert_eq!(snap5.nic_tx_bps, Some(50));
+    assert_eq!(snap5.nic_rx_bps, Some(60));
+}

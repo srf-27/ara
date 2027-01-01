@@ -10,7 +10,7 @@
 
 use crate::OsTunDevice;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{self, ErrorKind},
     net::IpAddr,
     path::{Component, Path, PathBuf},
@@ -74,9 +74,14 @@ pub struct AppRoutingSpec {
     pub mode: AppRouteMode,
     pub dns_via_exit: bool,
     pub lan_routes: Vec<ipnet::IpNet>,
+    pub target_uid: Option<u32>,
 }
 
 impl AppRoutingSpec {
+    pub fn with_target_uid(mut self, target_uid: Option<u32>) -> Self {
+        self.target_uid = target_uid;
+        self
+    }
     pub fn from_raw(
         target: AppRoutingTarget,
         raw_app_paths: &[String],
@@ -116,6 +121,7 @@ impl AppRoutingSpec {
             mode,
             dns_via_exit,
             lan_routes,
+            target_uid: None,
         })
     }
 
@@ -659,6 +665,58 @@ pub const fn is_os_supported(os: &str) -> bool {
     matches!(os.as_bytes(), b"windows" | b"linux")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExitAddressFamilySupport {
+    pub ipv4: bool,
+    pub ipv6: bool,
+    pub blocks_unrouted_family_in_strict: bool,
+}
+
+/// Platform address-family coverage for exit split-default routing.
+pub const fn platform_exit_address_family_support(os: &str) -> ExitAddressFamilySupport {
+    match os.as_bytes() {
+        b"windows" => ExitAddressFamilySupport {
+            ipv4: true,
+            ipv6: false,
+            blocks_unrouted_family_in_strict: false,
+        },
+        b"linux" => ExitAddressFamilySupport {
+            ipv4: true,
+            ipv6: true,
+            blocks_unrouted_family_in_strict: true,
+        },
+        _ => ExitAddressFamilySupport {
+            ipv4: false,
+            ipv6: false,
+            blocks_unrouted_family_in_strict: false,
+        },
+    }
+}
+
+/// Resolve the original cgroup to restore a PID into on teardown, walking ancestors so child
+/// processes that inherited the managed cgroup return to their parent's original group.
+pub fn resolve_restore_cgroup(
+    pid: u32,
+    origins: &HashMap<u32, PathBuf>,
+    ppids: &HashMap<u32, u32>,
+    fallback: &Path,
+) -> PathBuf {
+    let mut cur = pid;
+    for _ in 0..16 {
+        if let Some(orig) = origins.get(&cur) {
+            return orig.clone();
+        }
+        let Some(&parent) = ppids.get(&cur) else {
+            break;
+        };
+        if parent == 0 || parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    fallback.to_path_buf()
+}
+
 /// Active OS-level per-process forced routing session.
 ///
 /// Automatically tears down all installed OS filters/rules when dropped.
@@ -1129,5 +1187,33 @@ mod tests {
         assert!(is_os_supported("linux"));
         assert!(!is_os_supported("macos"));
         assert!(!is_os_supported("freebsd"));
+    }
+
+    #[test]
+    fn p10_p13_restore_cgroup_walks_ancestors_and_platform_af_support() {
+        let mut origins = HashMap::new();
+        origins.insert(100u32, PathBuf::from("/sys/fs/cgroup/user.slice/app"));
+        let mut ppids = HashMap::new();
+        ppids.insert(101u32, 100u32);
+        ppids.insert(102u32, 101u32);
+        let fallback = PathBuf::from("/sys/fs/cgroup/fallback");
+
+        assert_eq!(
+            resolve_restore_cgroup(100, &origins, &ppids, &fallback),
+            PathBuf::from("/sys/fs/cgroup/user.slice/app")
+        );
+        assert_eq!(
+            resolve_restore_cgroup(102, &origins, &ppids, &fallback),
+            PathBuf::from("/sys/fs/cgroup/user.slice/app")
+        );
+        assert_eq!(
+            resolve_restore_cgroup(999, &origins, &ppids, &fallback),
+            fallback
+        );
+
+        let win = platform_exit_address_family_support("windows");
+        assert!(win.ipv4 && !win.ipv6 && !win.blocks_unrouted_family_in_strict);
+        let lin = platform_exit_address_family_support("linux");
+        assert!(lin.ipv4 && lin.ipv6 && lin.blocks_unrouted_family_in_strict);
     }
 }

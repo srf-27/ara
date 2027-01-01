@@ -31,6 +31,7 @@ pub const ON_TIME_DEADLINE: Duration = Duration::from_millis(20);
 pub const BREAKER_QUEUE_HIGH: Duration = Duration::from_millis(15);
 pub const MAX_ARRIVAL_ENTRIES_PER_FLOW: usize = 1024;
 pub const MAX_GLOBAL_ARRIVAL_ENTRIES: usize = 65_536;
+pub const REDUNDANCY_MAX_GROUP_PAIRS: usize = 256;
 const MAX_RETIRING_GROUPS: usize = 8;
 const ONE_SEC: Duration = Duration::from_secs(1);
 const ONE_SEC_NS: u64 = 1_000_000_000;
@@ -267,8 +268,12 @@ pub struct ReceiverArrivalLog {
     tracking_start_ns: Option<u64>,
     created_at: Instant,
     entries: BTreeMap<(u32, u64, u64), (u64, Instant)>, // (flow_id, seq, path_id) -> (arrival_ns, recorded_at)
+    order: VecDeque<(Instant, (u32, u64, u64))>,
+    last_inserted_at: Option<Instant>,
+    needs_full_scan: bool,
     flow_counts: HashMap<u32, usize>,
     incomplete_until: HashMap<u32, Instant>,
+    next_incomplete_expiry: Option<Instant>,
 }
 
 impl ReceiverArrivalLog {
@@ -278,8 +283,12 @@ impl ReceiverArrivalLog {
             tracking_start_ns: None,
             created_at: Instant::now(),
             entries: BTreeMap::new(),
+            order: VecDeque::new(),
+            last_inserted_at: None,
+            needs_full_scan: false,
             flow_counts: HashMap::new(),
             incomplete_until: HashMap::new(),
+            next_incomplete_expiry: None,
         }
     }
 
@@ -289,8 +298,12 @@ impl ReceiverArrivalLog {
             tracking_start_ns: Some(start_ns),
             created_at: Instant::now(),
             entries: BTreeMap::new(),
+            order: VecDeque::new(),
+            last_inserted_at: None,
+            needs_full_scan: false,
             flow_counts: HashMap::new(),
             incomplete_until: HashMap::new(),
+            next_incomplete_expiry: None,
         }
     }
 
@@ -359,23 +372,64 @@ impl ReceiverArrivalLog {
     }
 
     pub fn mark_flow_incomplete(&mut self, flow_id: FlowId, now: Instant) {
-        self.incomplete_until
-            .insert(flow_id.0, now + REDUNDANCY_FEEDBACK_RETENTION);
+        let until = now + REDUNDANCY_FEEDBACK_RETENTION;
+        self.incomplete_until.insert(flow_id.0, until);
+        self.next_incomplete_expiry =
+            Some(self.next_incomplete_expiry.map_or(until, |cur| cur.min(until)));
+    }
+
+    fn expire_inner(&mut self, now: Instant, max_pop: Option<usize>) {
+        if self.needs_full_scan {
+            let counts = &mut self.flow_counts;
+            self.entries.retain(|&(fid, _, _), (_, at)| {
+                let keep = now.saturating_duration_since(*at) <= REDUNDANCY_FEEDBACK_RETENTION;
+                if !keep && let Some(cnt) = counts.get_mut(&fid) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        counts.remove(&fid);
+                    }
+                }
+                keep
+            });
+            let mut rebuilt: Vec<(Instant, (u32, u64, u64))> =
+                self.entries.iter().map(|(&k, &(_, at))| (at, k)).collect();
+            rebuilt.sort_unstable_by_key(|&(at, k)| (at, k));
+            self.last_inserted_at = rebuilt.last().map(|&(at, _)| at);
+            self.order = VecDeque::from(rebuilt);
+            self.needs_full_scan = false;
+        } else {
+            let mut popped = 0usize;
+            while max_pop.is_none_or(|m| popped < m)
+                && self
+                    .order
+                    .front()
+                    .is_some_and(|&(at, _)| now.saturating_duration_since(at) > REDUNDANCY_FEEDBACK_RETENTION)
+            {
+                let Some((_, key)) = self.order.pop_front() else {
+                    break;
+                };
+                if self.entries.remove(&key).is_some()
+                    && let Some(cnt) = self.flow_counts.get_mut(&key.0)
+                {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        self.flow_counts.remove(&key.0);
+                    }
+                }
+                popped += 1;
+            }
+            if self.order.is_empty() {
+                self.last_inserted_at = None;
+            }
+        }
+        if self.next_incomplete_expiry.is_some_and(|t| now >= t) {
+            self.incomplete_until.retain(|_, &mut until| now < until);
+            self.next_incomplete_expiry = self.incomplete_until.values().copied().min();
+        }
     }
 
     pub fn expire(&mut self, now: Instant) {
-        let counts = &mut self.flow_counts;
-        self.entries.retain(|&(fid, _, _), (_, at)| {
-            let keep = now.saturating_duration_since(*at) <= REDUNDANCY_FEEDBACK_RETENTION;
-            if !keep && let Some(cnt) = counts.get_mut(&fid) {
-                *cnt = cnt.saturating_sub(1);
-                if *cnt == 0 {
-                    counts.remove(&fid);
-                }
-            }
-            keep
-        });
-        self.incomplete_until.retain(|_, &mut until| now < until);
+        self.expire_inner(now, None);
     }
 
     /// Record first valid arrival BEFORE deduplication; duplicate arrivals never overwrite it.
@@ -387,12 +441,18 @@ impl ReceiverArrivalLog {
         arrival_ns: u64,
         now: Instant,
     ) -> Result<bool, ErrorCode> {
-        self.expire(now);
+        self.expire_inner(now, Some(64));
         let key = (flow_id.0, sequence, path_id.0);
         if self.entries.contains_key(&key) {
             return Ok(false);
         }
-        let flow_count = self.flow_counts.get(&flow_id.0).copied().unwrap_or(0);
+        let mut flow_count = self.flow_counts.get(&flow_id.0).copied().unwrap_or(0);
+        if flow_count >= MAX_ARRIVAL_ENTRIES_PER_FLOW
+            || self.entries.len() >= MAX_GLOBAL_ARRIVAL_ENTRIES
+        {
+            self.expire_inner(now, None);
+            flow_count = self.flow_counts.get(&flow_id.0).copied().unwrap_or(0);
+        }
         if flow_count >= MAX_ARRIVAL_ENTRIES_PER_FLOW
             || self.entries.len() >= MAX_GLOBAL_ARRIVAL_ENTRIES
         {
@@ -400,6 +460,12 @@ impl ReceiverArrivalLog {
             return Err(ErrorCode::Busy);
         }
         self.entries.insert(key, (arrival_ns, now));
+        self.order.push_back((now, key));
+        if self.last_inserted_at.is_some_and(|prev| now < prev) {
+            self.needs_full_scan = true;
+        } else {
+            self.last_inserted_at = Some(now);
+        }
         *self.flow_counts.entry(flow_id.0).or_default() += 1;
         Ok(true)
     }
@@ -512,8 +578,10 @@ struct GroupState {
     goal: RedundancyGoal,
     clock_epoch: u64,
     max_clock_error_ns: u64,
+    created_at: Instant,
     deadline: Instant,
     pairs: BTreeMap<(u32, u64), SentPair>,
+    settled_pairs: usize,
     on_time_rescues: u64,
     final_rescues: u64,
     unknown_count: u64,
@@ -558,12 +626,54 @@ impl RedundancyController {
     }
 
     fn retire_active_group(&mut self) {
+        while self
+            .retiring_groups
+            .front()
+            .is_some_and(|g| g.settled_pairs == g.pairs.len())
+        {
+            if let Some(done) = self.retiring_groups.pop_front() {
+                let _ = self.finalize_group(done);
+            }
+        }
         if let Some(prev) = self.active_group.take() {
             if self.retiring_groups.len() >= MAX_RETIRING_GROUPS {
                 self.retiring_groups.pop_front();
                 self.trip_breaker(BreakerReason::MissingFeedback);
             }
             self.retiring_groups.push_back(prev);
+        }
+    }
+
+    pub fn has_pending_groups(&self) -> bool {
+        self.active_group.is_some() || !self.retiring_groups.is_empty()
+    }
+
+    /// Extend the settlement deadline of any group holding pairs from a newly sent `VerifyRequest`.
+    pub fn note_verify_sent(
+        &mut self,
+        flow_id: FlowId,
+        first_seq: u64,
+        count: usize,
+        sent_at: Instant,
+        feedback_timeout: Duration,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let Some(end_seq) = first_seq.checked_add((count - 1) as u64) else {
+            return;
+        };
+        let target_deadline = sent_at + feedback_timeout;
+        let lo = (flow_id.0, first_seq);
+        let hi = (flow_id.0, end_seq);
+        for grp in self
+            .retiring_groups
+            .iter_mut()
+            .chain(self.active_group.iter_mut())
+        {
+            if grp.pairs.range(lo..=hi).next().is_some() {
+                grp.deadline = grp.deadline.max(target_deadline);
+            }
         }
     }
 
@@ -621,11 +731,12 @@ impl RedundancyController {
             self.trip_breaker(BreakerReason::InvalidClock);
             return Err(ErrorCode::Expired);
         }
-        if self
-            .active_group
-            .as_ref()
-            .is_some_and(|g| g.clock_epoch != clock.epoch)
-        {
+        if self.active_group.as_ref().is_some_and(|g| {
+            g.clock_epoch != clock.epoch
+                || planned_at.saturating_duration_since(g.created_at)
+                    >= REDUNDANCY_OBSERVATION_WINDOW
+                || g.pairs.len() >= REDUNDANCY_MAX_GROUP_PAIRS
+        }) {
             self.retire_active_group();
         }
         let deadline = planned_at + REDUNDANCY_OBSERVATION_WINDOW + feedback_path_t;
@@ -638,8 +749,10 @@ impl RedundancyController {
                 goal,
                 clock_epoch: clock.epoch,
                 max_clock_error_ns: clock.max_error.as_nanos().min(u64::MAX as u128) as u64,
+                created_at: planned_at,
                 deadline,
                 pairs: BTreeMap::new(),
+                settled_pairs: 0,
                 on_time_rescues: 0,
                 final_rescues: 0,
                 unknown_count: 0,
@@ -750,6 +863,7 @@ impl RedundancyController {
             let attr =
                 Self::attribute_pair(pair.goal, pair.planned_ns, grp.max_clock_error_ns, *item);
             pair.settled = Some(*item);
+            grp.settled_pairs = grp.settled_pairs.saturating_add(1);
             match attr {
                 AttributionOutcome::OnTimeRescue => {
                     grp.on_time_rescues += 1;
@@ -785,13 +899,13 @@ impl RedundancyController {
 
     /// Settle an empty 1 s window (no dual-sent pairs), breaking consecutive zero-gain counts.
     pub fn settle_empty_group(&mut self) {
-        if self.active_group.is_none() {
+        if self.active_group.is_none() && self.retiring_groups.is_empty() {
             self.zero_gain_streak = 0;
         }
     }
 
     fn finalize_group(&mut self, grp: GroupState) -> Option<BreakerReason> {
-        let missing = grp.pairs.values().any(|p| p.settled.is_none()) || grp.unknown_count > 0;
+        let missing = grp.settled_pairs < grp.pairs.len() || grp.unknown_count > 0;
         if missing {
             self.trip_breaker(BreakerReason::MissingFeedback);
             return self.breaker;
@@ -817,7 +931,7 @@ impl RedundancyController {
         if self
             .retiring_groups
             .front()
-            .is_some_and(|g| g.pairs.values().all(|p| p.settled.is_some()) || now >= g.deadline)
+            .is_some_and(|g| g.settled_pairs == g.pairs.len() || now >= g.deadline)
         {
             let grp = self.retiring_groups.pop_front()?;
             return Some(self.finalize_group(grp));
@@ -825,7 +939,7 @@ impl RedundancyController {
         let ready = self
             .active_group
             .as_ref()
-            .is_some_and(|g| g.pairs.values().all(|p| p.settled.is_some()) || now >= g.deadline);
+            .is_some_and(|g| g.settled_pairs == g.pairs.len() || now >= g.deadline);
         if !ready {
             return None;
         }
@@ -955,7 +1069,7 @@ pub struct SinglePathP1Gate {
 }
 
 impl SinglePathP1Gate {
-    pub fn allow(
+    pub fn check_allow(
         &mut self,
         peer_id: PeerId,
         loss_pct: u64,
@@ -967,14 +1081,27 @@ impl SinglePathP1Gate {
             return false;
         }
         let bits = (wire_bytes as u64).saturating_mul(8);
-        let win = self.windows.entry(peer_id).or_default();
-        if win.would_fit(
-            now,
-            bits,
-            SINGLE_PATH_P1_MAX_BPS,
-            Some(SINGLE_PATH_P1_MAX_PPS),
-        ) {
-            win.record(now, bits);
+        self.windows
+            .entry(peer_id)
+            .or_default()
+            .would_fit(now, bits, SINGLE_PATH_P1_MAX_BPS, Some(SINGLE_PATH_P1_MAX_PPS))
+    }
+
+    pub fn record_sent(&mut self, peer_id: PeerId, wire_bytes: usize, now: Instant) {
+        let bits = (wire_bytes as u64).saturating_mul(8);
+        self.windows.entry(peer_id).or_default().record(now, bits);
+    }
+
+    pub fn allow(
+        &mut self,
+        peer_id: PeerId,
+        loss_pct: u64,
+        payload_len: usize,
+        wire_bytes: usize,
+        now: Instant,
+    ) -> bool {
+        if self.check_allow(peer_id, loss_pct, payload_len, wire_bytes, now) {
+            self.record_sent(peer_id, wire_bytes, now);
             true
         } else {
             false

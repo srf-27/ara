@@ -51,10 +51,10 @@ pub const BOOT_ID_CTRL_VER: u8 = 1;
 pub const BOOT_ID_CTRL_NONCE_LEN: usize = 16;
 pub const BOOT_ID_REQ_LEN: usize = 1 + BOOT_ID_CTRL_NONCE_LEN + 16; // 33 B
 pub const BOOT_ID_RESP_LEN: usize = 1 + BOOT_ID_CTRL_NONCE_LEN + 8 + 16; // 41 B
-const STATUS_OK: u8 = 0x00;
+pub const STATUS_OK: u8 = 0x00;
 pub const STATUS_EXPIRED: u8 = 0x01;
-const STATUS_CAPACITY: u8 = 0x02;
-const STATUS_CONFLICT: u8 = 0x03;
+pub const STATUS_CAPACITY: u8 = 0x02;
+pub const STATUS_CONFLICT: u8 = 0x03;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TcpBridgeConfig {

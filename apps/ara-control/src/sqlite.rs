@@ -901,13 +901,22 @@ impl SqliteStore {
         verify_device_token(hmac_secret, peer_id, &nonce, presented_token)
     }
 
-    async fn consume_passkey_tx(
+    async fn lookup_passkey_tx(
         tx: &mut Transaction<'_, Sqlite>,
         secret: &[u8],
         hmac_secret: &[u8; 32],
         expected_kind: Option<&str>,
         now: u64,
-    ) -> Result<([u8; PASSKEY_KEY_ID_LEN], String, Option<[u8; 16]>), ControlError> {
+    ) -> Result<
+        (
+            [u8; PASSKEY_KEY_ID_LEN],
+            String,
+            Option<[u8; 16]>,
+            Option<i64>,
+            i64,
+        ),
+        ControlError,
+    > {
         let mac = compute_passkey_mac(hmac_secret, secret);
         let row = sqlx::query(
             "SELECT key_id, kind, network_id, expires_at_unix_secs, max_uses, use_count, revoked_at_unix_secs
@@ -938,19 +947,40 @@ impl SqliteStore {
         }
         let max_uses: Option<i64> = row.get("max_uses");
         let use_count: i64 = row.get("use_count");
+        let net_opt: Option<Vec<u8>> = row.get("network_id");
+        let net_id = net_opt.as_deref().map(vec_to_arr::<16>).transpose()?;
+        Ok((key_id, kind, net_id, max_uses, use_count))
+    }
+
+    async fn record_passkey_use_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        key_id: [u8; PASSKEY_KEY_ID_LEN],
+        peer_id: PeerId,
+        max_uses: Option<i64>,
+        use_count: i64,
+        now: u64,
+    ) -> Result<(), ControlError> {
         if let Some(max) = max_uses
             && use_count >= max
         {
             return Err(ControlError::forbidden("passkey max uses reached"));
         }
-        let net_opt: Option<Vec<u8>> = row.get("network_id");
-        let net_id = net_opt.as_deref().map(vec_to_arr::<16>).transpose()?;
         sqlx::query("UPDATE passkeys SET use_count = use_count + 1 WHERE key_id = ?")
             .bind(&key_id[..])
             .execute(&mut **tx)
             .await
             .map_err(db_err)?;
-        Ok((key_id, kind, net_id))
+        sqlx::query(
+            "INSERT INTO passkey_redemptions (key_id, peer_id, redeemed_at_unix_secs)
+             VALUES (?, ?, ?)",
+        )
+        .bind(&key_id[..])
+        .bind(&peer_id.0[..])
+        .bind(i64_from_u64(now)?)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1002,11 +1032,16 @@ impl SqliteStore {
                 registered_at_unix_secs: reg_at,
             });
         }
-        let mut redeemed_key_id = None;
+        let mut redeemed_passkey = None;
         if let Some(secret) = enrollment_secret {
-            let (kid, _, _) =
-                Self::consume_passkey_tx(tx, secret, hmac_secret, Some("enrollment"), now).await?;
-            redeemed_key_id = Some(kid);
+            let (kid, _, _, max_uses, use_count) =
+                Self::lookup_passkey_tx(tx, secret, hmac_secret, Some("enrollment"), now).await?;
+            if let Some(max) = max_uses
+                && use_count >= max
+            {
+                return Err(ControlError::forbidden("passkey max uses reached"));
+            }
+            redeemed_passkey = Some((kid, max_uses, use_count));
         } else if require_enrollment_passkey {
             return Err(ControlError::unauthenticated("enrollment passkey required"));
         }
@@ -1022,17 +1057,8 @@ impl SqliteStore {
         .execute(&mut **tx)
         .await
         .map_err(db_err)?;
-        if let Some(kid) = redeemed_key_id {
-            sqlx::query(
-                "INSERT INTO passkey_redemptions (key_id, peer_id, redeemed_at_unix_secs)
-                 VALUES (?, ?, ?)",
-            )
-            .bind(&kid[..])
-            .bind(&peer_id.0[..])
-            .bind(i64_from_u64(now)?)
-            .execute(&mut **tx)
-            .await
-            .map_err(db_err)?;
+        if let Some((kid, max_uses, use_count)) = redeemed_passkey {
+            Self::record_passkey_use_tx(tx, kid, peer_id, max_uses, use_count, now).await?;
         }
         let tok = compute_device_token(hmac_secret, peer_id, &nonce);
         Ok(RegisterDeviceResponse {
@@ -1341,6 +1367,28 @@ impl SqliteStore {
             .value)
     }
 
+    #[expect(clippy::too_many_arguments)]
+    async fn refresh_latest_snapshot_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        network_id: [u8; 16],
+        snap_ver: u64,
+        windows: (u64, u64),
+        subnet_str: &str,
+        authority_key: &DeviceKey,
+        now: u64,
+    ) -> Result<PublishedSnapshot, ControlError> {
+        let snap = Self::load_snapshot_tx(tx, network_id, snap_ver).await?;
+        let members = Self::load_active_members_tx(tx, network_id).await?;
+        let denied = Self::load_denied_pairs_tx(tx, network_id).await?;
+        match snap.refresh_if_stale(authority_key, now, windows, subnet_str, &denied, members)? {
+            Some(next) => {
+                Self::save_snapshot_tx(tx, &next).await?;
+                Ok(next)
+            }
+            None => Ok(snap),
+        }
+    }
+
     async fn join_room_by_network_tx(
         tx: &mut Transaction<'_, Sqlite>,
         peer: PeerId,
@@ -1348,8 +1396,9 @@ impl SqliteStore {
         authority_key: &DeviceKey,
         now: u64,
     ) -> Result<JoinRoomResponse, ControlError> {
-        let (room_name, _owner, subnet_str, next_offset, ttl, grace, snap_ver) =
+        let (room_name, owner, subnet_str, next_offset, ttl, grace, snap_ver) =
             Self::room_meta_tx(tx, network_id).await?;
+        let role = Some(if owner == peer { "owner" } else { "member" }.to_owned());
         let existing = sqlx::query(
             "SELECT virtual_ip, revoked_at_unix_secs FROM room_members WHERE network_id = ? AND peer_id = ?",
         )
@@ -1364,11 +1413,21 @@ impl SqliteStore {
                 return Err(ControlError::forbidden("member was revoked from this room"));
             }
             let vip: Vec<u8> = row.get("virtual_ip");
-            let published = Self::load_snapshot_tx(tx, network_id, snap_ver).await?;
+            let published = Self::refresh_latest_snapshot_tx(
+                tx,
+                network_id,
+                snap_ver,
+                (ttl, grace),
+                &subnet_str,
+                authority_key,
+                now,
+            )
+            .await?;
             return Ok(JoinRoomResponse {
                 network_id: hex::encode(network_id),
                 room_name,
                 virtual_ip: format_virtual_ip(&vip)?.to_string(),
+                role,
                 snapshot: SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id()),
             });
         }
@@ -1424,6 +1483,7 @@ impl SqliteStore {
             network_id: hex::encode(network_id),
             room_name,
             virtual_ip: format_virtual_ip(&vip)?.to_string(),
+            role,
             snapshot: SnapshotEnvelopeDto::from_published(&published, authority_key.peer_id()),
         })
     }
@@ -1655,25 +1715,44 @@ impl SqliteStore {
         Self::ensure_active_member_tx(&mut tx, network_id, caller).await?;
         let (_, _, subnet_str, _, ttl, grace, snap_ver) =
             Self::room_meta_tx(&mut tx, network_id).await?;
-        let snap = Self::load_snapshot_tx(&mut tx, network_id, snap_ver).await?;
-        let members = Self::load_active_members_tx(&mut tx, network_id).await?;
-        let denied = Self::load_denied_pairs_tx(&mut tx, network_id).await?;
-        let current = match snap.refresh_if_stale(
-            authority_key,
-            now,
+        let current = Self::refresh_latest_snapshot_tx(
+            &mut tx,
+            network_id,
+            snap_ver,
             (ttl, grace),
             &subnet_str,
-            &denied,
-            members,
-        )? {
-            Some(next) => {
-                Self::save_snapshot_tx(&mut tx, &next).await?;
-                next
-            }
-            None => snap,
-        };
+            authority_key,
+            now,
+        )
+        .await?;
         tx.commit().await.map_err(db_err)?;
         Ok(current)
+    }
+
+    pub async fn is_pair_network_denied(
+        &self,
+        network_id: [u8; 16],
+        a: PeerId,
+        b: PeerId,
+    ) -> Result<bool, ControlError> {
+        let denied: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM room_acl_rules
+                WHERE network_id = ?
+                  AND allow_network = 0
+                  AND ((src_peer_id = ? AND dst_peer_id = ?)
+                    OR (src_peer_id = ? AND dst_peer_id = ?))
+            )",
+        )
+        .bind(&network_id[..])
+        .bind(&a.0[..])
+        .bind(&b.0[..])
+        .bind(&b.0[..])
+        .bind(&a.0[..])
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(denied != 0)
     }
 
     pub async fn set_acl_rule_idempotent(
@@ -2163,7 +2242,12 @@ impl SqliteStore {
                 key,
                 "upsert_candidates",
                 &scope,
-                &[&network_id, &req.generation.to_be_bytes(), json.as_bytes()],
+                &[
+                    &network_id,
+                    &req.generation.to_be_bytes(),
+                    &ttl.to_be_bytes(),
+                    json.as_bytes(),
+                ],
             )
         });
         if let Some(c) = &ctx
@@ -2535,8 +2619,11 @@ impl SqliteStore {
             .await
             .map_err(db_err)?;
         let room_rows = sqlx::query(
-            "SELECT network_id FROM room_members WHERE peer_id = ? AND revoked_at_unix_secs IS NULL",
+            "SELECT network_id FROM room_members WHERE peer_id = ? AND revoked_at_unix_secs IS NULL
+             UNION
+             SELECT network_id FROM rooms WHERE owner_peer_id = ?",
         )
+        .bind(&target.0[..])
         .bind(&target.0[..])
         .fetch_all(&mut **tx)
         .await
@@ -2556,6 +2643,66 @@ impl SqliteStore {
             rooms.push(vec_to_arr::<16>(&net_b)?);
         }
         Ok(rooms)
+    }
+
+    async fn reconcile_revoked_room_owners_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        rooms: &std::collections::BTreeSet<[u8; 16]>,
+    ) -> Result<(), ControlError> {
+        for &network_id in rooms {
+            let owner_revoked: Option<i64> = sqlx::query_scalar(
+                "SELECT d.revoked_at_unix_secs
+                 FROM rooms r
+                 JOIN devices d ON d.peer_id = r.owner_peer_id
+                 WHERE r.network_id = ?",
+            )
+            .bind(&network_id[..])
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?
+            .flatten();
+            if owner_revoked.is_none() {
+                continue;
+            }
+            let successor: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT m.peer_id
+                 FROM room_members m
+                 JOIN devices d ON d.peer_id = m.peer_id
+                 WHERE m.network_id = ?
+                   AND m.revoked_at_unix_secs IS NULL
+                   AND d.revoked_at_unix_secs IS NULL
+                 ORDER BY m.joined_at_unix_secs ASC, m.peer_id ASC
+                 LIMIT 1",
+            )
+            .bind(&network_id[..])
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            if let Some(next_owner) = successor {
+                sqlx::query(
+                    "UPDATE rooms
+                     SET owner_peer_id = ?, room_code_mac = NULL, room_code_expires_at_unix_secs = 0
+                     WHERE network_id = ?",
+                )
+                .bind(&next_owner[..])
+                .bind(&network_id[..])
+                .execute(&mut **tx)
+                .await
+                .map_err(db_err)?;
+            } else {
+                // Freeze empty room (invalidate code); keep row so empty snapshot bumps and GC reaps it.
+                sqlx::query(
+                    "UPDATE rooms
+                     SET room_code_mac = NULL, room_code_expires_at_unix_secs = 0
+                     WHERE network_id = ?",
+                )
+                .bind(&network_id[..])
+                .execute(&mut **tx)
+                .await
+                .map_err(db_err)?;
+            }
+        }
+        Ok(())
     }
 
     async fn bump_rooms_tx(
@@ -2592,8 +2739,13 @@ impl SqliteStore {
     ) -> Result<u64, ControlError> {
         let _w = self.write_lock.lock().await;
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        let rooms = Self::revoke_device_inner_tx(&mut tx, target, now).await?;
-        let bumped = Self::bump_rooms_tx(&mut tx, rooms, authority_key, now).await?;
+        let affected_rooms: std::collections::BTreeSet<[u8; 16]> =
+            Self::revoke_device_inner_tx(&mut tx, target, now)
+                .await?
+                .into_iter()
+                .collect();
+        Self::reconcile_revoked_room_owners_tx(&mut tx, &affected_rooms).await?;
+        let bumped = Self::bump_rooms_tx(&mut tx, affected_rooms, authority_key, now).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(bumped)
     }
@@ -2913,10 +3065,13 @@ impl SqliteStore {
         let key_id = random_bytes::<PASSKEY_KEY_ID_LEN>()?;
         let secret = random_bytes::<PASSKEY_SECRET_LEN>()?;
         let secret_mac = compute_passkey_mac(hmac_secret, &secret);
+        let canonical_url = ara_proto::passkey::parse_control_url(control_url)
+            .map_err(ControlError::from_proto)?
+            .canonical_url;
         let token = PasskeyToken {
             version: PASSKEY_VERSION,
             kind: PasskeyKind::Enrollment,
-            control_url: control_url.trim_end_matches('/').to_owned(),
+            control_url: canonical_url,
             authority_peer_id,
             key_id,
             secret: secret.to_vec(),
@@ -3040,6 +3195,7 @@ impl SqliteStore {
             }
             revoked_peers.push(pid);
         }
+        Self::reconcile_revoked_room_owners_tx(&mut tx, &affected_rooms).await?;
         let snapshots_bumped =
             Self::bump_rooms_tx(&mut tx, affected_rooms, authority_key, now).await?;
         tx.commit().await.map_err(db_err)?;
@@ -3098,24 +3254,41 @@ impl SqliteStore {
             let tok = presented_token
                 .ok_or_else(|| ControlError::forbidden("existing device requires token"))?;
             Self::authenticate_device_tx(&mut tx, peer_id, tok, hmac_secret).await?;
-            let (_, kind, net_opt) =
-                Self::consume_passkey_tx(&mut tx, secret, hmac_secret, None, now).await?;
+            let (key_id, kind, net_opt, max_uses, use_count) =
+                Self::lookup_passkey_tx(&mut tx, secret, hmac_secret, None, now).await?;
+            let already_redeemed: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM passkey_redemptions WHERE key_id = ? AND peer_id = ?)",
+            )
+            .bind(&key_id[..])
+            .bind(&peer_id.0[..])
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            let room = if kind == "enrollment" {
+                if already_redeemed == 0 {
+                    return Err(ControlError::forbidden("device already enrolled"));
+                }
+                None
+            } else if kind == "room"
+                && let Some(nid) = net_opt
+            {
+                if already_redeemed == 0 {
+                    Self::record_passkey_use_tx(&mut tx, key_id, peer_id, max_uses, use_count, now)
+                        .await?;
+                }
+                Some(
+                    Self::join_room_by_network_tx(&mut tx, peer_id, nid, authority_key, now)
+                        .await?,
+                )
+            } else {
+                return Err(ControlError::forbidden("unsupported passkey kind"));
+            };
             let reg_row =
                 sqlx::query("SELECT registered_at_unix_secs FROM devices WHERE peer_id = ?")
                     .bind(&peer_id.0[..])
                     .fetch_one(&mut *tx)
                     .await
                     .map_err(db_err)?;
-            let room = if kind == "room"
-                && let Some(nid) = net_opt
-            {
-                Some(
-                    Self::join_room_by_network_tx(&mut tx, peer_id, nid, authority_key, now)
-                        .await?,
-                )
-            } else {
-                None
-            };
             (
                 RegisterDeviceResponse {
                     peer_id: hex::encode(peer_id.0),
@@ -3153,10 +3326,6 @@ impl SqliteStore {
             registered_at_unix_secs: reg.registered_at_unix_secs,
             room,
         })
-    }
-
-    pub async fn legacy_untracked_redemption_counts(&self) -> Result<(i64, i64), ControlError> {
-        Ok((0, 0))
     }
 }
 

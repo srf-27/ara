@@ -714,6 +714,7 @@ fn metrics_to_json(m: &ara_proto::ipc::v3::MetricsSnapshot, redacted: bool) -> s
             },
         },
         "overhead": {
+            "transport_lost_bytes": m.retransmit_bytes,
             "retransmit_bytes": m.retransmit_bytes,
             "redundancy_bytes": m.redundancy_bytes,
             "fragment_overhead_bytes": m.fragment_overhead_bytes,

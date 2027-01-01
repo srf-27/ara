@@ -3,13 +3,18 @@
 
 use std::time::{Duration, Instant};
 
-use ara_core::redundancy::{
-    AttributionOutcome, BreakerReason, ClockMapping, CopyRequest, REDUNDANCY_MAX_PAYLOAD_BYTES,
-    ReceiverArrivalLog, RedundancyBudgetGate, RedundancyController, RedundancyGoal,
-    SinglePathP1Gate, SlidingMinRtt,
+use ara_core::{
+    fragment::{REASSEMBLY_TTL, ReassemblyTable, encode_overlay},
+    redundancy::{
+        AttributionOutcome, BreakerReason, ClockMapping, CopyRequest,
+        MAX_ARRIVAL_ENTRIES_PER_FLOW, REDUNDANCY_MAX_GROUP_PAIRS, REDUNDANCY_MAX_PAYLOAD_BYTES,
+        ReceiverArrivalLog, RedundancyBudgetGate, RedundancyController, RedundancyGoal,
+        SinglePathP1Gate, SlidingMinRtt,
+    },
+    scheduler::{MemoryPool, SharedMemoryBudget},
 };
 use ara_proto::{
-    ErrorCode, FlowId, PathId, PeerId, TrafficClass,
+    ErrorCode, FlowId, IpPacket, PathId, PeerId, TrafficClass,
     mux::{ControlRecord, DeliveryOutcome, FeedbackEntry, FeedbackPath, VerifyEntry},
 };
 
@@ -566,4 +571,179 @@ fn sliding_min_rtt_local_verify_and_single_path_p1_gate() {
     }
     assert!(admitted > 0 && admitted <= 60);
     assert!(sp.allow(peer, 5, 100, 120, t0 + Duration::from_secs(1)));
+}
+
+#[test]
+fn n01_n02_n03_redundancy_group_rotates_extends_on_verify_and_preserves_zero_gain_streak() {
+    let t0 = Instant::now();
+    let clk = valid_clock(t0, Duration::from_millis(1));
+    let fp = |pid: u64, ns: u64, outcome| FeedbackPath {
+        path_id: PathId(pid),
+        arrival_ns: ns,
+        outcome,
+    };
+    let on_time_fb = FeedbackEntry {
+        primary: fp(1, 5_000_000, DeliveryOutcome::Arrived),
+        backup: fp(2, 6_000_000, DeliveryOutcome::Arrived),
+    };
+
+    // N01: Rotate on REDUNDANCY_MAX_GROUP_PAIRS and on 1s elapsed window.
+    let mut rot = RedundancyController::new(RedundancyGoal::LowLatencyOnTime);
+    let g1 = rot
+        .record_sent_pair(FlowId(1), 1, PathId(1), PathId(2), t0, 0, Duration::from_millis(200), clk)
+        .unwrap();
+    for seq in 2..=REDUNDANCY_MAX_GROUP_PAIRS as u64 {
+        assert_eq!(
+            rot.record_sent_pair(
+                FlowId(1),
+                seq,
+                PathId(1),
+                PathId(2),
+                t0,
+                0,
+                Duration::from_millis(200),
+                clk,
+            )
+            .unwrap(),
+            g1
+        );
+    }
+    let g2 = rot
+        .record_sent_pair(
+            FlowId(1),
+            REDUNDANCY_MAX_GROUP_PAIRS as u64 + 1,
+            PathId(1),
+            PathId(2),
+            t0,
+            0,
+            Duration::from_millis(200),
+            clk,
+        )
+        .unwrap();
+    assert_ne!(g1, g2);
+    let g3 = rot
+        .record_sent_pair(
+            FlowId(1),
+            REDUNDANCY_MAX_GROUP_PAIRS as u64 + 2,
+            PathId(1),
+            PathId(2),
+            t0 + Duration::from_secs(1),
+            0,
+            Duration::from_millis(200),
+            valid_clock(t0 + Duration::from_secs(1), Duration::from_millis(1)),
+        )
+        .unwrap();
+    assert_ne!(g2, g3);
+
+    // N02: note_verify_sent extends settlement deadline from actual VerifyRequest send time.
+    let mut ver = RedundancyController::new(RedundancyGoal::LowLatencyOnTime);
+    ver.record_sent_pair(FlowId(7), 1, PathId(1), PathId(2), t0, 0, Duration::from_millis(200), clk)
+        .unwrap();
+    ver.note_verify_sent(
+        FlowId(7),
+        1,
+        1,
+        t0 + Duration::from_millis(1_100),
+        Duration::from_millis(1_200),
+    );
+    assert_eq!(ver.settle_group(t0 + Duration::from_millis(1_500)), None);
+    assert_eq!(
+        ver.settle_group(t0 + Duration::from_millis(2_300)),
+        Some(Some(BreakerReason::MissingFeedback))
+    );
+
+    // N03: settle_empty_group must not clear zero-gain streak while another group is pending.
+    let mut streak = RedundancyController::new(RedundancyGoal::LowLatencyOnTime);
+    streak
+        .record_sent_pair(FlowId(2), 1, PathId(1), PathId(2), t0, 0, Duration::from_secs(2), clk)
+        .unwrap();
+    let t1 = t0 + Duration::from_secs(1);
+    streak
+        .record_sent_pair(
+            FlowId(2),
+            2,
+            PathId(1),
+            PathId(2),
+            t1,
+            0,
+            Duration::from_secs(2),
+            valid_clock(t1, Duration::from_millis(1)),
+        )
+        .unwrap();
+    streak.apply_feedback(FlowId(2), 1, 1, &[on_time_fb]).unwrap();
+    assert_eq!(streak.settle_group(t1), Some(None));
+    streak.settle_empty_group();
+    streak.apply_feedback(FlowId(2), 2, 1, &[on_time_fb]).unwrap();
+    assert_eq!(
+        streak.settle_group(t1),
+        Some(Some(BreakerReason::ZeroGainTwoGroups))
+    );
+}
+
+#[test]
+fn n07_receiver_arrival_log_expires_via_fifo_order_and_handles_out_of_order_timestamps() {
+    let t0 = Instant::now();
+    let mut log = ReceiverArrivalLog::with_tracking_start(1, 0);
+    for seq in 1..=MAX_ARRIVAL_ENTRIES_PER_FLOW as u64 {
+        assert_eq!(log.record_arrival(FlowId(9), seq, PathId(1), seq, t0), Ok(true));
+    }
+    assert_eq!(
+        log.record_arrival(FlowId(9), MAX_ARRIVAL_ENTRIES_PER_FLOW as u64 + 1, PathId(1), 0, t0),
+        Err(ErrorCode::Busy)
+    );
+    let t_later = t0 + Duration::from_secs(5);
+    assert_eq!(
+        log.record_arrival(FlowId(9), MAX_ARRIVAL_ENTRIES_PER_FLOW as u64 + 1, PathId(1), 0, t_later),
+        Ok(true)
+    );
+
+    // Out-of-order timestamp triggers full-scan expiry without dropping fresh entries.
+    let mut ooo = ReceiverArrivalLog::with_tracking_start(1, 0);
+    let t_new = t0 + Duration::from_secs(10);
+    let t_old = t0 + Duration::from_secs(6);
+    assert_eq!(ooo.record_arrival(FlowId(3), 1, PathId(1), 1, t_new), Ok(true));
+    assert_eq!(ooo.record_arrival(FlowId(3), 2, PathId(1), 2, t_old), Ok(true));
+    ooo.expire(t0 + Duration::from_millis(10_500));
+    assert_eq!(ooo.record_arrival(FlowId(3), 2, PathId(1), 2, t0 + Duration::from_millis(10_500)), Ok(true));
+    assert_eq!(ooo.record_arrival(FlowId(3), 1, PathId(1), 1, t0 + Duration::from_millis(10_500)), Ok(false));
+}
+
+#[test]
+fn n08_n09_n10_shared_memory_budget_unifies_reassembly_tables_and_releases_on_expire_and_drop() {
+    let budget = SharedMemoryBudget::new();
+    let mut a = ReassemblyTable::with_shared_budget(budget.clone());
+    let mut b = ReassemblyTable::with_shared_budget(budget.clone());
+    let now = Instant::now();
+    let pkt = IpPacket {
+        flow_id: FlowId(1),
+        class: TrafficClass::Realtime,
+        payload: bytes::Bytes::from(vec![0x5a; u16::MAX as usize]),
+    };
+    let frags = encode_overlay(&pkt, 1, 20_000).unwrap();
+    let net = [1u8; 16];
+    // 48 peers * 4 gens * 65535 = 12,582,720 B in table A.
+    for p in 0..48u8 {
+        for g in 0..4u64 {
+            assert_eq!(a.receive(net, PeerId([p; 32]), g, frags[0].clone(), now), Ok(None));
+        }
+    }
+    let a_used = budget.pool_used(MemoryPool::Reassembly);
+    assert_eq!(a_used, 48 * 4 * (u16::MAX as usize));
+    // Table B hits the single shared 16 MiB pool cap after 16 peers * 4 gens, rejecting peer 64.
+    for p in 48..64u8 {
+        for g in 0..4u64 {
+            assert_eq!(
+                b.receive(net, PeerId([p; 32]), g, frags[0].clone(), now + Duration::from_millis(100)),
+                Ok(None)
+            );
+        }
+    }
+    assert_eq!(
+        b.receive(net, PeerId([99; 32]), 1, frags[0].clone(), now + Duration::from_millis(100)),
+        Err(ErrorCode::Busy)
+    );
+    a.expire(now + REASSEMBLY_TTL);
+    assert_eq!(budget.pool_used(MemoryPool::Reassembly), 16 * 4 * (u16::MAX as usize));
+    drop(b);
+    assert_eq!(budget.pool_used(MemoryPool::Reassembly), 0);
 }

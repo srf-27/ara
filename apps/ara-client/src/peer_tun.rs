@@ -607,7 +607,7 @@ impl OptionalTunBridge {
                                 routes,
                                 Some((uplink.if_index, uplink.local_v4)),
                                 format!(
-                                    "已启用按应用 {mode_label}（{} 个条目，物理出口 if#{}，无需付费证书）",
+                                    "已启用按应用 {mode_label}（{} 个条目，物理出口 if#{}，仅覆盖 IPv4 默认路由与 IPv4 DNS（不接管 IPv6），无需付费证书）",
                                     pol.app_paths.len(),
                                     uplink.if_index
                                 ),

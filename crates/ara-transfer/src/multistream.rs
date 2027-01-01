@@ -20,7 +20,7 @@ mod wire;
 
 pub use receiver::MultistreamReceiver;
 pub use sender::MultistreamSender;
-pub use sender_lane::{PrehashedFile, prehash_file_and_chunks};
+pub use sender_lane::{PrehashedFile, prehash_file_and_chunks, prehash_file_and_chunks_cancelable};
 pub use state::{
     AttemptPauseState, ControlSignal, DEFAULT_IDLE_TIMEOUT, LanePreference, MAX_REMOTE_PAUSE,
     MissingChunkMap, MultistreamConfig, MultistreamHandle, MultistreamSource, MultistreamTarget,
@@ -68,6 +68,7 @@ mod tests {
             &digest,
             Some(id_b),
             None,
+            None,
             &budget,
             &|| Ok(()),
         )
@@ -83,6 +84,7 @@ mod tests {
             data.len() as u64,
             &digest,
             Some(id_a),
+            None,
             None,
             &budget,
             &|| Ok(()),

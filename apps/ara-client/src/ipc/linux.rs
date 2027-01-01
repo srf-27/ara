@@ -346,6 +346,10 @@ pub async fn connect_default_daemon_stream(
     Ok((server_pid as u32, daemon, stream))
 }
 
+fn is_provably_stale_socket_connect_err(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::ConnectionRefused
+}
+
 struct UnixSocketLease {
     path: PathBuf,
     uid: u32,
@@ -397,13 +401,22 @@ impl FullUnixServer {
                 .ok_or_else(|| deny("control socket path missing parent directory"))?;
             directory_sync(parent, uid, true)?;
         }
-        // Remove stale socket file only if it is an unconnected socket owned by `uid`.
+        // Remove stale socket file only if it is provably unconnected, owned by `uid`,
+        // and still the exact same inode we probed.
         if let Ok(meta) = std::fs::symlink_metadata(&path)
             && meta.file_type().is_socket()
             && meta.uid() == uid
-            && std::os::unix::net::UnixStream::connect(&path).is_err()
         {
-            let _ = std::fs::remove_file(&path);
+            let id_before = (meta.dev(), meta.ino());
+            if let Err(err) = std::os::unix::net::UnixStream::connect(&path)
+                && is_provably_stale_socket_connect_err(&err)
+                && let Ok(after) = std::fs::symlink_metadata(&path)
+                && after.file_type().is_socket()
+                && after.uid() == uid
+                && (after.dev(), after.ino()) == id_before
+            {
+                let _ = std::fs::remove_file(&path);
+            }
         }
         // Parent directory is already verified 0700 and owned by `uid`; set socket mode
         // directly without mutating the process-wide umask (which breaks concurrent mkdirs).

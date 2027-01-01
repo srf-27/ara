@@ -611,6 +611,22 @@ fn configure_dont_fragment(_sock: &Socket, _is_ipv4: bool) -> bool {
     false
 }
 
+const TCP_BRIDGE_STATUS_OK: u8 = 0x00;
+const TCP_BRIDGE_STATUS_EXPIRED: u8 = 0x01;
+const TCP_BRIDGE_STATUS_CAPACITY: u8 = 0x02;
+const TCP_BRIDGE_STATUS_CONFLICT: u8 = 0x03;
+
+/// Structured failure reason returned by `ara-tcp-bridge --paired`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpBridgeConnectError {
+    Expired,
+    Conflict,
+    Capacity,
+    InvalidTicket,
+    Unreachable,
+    Rejected(u8),
+}
+
 impl RelayMuxUdpSocket {
     pub fn bind(bind_addr: SocketAddr) -> io::Result<Arc<Self>> {
         let sock = Socket::new(
@@ -932,9 +948,9 @@ impl RelayMuxUdpSocket {
         bridge_addr: SocketAddr,
         pair_id: [u8; 16],
         ticket: &[u8],
-    ) -> Result<SocketAddr, ErrorCode> {
+    ) -> Result<SocketAddr, TcpBridgeConnectError> {
         if ticket.len() != 51 {
-            return Err(ErrorCode::InvalidLength);
+            return Err(TcpBridgeConnectError::InvalidTicket);
         }
         {
             let guard = self.routes.read().unwrap_or_else(|e| e.into_inner());
@@ -968,27 +984,31 @@ impl RelayMuxUdpSocket {
             TcpStream::connect(bridge_addr).await
         })
         .await
-        .map_err(|_| ErrorCode::Expired)?
-        .map_err(|_| ErrorCode::NotFound)?;
+        .map_err(|_| TcpBridgeConnectError::Expired)?
+        .map_err(|_| TcpBridgeConnectError::Unreachable)?;
         let _ = tcp.set_nodelay(true);
         timeout(Duration::from_secs(5), tcp.write_all(ticket))
             .await
-            .map_err(|_| ErrorCode::Expired)?
-            .map_err(|_| ErrorCode::NotFound)?;
+            .map_err(|_| TcpBridgeConnectError::Expired)?
+            .map_err(|_| TcpBridgeConnectError::Unreachable)?;
         let _ = timeout(Duration::from_secs(5), tcp.flush()).await;
         let mut ack = [0u8; 1];
         timeout(Duration::from_secs(16), tcp.read_exact(&mut ack))
             .await
-            .map_err(|_| ErrorCode::Expired)?
-            .map_err(|_| ErrorCode::NotFound)?;
-        if ack[0] != 0x00 {
-            return Err(ErrorCode::Forbidden);
+            .map_err(|_| TcpBridgeConnectError::Expired)?
+            .map_err(|_| TcpBridgeConnectError::Unreachable)?;
+        match ack[0] {
+            TCP_BRIDGE_STATUS_OK => {}
+            TCP_BRIDGE_STATUS_EXPIRED => return Err(TcpBridgeConnectError::Expired),
+            TCP_BRIDGE_STATUS_CAPACITY => return Err(TcpBridgeConnectError::Capacity),
+            TCP_BRIDGE_STATUS_CONFLICT => return Err(TcpBridgeConnectError::Conflict),
+            other => return Err(TcpBridgeConnectError::Rejected(other)),
         }
 
         let synth = {
             let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
             if guard.tcp_entries.len() >= MAX_RELAY_ROUTES {
-                return Err(ErrorCode::Busy);
+                return Err(TcpBridgeConnectError::Capacity);
             }
             let id = guard.next_tcp_id.wrapping_add(1).max(1);
             guard.next_tcp_id = id;
@@ -1122,7 +1142,7 @@ impl RelayMuxUdpSocket {
         if guard.tcp_entries.len() >= MAX_RELAY_ROUTES {
             reader.abort();
             writer.abort();
-            return Err(ErrorCode::Busy);
+            return Err(TcpBridgeConnectError::Capacity);
         }
         let entry = Arc::new(TcpBridgeRouteEntry {
             pair_id,
@@ -1146,6 +1166,34 @@ impl RelayMuxUdpSocket {
             w.wake();
         }
         Ok(synth)
+    }
+
+    pub fn remove_tcp_bridge_route_if_synth(
+        &self,
+        peer_id: PeerId,
+        expected_synth: SocketAddr,
+    ) -> bool {
+        let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
+        if guard.tcp_synth_by_peer.get(&peer_id) != Some(&expected_synth) {
+            return false;
+        }
+        guard.tcp_synth_by_peer.remove(&peer_id);
+        let removed = guard.tcp_entries.remove(&expected_synth);
+        self.tcp_route_count
+            .store(guard.tcp_entries.len(), Ordering::SeqCst);
+        drop(guard);
+        if let Some(old) = removed {
+            let dropped = old.rx_queue.lock().unwrap_or_else(|e| e.into_inner()).len();
+            if dropped > 0 {
+                let _ = self
+                    .tcp_rx_pending
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| {
+                        Some(c.saturating_sub(dropped))
+                    });
+            }
+            return true;
+        }
+        false
     }
 
     pub fn remove_relay_route(&self, peer_id: PeerId) {
@@ -2444,5 +2492,80 @@ mod tests {
         assert!(is_synthetic_relay_addr(tcp_mapped));
         assert!(is_tcp_bridge_synth_addr(tcp_v4));
         assert!(is_tcp_bridge_synth_addr(tcp_mapped));
+    }
+
+    #[tokio::test]
+    async fn r05_install_tcp_bridge_route_distinguishes_expired_capacity_conflict() {
+        let sock = RelayMuxUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let peer = PeerId([0x55; 32]);
+        let ticket = [0x01u8; 51];
+        assert_eq!(TCP_BRIDGE_STATUS_OK, ara_relay::tcp_bridge::STATUS_OK);
+        assert_eq!(TCP_BRIDGE_STATUS_EXPIRED, ara_relay::tcp_bridge::STATUS_EXPIRED);
+        assert_eq!(TCP_BRIDGE_STATUS_CAPACITY, ara_relay::tcp_bridge::STATUS_CAPACITY);
+        assert_eq!(TCP_BRIDGE_STATUS_CONFLICT, ara_relay::tcp_bridge::STATUS_CONFLICT);
+        for (status, expected) in [
+            (
+                ara_relay::tcp_bridge::STATUS_EXPIRED,
+                TcpBridgeConnectError::Expired,
+            ),
+            (
+                ara_relay::tcp_bridge::STATUS_CAPACITY,
+                TcpBridgeConnectError::Capacity,
+            ),
+            (
+                ara_relay::tcp_bridge::STATUS_CONFLICT,
+                TcpBridgeConnectError::Conflict,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 51];
+                let _ = s.read_exact(&mut buf).await;
+                let _ = s.write_all(&[status]).await;
+            });
+            let err = sock
+                .install_tcp_bridge_route(peer, addr, [0x11; 16], &ticket)
+                .await
+                .unwrap_err();
+            assert_eq!(err, expected);
+            let _ = srv.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn r11_remove_tcp_bridge_route_if_synth_only_removes_matching_synth() {
+        let sock = RelayMuxUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let peer = PeerId([0x66; 32]);
+        let synth: SocketAddr = "198.19.0.9:40009".parse().unwrap();
+        let other: SocketAddr = "198.19.0.10:40010".parse().unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+        let dummy_r = tokio::spawn(async {});
+        let dummy_w = tokio::spawn(async {});
+        let rx_queue = Arc::new(Mutex::new(VecDeque::from([vec![1u8, 2, 3]])));
+        {
+            let mut guard = sock.routes.write().unwrap();
+            guard.tcp_synth_by_peer.insert(peer, synth);
+            guard.tcp_entries.insert(
+                synth,
+                Arc::new(TcpBridgeRouteEntry {
+                    pair_id: [2; 16],
+                    dead: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    tx,
+                    rx_queue,
+                    reader_abort: dummy_r.abort_handle(),
+                    writer_abort: dummy_w.abort_handle(),
+                }),
+            );
+            sock.tcp_route_count.store(1, Ordering::Release);
+            sock.tcp_rx_pending.store(1, Ordering::Release);
+        }
+        assert!(!sock.remove_tcp_bridge_route_if_synth(peer, other));
+        assert!(sock.has_live_tcp_bridge_route(peer));
+        assert!(sock.remove_tcp_bridge_route_if_synth(peer, synth));
+        assert!(!sock.has_live_tcp_bridge_route(peer));
+        assert_eq!(sock.tcp_route_count.load(Ordering::Acquire), 0);
+        assert_eq!(sock.tcp_rx_pending.load(Ordering::Acquire), 0);
     }
 }

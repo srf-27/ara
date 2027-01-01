@@ -1,6 +1,7 @@
 //! Production overlay fragmentation, scoped reassembly, and 256-bit sliding replay window.
 //! Bounds: 64 entries / 256 KiB per peer, 16 MiB global, 500 ms TTL.
 
+use crate::scheduler::{MemoryPool, MemoryReservation, SharedMemoryBudget};
 use ara_proto::{ErrorCode, FlowId, FragmentHeader, IpPacket, OverlayHeader, PeerId, TrafficClass};
 use bytes::Bytes;
 use std::{
@@ -139,9 +140,26 @@ pub struct ReassemblyTable {
     reserved: usize,
     expired_frames: u64,
     oldest_hint: Option<Instant>,
+    budget: Option<SharedMemoryBudget>,
+    reservations: HashMap<ReassemblyScope, MemoryReservation>,
+}
+
+impl Drop for ReassemblyTable {
+    fn drop(&mut self) {
+        if let Some(budget) = &self.budget {
+            for (_, res) in self.reservations.drain() {
+                let _ = budget.release(res);
+            }
+        }
+    }
 }
 
 impl ReassemblyTable {
+    pub fn with_shared_budget(budget: SharedMemoryBudget) -> Self {
+        let mut table = Self::default();
+        table.budget = Some(budget);
+        table
+    }
     pub fn reserved_bytes(&self) -> usize {
         self.reserved
     }
@@ -194,6 +212,11 @@ impl ReassemblyTable {
         let charge = Partial::charge(removed.data.len());
         self.reserved -= charge;
         Self::dec_peer(&mut self.by_peer, scope.peer_id, charge);
+        if let Some(budget) = &self.budget
+            && let Some(res) = self.reservations.remove(scope)
+        {
+            let _ = budget.release(res);
+        }
         if self.partial.is_empty() {
             self.oldest_hint = None;
         } else if self.oldest_hint == Some(removed.start) {
@@ -210,6 +233,8 @@ impl ReassemblyTable {
             return;
         }
         self.oldest_hint = None;
+        let budget = self.budget.as_ref();
+        let reservations = &mut self.reservations;
         self.partial.retain(|scope, p| {
             if now.saturating_duration_since(p.start) < REASSEMBLY_TTL {
                 self.oldest_hint = Some(self.oldest_hint.unwrap_or(p.start).min(p.start));
@@ -219,17 +244,29 @@ impl ReassemblyTable {
             self.expired_frames = self.expired_frames.saturating_add(p.filled_slots());
             self.reserved -= charge;
             Self::dec_peer(&mut self.by_peer, scope.peer_id, charge);
+            if let Some(b) = budget
+                && let Some(res) = reservations.remove(scope)
+            {
+                let _ = b.release(res);
+            }
             false
         });
     }
 
     pub fn evict_peer(&mut self, network_id: [u8; 16], peer_id: PeerId) -> usize {
         let mut removed = 0usize;
+        let budget = self.budget.as_ref();
+        let reservations = &mut self.reservations;
         self.partial.retain(|scope, p| {
             if scope.network_id == network_id && scope.peer_id == peer_id {
                 let charge = Partial::charge(p.data.len());
                 self.reserved -= charge;
                 Self::dec_peer(&mut self.by_peer, scope.peer_id, charge);
+                if let Some(b) = budget
+                    && let Some(res) = reservations.remove(scope)
+                {
+                    let _ = b.release(res);
+                }
                 removed += 1;
                 false
             } else {
@@ -249,6 +286,8 @@ impl ReassemblyTable {
         generation: u64,
     ) -> usize {
         let mut removed = 0usize;
+        let budget = self.budget.as_ref();
+        let reservations = &mut self.reservations;
         self.partial.retain(|scope, p| {
             if scope.network_id == network_id
                 && scope.peer_id == peer_id
@@ -257,6 +296,11 @@ impl ReassemblyTable {
                 let charge = Partial::charge(p.data.len());
                 self.reserved -= charge;
                 Self::dec_peer(&mut self.by_peer, scope.peer_id, charge);
+                if let Some(b) = budget
+                    && let Some(res) = reservations.remove(scope)
+                {
+                    let _ = b.release(res);
+                }
                 removed += 1;
                 false
             } else {
@@ -299,6 +343,10 @@ impl ReassemblyTable {
                 || self.reserved + charge > REASSEMBLY_GLOBAL_MAX_BYTES
             {
                 return Err(ErrorCode::Busy);
+            }
+            if let Some(budget) = &self.budget {
+                let res = budget.reserve(MemoryPool::Reassembly, charge)?;
+                self.reservations.insert(scope, res);
             }
             self.partial.insert(
                 scope,

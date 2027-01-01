@@ -1063,4 +1063,24 @@ mod tests {
         let decoded: crate::prefs::UiPrefs = serde_json::from_str(&encoded).unwrap();
         assert!(!decoded.auto_check_updates);
     }
+
+    #[test]
+    fn p15_room_switch_does_not_auto_enable_lan_discovery_from_global_prefs() {
+        let mut backend = AppBackend::new(true);
+        backend.room_name = Some("RoomA".to_owned());
+        backend.prefs.lan_discovery_enabled = false;
+        backend.set_lan_discovery(true, 1.0);
+        assert!(
+            !backend.prefs.lan_discovery_enabled,
+            "per-room LAN discovery toggle must not persist global auto-enable"
+        );
+        backend.lan_discovery_enabled = true;
+        backend.extra_lan_ports_input = "25565".to_owned();
+        backend.apply_lan_discovery_config(1.5);
+        assert!(
+            !backend.prefs.lan_discovery_enabled,
+            "applying LAN discovery ports must not persist global auto-enable"
+        );
+        assert_eq!(backend.prefs.extra_lan_ports, "25565");
+    }
 }

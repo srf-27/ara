@@ -583,11 +583,7 @@ impl AppBackend {
                 if !lan_done {
                     self.lan_prefs_reapplied_key =
                         Some((self.connection_generation, self.room_code.clone()));
-                    if self.prefs.lan_discovery_enabled
-                        || !self.prefs.extra_lan_ports.trim().is_empty()
-                        || self.prefs.allow_mdns
-                    {
-                        self.lan_discovery_enabled = self.prefs.lan_discovery_enabled;
+                    if !self.prefs.extra_lan_ports.trim().is_empty() || self.prefs.allow_mdns {
                         self.extra_lan_ports_input = self.prefs.extra_lan_ports.clone();
                         self.allow_mdns = self.prefs.allow_mdns;
                         self.apply_lan_discovery_config(now);

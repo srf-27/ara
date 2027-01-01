@@ -46,6 +46,10 @@ struct FairWaiter {
 }
 
 struct BudgetState {
+    parent: Option<(
+        ara_core::scheduler::SharedMemoryBudget,
+        Option<ara_core::scheduler::MemoryReservation>,
+    )>,
     active_tasks: HashSet<TransferTaskKey>,
     next_scheduler_task_id: u64,
     memory_used: u64,
@@ -58,11 +62,62 @@ struct BudgetState {
     fair_waiters: VecDeque<FairWaiter>,
 }
 
+impl Drop for BudgetState {
+    fn drop(&mut self) {
+        if let Some((parent, Some(res))) = self.parent.take() {
+            let _ = parent.release(res);
+        }
+    }
+}
+
 impl BudgetState {
+    fn try_grow_memory(&mut self, add: u64, max_mem: u64) -> Result<(), ErrorCode> {
+        let next = self.memory_used.checked_add(add).ok_or(ErrorCode::Busy)?;
+        if next > max_mem {
+            return Err(ErrorCode::Busy);
+        }
+        if add > 0
+            && let Some((parent, parent_res)) = &mut self.parent
+        {
+            let add_usize = usize::try_from(add).map_err(|_| ErrorCode::Busy)?;
+            match parent_res {
+                Some(res) => parent.grow(res, add_usize)?,
+                None => {
+                    *parent_res =
+                        Some(parent.reserve(ara_core::scheduler::MemoryPool::File, add_usize)?);
+                }
+            }
+        }
+        self.memory_used = next;
+        Ok(())
+    }
+
+    fn shrink_memory(&mut self, sub: u64) {
+        let actual = sub.min(self.memory_used);
+        if actual == 0 {
+            return;
+        }
+        self.memory_used -= actual;
+        if let Some((parent, parent_res)) = &mut self.parent {
+            if self.memory_used == 0 {
+                if let Some(res) = parent_res.take() {
+                    let _ = parent.release(res);
+                }
+            } else if let Some(res) = parent_res.as_mut() {
+                let _ = parent.shrink(res, (actual as usize).min(res.bytes()));
+            }
+        }
+    }
+
     /// Run `FairCreditScheduler` over registered waiters and charge granted bytes into
-    /// `memory_used` under lock. Returns wakers to notify strictly after releasing the lock.
+    /// `memory_used` (and optional parent budget) under lock. Returns wakers to notify
+    /// strictly after releasing the lock.
     fn dispatch_fair_locked(&mut self, max_mem: u64) -> Vec<Arc<Notify>> {
-        if self.fair_waiters.is_empty() || max_mem <= self.memory_used {
+        let parent_avail = self.parent.as_ref().map_or(u64::MAX, |(p, _)| {
+            p.available_for_pool(ara_core::scheduler::MemoryPool::File) as u64
+        });
+        let available = max_mem.saturating_sub(self.memory_used).min(parent_avail);
+        if self.fair_waiters.is_empty() || available == 0 {
             return Vec::new();
         }
         let mut task_order: Vec<u64> = Vec::new();
@@ -95,20 +150,25 @@ impl BudgetState {
         if demands.is_empty() {
             return Vec::new();
         }
-        let available = max_mem - self.memory_used;
         let grants = self.scheduler.schedule_pass(&mut demands, available);
         let mut wakers = Vec::new();
         for grant in grants {
             let mut left = grant.bytes;
-            for w in &mut self.fair_waiters {
+            for idx in 0..self.fair_waiters.len() {
                 if left == 0 {
                     break;
                 }
-                if w.task_id == grant.task_id && w.lane == grant.lane && w.remaining_bytes > 0 {
-                    let take = left.min(w.remaining_bytes);
+                if self.fair_waiters[idx].task_id == grant.task_id
+                    && self.fair_waiters[idx].lane == grant.lane
+                    && self.fair_waiters[idx].remaining_bytes > 0
+                {
+                    let take = left.min(self.fair_waiters[idx].remaining_bytes);
+                    if self.try_grow_memory(take, max_mem).is_err() {
+                        return wakers;
+                    }
+                    let w = &mut self.fair_waiters[idx];
                     w.remaining_bytes -= take;
                     w.granted_bytes = w.granted_bytes.saturating_add(take);
-                    self.memory_used = self.memory_used.saturating_add(take);
                     left -= take;
                     wakers.push(w.notify.clone());
                 }
@@ -127,10 +187,28 @@ pub struct DeviceTransferBudget {
 
 impl DeviceTransferBudget {
     pub fn new(config: BudgetConfig) -> Arc<Self> {
+        Self::new_inner(config, None)
+    }
+
+    pub fn new_with_parent(
+        config: BudgetConfig,
+        parent: ara_core::scheduler::SharedMemoryBudget,
+    ) -> Arc<Self> {
+        Self::new_inner(config, Some((parent, None)))
+    }
+
+    fn new_inner(
+        config: BudgetConfig,
+        parent: Option<(
+            ara_core::scheduler::SharedMemoryBudget,
+            Option<ara_core::scheduler::MemoryReservation>,
+        )>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             config,
             next_send: tokio::sync::Mutex::new(tokio::time::Instant::now()),
             state: Mutex::new(BudgetState {
+                parent,
                 active_tasks: HashSet::new(),
                 next_scheduler_task_id: 1,
                 memory_used: 0,
@@ -238,14 +316,7 @@ impl DeviceTransferBudget {
         bytes: u64,
     ) -> Result<MemoryReservationGuard, ErrorCode> {
         let mut state = self.state.lock().map_err(|_| ErrorCode::Busy)?;
-        let next = state
-            .memory_used
-            .checked_add(bytes)
-            .ok_or(ErrorCode::Busy)?;
-        if next > self.config.memory_budget_bytes {
-            return Err(ErrorCode::Busy);
-        }
-        state.memory_used = next;
+        state.try_grow_memory(bytes, self.config.memory_budget_bytes)?;
         Ok(MemoryReservationGuard {
             budget: self.clone(),
             bytes,
@@ -264,17 +335,11 @@ impl DeviceTransferBudget {
             .manifest_hash_used
             .checked_add(bytes)
             .ok_or(ErrorCode::Busy)?;
-        let next_mem = state
-            .memory_used
-            .checked_add(bytes)
-            .ok_or(ErrorCode::Busy)?;
-        if next_manifest > self.config.manifest_hash_budget_bytes
-            || next_mem > self.config.memory_budget_bytes
-        {
+        if next_manifest > self.config.manifest_hash_budget_bytes {
             return Err(ErrorCode::Busy);
         }
+        state.try_grow_memory(bytes, self.config.memory_budget_bytes)?;
         state.manifest_hash_used = next_manifest;
-        state.memory_used = next_mem;
         Ok(MemoryReservationGuard {
             budget: self.clone(),
             bytes,
@@ -433,7 +498,7 @@ impl Drop for FairCreditTicket {
                 && let Some(removed) = state.fair_waiters.remove(pos)
                 && removed.granted_bytes > 0
             {
-                state.memory_used = state.memory_used.saturating_sub(removed.granted_bytes);
+                state.shrink_memory(removed.granted_bytes);
                 state.dispatch_fair_locked(self.budget.config.memory_budget_bytes)
             } else {
                 Vec::new()
@@ -485,7 +550,7 @@ impl MemoryReservationGuard {
             return;
         }
         let wakers = if let Ok(mut state) = self.budget.state.lock() {
-            state.memory_used = state.memory_used.saturating_sub(delta);
+            state.shrink_memory(delta);
             if self.is_manifest {
                 state.manifest_hash_used = state.manifest_hash_used.saturating_sub(delta);
             }
@@ -505,10 +570,6 @@ impl MemoryReservationGuard {
             return Ok(());
         }
         let mut state = self.budget.state.lock().map_err(|_| ErrorCode::Busy)?;
-        let next_mem = state.memory_used.checked_add(add).ok_or(ErrorCode::Busy)?;
-        if next_mem > self.budget.config.memory_budget_bytes {
-            return Err(ErrorCode::Busy);
-        }
         if self.is_manifest {
             let next_manifest = state
                 .manifest_hash_used
@@ -517,9 +578,11 @@ impl MemoryReservationGuard {
             if next_manifest > self.budget.config.manifest_hash_budget_bytes {
                 return Err(ErrorCode::Busy);
             }
+            state.try_grow_memory(add, self.budget.config.memory_budget_bytes)?;
             state.manifest_hash_used = next_manifest;
+        } else {
+            state.try_grow_memory(add, self.budget.config.memory_budget_bytes)?;
         }
-        state.memory_used = next_mem;
         self.bytes = self.bytes.saturating_add(add);
         Ok(())
     }
@@ -531,7 +594,7 @@ impl Drop for MemoryReservationGuard {
             return;
         }
         let wakers = if let Ok(mut state) = self.budget.state.lock() {
-            state.memory_used = state.memory_used.saturating_sub(self.bytes);
+            state.shrink_memory(self.bytes);
             if self.is_manifest {
                 state.manifest_hash_used = state.manifest_hash_used.saturating_sub(self.bytes);
             }
@@ -873,5 +936,46 @@ mod tests {
         drop(g2);
         assert_eq!(budget.disk_reserved(), 0);
         assert_eq!(budget.disk_used(), 600);
+    }
+
+    #[test]
+    fn n10_transfer_budget_shares_parent_memory_budget_with_other_pools() {
+        use ara_core::scheduler::{
+            DAEMON_CONTROL_RESERVE_BYTES, DAEMON_PARENT_BUDGET_BYTES, MemoryPool,
+            SharedMemoryBudget,
+        };
+        let parent = SharedMemoryBudget::new();
+        let split_res = parent.reserve(MemoryPool::Split, 96 * 1024 * 1024).unwrap();
+        let reasm_res = parent.reserve(MemoryPool::Reassembly, 16 * 1024 * 1024).unwrap();
+        let file_headroom = (DAEMON_PARENT_BUDGET_BYTES - DAEMON_CONTROL_RESERVE_BYTES)
+            - 96 * 1024 * 1024
+            - 16 * 1024 * 1024;
+        assert_eq!(file_headroom, 128 * 1024 * 1024);
+
+        let transfer = DeviceTransferBudget::new_with_parent(
+            BudgetConfig {
+                memory_budget_bytes: 128 * 1024 * 1024,
+                ..BudgetConfig::default()
+            },
+            parent.clone(),
+        );
+        let mut g = transfer.try_reserve_memory(1024).unwrap();
+        assert_eq!(parent.pool_used(MemoryPool::File), 1024);
+        g.try_grow(1024).unwrap();
+        assert_eq!(parent.pool_used(MemoryPool::File), 2048);
+        g.shrink(512);
+        assert_eq!(parent.pool_used(MemoryPool::File), 1536);
+        let extra = parent.reserve(MemoryPool::General, 1024).unwrap();
+        assert!(
+            transfer
+                .try_reserve_memory(file_headroom as u64 - 1536)
+                .is_err()
+        );
+        drop(g);
+        assert_eq!(parent.pool_used(MemoryPool::File), 0);
+        let _ = parent.release(extra);
+        let _ = parent.release(reasm_res);
+        let _ = parent.release(split_res);
+        assert_eq!(parent.total_used(), 0);
     }
 }

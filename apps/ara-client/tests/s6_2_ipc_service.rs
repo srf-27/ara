@@ -12,10 +12,10 @@ use std::{
 };
 
 use ara_client::ipc::{
-    C7Backend, C7Service, ConnectionState, FileGrantPurpose, FileGrantStore, MAX_WRITE_ENTRIES,
-    OperationQueryResult, PolicyRevisionStore, RequestRangeAllocator, SanitizedDiagnostics,
-    ServiceCapabilities, WriteDedupeTable, encode_c7_request, read_c7_response,
-    serve_c7_connection, write_c7_frame,
+    C7Backend, C7Service, CachedWriteOutcome, ConnectionState, FileGrantPurpose, FileGrantStore,
+    MAX_WRITE_ENTRIES, OperationQueryResult, PolicyRevisionStore, RequestRangeAllocator,
+    SanitizedDiagnostics, ServiceCapabilities, WriteDedupeTable, encode_c7_request,
+    read_c7_frame_buffered_with_deadline, read_c7_response, serve_c7_connection, write_c7_frame,
 };
 use ara_proto::{
     ErrorCode, SessionId,
@@ -33,6 +33,7 @@ struct FakeBackend {
     repairs: Arc<AtomicUsize>,
     diag_dir: PathBuf,
     fail_diag: bool,
+    fail_apply_policy: Option<ErrorCode>,
     room_code: String,
     policy: Policy,
 }
@@ -49,6 +50,7 @@ impl FakeBackend {
             repairs: Arc::new(AtomicUsize::new(0)),
             diag_dir,
             fail_diag: false,
+            fail_apply_policy: None,
             room_code: "004219".to_owned(),
             policy: Policy {
                 mode: Mode::Auto as i32,
@@ -133,6 +135,9 @@ impl C7Backend for FakeBackend {
     }
 
     fn apply_policy(&mut self, next: Policy) -> Result<Policy, ErrorCode> {
+        if let Some(err) = self.fail_apply_policy {
+            return Err(err);
+        }
         self.policy_applies.fetch_add(1, Ordering::SeqCst);
         self.policy = next.clone();
         Ok(next)
@@ -1164,4 +1169,243 @@ async fn stream_server_enforces_frame_limit_and_pushes_telemetry() {
     let err = handle.await.unwrap().unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn i01_apply_policy_persist_failure_leaves_runtime_and_revision_unchanged() {
+    let dir = temp_dir("i01-policy-persist");
+    let principal = [0x11; 32];
+    let session = SessionId([0x22; 16]);
+    let backend = FakeBackend::new(dir.clone());
+    let applies = backend.policy_applies.clone();
+    let initial = backend.policy.clone();
+    let store = PolicyRevisionStore::open(dir.clone()).unwrap();
+    let mut svc = C7Service::with_policy_store(
+        ServiceCapabilities::full(),
+        store,
+        WriteDedupeTable::in_memory(16),
+        FileGrantStore::default(),
+        initial.clone(),
+        backend,
+    );
+    let mut conn = ConnectionState::new(1);
+
+    let rev_path = dir.join("c7-policy-rev.bin");
+    std::fs::create_dir(&rev_path).unwrap();
+    let next = Policy {
+        mode: Mode::LowLatency as i32,
+        ..initial.clone()
+    };
+    assert!(
+        svc.set_policy_cas(&mut conn, principal, session, 1, 1, next.clone())
+            .is_err()
+    );
+    assert_eq!(applies.load(Ordering::SeqCst), 0);
+    assert_eq!(svc.policy_revision(), 1);
+    assert_eq!(svc.preferred_policy(), initial);
+    assert_eq!(svc.effective_policy(), initial);
+
+    std::fs::remove_dir(&rev_path).unwrap();
+    svc.backend_mut().fail_apply_policy = Some(ErrorCode::Busy);
+    assert_eq!(
+        svc.set_policy_cas(&mut conn, principal, session, 2, 1, next),
+        Err(ErrorCode::Busy)
+    );
+    assert_eq!(svc.policy_revision(), 1);
+    assert_eq!(svc.preferred_policy(), initial);
+    assert_eq!(svc.effective_policy(), initial);
+    assert_eq!(svc.unknown_write_count(), 1);
+    assert_eq!(
+        svc.query_operation(principal, 2).unwrap(),
+        OperationQueryResult::Unknown
+    );
+    drop(svc);
+    let reopened = PolicyRevisionStore::open(dir.clone()).unwrap();
+    assert_eq!(reopened.revision(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn i02_i03_write_dedupe_chronological_eviction_and_unknown_reconcile_retire() {
+    let principal = [0x33; 32];
+    let session = SessionId([0x44; 16]);
+
+    // I03: evict chronologically oldest completed entry, even when a later entry has a lower ID.
+    let dir_i03 = temp_dir("i03-order");
+    {
+        let mut table = WriteDedupeTable::open(dir_i03.clone(), 2).unwrap();
+        assert_eq!(
+            table
+                .begin_or_replay(principal, session, 100, [0x01; 32], 1)
+                .unwrap(),
+            None
+        );
+        table
+            .finish(principal, 100, CachedWriteOutcome::Success)
+            .unwrap();
+        assert_eq!(
+            table
+                .begin_or_replay(principal, session, 50, [0x02; 32], 1)
+                .unwrap(),
+            None
+        );
+        table
+            .finish(principal, 50, CachedWriteOutcome::Success)
+            .unwrap();
+    }
+    {
+        let mut reopened = WriteDedupeTable::open(dir_i03.clone(), 2).unwrap();
+        assert_eq!(
+            reopened
+                .begin_or_replay(principal, session, 200, [0x03; 32], 1)
+                .unwrap(),
+            None
+        );
+        assert!(!reopened.contains_key(principal, 100));
+        assert!(reopened.contains_key(principal, 50));
+        assert!(reopened.contains_key(principal, 200));
+    }
+    let _ = std::fs::remove_dir_all(dir_i03);
+
+    // I02: Unknown tracking, reconciliation, and retirement persist across reopen.
+    let dir_i02 = temp_dir("i02-unknown");
+    {
+        let mut table = WriteDedupeTable::open(dir_i02.clone(), 4).unwrap();
+        assert_eq!(
+            table
+                .begin_or_replay(principal, session, 300, [0x10; 32], 1)
+                .unwrap(),
+            None
+        );
+    }
+    {
+        let mut table = WriteDedupeTable::open(dir_i02.clone(), 4).unwrap();
+        assert_eq!(table.unknown_count(), 1);
+        assert_eq!(table.unknown_keys(), vec![(principal, 300)]);
+        assert_eq!(
+            table.query(principal, 300),
+            OperationQueryResult::Unknown
+        );
+        assert_eq!(
+            table
+                .reconcile_unknown(principal, 300, CachedWriteOutcome::Success)
+                .unwrap(),
+            true
+        );
+        assert_eq!(table.unknown_count(), 0);
+        assert_eq!(
+            table.query(principal, 300),
+            OperationQueryResult::Completed {
+                stable_id: None,
+                error: None,
+            }
+        );
+    }
+    {
+        let mut table = WriteDedupeTable::open(dir_i02.clone(), 4).unwrap();
+        assert_eq!(table.unknown_count(), 0);
+        assert_eq!(
+            table.query(principal, 300),
+            OperationQueryResult::Completed {
+                stable_id: None,
+                error: None,
+            }
+        );
+        assert_eq!(
+            table
+                .begin_or_replay(principal, session, 301, [0x11; 32], 1)
+                .unwrap(),
+            None
+        );
+    }
+    {
+        let mut table = WriteDedupeTable::open(dir_i02.clone(), 4).unwrap();
+        assert_eq!(table.unknown_count(), 1);
+        assert_eq!(table.retire_unknown(principal, Some(301)).unwrap(), 1);
+        assert_eq!(table.unknown_count(), 0);
+        assert_eq!(table.query(principal, 301), OperationQueryResult::NotFound);
+    }
+    let reopened = WriteDedupeTable::open(dir_i02.clone(), 4).unwrap();
+    assert_eq!(reopened.unknown_count(), 0);
+    assert_eq!(
+        reopened.query(principal, 301),
+        OperationQueryResult::NotFound
+    );
+    let _ = std::fs::remove_dir_all(dir_i02);
+}
+
+#[tokio::test]
+async fn i05_partial_c7_frame_times_out_while_idle_subscribed_client_stays_connected() {
+    let (mut client, mut server) = tokio::io::duplex(1024);
+    let mut buf = bytes::BytesMut::new();
+    let mut deadline = None;
+    let frame_timeout = Duration::from_millis(120);
+
+    // Idle stream (no bytes buffered) must never hit the partial-frame timeout.
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            read_c7_frame_buffered_with_deadline(&mut server, &mut buf, &mut deadline, frame_timeout),
+        )
+        .await
+        .is_err()
+    );
+    assert!(buf.is_empty());
+    assert!(deadline.is_none());
+
+    // Partial frame survives cancellation across ticks and times out on the original deadline.
+    client.write_all(&[0x00, 0x00]).await.unwrap();
+    client.flush().await.unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            read_c7_frame_buffered_with_deadline(&mut server, &mut buf, &mut deadline, frame_timeout),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(buf.len(), 2);
+    assert!(deadline.is_some());
+    let err = tokio::time::timeout(
+        Duration::from_millis(400),
+        read_c7_frame_buffered_with_deadline(&mut server, &mut buf, &mut deadline, frame_timeout),
+    )
+    .await
+    .expect("partial frame should time out")
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+    // Full valid frame clears the deadline so subsequent idle waits stay open.
+    let (mut client2, mut server2) = tokio::io::duplex(1024);
+    let mut buf2 = bytes::BytesMut::new();
+    let mut deadline2 = None;
+    let req = encode_c7_request(1, Command::GetSnapshot(())).unwrap();
+    write_c7_frame(&mut client2, &req, MAX_REQUEST_LEN)
+        .await
+        .unwrap();
+    assert!(
+        read_c7_frame_buffered_with_deadline(
+            &mut server2,
+            &mut buf2,
+            &mut deadline2,
+            frame_timeout,
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    assert!(deadline2.is_none());
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            read_c7_frame_buffered_with_deadline(
+                &mut server2,
+                &mut buf2,
+                &mut deadline2,
+                frame_timeout,
+            ),
+        )
+        .await
+        .is_err()
+    );
 }

@@ -12,7 +12,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -35,7 +35,7 @@ use ara_transfer::{
     MultistreamTarget, PublishCommitGate, ReceiveOutcome,
     budget::{BudgetConfig, DeviceTransferBudget},
     multistream::{ControlSignal, MultistreamTransport},
-    prehash_file_and_chunks,
+    prehash_file_and_chunks_cancelable,
     storage::{
         DEFAULT_PARTIAL_STAGING_RETENTION, DEFAULT_RECEIPT_RETENTION, LocalPrincipalBinding,
         TransferTaskKey, file_identity, remove_unlocked_unpublished_task_dir,
@@ -398,11 +398,73 @@ impl Drop for RouterGuard {
     }
 }
 
+fn open_verified_parent_dir(
+    dest_path: &Path,
+    expected_dir_hash: [u8; 32],
+) -> Result<std::fs::File, ErrorCode> {
+    let parent = dest_path.parent().ok_or(ErrorCode::Forbidden)?;
+    let sym_parent = std::fs::symlink_metadata(parent).map_err(|_| ErrorCode::Forbidden)?;
+    if ara_transfer::is_symlink_or_reparse(&sym_parent) || !sym_parent.file_type().is_dir() {
+        return Err(ErrorCode::Forbidden);
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW: i32 = 0o100000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        #[cfg(not(target_os = "linux"))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    let handle = opts.open(parent).map_err(|_| ErrorCode::Forbidden)?;
+    if crate::ipc::grants::hash_dir_identity(parent).map_err(|_| ErrorCode::Forbidden)?
+        != expected_dir_hash
+    {
+        return Err(ErrorCode::Forbidden);
+    }
+    Ok(handle)
+}
+
+fn prepend_initial_pause(
+    mut ctrl_rx: mpsc::Receiver<ControlSignal>,
+    pending_pause: Option<bool>,
+) -> mpsc::Receiver<ControlSignal> {
+    if pending_pause != Some(true) {
+        return ctrl_rx;
+    }
+    let (tx, rx) = mpsc::channel(8);
+    tokio::spawn(async move {
+        if tx.send(ControlSignal::Pause).await.is_err() {
+            return;
+        }
+        while let Some(sig) = ctrl_rx.recv().await {
+            if tx.send(sig).await.is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
 fn spawn_progress_pump(
     service: SharedDaemonService,
     local_id: u64,
     size: u64,
     progress: Arc<AtomicU64>,
+    wire_bytes: Arc<AtomicU64>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(PROGRESS_POLL_INTERVAL);
@@ -412,6 +474,7 @@ fn spawn_progress_pump(
         loop {
             interval.tick().await;
             let cur = progress.load(Ordering::Relaxed).min(size);
+            let cur_wire = wire_bytes.load(Ordering::Relaxed).min(size);
             let now = Instant::now();
             let elapsed_ms = now.duration_since(last_at).as_millis() as u64;
             let bps = cur
@@ -423,7 +486,7 @@ fn spawn_progress_pump(
             last_at = now;
             let mut svc = service.lock().await;
             svc.backend_mut()
-                .update_transfer_bytes_only(local_id, cur, bps);
+                .update_transfer_progress_counters(local_id, cur, Some(cur_wire), bps);
         }
     })
 }
@@ -455,10 +518,13 @@ impl DaemonTransferCoordinator {
         transfers_state_dir: PathBuf,
     ) -> Arc<Self> {
         // Keep inbound and outbound admission independent (4 send + 4 receive = 8 tasks * 4 lanes = 32 streams).
-        let budget = DeviceTransferBudget::new(BudgetConfig {
-            max_tasks: MAX_CONCURRENT_DAEMON_TRANSFERS * 2,
-            ..BudgetConfig::default()
-        });
+        let budget = DeviceTransferBudget::new_with_parent(
+            BudgetConfig {
+                max_tasks: MAX_CONCURRENT_DAEMON_TRANSFERS * 2,
+                ..BudgetConfig::default()
+            },
+            mesh.parent_budget(),
+        );
         let persisted = scan_and_prune_managed_task_dirs(
             &transfers_state_dir,
             DEFAULT_PARTIAL_STAGING_RETENTION,
@@ -1230,6 +1296,20 @@ impl DaemonTransferCoordinator {
                     }
                 };
 
+                let pinned_parent_dir =
+                    match open_verified_parent_dir(&grant.path, grant.dir_identity_hash) {
+                        Ok(dir) => dir,
+                        Err(code) => {
+                            write_coord_cancel(&mut tx, hdr.transfer_id, code).await;
+                            self.service.lock().await.backend_mut().finish_transfer(
+                                local_id,
+                                0,
+                                TransferState::Failed,
+                            );
+                            return;
+                        }
+                    };
+                let mut pending_pause: Option<bool> = None;
                 let queue_deadline = tokio::time::sleep(self.accepted_queue_timeout());
                 tokio::pin!(queue_deadline);
                 let _permit = loop {
@@ -1240,7 +1320,14 @@ impl DaemonTransferCoordinator {
                                 write_coord_cancel(&mut tx, hdr.transfer_id, ErrorCode::Unspecified).await;
                                 return;
                             }
-                            Some(ControlSignal::Pause | ControlSignal::Resume) => continue,
+                            Some(ControlSignal::Pause) => {
+                                pending_pause = Some(true);
+                                continue;
+                            }
+                            Some(ControlSignal::Resume) => {
+                                pending_pause = Some(false);
+                                continue;
+                            }
                         },
                         read_res = rx.read_buf(&mut early_rx_buf) => match read_res {
                             Ok(0) | Err(_) => {
@@ -1344,11 +1431,13 @@ impl DaemonTransferCoordinator {
                 };
                 self.refresh_storage_budget().await;
                 let progress = Arc::new(AtomicU64::new(0));
+                let wire_bytes = Arc::new(AtomicU64::new(0));
                 let pump = spawn_progress_pump(
                     self.service.clone(),
                     local_id,
                     offer.size,
                     progress.clone(),
+                    wire_bytes.clone(),
                 );
                 let remote_cancel = Arc::new(AtomicBool::new(false));
                 let pause_svc = self.service.clone();
@@ -1374,12 +1463,17 @@ impl DaemonTransferCoordinator {
                     },
                 )
                 .with_progress_counter(progress.clone())
+                .with_wire_bytes_counter(wire_bytes.clone())
                 .with_remote_cancel_flag(remote_cancel.clone())
                 .with_remote_pause_hook(pause_hook)
                 .with_publish_gate(publish_gate.clone())
                 .with_receipt_confirm_only(grant.receipt_confirm_only);
                 let verifier = ctx.verifier.clone();
                 let sess_auth = session.clone();
+                let dest_path_for_auth = grant.path.clone();
+                let expected_dir_hash = grant.dir_identity_hash;
+                let _keep_dir_pinned = pinned_parent_dir;
+                let ctrl_rx = prepend_initial_pause(ctrl_rx, pending_pause);
                 let res = receiver
                     .receive_attempt(
                         &transport,
@@ -1399,13 +1493,30 @@ impl DaemonTransferCoordinator {
                             verifier
                                 .read()
                                 .map_err(|_| ErrorCode::Forbidden)?
-                                .authorize_file(sess_auth.peer(), unix_now_secs())
+                                .authorize_file(sess_auth.peer(), unix_now_secs())?;
+                            let parent =
+                                dest_path_for_auth.parent().ok_or(ErrorCode::Forbidden)?;
+                            let sym_parent = std::fs::symlink_metadata(parent)
+                                .map_err(|_| ErrorCode::Forbidden)?;
+                            if ara_transfer::is_symlink_or_reparse(&sym_parent)
+                                || !sym_parent.file_type().is_dir()
+                            {
+                                return Err(ErrorCode::Forbidden);
+                            }
+                            if crate::ipc::grants::hash_dir_identity(parent)
+                                .map_err(|_| ErrorCode::Forbidden)?
+                                != expected_dir_hash
+                            {
+                                return Err(ErrorCode::Forbidden);
+                            }
+                            Ok(())
                         },
                         Some(ctrl_rx),
                         None,
                     )
                     .await;
                 pump.abort();
+                drop(_keep_dir_pinned);
                 let cancelled = res.is_err()
                     && (remote_cancel.load(Ordering::Acquire) || publish_gate.is_cancelled());
                 if cancelled {
@@ -1419,6 +1530,12 @@ impl DaemonTransferCoordinator {
                 let mut svc = self.service.lock().await;
                 match res {
                     Ok(ReceiveOutcome::Completed(_) | ReceiveOutcome::AlreadyPublished) => {
+                        svc.backend_mut().update_transfer_progress_counters(
+                            local_id,
+                            offer.size,
+                            Some(wire_bytes.load(Ordering::Acquire)),
+                            0,
+                        );
                         svc.backend_mut().finish_transfer(
                             local_id,
                             offer.size,
@@ -1542,9 +1659,20 @@ impl DaemonTransferCoordinator {
                 .finish_transfer(local_id, 0, TransferState::Failed);
             return;
         };
+        let mut ctrl_rx = ctrl_rx;
+        let prehash_cancel = Arc::new(AtomicBool::new(false));
+        let prehash_cancel_bg = prehash_cancel.clone();
+        let prehash_budget = self.budget.clone();
         let src_path = grant.path.clone();
-        let hash_fut =
-            tokio::task::spawn_blocking(move || -> Result<([u8; 32], Vec<[u8; 32]>), ErrorCode> {
+        let hash_fut = tokio::task::spawn_blocking(
+            move || -> Result<
+                (
+                    [u8; 32],
+                    Vec<[u8; 32]>,
+                    ara_transfer::budget::MemoryReservationGuard,
+                ),
+                ErrorCode,
+            > {
                 let link_meta =
                     std::fs::symlink_metadata(&src_path).map_err(|_| ErrorCode::NotFound)?;
                 if !link_meta.file_type().is_file() {
@@ -1555,28 +1683,60 @@ impl DaemonTransferCoordinator {
                 if live_id != expected_id {
                     return Err(ErrorCode::Forbidden);
                 }
-                let (actual_len, digest, chunk_hashes) = prehash_file_and_chunks(&mut file)?;
+                let ((actual_len, digest, chunk_hashes), hash_guard) =
+                    prehash_file_and_chunks_cancelable(&mut file, &prehash_budget, || {
+                        prehash_cancel_bg.load(Ordering::Acquire)
+                    })?;
                 if actual_len != size {
                     return Err(ErrorCode::InvalidLength);
                 }
-                Ok((digest, chunk_hashes))
-            });
+                Ok((digest, chunk_hashes, hash_guard))
+            },
+        );
         let session_fut = self.mesh.file_session(&self.control, &ctx, peer_id);
-        let (hash_res, session_res) = tokio::join!(hash_fut, session_fut);
-        let Ok(Ok((sha256, chunk_hashes))) = hash_res else {
-            let mut svc = self.service.lock().await;
-            svc.backend_mut()
-                .finish_transfer(local_id, 0, TransferState::Failed);
-            return;
-        };
-        let Ok(bound) = session_res else {
-            self.service.lock().await.backend_mut().finish_transfer(
-                local_id,
-                0,
-                TransferState::Failed,
-            );
-            return;
-        };
+        tokio::pin!(hash_fut);
+        tokio::pin!(session_fut);
+        let mut pending_pause: Option<bool> = None;
+        let mut hash_out = None;
+        let mut session_out = None;
+        while hash_out.is_none() || session_out.is_none() {
+            tokio::select! {
+                biased;
+                sig = ctrl_rx.recv() => match sig {
+                    None | Some(ControlSignal::Cancel) => {
+                        prehash_cancel.store(true, Ordering::Release);
+                        let mut svc = self.service.lock().await;
+                        svc.backend_mut()
+                            .finish_transfer(local_id, 0, TransferState::Cancelled);
+                        return;
+                    }
+                    Some(ControlSignal::Pause) => pending_pause = Some(true),
+                    Some(ControlSignal::Resume) => pending_pause = Some(false),
+                },
+                res = &mut hash_fut, if hash_out.is_none() => match res {
+                    Ok(Ok(v)) => hash_out = Some(v),
+                    _ => {
+                        let mut svc = self.service.lock().await;
+                        svc.backend_mut()
+                            .finish_transfer(local_id, 0, TransferState::Failed);
+                        return;
+                    }
+                },
+                res = &mut session_fut, if session_out.is_none() => match res {
+                    Ok(b) => session_out = Some(b),
+                    Err(_) => {
+                        prehash_cancel.store(true, Ordering::Release);
+                        let mut svc = self.service.lock().await;
+                        svc.backend_mut()
+                            .finish_transfer(local_id, 0, TransferState::Failed);
+                        return;
+                    }
+                },
+            }
+        }
+        let (sha256, chunk_hashes, hash_guard) = hash_out.expect("checked Some");
+        let bound = session_out.expect("checked Some");
+        let ctrl_rx = prepend_initial_pause(ctrl_rx, pending_pause);
         let (wire_transfer_id, attempt) = {
             let mut svc = self.service.lock().await;
             match svc
@@ -1599,7 +1759,14 @@ impl DaemonTransferCoordinator {
             transfer_id: wire_transfer_id,
         };
         let progress = Arc::new(AtomicU64::new(0));
-        let pump = spawn_progress_pump(self.service.clone(), local_id, size, progress.clone());
+        let wire_bytes = Arc::new(AtomicU64::new(0));
+        let pump = spawn_progress_pump(
+            self.service.clone(),
+            local_id,
+            size,
+            progress.clone(),
+            wire_bytes.clone(),
+        );
         let remote_cancel = Arc::new(AtomicBool::new(false));
         let pause_svc = self.service.clone();
         let pause_rt = tokio::runtime::Handle::current();
@@ -1630,8 +1797,9 @@ impl DaemonTransferCoordinator {
             },
         )
         .with_progress_counter(progress.clone())
+        .with_wire_bytes_counter(wire_bytes.clone())
         .with_expected_source_identity(expected_id)
-        .with_precomputed_chunk_hashes(chunk_hashes)
+        .with_precomputed_chunk_hashes_guarded(chunk_hashes, hash_guard)
         .with_rate_limit(self.rate_limit_bytes_per_sec.clone())
         .with_offer_pending(waiting.clone())
         .with_remote_cancel_flag(remote_cancel.clone())
@@ -1669,6 +1837,12 @@ impl DaemonTransferCoordinator {
         let mut svc = self.service.lock().await;
         match res {
             Ok(_) => {
+                svc.backend_mut().update_transfer_progress_counters(
+                    local_id,
+                    size,
+                    Some(wire_bytes.load(Ordering::Acquire)),
+                    0,
+                );
                 svc.backend_mut()
                     .finish_transfer(local_id, size, TransferState::Complete);
             }
@@ -1922,5 +2096,41 @@ mod tests {
                 Err(ErrorCode::Forbidden)
             );
         }
+    }
+
+    #[test]
+    fn f04_open_verified_parent_dir_rejects_swapped_target_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "ara-f04-parent-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir_a = root.join("dir-a");
+        let dir_b = root.join("dir-b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let expected_a = crate::ipc::grants::hash_dir_identity(&dir_a).unwrap();
+        let pinned = open_verified_parent_dir(&dir_a.join("out.bin"), expected_a)
+            .expect("matching parent dir must open and verify");
+        drop(pinned);
+
+        assert_eq!(
+            open_verified_parent_dir(&dir_b.join("out.bin"), expected_a).unwrap_err(),
+            ErrorCode::Forbidden
+        );
+
+        let moved_a = root.join("dir-a-old");
+        std::fs::rename(&dir_a, &moved_a).unwrap();
+        std::fs::rename(&dir_b, &dir_a).unwrap();
+        assert_eq!(
+            open_verified_parent_dir(&dir_a.join("out.bin"), expected_a).unwrap_err(),
+            ErrorCode::Forbidden
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

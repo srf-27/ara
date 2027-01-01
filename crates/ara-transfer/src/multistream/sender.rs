@@ -3,7 +3,7 @@ use super::{
     state::{
         AttemptPauseState, ControlSignal, MAX_LANE_PIPELINE_DEPTH, MissingChunkMap,
         MultistreamConfig, MultistreamSource, ProgressFeedbackValidator, ProgressWatchdog,
-        sleep_until_opt,
+        effective_idle_timeout, sleep_until_opt,
     },
     wire::{
         MultistreamTransport, handle_local_ctrl_signal, handle_remote_cancel,
@@ -19,16 +19,70 @@ use ara_proto::{
     ErrorCode,
     file::{File, FileMessage, ManifestPage},
     file_v2::{
-        CHUNKS_PER_PAGE, CoordFrame, CoordLaneReply, CoordStreamHeader, CoordV2Action, MAX_LANES,
+        CHUNKS_PER_PAGE, CoordFrame, CoordLaneReply, CoordStreamHeader, CoordV2Action,
+        CoordV2Record, MAX_LANES,
     },
 };
 use bytes::{Bytes, BytesMut};
 use std::{collections::VecDeque, sync::Arc, time::Instant};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, watch},
     task::JoinSet,
 };
+
+async fn read_post_reply_frame<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    coord_rx: &mut R,
+    coord_tx: &mut W,
+    coord_pending: &mut BytesMut,
+    ctrl_rx: &mut Option<mpsc::Receiver<ControlSignal>>,
+    pending_local_pause: &mut bool,
+    transfer_id: u64,
+    offer_deadline: Option<tokio::time::Instant>,
+) -> Result<CoordFrame, ErrorCode> {
+    loop {
+        let sleep_fut = async {
+            match offer_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            sig = recv_ctrl(ctrl_rx) => match sig {
+                None | Some(ControlSignal::Cancel) => {
+                    let _ = write_coord_frame(
+                        coord_tx,
+                        &CoordFrame::V1(FileMessage {
+                            transfer_id,
+                            body: Some(File::Cancel(ErrorCode::Unspecified as i32)),
+                        }),
+                    )
+                    .await;
+                    let _ = coord_tx.shutdown().await;
+                    return Err(ErrorCode::Unspecified);
+                }
+                Some(ControlSignal::Pause) => *pending_local_pause = true,
+                Some(ControlSignal::Resume) => *pending_local_pause = false,
+            },
+            () = sleep_fut => {
+                let _ = write_coord_frame(
+                    coord_tx,
+                    &CoordFrame::V1(FileMessage {
+                        transfer_id,
+                        body: Some(File::Cancel(ErrorCode::Expired as i32)),
+                    }),
+                )
+                .await;
+                let _ = coord_tx.shutdown().await;
+                return Err(ErrorCode::Expired);
+            }
+            res = read_coord_frame(coord_rx, coord_pending, false) => {
+                return res?.ok_or(ErrorCode::InvalidFrame);
+            }
+        }
+    }
+}
 
 fn propagate_lane_cancel(
     err: ErrorCode,
@@ -48,8 +102,11 @@ pub struct MultistreamSender {
     budget: Arc<DeviceTransferBudget>,
     config: MultistreamConfig,
     progress_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
+    wire_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
     expected_source_identity: Option<crate::storage::FileIdentity>,
     precomputed_chunk_hashes: Option<Arc<Vec<[u8; 32]>>>,
+    precomputed_manifest_guard:
+        Option<std::sync::Mutex<Option<crate::budget::MemoryReservationGuard>>>,
     offer_pending: Option<Arc<std::sync::atomic::AtomicBool>>,
     rate_limit_bytes_per_sec: Option<Arc<std::sync::atomic::AtomicU64>>,
     remote_pause_hook: Option<Arc<dyn Fn(bool) + Send + Sync>>,
@@ -62,8 +119,10 @@ impl MultistreamSender {
             budget,
             config,
             progress_bytes: None,
+            wire_bytes: None,
             expected_source_identity: None,
             precomputed_chunk_hashes: None,
+            precomputed_manifest_guard: None,
             offer_pending: None,
             rate_limit_bytes_per_sec: None,
             remote_pause_hook: None,
@@ -76,6 +135,11 @@ impl MultistreamSender {
         self
     }
 
+    pub fn with_wire_bytes_counter(mut self, counter: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        self.wire_bytes = Some(counter);
+        self
+    }
+
     pub fn with_expected_source_identity(mut self, identity: crate::storage::FileIdentity) -> Self {
         self.expected_source_identity = Some(identity);
         self
@@ -83,6 +147,16 @@ impl MultistreamSender {
 
     pub fn with_precomputed_chunk_hashes(mut self, hashes: Vec<[u8; 32]>) -> Self {
         self.precomputed_chunk_hashes = Some(Arc::new(hashes));
+        self
+    }
+
+    pub fn with_precomputed_chunk_hashes_guarded(
+        mut self,
+        hashes: Vec<[u8; 32]>,
+        guard: crate::budget::MemoryReservationGuard,
+    ) -> Self {
+        self.precomputed_chunk_hashes = Some(Arc::new(hashes));
+        self.precomputed_manifest_guard = Some(std::sync::Mutex::new(Some(guard)));
         self
     }
 
@@ -129,12 +203,17 @@ impl MultistreamSender {
             usize::from(source.lane_pref.requested).min(total_chunk_count as usize);
         let mut stream_guard = self.budget.try_reserve_streams(needed_streams)?;
 
+        let precomputed_guard = self
+            .precomputed_manifest_guard
+            .as_ref()
+            .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take());
         let (source_id, chunk_hashes, _hash_guard, verified_file) = prehash_source(
             &source.source_path,
             source.offer.size,
             &source.offer.sha256,
             self.expected_source_identity,
             self.precomputed_chunk_hashes.clone(),
+            precomputed_guard,
             &self.budget,
             &*authorize,
         )
@@ -167,6 +246,7 @@ impl MultistreamSender {
 
         let mut coord_pending = BytesMut::new();
         let mut reply_byte = [0u8; 1];
+        let mut pending_local_pause = false;
         let offer_deadline = self
             .config
             .offer_timeout
@@ -193,7 +273,14 @@ impl MultistreamSender {
                         let _ = coord_tx.shutdown().await;
                         return Err(ErrorCode::Unspecified);
                     }
-                    Some(ControlSignal::Pause | ControlSignal::Resume) => continue,
+                    Some(ControlSignal::Pause) => {
+                        pending_local_pause = true;
+                        continue;
+                    }
+                    Some(ControlSignal::Resume) => {
+                        pending_local_pause = false;
+                        continue;
+                    }
                 },
                 () = sleep_fut => {
                     let _ = write_coord_frame(
@@ -216,9 +303,16 @@ impl MultistreamSender {
         let reply = CoordLaneReply::decode_reply(reply_byte[0], source.lane_pref.requested)?;
         let agreed_lanes = match reply {
             CoordLaneReply::Zero => {
-                let frame = read_coord_frame(&mut coord_rx, &mut coord_pending, false)
-                    .await?
-                    .ok_or(ErrorCode::InvalidFrame)?;
+                let frame = read_post_reply_frame(
+                    &mut coord_rx,
+                    &mut coord_tx,
+                    &mut coord_pending,
+                    &mut ctrl_rx,
+                    &mut pending_local_pause,
+                    transfer_id,
+                    offer_deadline,
+                )
+                .await?;
                 if frame.transfer_id() != transfer_id {
                     return Err(ErrorCode::InvalidFrame);
                 }
@@ -253,9 +347,16 @@ impl MultistreamSender {
                     let _ = coord_tx.shutdown().await;
                     return Err(ErrorCode::Busy);
                 }
-                let frame = read_coord_frame(&mut coord_rx, &mut coord_pending, false)
-                    .await?
-                    .ok_or(ErrorCode::InvalidFrame)?;
+                let frame = read_post_reply_frame(
+                    &mut coord_rx,
+                    &mut coord_tx,
+                    &mut coord_pending,
+                    &mut ctrl_rx,
+                    &mut pending_local_pause,
+                    transfer_id,
+                    offer_deadline,
+                )
+                .await?;
                 if frame
                     != CoordFrame::V1(FileMessage {
                         transfer_id,
@@ -276,11 +377,31 @@ impl MultistreamSender {
         let mut pause_state = AttemptPauseState::default();
         let (paused_tx, paused_rx) = watch::channel(false);
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let block_progress_notify = Arc::new(tokio::sync::Notify::new());
         let mut watchdog = ProgressWatchdog::new(
-            self.config.idle_timeout,
+            effective_idle_timeout(
+                self.config.idle_timeout,
+                self.rate_limit_bytes_per_sec.as_ref(),
+            ),
             self.config.hard_deadline,
             Instant::now(),
         );
+        if pending_local_pause {
+            pause_state.apply_local_pause(true)?;
+            let _ = paused_tx.send(true);
+            watchdog.set_task_paused(true, Instant::now());
+            if let Some(hook) = &self.remote_pause_hook {
+                hook(true);
+            }
+            write_coord_frame(
+                &mut coord_tx,
+                &CoordFrame::V2 {
+                    transfer_id,
+                    record: CoordV2Record::pause(),
+                },
+            )
+            .await?;
+        }
         let mut progress_validator = ProgressFeedbackValidator::new(source.offer.size);
         let mut stats = ResumeStats::default();
 
@@ -330,6 +451,7 @@ impl MultistreamSender {
                             transfer_id,
                             &mut pause_state,
                             &paused_tx,
+                            self.remote_pause_hook.as_ref(),
                             &mut watchdog,
                             &mut coord_tx,
                         )
@@ -442,6 +564,7 @@ impl MultistreamSender {
                     let idle = self.config.idle_timeout;
                     let hard = self.config.hard_deadline;
                     let worker_rate = self.rate_limit_bytes_per_sec.clone();
+                    let worker_block_notify = block_progress_notify.clone();
                     let worker_remote_cancel = Some(lane_remote_cancel.clone());
                     workers.spawn(async move {
                         send_lane_worker(
@@ -462,6 +585,7 @@ impl MultistreamSender {
                             hard,
                             worker_paused,
                             worker_rate,
+                            worker_block_notify,
                             worker_remote_cancel,
                         )
                         .await
@@ -496,9 +620,16 @@ impl MultistreamSender {
             }
 
             while in_flight > 0 {
+                watchdog.set_idle_timeout(effective_idle_timeout(
+                    self.config.idle_timeout,
+                    self.rate_limit_bytes_per_sec.as_ref(),
+                ));
                 let deadline = watchdog.next_deadline();
                 tokio::select! {
                     biased;
+                    _ = block_progress_notify.notified() => {
+                        watchdog.record_progress(Instant::now());
+                    }
                     sig = recv_ctrl(&mut ctrl_rx) => {
                         handle_local_ctrl_signal(
                             sig,
@@ -507,6 +638,7 @@ impl MultistreamSender {
                             transfer_id,
                             &mut pause_state,
                             &paused_tx,
+                            self.remote_pause_hook.as_ref(),
                             &mut watchdog,
                             &mut coord_tx,
                         )
@@ -534,6 +666,9 @@ impl MultistreamSender {
                                 stats.reused.saturating_add(stats.transferred),
                                 std::sync::atomic::Ordering::Relaxed,
                             );
+                        }
+                        if let Some(wc) = &self.wire_bytes {
+                            wc.store(stats.transferred, std::sync::atomic::Ordering::Relaxed);
                         }
                         watchdog.record_progress(Instant::now());
                         let lane_idx = usize::from(lane);
@@ -615,6 +750,7 @@ impl MultistreamSender {
                             transfer_id,
                             &mut pause_state,
                             &paused_tx,
+                            self.remote_pause_hook.as_ref(),
                             &mut watchdog,
                             &mut coord_tx,
                         )
@@ -700,6 +836,7 @@ impl MultistreamSender {
                         transfer_id,
                         &mut pause_state,
                         &paused_tx,
+                        self.remote_pause_hook.as_ref(),
                         &mut watchdog,
                         &mut coord_tx,
                     )

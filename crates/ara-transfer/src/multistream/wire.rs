@@ -181,18 +181,25 @@ pub(super) async fn handle_local_ctrl_signal<W: AsyncWrite + Unpin>(
     transfer_id: u64,
     pause_state: &mut AttemptPauseState,
     paused_tx: &watch::Sender<bool>,
+    pause_hook: Option<&Arc<dyn Fn(bool) + Send + Sync>>,
     watchdog: &mut ProgressWatchdog,
     coord_tx: &mut W,
 ) -> Result<(), ErrorCode> {
     match sig {
         Some(ControlSignal::Pause) => {
             if commit_sent {
-                // Commit already sent; ignore local pause.
+                // Commit already sent; reconcile UI back to active instead of leaving it paused.
+                if let Some(hook) = pause_hook {
+                    hook(false);
+                }
                 return Ok(());
             }
             pause_state.apply_local_pause(is_sender)?;
             let paused = pause_state.is_paused();
             let _ = paused_tx.send(paused);
+            if let Some(hook) = pause_hook {
+                hook(paused);
+            }
             watchdog.set_task_paused(paused, Instant::now());
             write_coord_frame(
                 coord_tx,
@@ -210,6 +217,9 @@ pub(super) async fn handle_local_ctrl_signal<W: AsyncWrite + Unpin>(
             pause_state.apply_local_resume();
             let paused = pause_state.is_paused();
             let _ = paused_tx.send(paused);
+            if let Some(hook) = pause_hook {
+                hook(paused);
+            }
             watchdog.set_task_paused(paused, Instant::now());
             write_coord_frame(
                 coord_tx,

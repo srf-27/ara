@@ -293,10 +293,18 @@ impl AraWorkbenchApp {
                                         }
                                     });
                                 #[cfg(windows)]
-                                ui.weak(lang.tr(
-                                    "无需付费证书：LAN Only 仅降低 ara0 跃点；Exit 模式按进程树分流。",
-                                    "Zero-cert: LanOnly tunes ara0 metric; Exit modes split by PID tree.",
-                                ));
+                                {
+                                    ui.weak(lang.tr(
+                                        "无需付费证书：LAN Only 仅降低 ara0 跃点；Exit 模式按进程树分流。",
+                                        "Zero-cert: LanOnly tunes ara0 metric; Exit modes split by PID tree.",
+                                    ));
+                                    if self.backend.app_route_mode >= 2 {
+                                        ui.weak(lang.tr(
+                                            "地址族能力：Windows 出口仅覆盖 IPv4 默认路由与 IPv4 DNS（IPv6 不会被接管或拦截）。",
+                                            "Address families: Windows exit covers IPv4 default routes & IPv4 DNS only (IPv6 is not routed or blocked).",
+                                        ));
+                                    }
+                                }
                                 #[cfg(target_os = "linux")]
                                 ui.weak(lang.tr(
                                     "Linux 按 cgroup v2 分流：LAN Only 仅房间网段走 ara0（公网直连）；Strict Exit 强制走出口节点。",

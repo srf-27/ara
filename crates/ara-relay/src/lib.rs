@@ -135,6 +135,31 @@ impl ByteBudget {
             false
         }
     }
+
+    pub(crate) fn take_triple(
+        a: &mut Self,
+        b: &mut Self,
+        c: &mut Self,
+        bytes: u32,
+        now: Instant,
+    ) -> bool {
+        a.refill(now);
+        b.refill(now);
+        c.refill(now);
+        let cost = u64::from(bytes) * Self::SCALE;
+        if let (Some(rem_a), Some(rem_b), Some(rem_c)) = (
+            a.credit.checked_sub(cost),
+            b.credit.checked_sub(cost),
+            c.credit.checked_sub(cost),
+        ) {
+            a.credit = rem_a;
+            b.credit = rem_b;
+            c.credit = rem_c;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 pub struct Relay {

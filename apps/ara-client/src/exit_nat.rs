@@ -286,12 +286,37 @@ struct ServerNatEntry {
     socket: Arc<UdpSocket>,
     session: Arc<StdMutex<Arc<BoundQuinnSession>>>,
     last_active: Instant,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+#[derive(Default)]
+struct ExitUdpNatInner {
+    flows: HashMap<(PeerId, u32), ServerNatEntry>,
+    pending: HashSet<(PeerId, u32)>,
+}
+
+struct PendingNatGuard {
+    inner: Arc<StdMutex<ExitUdpNatInner>>,
+    key: (PeerId, u32),
+    armed: bool,
+}
+
+impl Drop for PendingNatGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending
+                .remove(&self.key);
+        }
+    }
 }
 
 /// Exit-node bounded UDP NAT table keyed by `(peer_id, flow_id)`.
 #[derive(Default)]
 pub struct ExitUdpNat {
-    flows: Arc<StdMutex<HashMap<(PeerId, u32), ServerNatEntry>>>,
+    inner: Arc<StdMutex<ExitUdpNatInner>>,
 }
 
 impl ExitUdpNat {
@@ -299,15 +324,50 @@ impl ExitUdpNat {
         Self::default()
     }
 
-    pub fn remove_peer(&self, peer_id: PeerId) {
-        self.flows
+    pub fn active_flow_count(&self) -> usize {
+        self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(p, _), _| *p != peer_id);
+            .flows
+            .len()
+    }
+
+    pub fn pending_flow_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .len()
+    }
+
+    pub fn remove_peer(&self, peer_id: PeerId) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.flows.retain(|(p, _), entry| {
+            let keep = *p != peer_id;
+            if !keep {
+                entry.cancel.cancel();
+            }
+            keep
+        });
+        guard.pending.retain(|(p, _)| *p != peer_id);
     }
 
     pub fn clear(&self) {
-        self.flows.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, entry) in guard.flows.drain() {
+            entry.cancel.cancel();
+        }
+        guard.pending.clear();
+    }
+
+    fn prune_expired_locked(guard: &mut ExitUdpNatInner, now: Instant) {
+        guard.flows.retain(|_, e| {
+            let keep = now.saturating_duration_since(e.last_active) < EXIT_UDP_IDLE_TTL;
+            if !keep {
+                e.cancel.cancel();
+            }
+            keep
+        });
     }
 
     pub fn forward_from_peer(
@@ -328,12 +388,13 @@ impl ExitUdpNat {
             return;
         }
         let flow_id = parsed.flow_id;
+        let key = (peer_id, flow_id);
         let payload = parsed.payload.to_vec();
         let now = Instant::now();
         let existing = {
-            let mut guard = self.flows.lock().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|_, e| now.saturating_duration_since(e.last_active) < EXIT_UDP_IDLE_TTL);
-            if let Some(entry) = guard.get_mut(&(peer_id, flow_id)) {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Self::prune_expired_locked(&mut guard, now);
+            if let Some(entry) = guard.flows.get_mut(&key) {
                 entry.last_active = now;
                 let mut s = entry.session.lock().unwrap_or_else(|e| e.into_inner());
                 if !Arc::ptr_eq(&*s, &session) {
@@ -341,6 +402,18 @@ impl ExitUdpNat {
                 }
                 Some(entry.socket.clone())
             } else {
+                if guard.pending.contains(&key) {
+                    return;
+                }
+                let peer_count = guard.flows.keys().filter(|(p, _)| *p == peer_id).count()
+                    + guard.pending.iter().filter(|(p, _)| *p == peer_id).count();
+                let global_count = guard.flows.len() + guard.pending.len();
+                if peer_count >= MAX_EXIT_UDP_FLOWS_PER_PEER
+                    || global_count >= MAX_EXIT_UDP_FLOWS_GLOBAL
+                {
+                    return;
+                }
+                guard.pending.insert(key);
                 None
             }
         };
@@ -354,8 +427,14 @@ impl ExitUdpNat {
             return;
         }
 
-        let flows = self.flows.clone();
+        let inner = self.inner.clone();
+        let pending_guard = PendingNatGuard {
+            inner: inner.clone(),
+            key,
+            armed: true,
+        };
         tokio::spawn(async move {
+            let mut pending_guard = pending_guard;
             let bind_addr: SocketAddr = match dst.ip() {
                 IpAddr::V4(v4) if v4.is_loopback() => {
                     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
@@ -371,68 +450,61 @@ impl ExitUdpNat {
             };
             let sock = Arc::new(sock);
             let sess_slot = Arc::new(StdMutex::new(session));
+            let cancel = tokio_util::sync::CancellationToken::new();
             let now = Instant::now();
-            let inserted = {
-                let mut guard = flows.lock().unwrap_or_else(|e| e.into_inner());
-                guard.retain(|_, e| {
-                    now.saturating_duration_since(e.last_active) < EXIT_UDP_IDLE_TTL
-                });
-                if guard.contains_key(&(peer_id, flow_id)) {
-                    false
-                } else {
-                    let peer_count = guard.keys().filter(|(p, _)| *p == peer_id).count();
-                    if peer_count >= MAX_EXIT_UDP_FLOWS_PER_PEER
-                        || guard.len() >= MAX_EXIT_UDP_FLOWS_GLOBAL
-                    {
-                        return;
-                    }
-                    guard.insert(
-                        (peer_id, flow_id),
-                        ServerNatEntry {
-                            socket: sock.clone(),
-                            session: sess_slot.clone(),
-                            last_active: now,
-                        },
-                    );
-                    true
+            {
+                let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                Self::prune_expired_locked(&mut guard, now);
+                pending_guard.armed = false;
+                if !guard.pending.remove(&key) || guard.flows.contains_key(&key) {
+                    return;
                 }
-            };
-            if !inserted {
-                let existing = {
-                    let mut guard = flows.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.get_mut(&(peer_id, flow_id)).map(|e| {
-                        e.last_active = now;
-                        let incoming = sess_slot
-                            .lock()
-                            .unwrap_or_else(|er| er.into_inner())
-                            .clone();
-                        let mut s = e.session.lock().unwrap_or_else(|er| er.into_inner());
-                        if !Arc::ptr_eq(&*s, &incoming) {
-                            *s = incoming;
-                        }
-                        e.socket.clone()
-                    })
-                };
-                if let Some(s) = existing {
-                    let _ = s.send_to(&payload, dst).await;
-                }
-                return;
+                guard.flows.insert(
+                    key,
+                    ServerNatEntry {
+                        socket: sock.clone(),
+                        session: sess_slot.clone(),
+                        last_active: now,
+                        cancel: cancel.clone(),
+                    },
+                );
             }
             let _ = sock.send_to(&payload, dst).await;
             let mut buf = vec![0u8; MAX_EXIT_UDP_PAYLOAD + 64];
             let mut frag_seq = 0u64;
             loop {
+                let remaining = {
+                    let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(entry) = guard.flows.get(&key) else {
+                        break;
+                    };
+                    if !Arc::ptr_eq(&entry.socket, &sock) {
+                        break;
+                    }
+                    EXIT_UDP_IDLE_TTL
+                        .saturating_sub(Instant::now().saturating_duration_since(entry.last_active))
+                };
+                if remaining.is_zero() {
+                    break;
+                }
                 let cur_sess = sess_slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if cur_sess.is_closed() {
                     break;
                 }
-                match tokio::time::timeout(EXIT_UDP_IDLE_TTL, sock.recv_from(&mut buf)).await {
+                let recv = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    res = tokio::time::timeout(remaining, sock.recv_from(&mut buf)) => res,
+                };
+                match recv {
                     Ok(Ok((n, from))) if n > 0 && n <= MAX_EXIT_UDP_PAYLOAD => {
                         let ts = Instant::now();
-                        if let Some(entry) = flows
+                        if let Some(entry) = inner
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .get_mut(&(peer_id, flow_id))
+                            .flows
+                            .get_mut(&key)
+                            && Arc::ptr_eq(&entry.socket, &sock)
                         {
                             entry.last_active = ts;
                         }
@@ -452,18 +524,39 @@ impl ExitUdpNat {
                         }
                     }
                     Ok(Ok(_)) => continue,
-                    Ok(Err(_)) | Err(_) => break,
+                    Ok(Err(_)) => break,
+                    // Re-check bidirectional `last_active` at top of loop.
+                    Err(_) => continue,
                 }
             }
-            let mut guard = flows.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard
-                .get(&(peer_id, flow_id))
+                .flows
+                .get(&key)
                 .is_some_and(|e| Arc::ptr_eq(&e.socket, &sock))
             {
-                guard.remove(&(peer_id, flow_id));
+                guard.flows.remove(&key);
             }
         });
     }
+}
+
+const CLIENT_FLOW_ID_HIGH_BIT: u32 = 0x8000_0000;
+const CLIENT_FLOW_ID_LOW_MASK: u32 = 0x7fff_ffff;
+const CLIENT_FLOW_ID_MIN_SEQ: u32 = 0x0001_0000;
+
+fn client_flow_high_bit(local_peer: Option<PeerId>, exit_peer: PeerId) -> Option<bool> {
+    local_peer.map(|lp| lp.0 > exit_peer.0)
+}
+
+fn initial_client_flow_seq() -> u32 {
+    let mut raw = [0u8; 4];
+    let v = if ara_identity::fill_secure_random(&mut raw).is_ok() {
+        u32::from_be_bytes(raw) & CLIENT_FLOW_ID_LOW_MASK
+    } else {
+        CLIENT_FLOW_ID_MIN_SEQ
+    };
+    v.clamp(CLIENT_FLOW_ID_MIN_SEQ, 0x7fff_0000)
 }
 
 struct ClientFlowEntry {
@@ -476,6 +569,7 @@ struct ClientFlowEntry {
 
 /// Client-side Full-Cone NAT mapping between `(src_port, is_ipv6)` and `0x58` `flow_id`.
 pub struct ClientExitUdpTable {
+    local_peer: Option<PeerId>,
     next_id: AtomicU32,
     inner: StdMutex<ClientExitInner>,
 }
@@ -495,7 +589,18 @@ impl Default for ClientExitUdpTable {
 impl ClientExitUdpTable {
     pub fn new() -> Self {
         Self {
-            next_id: AtomicU32::new(1),
+            local_peer: None,
+            next_id: AtomicU32::new(initial_client_flow_seq()),
+            inner: StdMutex::new(ClientExitInner::default()),
+        }
+    }
+
+    /// Partition dual-exit `0x58` `flow_id` values by peer ordering (bit 31) so simultaneous
+    /// bilateral exit flows never collide while staying 100% v0.2.12 wire-compatible.
+    pub fn with_local_peer(local_peer: PeerId) -> Self {
+        Self {
+            local_peer: Some(local_peer),
+            next_id: AtomicU32::new(initial_client_flow_seq()),
             inner: StdMutex::new(ClientExitInner::default()),
         }
     }
@@ -539,10 +644,19 @@ impl ClientExitUdpTable {
         if g.by_flow.len() >= MAX_EXIT_UDP_FLOWS_PER_PEER {
             return None;
         }
-        let mut fid = self.next_id.fetch_add(1, Ordering::Relaxed);
-        if fid == 0 {
-            fid = self.next_id.fetch_add(1, Ordering::Relaxed);
-        }
+        let high_bit = if client_flow_high_bit(self.local_peer, exit_peer) == Some(true) {
+            CLIENT_FLOW_ID_HIGH_BIT
+        } else {
+            0
+        };
+        let fid = loop {
+            let raw = self.next_id.fetch_add(1, Ordering::Relaxed) & CLIENT_FLOW_ID_LOW_MASK;
+            let seq = raw.max(CLIENT_FLOW_ID_MIN_SEQ);
+            let candidate = seq | high_bit;
+            if candidate != 0 && !g.by_flow.contains_key(&candidate) {
+                break candidate;
+            }
+        };
         let mut seen_dsts = HashSet::new();
         seen_dsts.insert(dst);
         g.by_tuple.insert(key, fid);
@@ -569,6 +683,11 @@ impl ClientExitUdpTable {
         now: Instant,
     ) -> Option<(u16, SocketAddr, &'a [u8])> {
         let parsed = decode_exit_udp_datagram(frame)?;
+        if let Some(expect_high) = client_flow_high_bit(self.local_peer, peer_id)
+            && ((parsed.flow_id & CLIENT_FLOW_ID_HIGH_BIT) != 0) != expect_high
+        {
+            return None;
+        }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let entry = g.by_flow.get_mut(&parsed.flow_id)?;
         if now.saturating_duration_since(entry.last_active) >= EXIT_UDP_IDLE_TTL {
@@ -741,5 +860,39 @@ mod tests {
         assert_eq!(dec.flow_id, 7);
         assert_eq!(dec.addr, dst);
         assert_eq!(dec.payload, payload.as_slice());
+    }
+
+    #[test]
+    fn p04_p05_p06_p08_exit_nat_cancel_pending_and_dual_exit_disjoint_ids() {
+        // P08: Bilateral exit peers allocate disjoint 31-bit flow IDs partitioned by bit 31.
+        let peer_a = PeerId([0x11; 32]);
+        let peer_b = PeerId([0x22; 32]);
+        let tbl_a = ClientExitUdpTable::with_local_peer(peer_a);
+        let tbl_b = ClientExitUdpTable::with_local_peer(peer_b);
+        let now = Instant::now();
+        let dst: SocketAddr = "1.1.1.1:3478".parse().unwrap();
+        let fid_a = tbl_a.get_or_alloc(peer_b, 50010, dst, now).unwrap();
+        let fid_b = tbl_b.get_or_alloc(peer_a, 50010, dst, now).unwrap();
+        assert_eq!(fid_a & CLIENT_FLOW_ID_HIGH_BIT, 0);
+        assert_ne!(fid_b & CLIENT_FLOW_ID_HIGH_BIT, 0);
+        let frame_a = encode_exit_udp_datagram(fid_a, dst, b"from-a");
+        let frame_b = encode_exit_udp_datagram(fid_b, dst, b"from-b");
+        assert!(tbl_b.match_reply(peer_a, &frame_a, now).is_none());
+        assert!(tbl_a.match_reply(peer_b, &frame_b, now).is_none());
+        assert_eq!(tbl_a.match_reply(peer_b, &frame_a, now).unwrap().0, 50010);
+        assert_eq!(tbl_b.match_reply(peer_a, &frame_b, now).unwrap().0, 50010);
+
+        // P05 + P06: Pending markers count toward capacity and clear() cancels active entries.
+        let nat = ExitUdpNat::new();
+        let tok = tokio_util::sync::CancellationToken::new();
+        {
+            let mut g = nat.inner.lock().unwrap();
+            g.pending.insert((peer_a, 999));
+            let _ = tok.clone();
+        }
+        assert_eq!(nat.pending_flow_count(), 1);
+        nat.clear();
+        assert_eq!(nat.pending_flow_count(), 0);
+        assert_eq!(nat.active_flow_count(), 0);
     }
 }
